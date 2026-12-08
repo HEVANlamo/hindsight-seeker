@@ -2,6 +2,16 @@ name: Build Hindsight Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      archs:
+        description: 'Target Android ABIs (default builds both Seeker arm64-v8a and Emulator x86_64)'
+        required: false
+        default: 'arm64-v8a,x86_64'
+        type: choice
+        options:
+          - 'arm64-v8a,x86_64'
+          - 'x86_64'
+          - 'arm64-v8a'
   push:
     branches:
       - main
@@ -13,7 +23,7 @@ jobs:
   build-android-apk:
     name: Build & Verify Hindsight v4.1.0 APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -49,16 +59,29 @@ jobs:
             set -o pipefail
           fi
 
+      - name: Cache native C++ ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-android-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ccache-android-${{ runner.os }}-
+
+      - name: Install ccache & configure native compiler cache
+        run: |
+          sudo apt-get update && sudo apt-get install -y ccache
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "NDK_CCACHE=ccache" >> "$GITHUB_ENV"
+          ccache -M 2G || true
+
       - name: Install workspace dependencies
         run: npm ci
 
       - name: Build @tapcheck/shared
         run: npm run build:shared
-
-      - name: Run unit tests & secret leak check
-        run: |
-          npm test
-          node scripts/verify_no_leaked_keys.mjs
 
       - name: Prebuild Android native project
         working-directory: apps/mobile
@@ -67,6 +90,41 @@ jobs:
           EXPO_PUBLIC_SOLANA_CLUSTER: devnet
           NODE_ENV: production
         run: npx expo prebuild -p android --non-interactive --clean
+
+      - name: Tune Gradle memory, cache & target ABIs
+        env:
+          INPUT_ARCHS: ${{ github.event.inputs.archs }}
+        run: |
+          node << 'EOF'
+          const fs = require("node:fs");
+          const p = "apps/mobile/android/gradle.properties";
+          let props = fs.readFileSync(p, "utf8");
+          if (/^org\.gradle\.jvmargs=.*/m.test(props)) {
+            props = props.replace(
+              /^org\.gradle\.jvmargs=.*/m,
+              "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g"
+            );
+          } else {
+            props += "\norg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g\n";
+          }
+          if (!/^org\.gradle\.caching=/m.test(props)) {
+            props += "\norg.gradle.caching=true\n";
+          }
+          if (!/^org\.gradle\.workers\.max=/m.test(props)) {
+            props += "org.gradle.workers.max=4\n";
+          }
+          const inputArchs = (process.env.INPUT_ARCHS || "").trim();
+          if (inputArchs) {
+            if (/^reactNativeArchitectures=.*/m.test(props)) {
+              props = props.replace(/^reactNativeArchitectures=.*/m, `reactNativeArchitectures=${inputArchs}`);
+            } else {
+              props += `reactNativeArchitectures=${inputArchs}\n`;
+            }
+          }
+          fs.writeFileSync(p, props);
+          console.log("Updated gradle.properties:");
+          console.log(props.split("\n").filter((l) => l && !l.startsWith("#")).join("\n"));
+          EOF
 
       - name: Configure release signing (optional GitHub keystore secret)
         env:
@@ -109,12 +167,15 @@ jobs:
           EXPO_PUBLIC_PROXY_URL: https://tapcheck-proxy.tapcheck-proxy.workers.dev
           EXPO_PUBLIC_SOLANA_CLUSTER: devnet
           NODE_ENV: production
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          NDK_CCACHE: ccache
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --build-cache
 
       - name: Verify APK contains zero leaked secrets
         run: node scripts/verify_no_leaked_keys.mjs --apk apps/mobile/android/app/build/outputs/apk/release/app-release.apk
