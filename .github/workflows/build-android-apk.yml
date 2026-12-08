@@ -68,13 +68,14 @@ jobs:
               const p = "apps/mobile/android/app/build.gradle";
               let gradle = fs.readFileSync(p, "utf8");
               if (!gradle.includes("signingConfigs.release") && !gradle.includes("release {\n            storeFile")) {
-                const releaseBlock = `
-        release {
-            storeFile file("release.keystore")
-            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-            keyAlias System.getenv("ANDROID_KEY_ALIAS")
-            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
-        }`;
+                const releaseBlock = [
+                  "        release {",
+                  "            storeFile file(\"release.keystore\")",
+                  "            storePassword System.getenv(\"ANDROID_KEYSTORE_PASSWORD\")",
+                  "            keyAlias System.getenv(\"ANDROID_KEY_ALIAS\")",
+                  "            keyPassword System.getenv(\"ANDROID_KEY_PASSWORD\")",
+                  "        }",
+                ].join("\n");
                 gradle = gradle.replace(/(signingConfigs\s*\{[\s\S]*?debug\s*\{[\s\S]*?\})/, `$1\n${releaseBlock}`);
                 gradle = gradle.replace(/(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?signingConfig\s+)signingConfigs\.debug/, `$1signingConfigs.release`);
                 fs.writeFileSync(p, gradle);
