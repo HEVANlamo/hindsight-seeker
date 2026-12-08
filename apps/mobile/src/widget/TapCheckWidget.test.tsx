@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import { computePocketRiskScore, SAMPLE_MINTS, type TokenAuditResponse } from '@tapcheck/shared'
+import { type AlertRule, computePocketRiskScore, SAMPLE_MINTS, type TokenAuditResponse } from '@tapcheck/shared'
 import fs from 'node:fs'
 import path from 'node:path'
 import React from 'react'
@@ -10,6 +10,7 @@ import {
   getPinnedWidgetSnapshot,
   savePinnedWidgetSnapshot,
   snapshotFromTokenAudit,
+  syncAlarmsToWidget,
   WIDGET_SNAPSHOT_STORAGE_KEY,
 } from './widgetStorage'
 import { handleTapCheckWidgetTask } from './widgetTaskHandler'
@@ -79,15 +80,23 @@ describe('TapCheckWidget', () => {
     expect(flatSvg).toBeTruthy()
     expect(flatSvg).not.toContain('NaN')
     expect(flatSvg).toContain('<polyline')
-    expect(flatSvg).toContain('points="2,16 48,16 94,16"')
+    expect(flatSvg).toContain('points="4,28 110,28 216,28"')
 
     const trendSvg = buildSparklineSvg([1.1, 1.3, 1.2, 1.5], '#30D158')
     expect(trendSvg).toBeTruthy()
     expect(trendSvg).not.toContain('NaN')
-    expect(trendSvg).toContain('<svg width="96" height="32"')
+    expect(trendSvg).toContain('<svg width="220" height="56"')
     expect(trendSvg).toContain('<linearGradient')
     expect(trendSvg).toContain('<path')
     expect(trendSvg).toContain('<polyline')
+
+    const aboveTargetSvg = buildSparklineSvg([1.1, 1.3, 1.2, 1.5], '#16A34A', 1.65, 'above')
+    expect(aboveTargetSvg).toContain('stroke="#16A34A"')
+    expect(aboveTargetSvg).toContain('stroke-dasharray="4,3"')
+
+    const belowTargetSvg = buildSparklineSvg([1.1, 1.3, 1.2, 1.5], '#0EA5E9', 1.0, 'below')
+    expect(belowTargetSvg).toContain('stroke="#0EA5E9"')
+    expect(belowTargetSvg).toContain('stroke-dasharray="4,3"')
   })
 
   it('renders Sunlit Frosted Porcelain (#FAFBFD / #DCE5F2) widget with TextWidget fontSize >= 10, SvgWidget sparkline, and clickable CoinGecko/GeckoTerminal OPEN_URI links', () => {
@@ -305,5 +314,67 @@ describe('TapCheckWidget', () => {
     })
 
     expect(renderWidget).toHaveBeenCalledOnce()
+  })
+
+  it('syncAlarmsToWidget auto-creates, updates, and clears active target and emits tapcheck://xray & tapcheck://alerts URIs', async () => {
+    const jupRule: AlertRule = {
+      id: 'rule-jup-1',
+      walletAddress: SAMPLE_MINTS.SOL,
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      metric: 'price_usd',
+      condition: 'above',
+      threshold: 1.5,
+      active: true,
+      createdAt: '2026-12-08T10:00:00.000Z',
+    }
+
+    // 1. Auto-create snapshot when none is pinned yet
+    await syncAlarmsToWidget([jupRule], { [SAMPLE_MINTS.JUP]: 1.25 })
+    const createdSnap = await getPinnedWidgetSnapshot()
+    expect(createdSnap).toMatchObject({
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      priceUsd: 1.25,
+      activeTargetPriceUsd: 1.5,
+      activeTargetCondition: 'above',
+      activeAlertsCount: 1,
+      exitBadge: 'SET TARGET',
+    })
+    expect(requestWidgetUpdate).toHaveBeenCalledTimes(1)
+
+    // Render widget and verify TP badge + tapcheck://xray and tapcheck://alerts URIs
+    const tree = expandElementTree(React.createElement(TapCheckWidget, { snapshot: createdSnap }))
+    const openUriActions = tree
+      .filter((n) => n.props.clickAction === 'OPEN_URI')
+      .map((n) => (n.props.clickActionData as { uri?: string })?.uri)
+    expect(openUriActions).toContain(`tapcheck://xray?mint=${encodeURIComponent(SAMPLE_MINTS.JUP)}`)
+    expect(openUriActions).toContain(
+      `tapcheck://alerts?mint=${encodeURIComponent(SAMPLE_MINTS.JUP)}&symbol=JUP`,
+    )
+    const textNodes = tree.filter((n) => typeof n.props.text === 'string').map((n) => n.props.text)
+    expect(textNodes).toContain('TP $1.50 (+20%)')
+
+    // 2. Update existing snapshot when target / price changes
+    const dipRule: AlertRule = {
+      ...jupRule,
+      condition: 'below',
+      threshold: 1.0,
+    }
+    await syncAlarmsToWidget([dipRule], { [SAMPLE_MINTS.JUP]: 1.3 })
+    const updatedSnap = await getPinnedWidgetSnapshot()
+    expect(updatedSnap).toMatchObject({
+      priceUsd: 1.3,
+      activeTargetPriceUsd: 1.0,
+      activeTargetCondition: 'below',
+      activeAlertsCount: 1,
+    })
+
+    // 3. Clear active target when matching rule is deleted
+    await syncAlarmsToWidget([], { [SAMPLE_MINTS.JUP]: 1.3 })
+    const clearedSnap = await getPinnedWidgetSnapshot()
+    expect(clearedSnap?.activeTargetPriceUsd).toBeNull()
+    expect(clearedSnap?.activeTargetCondition).toBeNull()
+    expect(clearedSnap?.activeAlertsCount).toBe(0)
   })
 })

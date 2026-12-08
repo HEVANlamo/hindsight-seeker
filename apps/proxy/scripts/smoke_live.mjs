@@ -348,8 +348,32 @@ async function main() {
   assert.equal(endlessWrap.status, 200, 'Wrapped Endless cursor must return 200');
   assert.equal(endlessWrap.json.hasMore, true);
   assert.equal(endlessWrap.json.cards.length, 5);
+  const endlessLabels = endless.json.cards
+    .map((c) => c.timeframeLabel)
+    .filter((l) => typeof l === 'string' && l.length > 0);
   console.log(
-    `  [PASS] GET /api/hindsight/endless -> deckId=${endless.json.deckId}, page=${endless.json.cards.length}, totalDeck=${endless.json.totalDeckSize}, hasMore=${endless.json.hasMore}`,
+    `  [PASS] GET /api/hindsight/endless -> deckId=${endless.json.deckId}, page=${endless.json.cards.length}, totalDeck=${endless.json.totalDeckSize}, hasMore=${endless.json.hasMore}, timeframes=${Array.from(new Set(endlessLabels)).join('/') || 'none'}`,
+  );
+
+  // 17b. Live Token Search (/api/tokens/search?q=jup)
+  const tokenSearch = await fetchJson('/api/tokens/search?q=jup');
+  assert.equal(tokenSearch.status, 200, 'GET /api/tokens/search?q=jup must return 200');
+  assert.equal(tokenSearch.json.query, 'jup');
+  assert.ok(Array.isArray(tokenSearch.json.items) && tokenSearch.json.items.length > 0, 'Token search for jup must return items');
+  assert.ok(
+    tokenSearch.json.items.some((i) => i.mint === JUP_MINT),
+    'Token search for jup must include JUP mint',
+  );
+  let prevLiq = Infinity;
+  for (const item of tokenSearch.json.items) {
+    assert.ok(typeof item.mint === 'string' && item.mint.length >= 32 && item.mint.length <= 44, `Invalid search mint: ${item.mint}`);
+    if (typeof item.liquidityUsd === 'number') {
+      assert.ok(item.liquidityUsd <= prevLiq, 'Token search results must be sorted by liquidityUsd descending');
+      prevLiq = item.liquidityUsd;
+    }
+  }
+  console.log(
+    `  [PASS] GET /api/tokens/search?q=jup -> items=${tokenSearch.json.items.length}, top=${tokenSearch.json.items[0]?.symbol} ($${Math.round(tokenSearch.json.items[0]?.liquidityUsd ?? 0)} liq)`,
   );
 
   // 18. HINDSIGHT Distinct Sample Wallet Presets (demo / degen / diamond) + exitOhlcvCandles
@@ -378,6 +402,13 @@ async function main() {
       Array.isArray(firstTrade.exitOhlcvCandles) &&
         firstTrade.exitOhlcvCandles.length >= 2,
       `${check.id} preset trade must attach real exitOhlcvCandles`,
+    );
+    assert.ok(
+      typeof firstTrade.exitCandleIndex === 'number' &&
+        Number.isInteger(firstTrade.exitCandleIndex) &&
+        firstTrade.exitCandleIndex >= 0 &&
+        firstTrade.exitCandleIndex < firstTrade.exitOhlcvCandles.length,
+      `${check.id} preset trade must attach valid exitCandleIndex`,
     );
   }
   assert.equal(presetLabels.size, 3, 'All 3 sample wallet presets must have distinct displayLabels');

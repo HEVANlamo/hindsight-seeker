@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   getHindsightDaily: vi.fn(),
   getHindsightEndless: vi.fn(),
   getTokenAudit: vi.fn(),
+  searchTokens: vi.fn(),
   listAlerts: vi.fn(),
   createAlert: vi.fn(),
   deleteAlert: vi.fn(),
@@ -40,6 +41,7 @@ const mocks = vi.hoisted(() => ({
   sendDevnetHindsightMemo: vi.fn(),
   requestDevnetAirdropSol: vi.fn(),
   shareWrappedCardPng: vi.fn(),
+  shareDailyResultCardPng: vi.fn(),
   savePinnedWidgetSnapshot: vi.fn(),
   ensureNotificationPermissions: vi.fn(async () => true),
   triggerLocalAlertNotification: vi.fn(async () => 'notif-1'),
@@ -75,6 +77,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       baseUrl: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
       getHealth: vi.fn(),
       getTokenAudit: mocks.getTokenAudit,
+      searchTokens: mocks.searchTokens,
       getSolanaRadar: vi.fn(),
       getWalletShield: vi.fn(),
       getHindsightMirror: mocks.getHindsightMirror,
@@ -102,6 +105,7 @@ vi.mock('@/src/services/solanaTx', async (importOriginal) => {
 
 vi.mock('@/src/services/hindsightShare', () => ({
   shareWrappedCardPng: mocks.shareWrappedCardPng,
+  shareDailyResultCardPng: mocks.shareDailyResultCardPng,
 }))
 
 vi.mock('@/src/widget/widgetStorage', async (importOriginal) => {
@@ -208,6 +212,7 @@ const SAMPLE_DAILY: DailyChallengeResponse = {
     liquidityUsd: 125_000,
     exit1kSlippagePct: 1.57,
     quickRiskLabel: 'SAFE · Healthy pool liquidity',
+    timeframeLabel: 'Recent 1h',
   })),
   updatedAt: '2026-12-07T00:00:00.000Z',
 }
@@ -307,6 +312,7 @@ const SAMPLE_ENDLESS: EndlessDeckResponse = {
     liquidityUsd: 125_000,
     exit1kSlippagePct: 1.57,
     quickRiskLabel: 'SAFE · Healthy pool liquidity',
+    timeframeLabel: '30d History',
   })),
   updatedAt: '2026-12-07T00:00:00.000Z',
 }
@@ -325,6 +331,11 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     mocks.getHindsightDaily.mockResolvedValue(SAMPLE_DAILY)
     mocks.getHindsightEndless.mockResolvedValue(SAMPLE_ENDLESS)
     mocks.getTokenAudit.mockResolvedValue(SAMPLE_AUDIT)
+    mocks.searchTokens.mockResolvedValue({
+      query: '',
+      items: [],
+      fetchedAt: '2026-12-07T00:00:00.000Z',
+    })
     mocks.listAlerts.mockResolvedValue({
       walletAddress: SAMPLE_MINTS.SOL,
       tier: 'FREE',
@@ -341,6 +352,11 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
       method: 'expo-sharing',
       source: 'view-shot',
       summary: 'Wrapped',
+    })
+    mocks.shareDailyResultCardPng.mockResolvedValue({
+      method: 'expo-sharing',
+      source: 'view-shot',
+      summary: 'Daily Result',
     })
     mocks.savePinnedWidgetSnapshot.mockImplementation(async (s: unknown) => s)
   })
@@ -384,12 +400,14 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(within(guardSheet).queryByText(/^Close$/i)).toBeNull()
     await fireEvent.press(screen.getByTestId('pretrade-guard-sheet-backdrop'))
 
-    // + Any Coin sheet opens with zero Close button and validates mint input
+    // + Any Coin sheet opens with zero Close button, live search input, QR button, and mint validation
     await fireEvent.press(screen.getByTestId('sell-any-coin-btn'))
     const anyCoinSheet = await screen.findByTestId('sell-any-coin-sheet')
     expect(within(anyCoinSheet).queryByText(/^Close$/i)).toBeNull()
-    await fireEvent.changeText(screen.getByTestId('sell-any-coin-input'), 'invalid-mint')
-    await fireEvent.press(screen.getByTestId('sell-any-coin-submit'))
+    expect(screen.getByTestId('sell-coin-search-input')).toBeTruthy()
+    expect(screen.getByTestId('sell-scan-qr-btn')).toBeTruthy()
+    await fireEvent.changeText(screen.getByTestId('sell-coin-search-input'), 'invalid-mint')
+    await fireEvent(screen.getByTestId('sell-coin-search-input'), 'submitEditing')
     expect(screen.getByTestId('sell-any-coin-error')).toBeTruthy()
     await fireEvent.press(screen.getByTestId('sell-any-coin-sheet-backdrop'))
 
@@ -403,6 +421,15 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     expect(screen.getByText('Sample Portfolio · Connect Yours')).toBeTruthy()
     expect(screen.getByText('SAMPLE · ACTIVE TRADER')).toBeTruthy()
+    expect(screen.getByTestId('mirror-sample-disclaimer').props.children).toBe(
+      'SAMPLE SIMULATION · REAL COINGECKO PRICES',
+    )
+    expect(screen.getByTestId('mirror-benchmark-footnote').props.children).toBe(
+      'Simulated $5k + 5 SOL sample vs. live CoinGecko prices',
+    )
+    expect(screen.getByTestId('mirror-seal-caption').props.children).toBe(
+      'Records a timestamped proof of your result on Solana Devnet Memo (verifiable on Solscan).',
+    )
     expect(screen.getByText('SOLD TOO EARLY')).toBeTruthy()
     expect(screen.getByText('SMARTEST EXIT')).toBeTruthy()
     expect(screen.getByText('HOLD VS. TRADE')).toBeTruthy()
@@ -480,13 +507,16 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(await screen.findByTestId('sell-verdict-headline')).toBeTruthy()
   })
 
-  it('DailyChallengeScreen (Train) frames rounds around SELL NOW vs HOLD, shows vector Exit-Accuracy Ring, and reaches completion card', async () => {
+  it('DailyChallengeScreen (Train) frames rounds around SELL NOW vs HOLD, shows compact header, Set Price Alarm, post-reveal timeframeLabel, and DailyResultShareCard', async () => {
     const onStreakChange = vi.fn()
     const screen = await wrapSafe(
-      <DailyChallengeScreen seekerVerified onStreakChange={onStreakChange} />,
+      <DailyChallengeScreen seekerVerified onStreakChange={onStreakChange} onWatchToken={vi.fn()} />,
     )
 
     expect(await screen.findByTestId('daily-mystery-card')).toBeTruthy()
+    expect(screen.getByTestId('daily-mode-control')).toBeTruthy()
+    expect(screen.getByTestId('daily-mode-daily')).toBeTruthy()
+    expect(screen.getByTestId('daily-mode-endless')).toBeTruthy()
     expect(screen.getByTestId('daily-accuracy-ring')).toBeTruthy()
     expect(screen.getByTestId('train-prompt-banner')).toBeTruthy()
     expect(
@@ -497,6 +527,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(within(screen.getByTestId('daily-pick-dump')).getByText('SELL NOW')).toBeTruthy()
     expect(within(screen.getByTestId('daily-pick-pump')).getByText('HOLD')).toBeTruthy()
     expect(screen.getByTestId('daily-pool-title').props.children).toBe('Mystery Pool 1/5')
+    // timeframeLabel must stay hidden pre-reveal
+    expect(screen.queryByTestId('daily-timeframe-pill')).toBeNull()
 
     for (let i = 0; i < 5; i += 1) {
       await fireEvent.press(screen.getByTestId(i % 2 === 0 ? 'daily-pick-pump' : 'daily-pick-dump'))
@@ -504,12 +536,17 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
       expect(
         within(reveal).getByText(i % 2 === 0 ? 'Great Hold! +25.0%' : 'Smart Exit! Saved 22.0%'),
       ).toBeTruthy()
+      expect(within(screen.getByTestId('daily-timeframe-pill')).getByText('Recent 1h')).toBeTruthy()
+      expect(within(screen.getByTestId('daily-watch-token-btn')).getByText('Set Price Alarm')).toBeTruthy()
       expect(screen.getByTestId('daily-pool-title').props.children).toContain(`$TOK${i}`)
       await fireEvent.press(screen.getByTestId('daily-next-card-btn'))
     }
 
     expect(await screen.findByTestId('daily-completion-card')).toBeTruthy()
     expect(screen.getByTestId('daily-accuracy-ring')).toBeTruthy()
+    expect(screen.getByTestId('daily-result-share-card')).toBeTruthy()
+    expect(within(screen.getByTestId('daily-result-share-card')).getByText('Data by CoinGecko')).toBeTruthy()
+    expect(within(screen.getByTestId('daily-tile-watch-btn')).getByText('Set Price Alarm')).toBeTruthy()
     expect(screen.queryByTestId('daily-completion-sculpture')).toBeNull()
     expect(screen.getByTestId('daily-completion-score').props.children).toBe('5 / 5')
     expect(screen.getByTestId('daily-completion-verdict').props.children).toBe('Market Legend')
@@ -526,15 +563,17 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     const summaryEl = screen.getByTestId('daily-selected-tile-summary')
     expect(within(summaryEl).getByText(/\$TOK2/)).toBeTruthy()
 
-    // Share.share still sends formatted Wordle emojis cleanly for X/Telegram
-    const shareSpy = vi.spyOn(Share, 'share').mockResolvedValue({ action: 'sharedAction' } as never)
+    // Share Result invokes shareDailyResultCardPng
     await fireEvent.press(screen.getByTestId('daily-share-result-btn'))
-    expect(shareSpy).toHaveBeenCalledWith(
+    await waitFor(() => expect(mocks.shareDailyResultCardPng).toHaveBeenCalledOnce())
+    expect(mocks.shareDailyResultCardPng).toHaveBeenCalledWith(
       expect.objectContaining({
-        message: expect.stringContaining('HINDSIGHT #341 · 5/5 🟩🟩🟩🟩🟩 · 🔥 1d Streak · 🛡️ Seeker Verified'),
+        challengeNumber: 341,
+        results: [true, true, true, true, true],
+        streakDays: 1,
+        seekerVerified: true,
       }),
     )
-    shareSpy.mockRestore()
 
     await fireEvent.press(screen.getByTestId('daily-seal-streak-btn'))
     await waitFor(() => expect(mocks.sendDevnetHindsightMemo).toHaveBeenCalledOnce())
@@ -640,9 +679,15 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     expect(await screen.findByTestId('watch-rule-rule-1')).toBeTruthy()
 
-    // Inline bell icon triggers local test push & Trade Guard opens sheet
+    // Inline Test pill triggers local [Test Preview] push & Trade Guard opens sheet
     await fireEvent.press(screen.getByTestId('watch-test-push-rule-1'))
     await waitFor(() => expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledOnce())
+    expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '[Test Preview] $JUP Alarm',
+        body: expect.stringContaining('Preview only — real alert fires when $JUP rises above'),
+      }),
+    )
 
     await fireEvent.press(screen.getByTestId('watch-guard-rule-1'))
     expect(await screen.findByTestId('pretrade-guard-sheet')).toBeTruthy()
@@ -770,10 +815,14 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(unfocusedDailyJson).not.toContain('#FFFFFF')
   })
 
-  it('DailyChallengeScreen supports Endless Arena mode with SELL NOW / HOLD, hides Tilt toggle and 1x combo badge, and shows 2x+ streak badge', async () => {
+  it('DailyChallengeScreen supports Endless Arena mode with SELL NOW / HOLD, post-reveal timeframeLabel, Set Price Alarm, hides Tilt toggle and 1x combo badge, and shows 2x+ streak badge', async () => {
     const onEndlessStatsChange = vi.fn()
     const screen = await wrapSafe(
-      <DailyChallengeScreen seekerVerified onEndlessStatsChange={onEndlessStatsChange} />,
+      <DailyChallengeScreen
+        seekerVerified
+        onEndlessStatsChange={onEndlessStatsChange}
+        onWatchToken={vi.fn()}
+      />,
     )
 
     expect(await screen.findByTestId('daily-mystery-card')).toBeTruthy()
@@ -792,6 +841,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(within(screen.getByTestId('endless-pick-pump')).getByText('HOLD')).toBeTruthy()
     expect(screen.queryByTestId('endless-tilt-toggle')).toBeNull()
     expect(screen.queryByTestId('endless-combo-pill')).toBeNull()
+    expect(screen.queryByTestId('endless-timeframe-pill')).toBeNull()
     expect(mocks.getHindsightEndless).toHaveBeenCalledWith(0, 10)
     expect(screen.getByTestId('endless-bankroll-text').props.children).toBe('$1,000')
 
@@ -799,6 +849,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     await fireEvent.press(screen.getByTestId('endless-pick-pump'))
     const endlessReveal = await screen.findByTestId('endless-reveal-panel')
     expect(within(endlessReveal).getByText('Great Hold! +20.0%')).toBeTruthy()
+    expect(within(screen.getByTestId('endless-timeframe-pill')).getByText('30d History')).toBeTruthy()
+    expect(within(screen.getByTestId('endless-watch-token-btn')).getByText('Set Price Alarm')).toBeTruthy()
     expect(screen.queryByTestId('endless-combo-pill')).toBeNull()
     expect(onEndlessStatsChange).toHaveBeenCalledWith(1, 'ROOKIE')
 
@@ -857,7 +909,14 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     await waitFor(() => expect(mocks.getHindsightMirror).toHaveBeenCalledWith('seeker.skr'))
   })
 
-  it('BlindCandlestickChart toggles Candles/Line + reveal and YouSoldHereChart renders exit pill', async () => {
+  it('BlindCandlestickChart toggles Candles/Line + reveal and YouSoldHereChart splits pre-exit slate curve + dashed divider with exitCandleIndex', async () => {
+    const exitCandles = [
+      { timestamp: 1700000000, open: 0.4, high: 0.45, low: 0.38, close: 0.42, volume: 1000 },
+      { timestamp: 1700043200, open: 0.42, high: 0.5, low: 0.41, close: 0.48, volume: 1100 },
+      { timestamp: 1700086400, open: 0.48, high: 0.55, low: 0.47, close: 0.52, volume: 1200 },
+      { timestamp: 1700129600, open: 0.52, high: 1.0, low: 0.51, close: 0.95, volume: 1800 },
+      { timestamp: 1700172800, open: 0.95, high: 1.5, low: 0.92, close: 1.45, volume: 2200 },
+    ]
     const screen = await wrapSafe(
       <>
         <BlindCandlestickChart
@@ -872,6 +931,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
           exitPriceUsd={0.52}
           currentPriceUsd={1.45}
           kind="PAPER_HANDS"
+          candles={exitCandles}
+          exitCandleIndex={2}
         />
       </>,
     )
@@ -879,7 +940,154 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(screen.getByTestId('blind-candlestick-chart')).toBeTruthy()
     await fireEvent.press(screen.getByTestId('blind-chart-mode-line'))
     await fireEvent.press(screen.getByTestId('blind-chart-mode-candles'))
-    expect(screen.getByTestId('you-sold-here-chart')).toBeTruthy()
+    const chartEl = screen.getByTestId('you-sold-here-chart')
+    expect(chartEl).toBeTruthy()
     expect(screen.getByText(/You sold here \(\$0\.5200\)/)).toBeTruthy()
+    const chartJson = JSON.stringify(chartEl.toJSON())
+    expect(chartJson).toContain('#94A3B8')
+    expect(chartJson).toContain('3,3')
+    expect(chartJson).toContain('#D97706')
+  })
+
+  it('MirrorScreen auto-switches from demo to connected wallet address and supports live search + QR scanner in + Any Coin sheet', async () => {
+    const connectedAddr = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou'
+    mocks.walletState.connected = true
+    mocks.walletState.account = { address: connectedAddr, label: 'Seeker Wallet' }
+    mocks.getHindsightMirror.mockResolvedValue({
+      ...DEMO_MIRROR,
+      wallet: connectedAddr,
+      displayLabel: '4h4Z...gBou',
+      isDemo: false,
+    })
+    mocks.searchTokens.mockResolvedValue({
+      query: 'orca',
+      items: [
+        {
+          mint: 'orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE',
+          symbol: 'ORCA',
+          name: 'Orca',
+          priceUsd: 3.45,
+          liquidityUsd: 2_500_000,
+          volume24hUsd: 850_000,
+          imageUrl: null,
+        },
+        {
+          mint: '7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj',
+          symbol: 'STSOL',
+          name: 'Lido Staked SOL',
+          priceUsd: 210.5,
+          liquidityUsd: 5_000_000,
+          volume24hUsd: 1_200_000,
+          imageUrl: null,
+        },
+      ],
+      fetchedAt: '2026-12-08T10:00:00.000Z',
+    })
+
+    const screen = await wrapSafe(<MirrorScreen />)
+    await waitFor(() => {
+      expect(mocks.getHindsightMirror).toHaveBeenCalledWith(connectedAddr)
+    })
+    expect(screen.queryByTestId('mirror-sample-disclaimer')).toBeNull()
+
+    await fireEvent.press(screen.getByTestId('sell-any-coin-btn'))
+    await fireEvent.changeText(screen.getByTestId('sell-coin-search-input'), 'orca')
+    await waitFor(() => {
+      expect(mocks.searchTokens).toHaveBeenCalledWith('orca')
+    })
+
+    const stsolOption = await screen.findByTestId('sell-coin-option-STSOL')
+    await fireEvent.press(stsolOption)
+    await waitFor(() => {
+      expect(mocks.getTokenAudit).toHaveBeenCalledWith(
+        '7dHbWXmci3dT8UFYWYZweBLXgycu7Y3iL6trKn1Y7ARj',
+      )
+    })
+
+    // Reopen + Any Coin sheet and press Scan QR -> opens QrScannerModal
+    await fireEvent.press(screen.getByTestId('sell-any-coin-btn'))
+    await fireEvent.press(screen.getByTestId('sell-scan-qr-btn'))
+    expect(await screen.findByTestId('qr-scanner-modal')).toBeTruthy()
+  })
+
+  it('WatchScreen Custom Target sheet supports live coin search, preset chips, QR scanner, and Live Alarm Evaluator fires Hindsight Alarm Hit once', async () => {
+    const hitRule = {
+      id: 'rule-hit-1',
+      walletAddress: SAMPLE_MINTS.SOL,
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      metric: 'price_usd' as const,
+      condition: 'above' as const,
+      threshold: 1.2,
+      active: true,
+      createdAt: '2026-12-08T10:00:00.000Z',
+    }
+    mocks.listAlerts.mockResolvedValue({
+      walletAddress: SAMPLE_MINTS.SOL,
+      tier: 'FREE',
+      maxRules: 3,
+      rules: [hitRule],
+    })
+    mocks.searchTokens.mockResolvedValue({
+      query: 'pyth',
+      items: [
+        {
+          mint: 'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3',
+          symbol: 'PYTH',
+          name: 'Pyth Network',
+          priceUsd: 0.5,
+          liquidityUsd: 3_000_000,
+          volume24hUsd: 900_000,
+          imageUrl: null,
+        },
+      ],
+      fetchedAt: '2026-12-08T10:00:00.000Z',
+    })
+
+    const screen = await wrapSafe(<WatchScreen />)
+
+    // Live Alarm Evaluator renders TARGET HIT badge and fires Hindsight Alarm Hit once
+    expect(await screen.findByTestId('watch-triggered-rule-hit-1')).toBeTruthy()
+    expect(screen.getByText('TARGET HIT')).toBeTruthy()
+    await waitFor(() => {
+      expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledTimes(1)
+    })
+    expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mint: SAMPLE_MINTS.JUP,
+        title: 'Hindsight Alarm Hit: $JUP',
+        body: 'Hindsight Alarm Hit: $JUP crossed $1.20!',
+      }),
+    )
+
+    // Rerender does not duplicate Hindsight Alarm Hit notification for the same crossing
+    await screen.rerender(
+      <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+        <WatchScreen />
+      </SafeAreaProvider>,
+    )
+    expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledTimes(1)
+
+    // Open Custom Target sheet -> test live search, preset chips, and QR scanner
+    await fireEvent.press(screen.getByTestId('watch-open-create-btn'))
+    expect(await screen.findByTestId('watch-create-alert-sheet')).toBeTruthy()
+    await fireEvent.changeText(screen.getByTestId('watch-coin-search-input'), 'pyth')
+    await waitFor(() => {
+      expect(mocks.searchTokens).toHaveBeenCalledWith('pyth')
+    })
+
+    const pythPick = await screen.findByTestId('watch-coin-pick-PYTH')
+    await fireEvent.press(pythPick)
+    expect(screen.getByTestId('watch-alert-symbol-input').props.value).toBe('PYTH')
+
+    await fireEvent.press(screen.getByTestId('watch-preset-plus10'))
+    expect(screen.getByTestId('watch-alert-threshold-input').props.value).toBe('0.55')
+    await fireEvent.press(screen.getByTestId('watch-preset-plus25'))
+    expect(screen.getByTestId('watch-alert-threshold-input').props.value).toBe('0.625')
+    await fireEvent.press(screen.getByTestId('watch-preset-dip8'))
+    expect(screen.getByTestId('watch-alert-threshold-input').props.value).toBe('0.46')
+
+    await fireEvent.press(screen.getByTestId('watch-scan-qr-btn'))
+    expect(await screen.findByTestId('qr-scanner-modal')).toBeTruthy()
   })
 })

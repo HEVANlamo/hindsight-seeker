@@ -1,7 +1,7 @@
 import type { OhlcvCandle } from '@tapcheck/shared'
 import React, { useMemo } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
-import Svg, { Circle, Defs, LinearGradient, Path, Stop } from 'react-native-svg'
+import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from 'react-native-svg'
 import { formatTicker, formatUsd, SUNLIT_COLORS, TABULAR_NUMS_STYLE } from '@/src/theme/tokens'
 
 export interface YouSoldHereChartProps {
@@ -10,6 +10,7 @@ export interface YouSoldHereChartProps {
   currentPriceUsd: number
   kind: 'PAPER_HANDS' | 'BEST_DODGE'
   candles?: readonly OhlcvCandle[]
+  exitCandleIndex?: number
   testID?: string
 }
 
@@ -17,6 +18,13 @@ const W = 288
 const H = 104
 const PAD_X = 12
 const PAD_Y = 14
+const PRE_EXIT_SLATE = '#94A3B8'
+
+function pointsToLinePath(pts: readonly { x: number; y: number }[]): string {
+  return pts
+    .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(' ')
+}
 
 export function YouSoldHereChart({
   symbol,
@@ -24,6 +32,7 @@ export function YouSoldHereChart({
   currentPriceUsd,
   kind,
   candles,
+  exitCandleIndex,
   testID = 'you-sold-here-chart',
 }: YouSoldHereChartProps) {
   const isPaperHands = kind === 'PAPER_HANDS'
@@ -34,10 +43,26 @@ export function YouSoldHereChart({
       candles && candles.length >= 2
         ? candles.map((c) => c.close).filter((p) => Number.isFinite(p) && p > 0)
         : []
-    const series =
-      rawSeries.length >= 2
+
+    const hasPreExit =
+      typeof exitCandleIndex === 'number' &&
+      Number.isInteger(exitCandleIndex) &&
+      exitCandleIndex > 0 &&
+      exitCandleIndex < rawSeries.length - 1
+
+    const series = hasPreExit
+      ? rawSeries.map((price, idx) =>
+          idx === exitCandleIndex
+            ? exitPriceUsd
+            : idx === rawSeries.length - 1
+              ? currentPriceUsd
+              : price,
+        )
+      : rawSeries.length >= 2
         ? [exitPriceUsd, ...rawSeries.slice(1, -1), currentPriceUsd]
         : [exitPriceUsd, currentPriceUsd]
+
+    const exitIdx = hasPreExit ? exitCandleIndex : 0
 
     const minP = Math.min(...series)
     const maxP = Math.max(...series)
@@ -52,15 +77,30 @@ export function YouSoldHereChart({
       return { x, y }
     })
 
-    const linePath = pts
-      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
-      .join(' ')
     const startPt = pts[0] ?? { x: PAD_X, y: H / 2 }
+    const exitPt = pts[exitIdx] ?? startPt
     const endPt = pts[pts.length - 1] ?? { x: W - PAD_X, y: H / 2 }
-    const areaPath = `${linePath} L ${endPt.x.toFixed(1)} ${H} L ${startPt.x.toFixed(1)} ${H} Z`
 
-    return { linePath, areaPath, startPt, endPt }
-  }, [candles, currentPriceUsd, exitPriceUsd])
+    const prePts = hasPreExit ? pts.slice(0, exitIdx + 1) : []
+    const preLinePath = hasPreExit ? pointsToLinePath(prePts) : ''
+    const preAreaPath = hasPreExit
+      ? `${preLinePath} L ${exitPt.x.toFixed(1)} ${H} L ${startPt.x.toFixed(1)} ${H} Z`
+      : ''
+
+    const postPts = pts.slice(exitIdx)
+    const postLinePath = pointsToLinePath(postPts)
+    const postAreaPath = `${postLinePath} L ${endPt.x.toFixed(1)} ${H} L ${exitPt.x.toFixed(1)} ${H} Z`
+
+    return {
+      hasPreExit,
+      preLinePath,
+      preAreaPath,
+      postLinePath,
+      postAreaPath,
+      exitPt,
+      endPt,
+    }
+  }, [candles, currentPriceUsd, exitCandleIndex, exitPriceUsd])
 
   const gradId = isPaperHands ? 'soldMissedGrad' : 'soldDodgedGrad'
 
@@ -98,9 +138,32 @@ export function YouSoldHereChart({
           </LinearGradient>
         </Defs>
 
-        <Path d={geometry.areaPath} fill={`url(#${gradId})`} />
+        {geometry.hasPreExit ? (
+          <>
+            <Path d={geometry.preAreaPath} fill={PRE_EXIT_SLATE} fillOpacity={0.14} />
+            <Path
+              d={geometry.preLinePath}
+              fill="none"
+              stroke={PRE_EXIT_SLATE}
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <Line
+              x1={geometry.exitPt.x}
+              y1={PAD_Y / 2}
+              x2={geometry.exitPt.x}
+              y2={H - 2}
+              stroke={PRE_EXIT_SLATE}
+              strokeWidth={1.2}
+              strokeDasharray="3,3"
+            />
+          </>
+        ) : null}
+
+        <Path d={geometry.postAreaPath} fill={`url(#${gradId})`} />
         <Path
-          d={geometry.linePath}
+          d={geometry.postLinePath}
           fill="none"
           stroke={strokeColor}
           strokeWidth={2.4}
@@ -110,15 +173,15 @@ export function YouSoldHereChart({
 
         {/* Glow halo around exit marker */}
         <Circle
-          cx={geometry.startPt.x}
-          cy={geometry.startPt.y}
+          cx={geometry.exitPt.x}
+          cy={geometry.exitPt.y}
           r={8}
           fill={strokeColor}
           fillOpacity={0.22}
         />
         <Circle
-          cx={geometry.startPt.x}
-          cy={geometry.startPt.y}
+          cx={geometry.exitPt.x}
+          cy={geometry.exitPt.y}
           r={4.2}
           fill={strokeColor}
           stroke="#FFFFFF"

@@ -695,8 +695,8 @@ describe('HINDSIGHT proxy endpoints', () => {
     expect(wrapped.cards[0].index).toBe(page1.totalDeckSize);
     expect(wrapped.cards[0].id).toContain('-c1-');
 
-    // Expire fresh TTL (300s) and hit 429 -> serves :stale cleanly
-    now += 350_000;
+    // Expire fresh TTL (1800s) and hit 429 -> serves :stale cleanly
+    now += 1_900_000;
     return429 = true;
     clearMemoryCache();
     const staleRes = await app.request('http://localhost/api/hindsight/endless?cursor=0&limit=5', {}, env);
@@ -840,5 +840,158 @@ describe('HINDSIGHT proxy endpoints', () => {
 
     const skrBad = await app.request('http://localhost/api/hindsight/mirror/sub.domain.skr', {}, env);
     expect(skrBad.status).toBe(400);
+  });
+
+  it('attaches up to 6 pre-exit candles and exitCandleIndex on presets and real wallets', async () => {
+    const kv = createMockKv();
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: MOCK_HELIUS_MAINNET_URL,
+    };
+
+    const startSec = Math.floor(Date.UTC(2026, 10, 1, 0, 0, 0) / 1000);
+    const makeDaily36 = (base: number, slope: number) =>
+      Array.from({ length: 36 }, (_, idx) => {
+        const close = base + idx * slope;
+        return [startSec + idx * 86_400, close, close * 1.03, close * 0.97, close, 1000];
+      });
+
+    const app = createApp({
+      hindsightOpts: {
+        nowFn: () => Date.UTC(2026, 11, 7, 12, 0, 0),
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('helius-rpc.com')) {
+            return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: 0 } });
+          }
+          if (url.includes(`/wallets/${TEST_WALLET}/trades`)) {
+            const targetTs = new Date((startSec + 18 * 86_400) * 1000).toISOString();
+            return jsonResponse({
+              data: [
+                {
+                  id: 't1',
+                  type: 'trade',
+                  attributes: {
+                    kind: 'sell',
+                    from_token_address: SAMPLE_MINTS.JUP,
+                    to_token_address: SAMPLE_MINTS.USDC,
+                    from_token_amount: '1000',
+                    price_from_in_usd: '1.14',
+                    volume_in_usd: '1140',
+                    block_timestamp: targetTs,
+                    is_anomalous: false,
+                  },
+                },
+              ],
+            });
+          }
+          if (url.includes('/tokens/multi/')) {
+            const entries = Object.entries(DEMO_POOLS);
+            return jsonResponse({
+              data: entries.map(([mint, cfg]) => ({
+                id: `solana_${mint}`,
+                type: 'token',
+                attributes: { address: mint, symbol: cfg.symbol, name: cfg.name, price_usd: String(cfg.spot) },
+                relationships: { top_pools: { data: [{ id: `solana_${cfg.pool}`, type: 'pool' }] } },
+              })),
+              included: entries.map(([mint, cfg]) => ({
+                id: `solana_${cfg.pool}`,
+                type: 'pool',
+                attributes: { address: cfg.pool, base_token_price_usd: String(cfg.spot) },
+                relationships: {
+                  base_token: { data: { id: `solana_${mint}` } },
+                  quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+                },
+              })),
+            });
+          }
+          const matchedPool = Object.values(DEMO_POOLS).find((cfg) => url.includes(cfg.pool));
+          if (matchedPool && url.includes('/ohlcv/day')) {
+            const isDown = matchedPool.hist > matchedPool.spot;
+            return jsonResponse({
+              data: {
+                attributes: {
+                  ohlcv_list: makeDaily36(matchedPool.hist, isDown ? -0.02 : 0.03).slice(0, url.includes('limit=30') ? 30 : 36),
+                },
+              },
+            });
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    });
+
+    const demoRes = await app.request('http://localhost/api/hindsight/mirror/demo', {}, env);
+    expect(demoRes.status).toBe(200);
+    const demo = WalletMirrorResponseSchema.parse(await demoRes.json());
+    const presetTrade = demo.paperHandsTop[0];
+    expect(presetTrade?.exitOhlcvCandles?.length).toBeGreaterThanOrEqual(20);
+    expect(presetTrade?.exitCandleIndex).toBe(6);
+
+    const realRes = await app.request(`http://localhost/api/hindsight/mirror/${TEST_WALLET}`, {}, env);
+    expect(realRes.status).toBe(200);
+    const real = WalletMirrorResponseSchema.parse(await realRes.json());
+    const realTrade = real.paperHandsTop[0];
+    expect(realTrade?.exitOhlcvCandles?.length).toBeGreaterThanOrEqual(15);
+    expect(realTrade?.exitCandleIndex).toBe(6);
+  });
+
+  it('GET /api/hindsight/endless limits cold-build to 12 pools in 2 batches and interleaves Recent 1h / 30d History timeframeLabels', async () => {
+    const kv = createMockKv();
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+    };
+    const sixteenMints = Array.from({ length: 16 }, (_, idx) => makeMint(idx + 50));
+    const distinctPoolsFetched = new Set<string>();
+
+    const app = createApp({
+      hindsightOpts: {
+        nowFn: () => Date.UTC(2026, 11, 7, 15, 0, 0),
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('/trending_pools')) {
+            return jsonResponse(makePoolListPayload(sixteenMints.slice(0, 8), 'trd'));
+          }
+          if (url.includes('/new_pools')) {
+            return jsonResponse(makePoolListPayload(sixteenMints.slice(8, 16), 'new'));
+          }
+          if (url.includes('/pools?')) {
+            return jsonResponse({ data: [], included: [] });
+          }
+          const poolMatch = /\/pools\/([^/]+)\/ohlcv\/(hour|day)/.exec(url);
+          if (poolMatch) {
+            distinctPoolsFetched.add(poolMatch[1]);
+            const isDay = poolMatch[2] === 'day';
+            const count = isDay ? 30 : 48;
+            const stepSec = isDay ? 86_400 : 3600;
+            const list = Array.from({ length: count }, (_, idx) => {
+              const p = 1 + idx * (isDay ? 0.04 : 0.02);
+              return [1_700_000_000 + idx * stepSec, p, p * 1.02, p * 0.98, p, 3000];
+            });
+            return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    });
+
+    const res = await app.request('http://localhost/api/hindsight/endless?cursor=0&limit=10', {}, env);
+    expect(res.status).toBe(200);
+    const parsed = EndlessDeckResponseSchema.parse(await res.json());
+    expect(distinctPoolsFetched.size).toBe(12);
+    expect(parsed.totalDeckSize).toBe(40);
+    expect(parsed.cards).toHaveLength(10);
+    for (let i = 0; i < parsed.cards.length; i += 1) {
+      expect(parsed.cards[i].timeframeLabel).toBe(i % 2 === 0 ? 'Recent 1h' : '30d History');
+      if (i > 0) {
+        expect(parsed.cards[i].mint).not.toBe(parsed.cards[i - 1].mint);
+      }
+    }
   });
 });

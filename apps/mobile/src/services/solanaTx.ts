@@ -166,48 +166,102 @@ export function isDevnetFaucetFallbackError(err: unknown): boolean {
   return /rate.?limit|busy|429|unavailable|faucet|503/i.test(msg)
 }
 
-export async function requestDevnetAirdropSol(
+const PUBLIC_DEVNET_RPC_URL = 'https://api.devnet.solana.com'
+const DEVNET_FAUCET_TIMEOUT_MS = 7_000
+
+async function attemptDevnetAirdrop(
+  rpcUrl: string,
   address: string,
-  lamports = 1_000_000_000,
-  fetchFn: typeof fetch = globalThis.fetch,
-): Promise<{ signature: string; explorerUrl: string }> {
-  const res = await fetchFn(AppConfig.devnetRpcUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'requestAirdrop',
-      params: [address.trim(), lamports],
-    }),
-  })
+  lamports: number,
+  fetchFn: typeof fetch,
+): Promise<{ ok: true; signature: string; explorerUrl: string } | { ok: false; error: DevnetFaucetError }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), DEVNET_FAUCET_TIMEOUT_MS)
+
+  let res: Response
+  try {
+    res = await fetchFn(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'requestAirdrop',
+        params: [address.trim(), lamports],
+      }),
+      signal: controller.signal,
+    })
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError'
+    return {
+      ok: false,
+      error: new DevnetFaucetError(
+        isTimeout
+          ? 'Devnet faucet timed out. Wallet address copied — tap to open Solana Faucet.'
+          : err instanceof Error
+            ? err.message
+            : 'Devnet faucet unavailable.',
+        { unavailable: true },
+      ),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+
   const json = (await res.json().catch(() => null)) as {
     result?: string
     error?: { message?: string } | string
     message?: string
   } | null
 
-  if (!res.ok || !json?.result) {
-    if (res.status === 429 || json?.error === 'RATE_LIMITED') {
-      throw new DevnetFaucetError(
-        json?.message || 'Devnet faucet is temporarily busy. Wallet address copied — tap to open Solana Faucet.',
-        { rateLimited: true },
-      )
+  if (res.ok && json?.result) {
+    return {
+      ok: true,
+      signature: json.result,
+      explorerUrl: getSolscanTxUrl(json.result, 'devnet'),
     }
-    const errMsg =
-      typeof json?.error === 'string'
-        ? json.message || json.error
-        : json?.error?.message || `Devnet faucet unavailable (HTTP ${res.status}).`
-    if (res.status === 503 || json?.error === 'RPC_UNAVAILABLE' || /unavailable|busy|limit/i.test(errMsg)) {
-      throw new DevnetFaucetError(errMsg, { unavailable: true })
-    }
-    throw new DevnetFaucetError(errMsg, { unavailable: true })
   }
 
-  return {
-    signature: json.result,
-    explorerUrl: getSolscanTxUrl(json.result, 'devnet'),
+  if (res.status === 429 || json?.error === 'RATE_LIMITED') {
+    return {
+      ok: false,
+      error: new DevnetFaucetError(
+        json?.message || 'Devnet faucet is temporarily busy. Wallet address copied — tap to open Solana Faucet.',
+        { rateLimited: true },
+      ),
+    }
   }
+
+  const errMsg =
+    typeof json?.error === 'string'
+      ? json.message || json.error
+      : json?.error?.message || `Devnet faucet unavailable (HTTP ${res.status}).`
+
+  return {
+    ok: false,
+    error: new DevnetFaucetError(errMsg, { unavailable: true }),
+  }
+}
+
+export async function requestDevnetAirdropSol(
+  address: string,
+  lamports = 500_000_000,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<{ signature: string; explorerUrl: string }> {
+  const primary = await attemptDevnetAirdrop(PUBLIC_DEVNET_RPC_URL, address, lamports, fetchFn)
+  if (primary.ok) {
+    return { signature: primary.signature, explorerUrl: primary.explorerUrl }
+  }
+
+  const fallback = await attemptDevnetAirdrop(AppConfig.devnetRpcUrl, address, lamports, fetchFn)
+  if (fallback.ok) {
+    return { signature: fallback.signature, explorerUrl: fallback.explorerUrl }
+  }
+
+  if (primary.error.rateLimited && !fallback.error.rateLimited) {
+    throw primary.error
+  }
+  throw fallback.error
 }
 
 export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uint8Array {

@@ -106,6 +106,59 @@ describe('ExitHorizonGauge', () => {
     expect(JSON.stringify(screen.toJSON())).toContain('#F59E0B')
     expect(JSON.stringify(screen.toJSON())).toContain('#EF4444')
   })
+
+  it('supports interactive drag and tap scrubbing via onTargetPriceChange', async () => {
+    const onTargetPriceChange = vi.fn()
+    const panSpy = vi.spyOn(Gesture, 'Pan')
+    const tapSpy = vi.spyOn(Gesture, 'Tap')
+
+    try {
+      const screen = await wrapSafe(
+        <ExitHorizonGauge
+          rangePositionPct={50}
+          low24hUsd={1.0}
+          high24hUsd={2.0}
+          verdict="BALANCED_HOLD"
+          targetPriceUsd={1.5}
+          onTargetPriceChange={onTargetPriceChange}
+        />,
+      )
+
+      await fireEvent(screen.getByTestId('exit-horizon-track'), 'layout', {
+        nativeEvent: { layout: { width: 200, height: 44 } },
+      })
+
+      const panInstance = panSpy.mock.results[panSpy.mock.results.length - 1]?.value as {
+        onBegin: ReturnType<typeof vi.fn>
+        onUpdate: ReturnType<typeof vi.fn>
+        onEnd: ReturnType<typeof vi.fn>
+      }
+      const tapInstance = tapSpy.mock.results[tapSpy.mock.results.length - 1]?.value as {
+        onEnd: ReturnType<typeof vi.fn>
+      }
+
+      await act(async () => {
+        panInstance.onBegin.mock.calls[0]?.[0]?.({ x: 150 })
+        panInstance.onUpdate.mock.calls[0]?.[0]?.({ x: 170 })
+        panInstance.onEnd.mock.calls[0]?.[0]?.({ x: 180 })
+      })
+
+      expect(onTargetPriceChange).toHaveBeenCalledWith(1.75)
+      expect(onTargetPriceChange).toHaveBeenCalledWith(1.85)
+      expect(onTargetPriceChange).toHaveBeenLastCalledWith(1.9)
+      expect(mocks.triggerSelectionHaptic).toHaveBeenCalledTimes(1)
+
+      onTargetPriceChange.mockClear()
+      await act(async () => {
+        tapInstance.onEnd.mock.calls[0]?.[0]?.({ x: 50 })
+      })
+      expect(onTargetPriceChange).toHaveBeenCalledWith(1.25)
+      expect(mocks.triggerSelectionHaptic).toHaveBeenCalledTimes(2)
+    } finally {
+      panSpy.mockRestore()
+      tapSpy.mockRestore()
+    }
+  })
 })
 
 describe('DraggableTargetChart', () => {
@@ -258,7 +311,7 @@ describe('AlarmProgressRail', () => {
     vi.clearAllMocks()
   })
 
-  it('renders Take Profit rail, signed distance, and fires Trade Guard / Test Push / Delete actions', async () => {
+  it('renders Take Profit rail, signed distance, Test pill, TARGET HIT badge when triggered, and fires actions', async () => {
     const onOpenTradeGuard = vi.fn()
     const onTestPush = vi.fn()
     const onDelete = vi.fn()
@@ -267,6 +320,7 @@ describe('AlarmProgressRail', () => {
       <AlarmProgressRail
         rule={baseRule}
         currentPriceUsd={1.25}
+        triggered={false}
         onOpenTradeGuard={onOpenTradeGuard}
         onTestPush={onTestPush}
         onDelete={onDelete}
@@ -278,6 +332,8 @@ describe('AlarmProgressRail', () => {
     expect(screen.getByText('Take Profit')).toBeTruthy()
     expect(screen.getByText('Now $1.25')).toBeTruthy()
     expect(screen.getByText('Target $1.50 · +20.0% away')).toBeTruthy()
+    expect(screen.getByText('Test')).toBeTruthy()
+    expect(screen.queryByTestId('watch-triggered-rule-1')).toBeNull()
 
     await fireEvent.press(screen.getByTestId('watch-guard-rule-1'))
     expect(onOpenTradeGuard).toHaveBeenCalledWith(baseRule)
@@ -287,6 +343,21 @@ describe('AlarmProgressRail', () => {
 
     await fireEvent.press(screen.getByTestId('watch-delete-rule-1'))
     expect(onDelete).toHaveBeenCalledWith('rule-1')
+
+    await screen.rerender(
+      <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+        <AlarmProgressRail
+          rule={baseRule}
+          currentPriceUsd={1.55}
+          triggered
+          onOpenTradeGuard={onOpenTradeGuard}
+          onTestPush={onTestPush}
+          onDelete={onDelete}
+        />
+      </SafeAreaProvider>,
+    )
+    expect(screen.getByTestId('watch-triggered-rule-1')).toBeTruthy()
+    expect(screen.getByText('TARGET HIT')).toBeTruthy()
   })
 
   it('renders Buy-Back Dip rail and handles null live price gracefully', async () => {

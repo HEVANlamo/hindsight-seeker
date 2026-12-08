@@ -2,10 +2,11 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import {
   SAMPLE_MINTS,
   TokenAuditResponseSchema,
+  TokenSearchResponseSchema,
   WalletShieldResponseSchema,
 } from '@tapcheck/shared';
 import { clearMemoryCache } from '../src/services/cache';
-import { getTokenAudit, getWalletShield } from '../src/services/coingecko';
+import { getTokenAudit, getWalletShield, searchSolanaTokens } from '../src/services/coingecko';
 import { AppError, RateLimitError, type Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
 
@@ -813,5 +814,191 @@ describe('coingecko service', () => {
       'https://pro-api.coingecko.com/api/v3/coins/jupiter-exchange-solana/market_chart?vs_currency=usd&days=1',
     );
     expect(chartCall?.headers.get('x-cg-pro-api-key')).toBe('test-pro-key');
+  });
+
+  it('searchSolanaTokens deduplicates by valid mint, excludes USDC/USDT, sorts by liquidityUsd desc, and caches in KV', async () => {
+    const kv = createMockKv();
+    const calls: string[] = [];
+    const M_HIGH = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
+    const M_MID = '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R';
+    const M_LOW = 'orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE';
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push(url);
+      if (url.includes('/search/pools') && url.includes('pro-api.coingecko.com')) {
+        return jsonResponse({
+          data: [
+            // Low-liquidity duplicate of JUP first, should be superseded by higher-liquidity pool
+            {
+              id: 'solana_pool_jup_low',
+              type: 'pool',
+              attributes: {
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.80',
+                reserve_in_usd: '250000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${M_HIGH}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+            // Stable quote-only duplicate (USDC base) -> excluded
+            {
+              id: 'solana_pool_usdc',
+              type: 'pool',
+              attributes: {
+                name: 'USDC / USDT',
+                base_token_price_usd: '1.00',
+                reserve_in_usd: '99999999',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDT}` } },
+              },
+            },
+            // Stable quote-only duplicate (USDT base) -> excluded
+            {
+              id: 'solana_pool_usdt',
+              type: 'pool',
+              attributes: {
+                name: 'USDT / SOL',
+                base_token_price_usd: '1.00',
+                reserve_in_usd: '88888888',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.USDT}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+            // Invalid mint -> excluded
+            {
+              id: 'solana_pool_bad',
+              type: 'pool',
+              attributes: {
+                name: 'BAD / SOL',
+                base_token_price_usd: '0.1',
+                reserve_in_usd: '999999',
+              },
+              relationships: {
+                base_token: { data: { id: 'solana_0xnotvalid' } },
+              },
+            },
+            // ORCA low liquidity
+            {
+              id: 'solana_pool_orca',
+              type: 'pool',
+              attributes: {
+                name: 'ORCA / USDC',
+                base_token_price_usd: '3.10',
+                reserve_in_usd: '120000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${M_LOW}` } },
+              },
+            },
+            // Higher-liquidity JUP pool
+            {
+              id: 'solana_pool_jup_high',
+              type: 'pool',
+              attributes: {
+                name: 'JUP / USDC',
+                base_token_price_usd: '0.82',
+                reserve_in_usd: '4500000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${M_HIGH}` } },
+              },
+            },
+            // RAY mid liquidity
+            {
+              id: 'solana_pool_ray',
+              type: 'pool',
+              attributes: {
+                name: 'RAY / SOL',
+                base_token_price_usd: '2.40',
+                reserve_in_usd: '900000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${M_MID}` } },
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+    };
+
+    await expect(searchSolanaTokens('   ', env, { fetchFn })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_QUERY',
+    });
+
+    const first = await searchSolanaTokens(' jup ', env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+    expect(TokenSearchResponseSchema.safeParse(first).success).toBe(true);
+    expect(first.query).toBe('jup');
+    expect(first.items.map((i) => i.mint)).toEqual([M_HIGH, M_MID, M_LOW]);
+    expect(first.items[0].liquidityUsd).toBe(4500000);
+    expect(first.items[0].priceUsd).toBe(0.82);
+
+    const callsAfterFirst = calls.length;
+    const cached = await searchSolanaTokens('JUP', env, { fetchFn });
+    expect(cached.items).toHaveLength(3);
+    expect(calls.length).toBe(callsAfterFirst);
+  });
+
+  it('searchSolanaTokens falls back to GeckoTerminal when Pro search fails or returns empty', async () => {
+    const kv = createMockKv();
+    const calls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push(url);
+      if (url.includes('pro-api.coingecko.com')) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes('api.geckoterminal.com/api/v2/search/pools')) {
+        return jsonResponse({
+          data: [
+            {
+              id: 'solana_pool_gt',
+              type: 'pool',
+              attributes: {
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.85',
+                reserve_in_usd: '2200000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+    };
+
+    const result = await searchSolanaTokens('jup', env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].mint).toBe(SAMPLE_MINTS.JUP);
+    expect(calls.some((u) => u.includes('pro-api.coingecko.com/api/v3/onchain/search/pools'))).toBe(true);
+    expect(calls.some((u) => u.includes('api.geckoterminal.com/api/v2/search/pools'))).toBe(true);
   });
 });

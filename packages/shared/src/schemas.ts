@@ -542,3 +542,20 @@ export const AlertsListResponseSchema = z.object({
   rules: z.array(AlertRuleSchema),
 });
 export type AlertsListResponse = z.infer<typeof AlertsListResponseSchema>;
+
+export const TokenSearchItemSchema = z.object({
+  mint: z.string(),
+  symbol: z.string(),
+  name: z.string(),
+  priceUsd: z.number().nullable(),
+  liquidityUsd: z.number().nullable(),
+});
+export type TokenSearchItem = z.infer<typeof TokenSearchItemSchema>;
+
+export const TokenSearchResponseSchema = z.object({
+  query: z.string(),
+  items: z.array(TokenSearchItemSchema),
+  updatedAt: z.string(),
+  stale: z.boolean().optional(),
+});
+export type TokenSearchResponse = z.infer<typeof TokenSearchResponseSchema>;

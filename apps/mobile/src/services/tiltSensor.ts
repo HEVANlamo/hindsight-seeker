@@ -1,6 +1,7 @@
 import type { DailyCandleOutcome } from '@tapcheck/shared'
 import { Accelerometer } from 'expo-sensors'
 import { useEffect, useRef, useState } from 'react'
+import { Platform } from 'react-native'
 import { type SharedValue, useSharedValue, withSpring } from 'react-native-reanimated'
 import { triggerSelectionHaptic } from '@/src/services/haptics'
 
@@ -19,6 +20,18 @@ export const TILT_DEADZONE = 0.14
 export const TILT_COMMIT_THRESHOLD = 0.48
 export const TILT_HOLD_COMMIT_MS = 280
 const SAMPLE_INTERVAL_MS = 50
+
+/**
+ * Normalizes horizontal accelerometer tilt sign per platform so tilting left is always negative
+ * and tilting right is always positive (Android reports inverted X relative to iOS).
+ */
+export function adjustAccelerometerXForPlatform(
+  rawX: number,
+  platformOs: string = Platform.OS,
+): number {
+  const adjusted = platformOs === 'android' ? -rawX : rawX
+  return adjusted === 0 ? 0 : adjusted
+}
 
 export function normalizeTiltInput(x: number): number {
   const absX = Math.abs(x)
@@ -82,7 +95,8 @@ export function useTiltPredict({
     }
 
     Accelerometer?.setUpdateInterval?.(SAMPLE_INTERVAL_MS)
-    const subscription = Accelerometer?.addListener?.(({ x }) => {
+    const subscription = Accelerometer?.addListener?.(({ x: rawX }) => {
+      const x = adjustAccelerometerXForPlatform(rawX)
       const normalized = normalizeTiltInput(x)
       if (normalized === 0) {
         tiltProgress.set(withSpring(0, { damping: 24, stiffness: 300, overshootClamping: true }))

@@ -12,6 +12,7 @@ import {
   type SeekerVerifyResponse,
   type SolanaCluster,
   type TokenAuditResponse,
+  type TokenSearchItem,
 } from '@tapcheck/shared'
 import * as WebBrowser from 'expo-web-browser'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -34,7 +35,9 @@ import {
   type LiquidSegmentOption,
 } from '@/src/components/LiquidSegmentedControl'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
+import { QrScannerModal } from '@/src/components/QrScannerModal'
 import { SpringPressable } from '@/src/components/SpringPressable'
+import { filterPopularCoins, POPULAR_SOLANA_COINS } from '@/src/constants/popularCoins'
 import { apiClient, isApiError } from '@/src/services/apiClient'
 import { getCachedTokenAudit, saveCachedTokenAudit } from '@/src/services/auditCache'
 import { triggerSuccessHaptic } from '@/src/services/haptics'
@@ -55,6 +58,7 @@ import {
   SUNLIT_COLORS,
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
+import { syncAlarmsToWidget } from '@/src/widget/widgetStorage'
 
 const CLUSTER_OPTIONS: readonly LiquidSegmentOption<SolanaCluster>[] = [
   { value: 'devnet', label: 'Devnet', testID: 'watch-cluster-devnet' },
@@ -155,9 +159,15 @@ export function WatchScreen({
 
   const [priceByMint, setPriceByMint] = useState<Record<string, number>>({})
   const [riskByMint, setRiskByMint] = useState<Record<string, number>>({})
+  const priceByMintRef = useRef<Record<string, number>>({})
   const hydratedMintsRef = useRef<Set<string>>(new Set())
+  const triggeredAlertKeysRef = useRef<Set<string>>(new Set())
 
   const [createSheetOpen, setCreateSheetOpen] = useState(false)
+  const [coinSearchQuery, setCoinSearchQuery] = useState('')
+  const [remoteSearchItems, setRemoteSearchItems] = useState<TokenSearchItem[]>([])
+  const [remoteSearchBusy, setRemoteSearchBusy] = useState(false)
+  const [qrScannerOpen, setQrScannerOpen] = useState(false)
   const [formMint, setFormMint] = useState<string>(SAMPLE_MINTS.JUP)
   const [formSymbol, setFormSymbol] = useState<string>('JUP')
   const [formMetric, setFormMetric] = useState<AlertMetric>('price_usd')
@@ -187,6 +197,9 @@ export function WatchScreen({
   const [prevPrefillNonce, setPrevPrefillNonce] = useState<string | number | null>(null)
   if (prefillAlert && prefillAlert.nonce !== prevPrefillNonce) {
     setPrevPrefillNonce(prefillAlert.nonce)
+    setCoinSearchQuery('')
+    setRemoteSearchItems([])
+    setRemoteSearchBusy(false)
     setFormMint(prefillAlert.mint)
     setFormSymbol(prefillAlert.symbol || prefillAlert.mint.slice(0, 6))
     setFormMetric('price_usd')
@@ -197,6 +210,10 @@ export function WatchScreen({
     setCreateSheetOpen(true)
   }
 
+  useEffect(() => {
+    priceByMintRef.current = priceByMint
+  }, [priceByMint])
+
   const hydrateMintPrice = useCallback(async (mint: string): Promise<number | null> => {
     if (!isValidSolanaAddress(mint)) {
       return null
@@ -204,6 +221,7 @@ export function WatchScreen({
     const cached = await getCachedTokenAudit(mint).catch(() => null)
     const cachedPrice = extractSpotPrice(cached?.audit)
     if (cached?.audit && cachedPrice !== null) {
+      priceByMintRef.current = { ...priceByMintRef.current, [mint]: cachedPrice }
       setPriceByMint((prev) => ({ ...prev, [mint]: cachedPrice }))
       setRiskByMint((prev) => ({ ...prev, [mint]: cached.audit.riskScore.totalScore }))
     }
@@ -212,6 +230,7 @@ export function WatchScreen({
       const fresh = await apiClient.getTokenAudit(mint)
       const freshPrice = extractSpotPrice(fresh)
       if (freshPrice !== null) {
+        priceByMintRef.current = { ...priceByMintRef.current, [mint]: freshPrice }
         setPriceByMint((prev) => ({ ...prev, [mint]: freshPrice }))
       }
       setRiskByMint((prev) => ({ ...prev, [mint]: fresh.riskScore.totalScore }))
@@ -230,6 +249,7 @@ export function WatchScreen({
         const res = await apiClient.listAlerts(targetWallet)
         setAlertsList(res)
         onAlertsCountChange?.(res.rules.length)
+        void syncAlarmsToWidget(res.rules, priceByMintRef.current)
       } catch (err) {
         setAlertsError(err instanceof Error ? err.message : 'Unable to load alarms.')
       } finally {
@@ -277,6 +297,119 @@ export function WatchScreen({
     }
   }, [hydrateMintPrice, prefillAlert?.mint, rules])
 
+  // Foreground live alarm price refresher (45s interval while rules exist)
+  useEffect(() => {
+    if (rules.length === 0) {
+      return
+    }
+    let cancelled = false
+    const uniqueRuleMints = Array.from(
+      new Set(rules.map((r) => r.mint).filter((m) => isValidSolanaAddress(m))),
+    )
+
+    const refreshRulePrices = async () => {
+      if (cancelled) return
+      const nextPrices: Record<string, number> = { ...priceByMintRef.current }
+      let updated = false
+      for (const mint of uniqueRuleMints) {
+        if (cancelled) return
+        const fresh = await hydrateMintPrice(mint)
+        if (fresh !== null) {
+          nextPrices[mint] = fresh
+          updated = true
+        }
+      }
+      if (!cancelled && updated) {
+        void syncAlarmsToWidget(rules, nextPrices)
+      }
+    }
+
+    const timer = setInterval(() => {
+      void refreshRulePrices()
+    }, 45_000)
+
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [hydrateMintPrice, rules])
+
+  // Foreground Live Alarm Evaluator: fire one local notification per threshold crossing
+  useEffect(() => {
+    for (const rule of rules) {
+      if (rule.metric !== 'price_usd' || (rule as { active?: boolean }).active === false) {
+        continue
+      }
+      const livePrice = priceByMint[rule.mint]
+      if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+        continue
+      }
+      const isHit =
+        rule.condition === 'above' ? livePrice >= rule.threshold : livePrice <= rule.threshold
+      const triggerKey = `${rule.id}:${rule.threshold}`
+      if (isHit && !triggeredAlertKeysRef.current.has(triggerKey)) {
+        triggeredAlertKeysRef.current.add(triggerKey)
+        const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
+        void triggerLocalAlertNotification({
+          mint: rule.mint,
+          symbol: rule.symbol ?? ticker,
+          title: `Hindsight Alarm Hit: ${ticker}`,
+          body: `Hindsight Alarm Hit: ${ticker} crossed ${formatUsd(rule.threshold)}!`,
+        })
+      }
+    }
+  }, [priceByMint, rules])
+
+  // Debounced live coin search inside Custom Target sheet
+  useEffect(() => {
+    if (!createSheetOpen) {
+      return
+    }
+    const trimmed = coinSearchQuery.trim()
+    const extracted = extractSolanaMintFromInput(trimmed)
+    if (extracted && isValidSolanaAddress(extracted)) {
+      return
+    }
+    if (trimmed.length < 2) {
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      setRemoteSearchBusy(true)
+      void apiClient
+        .searchTokens(trimmed)
+        .then((res) => {
+          if (cancelled) return
+          setRemoteSearchItems(res.items)
+          const updates: Record<string, number> = {}
+          for (const item of res.items) {
+            if (typeof item.priceUsd === 'number' && Number.isFinite(item.priceUsd) && item.priceUsd > 0) {
+              updates[item.mint] = item.priceUsd
+            }
+          }
+          if (Object.keys(updates).length > 0) {
+            priceByMintRef.current = { ...priceByMintRef.current, ...updates }
+            setPriceByMint((prev) => ({ ...prev, ...updates }))
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSearchItems([])
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setRemoteSearchBusy(false)
+          }
+        })
+    }, 320)
+
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [coinSearchQuery, createSheetOpen])
+
   const createStarterAlarm = async (kind: 'tp' | 'dip') => {
     if (starterBusy) return
     setStarterBusy(kind)
@@ -304,6 +437,8 @@ export function WatchScreen({
       })
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
+      const nextPriceMap = { ...priceByMintRef.current, [SAMPLE_MINTS.JUP]: jupPrice }
+      void syncAlarmsToWidget(created.list.rules, nextPriceMap)
       setStarterNotice(
         `${kind === 'tp' ? 'Take Profit' : 'Buy-Back Dip'} alarm set for $JUP at ${formatUsd(threshold)}.`,
       )
@@ -347,7 +482,16 @@ export function WatchScreen({
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
       setCreateSheetOpen(false)
-      void hydrateMintPrice(extracted)
+      const nextPriceMap = { ...priceByMintRef.current }
+      void syncAlarmsToWidget(created.list.rules, nextPriceMap)
+      void hydrateMintPrice(extracted).then((fresh) => {
+        if (fresh !== null) {
+          void syncAlarmsToWidget(created.list.rules, {
+            ...priceByMintRef.current,
+            [extracted]: fresh,
+          })
+        }
+      })
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
@@ -380,13 +524,15 @@ export function WatchScreen({
     const mint = rule?.mint ?? SAMPLE_MINTS.JUP
     const sym = rule?.symbol ?? 'JUP'
     const ticker = formatTicker(sym)
-    const priceLabel = rule ? formatUsd(rule.threshold) : '$0.52'
-    const actionLabel = rule?.condition === 'above' ? 'Take Profit' : 'Buy-Back'
+    const ruleCondition: AlertCondition = rule?.condition ?? 'above'
+    const targetLabel = rule ? formatUsd(rule.threshold) : '$0.52'
+    const livePrice = priceByMint[mint] ?? null
+    const nowLabel = livePrice !== null ? formatUsd(livePrice) : '--'
     await triggerLocalAlertNotification({
       mint,
       symbol: sym,
-      title: `Hindsight ${actionLabel} Alarm: ${ticker}`,
-      body: `${ticker} reached ${priceLabel}. Tap to review Pre-Trade Guard.`,
+      title: `[Test Preview] ${ticker} Alarm`,
+      body: `Preview only — real alert fires when ${ticker} ${ruleCondition === 'above' ? 'rises above' : 'drops below'} ${targetLabel} (Now: ${nowLabel}).`,
       delaySeconds: 1,
     })
     setPushNotice(`Scheduled local alarm push for ${ticker}.`)
@@ -394,6 +540,9 @@ export function WatchScreen({
 
   const handleOpenCustomSheet = () => {
     const jupPrice = priceByMint[SAMPLE_MINTS.JUP]
+    setCoinSearchQuery('')
+    setRemoteSearchItems([])
+    setRemoteSearchBusy(false)
     setFormMint(SAMPLE_MINTS.JUP)
     setFormSymbol('JUP')
     setFormCondition('above')
@@ -401,6 +550,100 @@ export function WatchScreen({
     setFormError(null)
     setCreateSheetOpen(true)
   }
+
+  const handleSearchQueryChange = (text: string) => {
+    setCoinSearchQuery(text)
+    const trimmed = text.trim()
+    if (trimmed.length < 2) {
+      setRemoteSearchItems([])
+      setRemoteSearchBusy(false)
+    }
+    const extracted = extractSolanaMintFromInput(trimmed)
+    if (extracted && isValidSolanaAddress(extracted)) {
+      setFormMint(extracted)
+      setFormError(null)
+      const popularMatch = POPULAR_SOLANA_COINS.find((c) => c.mint === extracted)
+      if (popularMatch) {
+        setFormSymbol(popularMatch.symbol)
+      }
+      void hydrateMintPrice(extracted)
+    }
+  }
+
+  const handleSelectGridCoin = (coin: {
+    mint: string
+    symbol: string
+    priceUsd: number | null
+  }) => {
+    setFormMint(coin.mint)
+    setFormSymbol(coin.symbol)
+    setFormError(null)
+    const mult = formCondition === 'above' ? 1.1 : 0.92
+    if (coin.priceUsd && coin.priceUsd > 0) {
+      priceByMintRef.current = { ...priceByMintRef.current, [coin.mint]: coin.priceUsd }
+      setPriceByMint((prev) => ({ ...prev, [coin.mint]: coin.priceUsd! }))
+      setFormThreshold(String(Number((coin.priceUsd * mult).toPrecision(5))))
+      return
+    }
+    void hydrateMintPrice(coin.mint).then((fetchedPrice) => {
+      if (fetchedPrice && fetchedPrice > 0) {
+        setFormThreshold(String(Number((fetchedPrice * mult).toPrecision(5))))
+      }
+    })
+  }
+
+  const normalizedFormMint = extractSolanaMintFromInput(formMint) ?? formMint.trim()
+  const selectedCoinLivePrice =
+    isValidSolanaAddress(normalizedFormMint) ? (priceByMint[normalizedFormMint] ?? null) : null
+
+  const applyTargetPreset = (multiplier: number, condition: AlertCondition) => {
+    setFormCondition(condition)
+    if (selectedCoinLivePrice && selectedCoinLivePrice > 0) {
+      setFormThreshold(String(Number((selectedCoinLivePrice * multiplier).toPrecision(5))))
+      setFormError(null)
+      return
+    }
+    if (isValidSolanaAddress(normalizedFormMint)) {
+      void hydrateMintPrice(normalizedFormMint).then((live) => {
+        if (live && live > 0) {
+          setFormThreshold(String(Number((live * multiplier).toPrecision(5))))
+          setFormError(null)
+        }
+      })
+    }
+  }
+
+  const coinGridItems = useMemo(() => {
+    const localMatches = filterPopularCoins(coinSearchQuery)
+    const byMint = new Map<
+      string,
+      { mint: string; symbol: string; name: string; priceUsd: number | null }
+    >()
+    for (const coin of localMatches) {
+      byMint.set(coin.mint, {
+        mint: coin.mint,
+        symbol: coin.symbol,
+        name: coin.name,
+        priceUsd: priceByMint[coin.mint] ?? null,
+      })
+    }
+    if (coinSearchQuery.trim().length >= 2) {
+      for (const item of remoteSearchItems) {
+        const existing = byMint.get(item.mint)
+        if (!existing) {
+          byMint.set(item.mint, {
+            mint: item.mint,
+            symbol: item.symbol,
+            name: item.name,
+            priceUsd: item.priceUsd ?? priceByMint[item.mint] ?? null,
+          })
+        } else if (item.priceUsd && !existing.priceUsd) {
+          byMint.set(item.mint, { ...existing, priceUsd: item.priceUsd })
+        }
+      }
+    }
+    return Array.from(byMint.values()).slice(0, 16)
+  }, [coinSearchQuery, priceByMint, remoteSearchItems])
 
   const handleConnectWallet = async () => {
     setConnectError(null)
@@ -609,23 +852,37 @@ export function WatchScreen({
               </View>
             ) : (
               <View style={styles.rulesList}>
-                {rules.map((rule) => (
-                  <AlarmProgressRail
-                    key={rule.id}
-                    testID={`watch-rule-${rule.id}`}
-                    rule={rule}
-                    currentPriceUsd={priceByMint[rule.mint] ?? null}
-                    onOpenTradeGuard={(targetRule) => {
-                      setGuardTarget({
-                        mint: targetRule.mint,
-                        symbol: targetRule.symbol || shortenAddress(targetRule.mint, 4),
-                      })
-                      setGuardSheetOpen(true)
-                    }}
-                    onTestPush={(targetRule) => void handleTestPush(targetRule)}
-                    onDelete={(ruleId) => void handleDeleteAlert(ruleId)}
-                  />
-                ))}
+                {rules.map((rule) => {
+                  const livePrice = priceByMint[rule.mint] ?? null
+                  const isHit =
+                    rule.metric === 'price_usd' &&
+                    (rule as { active?: boolean }).active !== false &&
+                    livePrice !== null &&
+                    Number.isFinite(livePrice) &&
+                    livePrice > 0 &&
+                    (rule.condition === 'above'
+                      ? livePrice >= rule.threshold
+                      : livePrice <= rule.threshold)
+
+                  return (
+                    <AlarmProgressRail
+                      key={rule.id}
+                      testID={`watch-rule-${rule.id}`}
+                      rule={rule}
+                      currentPriceUsd={livePrice}
+                      triggered={isHit}
+                      onOpenTradeGuard={(targetRule) => {
+                        setGuardTarget({
+                          mint: targetRule.mint,
+                          symbol: targetRule.symbol || shortenAddress(targetRule.mint, 4),
+                        })
+                        setGuardSheetOpen(true)
+                      }}
+                      onTestPush={(targetRule) => void handleTestPush(targetRule)}
+                      onDelete={(ruleId) => void handleDeleteAlert(ruleId)}
+                    />
+                  )
+                })}
               </View>
             )}
           </GlassCard>
@@ -752,21 +1009,89 @@ export function WatchScreen({
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
           title="Set Exit or Buy-Back Alarm"
-          subtitle="Get notified the moment a Solana token hits your target price"
+          subtitle="Search any Solana coin or scan a QR to set your target"
           testID="watch-create-alert-sheet"
         >
-          <View style={styles.sheetForm}>
-            <Text style={styles.fieldLabel}>Token Mint</Text>
-            <TextInput
-              testID="watch-alert-mint-input"
-              value={formMint}
-              onChangeText={setFormMint}
-              placeholder="Solana mint address"
-              placeholderTextColor={SUNLIT_COLORS.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={styles.textInput}
-            />
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={styles.sheetForm}
+          >
+            <View style={styles.searchBarRow}>
+              <TextInput
+                testID="watch-coin-search-input"
+                value={coinSearchQuery}
+                onChangeText={handleSearchQueryChange}
+                placeholder="Search coin, ticker, or paste mint / DEX link"
+                placeholderTextColor={SUNLIT_COLORS.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[styles.textInput, styles.searchFlexInput]}
+              />
+              <SpringPressable
+                testID="watch-scan-qr-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Scan token QR code"
+                onPress={() => setQrScannerOpen(true)}
+                style={styles.scanQrBtn}
+              >
+                <Ionicons name="qr-code-outline" size={16} color={SUNLIT_COLORS.accent} />
+                <Text style={styles.scanQrText}>Scan QR</Text>
+              </SpringPressable>
+            </View>
+
+            <View style={styles.gridHeaderRow}>
+              <Text style={styles.fieldLabel}>
+                {coinSearchQuery.trim().length > 0 ? 'Matching Coins' : 'Popular Solana Coins'}
+              </Text>
+              {remoteSearchBusy ? (
+                <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
+              ) : null}
+            </View>
+
+            <ScrollView
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              style={styles.coinGridScroll}
+              contentContainerStyle={styles.coinGrid}
+            >
+              {coinGridItems.map((coin) => {
+                const selected = normalizedFormMint === coin.mint
+                return (
+                  <SpringPressable
+                    key={coin.mint}
+                    testID={`watch-coin-pick-${coin.symbol}`}
+                    onPress={() => handleSelectGridCoin(coin)}
+                    style={[
+                      styles.coinTile,
+                      selected ? styles.coinTileSelected : undefined,
+                    ]}
+                  >
+                    <View style={styles.coinTileTop}>
+                      <Text style={styles.coinTileSymbol} numberOfLines={1}>
+                        {formatTicker(coin.symbol)}
+                      </Text>
+                      {coin.priceUsd !== null ? (
+                        <Text style={styles.coinTilePrice} numberOfLines={1}>
+                          {formatUsd(coin.priceUsd)}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text style={styles.coinTileName} numberOfLines={1}>
+                      {coin.name}
+                    </Text>
+                  </SpringPressable>
+                )
+              })}
+              {coinGridItems.length === 0 ? (
+                <Text style={styles.emptySearchText}>
+                  {remoteSearchBusy
+                    ? 'Searching Solana pools...'
+                    : 'No matches — paste a mint address below.'}
+                </Text>
+              ) : null}
+            </ScrollView>
 
             <View style={styles.twoCol}>
               <View style={styles.col}>
@@ -794,10 +1119,64 @@ export function WatchScreen({
               </View>
             </View>
 
+            <View style={styles.presetRow}>
+              <GlassPill
+                testID="watch-preset-plus10"
+                tone="safe"
+                frosted
+                onPress={() => applyTargetPreset(1.1, 'above')}
+                style={styles.presetPill}
+              >
+                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
+                  {selectedCoinLivePrice
+                    ? `+10% · ${formatUsd(selectedCoinLivePrice * 1.1)}`
+                    : '+10%'}
+                </Text>
+              </GlassPill>
+              <GlassPill
+                testID="watch-preset-plus25"
+                tone="safe"
+                frosted
+                onPress={() => applyTargetPreset(1.25, 'above')}
+                style={styles.presetPill}
+              >
+                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
+                  {selectedCoinLivePrice
+                    ? `+25% · ${formatUsd(selectedCoinLivePrice * 1.25)}`
+                    : '+25%'}
+                </Text>
+              </GlassPill>
+              <GlassPill
+                testID="watch-preset-dip8"
+                tone="accent"
+                frosted
+                onPress={() => applyTargetPreset(0.92, 'below')}
+                style={styles.presetPill}
+              >
+                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.accent }]}>
+                  {selectedCoinLivePrice
+                    ? `-8% Dip · ${formatUsd(selectedCoinLivePrice * 0.92)}`
+                    : '-8% Dip'}
+                </Text>
+              </GlassPill>
+            </View>
+
             <LiquidSegmentedControl
               options={CONDITION_OPTIONS}
               value={formCondition}
               onChange={setFormCondition}
+            />
+
+            <Text style={styles.fieldLabel}>Token Mint (Auto-filled / Advanced)</Text>
+            <TextInput
+              testID="watch-alert-mint-input"
+              value={formMint}
+              onChangeText={setFormMint}
+              placeholder="Solana mint address"
+              placeholderTextColor={SUNLIT_COLORS.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={styles.textInput}
             />
 
             {formError ? (
@@ -818,8 +1197,23 @@ export function WatchScreen({
                 <Text style={styles.connectBtnText}>Save Alarm</Text>
               )}
             </SpringPressable>
-          </View>
+          </ScrollView>
         </InteractiveLiquidSheet>
+
+        <QrScannerModal
+          visible={qrScannerOpen}
+          onClose={() => setQrScannerOpen(false)}
+          onMintDetected={(detectedMint) => {
+            setFormMint(detectedMint)
+            setCoinSearchQuery(detectedMint)
+            const popularMatch = POPULAR_SOLANA_COINS.find((c) => c.mint === detectedMint)
+            if (popularMatch) {
+              setFormSymbol(popularMatch.symbol)
+            }
+            setFormError(null)
+            void hydrateMintPrice(detectedMint)
+          }}
+        />
 
         <PreTradeGuardSheet
           visible={guardSheetOpen}
@@ -1039,6 +1433,103 @@ const styles = StyleSheet.create({
   },
   sheetForm: {
     gap: 10,
+    paddingBottom: 8,
+  },
+  searchBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  searchFlexInput: {
+    flex: 1,
+  },
+  scanQrBtn: {
+    minHeight: 42,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(0, 122, 255, 0.28)',
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  scanQrText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+  },
+  gridHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  coinGridScroll: {
+    maxHeight: 168,
+  },
+  coinGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  coinTile: {
+    width: '48%',
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.elevated,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 2,
+  },
+  coinTileSelected: {
+    borderColor: SUNLIT_COLORS.accent,
+    backgroundColor: SUNLIT_COLORS.accentBg,
+  },
+  coinTileTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  coinTileSymbol: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+    flexShrink: 1,
+  },
+  coinTilePrice: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  coinTileName: {
+    fontSize: 11,
+    color: SUNLIT_COLORS.textMuted,
+  },
+  emptySearchText: {
+    fontSize: 12,
+    color: SUNLIT_COLORS.textMuted,
+    paddingVertical: 8,
+  },
+  presetRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  presetPill: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  presetPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    ...TABULAR_NUMS_STYLE,
   },
   fieldLabel: {
     fontSize: 12,

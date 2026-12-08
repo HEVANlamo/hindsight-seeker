@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Hindsight',
   slug: 'tapcheck',
-  version: '4.0.0',
+  version: '4.1.0',
   orientation: 'portrait',
   icon: './assets/images/icon.png',
   scheme: 'tapcheck',
@@ -21,7 +21,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   android: {
     package: 'com.tapcheck.app',
-    versionCode: 10,
+    versionCode: 11,
     backgroundColor: '#F5F7FB',
     userInterfaceStyle: 'light',
     adaptiveIcon: {

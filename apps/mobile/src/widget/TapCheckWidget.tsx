@@ -1,6 +1,7 @@
 'use no memo';
 
 import {
+  type AlertCondition,
   type ExitTimingShortBadge,
   formatTicker,
   type InstinctRankTier,
@@ -27,6 +28,9 @@ export interface TapCheckWidgetSnapshot {
   rankTier?: InstinctRankTier | null
   tagline?: string | null
   sparklinePrices?: number[]
+  activeTargetPriceUsd?: number | null
+  activeTargetCondition?: AlertCondition | null
+  activeAlertsCount?: number | null
   updatedAt: string
 }
 
@@ -166,21 +170,29 @@ function getStatusColors(status: OverallRiskStatus | null): {
   }
 }
 
-export function buildSparklineSvg(prices: number[], strokeColor: string): string | null {
+export function buildSparklineSvg(
+  prices: number[],
+  strokeColor: string,
+  targetPriceUsd?: number | null,
+  targetCondition?: AlertCondition | null,
+): string | null {
   const valid = prices.filter((p) => typeof p === 'number' && Number.isFinite(p) && p > 0)
   if (valid.length < 2) {
     return null
   }
 
-  const width = 96
-  const height = 32
-  const padX = 2
-  const padY = 4
+  const width = 220
+  const height = 56
+  const padX = 4
+  const padY = 6
   const usableWidth = width - padX * 2
   const usableHeight = height - padY * 2
 
-  const min = Math.min(...valid)
-  const max = Math.max(...valid)
+  const hasTarget =
+    typeof targetPriceUsd === 'number' && Number.isFinite(targetPriceUsd) && targetPriceUsd > 0
+
+  const min = hasTarget ? Math.min(...valid, targetPriceUsd) : Math.min(...valid)
+  const max = hasTarget ? Math.max(...valid, targetPriceUsd) : Math.max(...valid)
   const range = max - min
 
   const coords = valid.map((price, idx) => {
@@ -200,6 +212,21 @@ export function buildSparklineSvg(prices: number[], strokeColor: string): string
     .join(' ')
   const areaPath = `${lineCmds} L ${last.x} ${height} L ${first.x} ${height} Z`
 
+  let targetOverlay = ''
+  if (hasTarget) {
+    const targetY = Number(
+      (range === 0
+        ? height / 2
+        : padY + (1 - (targetPriceUsd - min) / range) * usableHeight
+      ).toFixed(2),
+    )
+    const targetColor = targetCondition === 'below' ? '#0EA5E9' : '#16A34A'
+    const rightX = Number((width - padX).toFixed(2))
+    targetOverlay =
+      `<line x1="${padX}" y1="${targetY}" x2="${rightX}" y2="${targetY}" stroke="${targetColor}" stroke-width="1.5" stroke-dasharray="4,3" stroke-linecap="round"/>` +
+      `<circle cx="${rightX}" cy="${targetY}" r="3.2" fill="${targetColor}" stroke="#FFFFFF" stroke-width="1.2"/>`
+  }
+
   return (
     `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">` +
     `<defs><linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">` +
@@ -208,6 +235,7 @@ export function buildSparklineSvg(prices: number[], strokeColor: string): string
     `</linearGradient></defs>` +
     `<path d="${areaPath}" fill="url(#sparkGrad)"/>` +
     `<polyline fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${pointsAttr}"/>` +
+    targetOverlay +
     `</svg>`
   )
 }
@@ -230,21 +258,68 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
   const exitBadge = snapshot?.exitBadge ?? null
   const exitBadgePalette = exitBadge ? getExitBadgePalette(exitBadge) : null
 
-  const badgePalette =
-    missedUsd !== null && missedUsd !== 0
+  const activeTargetPriceUsd =
+    typeof snapshot?.activeTargetPriceUsd === 'number' &&
+    Number.isFinite(snapshot.activeTargetPriceUsd) &&
+    snapshot.activeTargetPriceUsd > 0
+      ? snapshot.activeTargetPriceUsd
+      : null
+  const activeTargetCondition: AlertCondition = snapshot?.activeTargetCondition ?? 'above'
+
+  const targetBadgePalette: { bg: HexColor; border: HexColor; text: HexColor } | null =
+    activeTargetPriceUsd !== null
+      ? activeTargetCondition === 'below'
+        ? { bg: '#E0F2FE', border: '#7DD3FC', text: '#0369A1' }
+        : { bg: '#DCFCE7', border: '#86EFAC', text: '#15803D' }
+      : null
+
+  let targetBadgeText: string | null = null
+  if (activeTargetPriceUsd !== null) {
+    const prefix = activeTargetCondition === 'below' ? 'DIP' : 'TP'
+    if (
+      snapshot?.priceUsd !== null &&
+      snapshot?.priceUsd !== undefined &&
+      Number.isFinite(snapshot.priceUsd) &&
+      snapshot.priceUsd > 0
+    ) {
+      const pctVal = ((activeTargetPriceUsd - snapshot.priceUsd) / snapshot.priceUsd) * 100
+      const sign = pctVal > 0 ? '+' : ''
+      targetBadgeText = `${prefix} ${formatPriceUsd(activeTargetPriceUsd)} (${sign}${pctVal.toFixed(0)}%)`
+    } else {
+      targetBadgeText = `${prefix} ${formatPriceUsd(activeTargetPriceUsd)}`
+    }
+  }
+
+  const badgePalette = targetBadgePalette
+    ? targetBadgePalette
+    : missedUsd !== null && missedUsd !== 0
       ? statusPalette
       : exitBadgePalette
         ? exitBadgePalette
         : statusPalette
 
-  const badgeText =
-    missedUsd !== null && missedUsd !== 0
+  const badgeText = targetBadgeText
+    ? targetBadgeText
+    : missedUsd !== null && missedUsd !== 0
       ? missedUsd > 0
         ? `+$${Math.round(missedUsd).toLocaleString('en-US')} Missed`
         : `-$${Math.round(Math.abs(missedUsd)).toLocaleString('en-US')} Dodged`
       : exitBadge
         ? exitBadge
-        : `${statusPalette.label} · ${scoreLabel}`
+        : snapshot?.mint
+          ? '+ SET TARGET'
+          : `${statusPalette.label} · ${scoreLabel}`
+
+  const badgeClickProps = snapshot?.mint
+    ? {
+        clickAction: 'OPEN_URI' as const,
+        clickActionData: {
+          uri: `tapcheck://alerts?mint=${encodeURIComponent(snapshot.mint)}&symbol=${encodeURIComponent(snapshot.symbol)}`,
+        },
+      }
+    : {
+        clickAction: 'OPEN_APP' as const,
+      }
 
   const streakDays =
     snapshot?.dailyStreakDays !== null &&
@@ -279,7 +354,12 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         : '#16A34A'
 
   const sparklineSvg = snapshot?.sparklinePrices
-    ? buildSparklineSvg(snapshot.sparklinePrices, sparklineStroke)
+    ? buildSparklineSvg(
+        snapshot.sparklinePrices,
+        sparklineStroke,
+        activeTargetPriceUsd,
+        snapshot?.activeTargetCondition ?? null,
+      )
     : null
 
   const mainClickProps = snapshot?.mint
@@ -307,7 +387,6 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
       }}
     >
       <FlexWidget
-        {...mainClickProps}
         style={{
           width: 'match_parent',
           flexDirection: 'row',
@@ -316,6 +395,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         }}
       >
         <FlexWidget
+          {...mainClickProps}
           style={{
             flexDirection: 'column',
             alignItems: 'flex-start',
@@ -343,6 +423,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         </FlexWidget>
 
         <FlexWidget
+          {...badgeClickProps}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
@@ -404,7 +485,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         </FlexWidget>
 
         {sparklineSvg ? (
-          <SvgWidget svg={sparklineSvg} style={{ width: 96, height: 32 }} />
+          <SvgWidget svg={sparklineSvg} style={{ width: 220, height: 56 }} />
         ) : null}
       </FlexWidget>
 

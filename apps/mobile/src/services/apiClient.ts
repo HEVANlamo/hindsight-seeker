@@ -10,6 +10,7 @@ import type {
   SeekerVerifyRequest,
   SeekerVerifyResponse,
   TokenAuditResponse,
+  TokenSearchResponse,
   TradeGuardRequest,
   TradeGuardResponse,
   TradeSwapRequest,
@@ -267,6 +268,11 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
     getTokenAudit(mint: string): Promise<TokenAuditResponse> {
       return request<TokenAuditResponse>(`/api/token/${encodeURIComponent(mint.trim())}/audit`, {
+        method: 'GET',
+      })
+    },
+    searchTokens(query: string): Promise<TokenSearchResponse> {
+      return request<TokenSearchResponse>(`/api/tokens/search?q=${encodeURIComponent(query.trim())}`, {
         method: 'GET',
       })
     },

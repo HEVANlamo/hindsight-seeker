@@ -11,6 +11,7 @@ import {
   getSolanaLongTailRadar,
   getTokenAudit,
   getWalletShield,
+  searchSolanaTokens,
   type CoingeckoServiceOptions,
 } from '../services/coingecko';
 import {
@@ -86,6 +87,21 @@ export function createApiRouter(deps: RouteDependencies = {}) {
   api.get('/api/radar/solana', async (c) => {
     const radar = await getSolanaLongTailRadar(c.env ?? ({} as Env), deps.coingeckoOpts);
     return c.json(radar, 200);
+  });
+
+  api.get('/api/tokens/search', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('search', clientIp, env.TAPCHECK_KV, {
+      nowMs: deps.hindsightOpts?.nowFn?.(),
+      maxRequests: deps.hindsightOpts?.rateLimitMax,
+      windowSec: deps.hindsightOpts?.rateLimitWindowSec,
+    });
+    const q = c.req.query('q') ?? '';
+    const result = await searchSolanaTokens(q, env, deps.coingeckoOpts);
+    c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    return c.json(result, 200);
   });
 
   api.get('/api/hindsight/mirror/:wallet', async (c) => {

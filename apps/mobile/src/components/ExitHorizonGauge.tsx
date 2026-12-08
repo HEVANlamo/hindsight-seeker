@@ -1,13 +1,17 @@
 import type { ExitTimingVerdict } from '@tapcheck/shared'
 import { LinearGradient } from 'expo-linear-gradient'
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { type LayoutChangeEvent, StyleSheet, Text, View } from 'react-native'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
   ReduceMotion,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
 } from 'react-native-reanimated'
+import { scheduleOnRN } from 'react-native-worklets'
+import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
+import { triggerSelectionHaptic } from '@/src/services/haptics'
 import { formatUsd, SUNLIT_COLORS, SUNLIT_SHADOWS, TABULAR_NUMS_STYLE } from '@/src/theme/tokens'
 
 export interface ExitHorizonGaugeProps {
@@ -16,9 +20,11 @@ export interface ExitHorizonGaugeProps {
   high24hUsd: number | null
   verdict: ExitTimingVerdict
   targetPriceUsd?: number | null
+  onTargetPriceChange?: (priceUsd: number) => void
   testID?: string
 }
 
+const TOUCH_TARGET_HEIGHT = 44
 const TRACK_HEIGHT = 8
 const NOW_HALO_SIZE = 20
 const NOW_DOT_SIZE = 12
@@ -39,6 +45,26 @@ function clampPct(value: number): number {
     return 50
   }
   return Math.max(0, Math.min(100, value))
+}
+
+function roundTargetPrice(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) {
+    return 0
+  }
+  if (price >= 100) {
+    return Number(price.toFixed(2))
+  }
+  if (price >= 1) {
+    return Number(price.toFixed(4))
+  }
+  return Number(price.toPrecision(4))
+}
+
+function xToPrice(x: number, width: number, low: number, high: number): number {
+  'worklet'
+  const safeWidth = Math.max(1, width)
+  const clampedX = Math.max(0, Math.min(safeWidth, x))
+  return low + (clampedX / safeWidth) * (high - low)
 }
 
 function resolveNowDotColor(verdict: ExitTimingVerdict, pos: number): { dot: string; halo: string } {
@@ -70,18 +96,141 @@ export function ExitHorizonGauge({
   high24hUsd,
   verdict,
   targetPriceUsd,
+  onTargetPriceChange,
   testID = 'exit-horizon-gauge',
 }: ExitHorizonGaugeProps) {
+  const outerPanRef = useOuterSwipeRef()
   const clampedPos = clampPct(rangePositionPct)
   const [trackWidth, setTrackWidth] = useState(280)
 
+  const hasValidRange =
+    low24hUsd !== null &&
+    high24hUsd !== null &&
+    Number.isFinite(low24hUsd) &&
+    Number.isFinite(high24hUsd) &&
+    high24hUsd > low24hUsd
+
+  const canScrub = Boolean(onTargetPriceChange) && hasValidRange
+
   const posSv = useSharedValue(clampedPos)
   const trackWidthSv = useSharedValue(280)
+  const low24hSv = useSharedValue(hasValidRange ? low24hUsd : 0)
+  const high24hSv = useSharedValue(hasValidRange ? high24hUsd : 0)
+  const canScrubSv = useSharedValue(canScrub ? 1 : 0)
+  const lastCommittedPriceSv = useSharedValue(targetPriceUsd ?? 0)
 
   useEffect(() => {
     trackWidthSv.set(trackWidth)
+    low24hSv.set(hasValidRange ? low24hUsd : 0)
+    high24hSv.set(hasValidRange ? high24hUsd : 0)
+    canScrubSv.set(canScrub ? 1 : 0)
+    lastCommittedPriceSv.set(targetPriceUsd ?? 0)
     posSv.set(withSpring(clampedPos, HORIZON_SPRING_CONFIG))
-  }, [clampedPos, posSv, trackWidth, trackWidthSv])
+  }, [
+    canScrub,
+    canScrubSv,
+    clampedPos,
+    hasValidRange,
+    high24hSv,
+    high24hUsd,
+    lastCommittedPriceSv,
+    low24hSv,
+    low24hUsd,
+    posSv,
+    targetPriceUsd,
+    trackWidth,
+    trackWidthSv,
+  ])
+
+  const commitTargetPrice = useCallback(
+    (rawPrice: number) => {
+      if (!onTargetPriceChange || !Number.isFinite(rawPrice) || rawPrice <= 0) {
+        return
+      }
+      const rounded = roundTargetPrice(rawPrice)
+      if (rounded > 0) {
+        onTargetPriceChange(rounded)
+      }
+    },
+    [onTargetPriceChange],
+  )
+
+  const commitHaptic = useCallback(() => {
+    void triggerSelectionHaptic()
+  }, [])
+
+  const scrubGesture = useMemo(() => {
+    let pan = Gesture.Pan()
+      .enabled(canScrub)
+      .activeOffsetX([-4, 4])
+      .failOffsetY([-18, 18])
+      .onBegin((event) => {
+        'worklet'
+        if (canScrubSv.get() === 0) {
+          return
+        }
+        const nextPrice = xToPrice(event.x, trackWidthSv.get(), low24hSv.get(), high24hSv.get())
+        lastCommittedPriceSv.set(nextPrice)
+        scheduleOnRN(commitTargetPrice, nextPrice)
+      })
+      .onUpdate((event) => {
+        'worklet'
+        if (canScrubSv.get() === 0) {
+          return
+        }
+        const low = low24hSv.get()
+        const high = high24hSv.get()
+        const nextPrice = xToPrice(event.x, trackWidthSv.get(), low, high)
+        const minDelta = Math.max(1e-12, Math.abs(high - low) * 0.004)
+        if (Math.abs(nextPrice - lastCommittedPriceSv.get()) >= minDelta) {
+          lastCommittedPriceSv.set(nextPrice)
+          scheduleOnRN(commitTargetPrice, nextPrice)
+        }
+      })
+      .onEnd((event) => {
+        'worklet'
+        if (canScrubSv.get() === 0) {
+          return
+        }
+        const nextPrice = xToPrice(event.x, trackWidthSv.get(), low24hSv.get(), high24hSv.get())
+        if (nextPrice !== lastCommittedPriceSv.get()) {
+          lastCommittedPriceSv.set(nextPrice)
+          scheduleOnRN(commitTargetPrice, nextPrice)
+        }
+        scheduleOnRN(commitHaptic)
+      })
+
+    let tap = Gesture.Tap()
+      .enabled(canScrub)
+      .maxDistance(12)
+      .onEnd((event) => {
+        'worklet'
+        if (canScrubSv.get() === 0) {
+          return
+        }
+        const nextPrice = xToPrice(event.x, trackWidthSv.get(), low24hSv.get(), high24hSv.get())
+        lastCommittedPriceSv.set(nextPrice)
+        scheduleOnRN(commitTargetPrice, nextPrice)
+        scheduleOnRN(commitHaptic)
+      })
+
+    if (outerPanRef) {
+      pan = pan.blocksExternalGesture(outerPanRef)
+      tap = tap.blocksExternalGesture(outerPanRef)
+    }
+
+    return Gesture.Race(pan, tap)
+  }, [
+    canScrub,
+    canScrubSv,
+    commitHaptic,
+    commitTargetPrice,
+    high24hSv,
+    lastCommittedPriceSv,
+    low24hSv,
+    outerPanRef,
+    trackWidthSv,
+  ])
 
   const nowDotAnimatedStyle = useAnimatedStyle(() => {
     const width = Math.max(0, trackWidthSv.get())
@@ -100,15 +249,11 @@ export function ExitHorizonGauge({
   }
 
   const hasValidTarget =
+    hasValidRange &&
     targetPriceUsd !== null &&
     targetPriceUsd !== undefined &&
     Number.isFinite(targetPriceUsd) &&
-    targetPriceUsd > 0 &&
-    low24hUsd !== null &&
-    high24hUsd !== null &&
-    Number.isFinite(low24hUsd) &&
-    Number.isFinite(high24hUsd) &&
-    high24hUsd > low24hUsd
+    targetPriceUsd > 0
 
   const targetPct = hasValidTarget
     ? clampPct(((targetPriceUsd - low24hUsd) / (high24hUsd - low24hUsd)) * 100)
@@ -124,38 +269,45 @@ export function ExitHorizonGauge({
 
   return (
     <View testID={testID} style={styles.container}>
-      <View onLayout={handleTrackLayout} style={styles.trackRow}>
-        <View style={styles.barClip}>
-          <LinearGradient
-            colors={gradientColors}
-            start={{ x: 0, y: 0.5 }}
-            end={{ x: 1, y: 0.5 }}
-            style={styles.gradientFill}
-          />
-        </View>
-
-        {targetPct !== null ? (
-          <View
-            testID="exit-horizon-target-marker"
-            accessibilityLabel={`Target ${formatUsd(targetPriceUsd)}`}
-            pointerEvents="none"
-            style={[styles.targetRing, { left: `${targetPct.toFixed(2)}%` }]}
-          />
-        ) : null}
-
-        <Animated.View
-          testID="exit-horizon-now-dot"
-          accessibilityLabel={centerLabel}
-          pointerEvents="none"
-          style={[
-            styles.nowHalo,
-            { backgroundColor: nowColors.halo },
-            nowDotAnimatedStyle,
-          ]}
+      <GestureDetector gesture={scrubGesture}>
+        <View
+          testID="exit-horizon-track"
+          hitSlop={8}
+          onLayout={handleTrackLayout}
+          style={styles.trackRow}
         >
-          <View style={[styles.nowDot, { backgroundColor: nowColors.dot }]} />
-        </Animated.View>
-      </View>
+          <View style={styles.barClip}>
+            <LinearGradient
+              colors={gradientColors}
+              start={{ x: 0, y: 0.5 }}
+              end={{ x: 1, y: 0.5 }}
+              style={styles.gradientFill}
+            />
+          </View>
+
+          {targetPct !== null ? (
+            <View
+              testID="exit-horizon-target-marker"
+              accessibilityLabel={`Target ${formatUsd(targetPriceUsd)}`}
+              pointerEvents="none"
+              style={[styles.targetRing, { left: `${targetPct.toFixed(2)}%` }]}
+            />
+          ) : null}
+
+          <Animated.View
+            testID="exit-horizon-now-dot"
+            accessibilityLabel={centerLabel}
+            pointerEvents="none"
+            style={[
+              styles.nowHalo,
+              { backgroundColor: nowColors.halo },
+              nowDotAnimatedStyle,
+            ]}
+          >
+            <View style={[styles.nowDot, { backgroundColor: nowColors.dot }]} />
+          </Animated.View>
+        </View>
+      </GestureDetector>
 
       <View style={styles.labelsRow}>
         <Text style={styles.boundLabel} numberOfLines={1}>
@@ -174,11 +326,11 @@ export function ExitHorizonGauge({
 
 const styles = StyleSheet.create({
   container: {
-    gap: 8,
-    paddingVertical: 4,
+    gap: 2,
+    paddingVertical: 2,
   },
   trackRow: {
-    height: NOW_HALO_SIZE,
+    height: TOUCH_TARGET_HEIGHT,
     justifyContent: 'center',
     position: 'relative',
   },
@@ -194,7 +346,7 @@ const styles = StyleSheet.create({
   },
   targetRing: {
     position: 'absolute',
-    top: (NOW_HALO_SIZE - TARGET_RING_SIZE) / 2,
+    top: (TOUCH_TARGET_HEIGHT - TARGET_RING_SIZE) / 2,
     width: TARGET_RING_SIZE,
     height: TARGET_RING_SIZE,
     marginLeft: -(TARGET_RING_SIZE / 2),
@@ -206,7 +358,7 @@ const styles = StyleSheet.create({
   },
   nowHalo: {
     position: 'absolute',
-    top: 0,
+    top: (TOUCH_TARGET_HEIGHT - NOW_HALO_SIZE) / 2,
     left: -(NOW_HALO_SIZE / 2),
     width: NOW_HALO_SIZE,
     height: NOW_HALO_SIZE,

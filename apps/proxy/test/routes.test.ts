@@ -1,8 +1,8 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { HealthResponseSchema, SAMPLE_MINTS, TokenAuditResponseSchema } from '@tapcheck/shared';
+import { HealthResponseSchema, SAMPLE_MINTS, TokenAuditResponseSchema, TokenSearchResponseSchema } from '@tapcheck/shared';
 import { createApp } from '../src/index';
 import { clearAlertsMemoryStore } from '../src/services/alerts';
-import { clearMemoryCache } from '../src/services/cache';
+import { clearMemoryCache, clearRateLimitMemoryStore } from '../src/services/cache';
 import {
   ALLOWED_RPC_METHODS,
   DEVNET_ONLY_RPC_METHODS,
@@ -1101,5 +1101,70 @@ describe('Hono API routes', () => {
     expect(res.status).toBe(204);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
     expect(res.headers.get('Access-Control-Allow-Methods')).toContain('POST');
+  });
+
+  it('GET /api/tokens/search validates query, returns sorted Solana tokens, and enforces rate limit', async () => {
+    clearRateLimitMemoryStore();
+    const app = createApp({
+      hindsightOpts: {
+        nowFn: () => 1_700_000_000_000,
+        rateLimitMax: 2,
+        rateLimitWindowSec: 60,
+      },
+      coingeckoOpts: {
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('/search/pools')) {
+            return jsonResponse({
+              data: [
+                {
+                  id: 'solana_jup',
+                  type: 'pool',
+                  attributes: {
+                    name: 'JUP / SOL',
+                    base_token_price_usd: '0.85',
+                    reserve_in_usd: '3200000',
+                  },
+                  relationships: {
+                    base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                  },
+                },
+              ],
+            });
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    });
+
+    const bad = await app.request('http://localhost/api/tokens/search?q=   ', {}, {});
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toBe('INVALID_QUERY');
+
+    const ok = await app.request(
+      'http://localhost/api/tokens/search?q=jup',
+      { headers: { 'CF-Connecting-IP': '203.0.113.5' } },
+      {},
+    );
+    expect(ok.status).toBe(200);
+    const parsed = TokenSearchResponseSchema.parse(await ok.json());
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0].mint).toBe(SAMPLE_MINTS.JUP);
+
+    const ok2 = await app.request(
+      'http://localhost/api/tokens/search?q=jup',
+      { headers: { 'CF-Connecting-IP': '203.0.113.5' } },
+      {},
+    );
+    expect(ok2.status).toBe(200);
+
+    const blocked = await app.request(
+      'http://localhost/api/tokens/search?q=sol',
+      { headers: { 'CF-Connecting-IP': '203.0.113.5' } },
+      {},
+    );
+    expect(blocked.status).toBe(429);
+    expect(((await blocked.json()) as { error: string }).error).toBe('RATE_LIMITED');
   });
 });

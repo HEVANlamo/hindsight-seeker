@@ -38,6 +38,7 @@ export const MissedTradeItemSchema = z.object({
   kind: MissedTradeKindSchema,
   tradedAt: z.string(),
   exitOhlcvCandles: z.array(OhlcvCandleSchema).optional(),
+  exitCandleIndex: z.number().int().nonnegative().optional(),
 });
 export type MissedTradeItem = z.infer<typeof MissedTradeItemSchema>;
 
@@ -77,6 +78,7 @@ export const DailyCandleCardSchema = z.object({
   liquidityUsd: z.number().nonnegative(),
   exit1kSlippagePct: z.number().min(0).max(100).nullable(),
   quickRiskLabel: z.string().min(1),
+  timeframeLabel: z.string().min(1).optional(),
 });
 export type DailyCandleCard = z.infer<typeof DailyCandleCardSchema>;
 

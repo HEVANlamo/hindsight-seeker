@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   getHindsightMirror: vi.fn(),
   getHindsightDaily: vi.fn(),
   getHindsightEndless: vi.fn(),
+  searchTokens: vi.fn(),
   listAlerts: vi.fn(),
 }))
 
@@ -52,6 +53,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       getHindsightMirror: mocks.getHindsightMirror,
       getHindsightDaily: mocks.getHindsightDaily,
       getHindsightEndless: mocks.getHindsightEndless,
+      searchTokens: mocks.searchTokens,
       listAlerts: mocks.listAlerts,
       checkTradeGuard: vi.fn(),
       buildTradeSwap: vi.fn(),
@@ -184,6 +186,20 @@ describe('TapCheck v2.1.0 Core Components', () => {
       updatedAt: '2026-12-06T09:00:00.000Z',
       source: 'fallback',
       items: [...CLASSIC_RADAR_TOKENS],
+    })
+    mocks.getHindsightEndless.mockResolvedValue({
+      deckId: 'endless-2026-12-07-10',
+      cursor: 0,
+      nextCursor: 10,
+      hasMore: false,
+      totalDeckSize: 0,
+      cards: [],
+      updatedAt: '2026-12-07T00:00:00.000Z',
+    })
+    mocks.searchTokens.mockResolvedValue({
+      query: '',
+      items: [],
+      fetchedAt: '2026-12-07T00:00:00.000Z',
     })
     mocks.listAlerts.mockResolvedValue({
       walletAddress: SAMPLE_MINTS.SOL,
@@ -520,7 +536,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(routeIndexFromPathname('/(tabs)')).toBe(0)
       expect(routeIndexFromPathname('/shield')).toBe(1)
       expect(routeIndexFromPathname('/alerts')).toBe(2)
-      expect(routeIndexFromPathname('/xray')).toBeNull()
+      expect(routeIndexFromPathname('/xray')).toBe(0)
 
       const nativeSpy = vi.spyOn(Gesture, 'Native')
       const screen = await wrapSafe(<MainPagerContainer />)
@@ -622,7 +638,20 @@ describe('TapCheck v2.1.0 Core Components', () => {
 
         await waitFor(() => {
           expect(mocks.getHindsightMirror).toHaveBeenCalledWith('demo')
-          expect(mocks.getTokenAudit).toHaveBeenLastCalledWith(SAMPLE_MINTS.JUP)
+          expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
+          expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
+        })
+
+        // Navigating to /xray with a mint param routes to tab 0 (Sell Check) and audits that mint
+        currentPathname = '/xray'
+        currentParams = { mint: SAMPLE_MINTS.USDC, nonce: 'xray-1' }
+        await screen.rerender(
+          <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+            <MainPagerContainer />
+          </SafeAreaProvider>,
+        )
+        await waitFor(() => {
+          expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.USDC)
         })
 
         // Navigating to /alerts with a mint param scopes prefill to Watch and never triggers X-Ray audit

@@ -21,6 +21,7 @@ import {
 export interface AlarmProgressRailProps {
   rule: AlertRule
   currentPriceUsd: number | null
+  triggered?: boolean
   onOpenTradeGuard: (rule: AlertRule) => void
   onTestPush: (rule: AlertRule) => void
   onDelete: (ruleId: string) => void
@@ -80,6 +81,7 @@ function formatTargetValue(rule: AlertRule): string {
 export function AlarmProgressRail({
   rule,
   currentPriceUsd,
+  triggered = false,
   onOpenTradeGuard,
   onTestPush,
   onDelete,
@@ -164,6 +166,11 @@ export function AlarmProgressRail({
               {isTakeProfit ? 'Take Profit' : 'Buy-Back Dip'}
             </Text>
           </View>
+          {triggered ? (
+            <View testID={`watch-triggered-${rule.id}`} style={styles.triggeredBadge}>
+              <Text style={styles.triggeredText}>TARGET HIT</Text>
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.actionsGroup}>
@@ -182,16 +189,17 @@ export function AlarmProgressRail({
             testID={`watch-test-push-${rule.id}`}
             haptic={false}
             accessibilityRole="button"
-            accessibilityLabel={`Test push notification for ${ticker}`}
-            hitSlop={6}
+            accessibilityLabel="Send test preview notification"
+            hitSlop={4}
             onPress={() => onTestPush(rule)}
-            style={styles.quietIconBtn}
+            style={styles.testPill}
           >
             <Ionicons
               name="notifications-outline"
-              size={16}
-              color={SUNLIT_COLORS.textSecondary}
+              size={13}
+              color={SUNLIT_COLORS.textPrimary}
             />
+            <Text style={styles.testPillText}>Test</Text>
           </SpringPressable>
 
           <SpringPressable
@@ -240,14 +248,16 @@ const styles = StyleSheet.create({
   },
   topRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
   identityGroup: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     flexShrink: 1,
   },
   ticker: {
@@ -265,6 +275,20 @@ const styles = StyleSheet.create({
   conditionText: {
     fontSize: 11,
     fontWeight: '700',
+  },
+  triggeredBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.safe,
+    borderWidth: 1,
+    borderColor: '#15803D',
+  },
+  triggeredText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+    color: '#FFFFFF',
   },
   actionsGroup: {
     flexDirection: 'row',
@@ -286,6 +310,24 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: SUNLIT_COLORS.accent,
+  },
+  testPill: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  testPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
   },
   quietIconBtn: {
     width: 34,

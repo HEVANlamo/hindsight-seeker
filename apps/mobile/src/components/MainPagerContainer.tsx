@@ -41,7 +41,12 @@ function firstParam(value: string | string[] | undefined): string | undefined {
 }
 
 export function routeIndexFromPathname(pathname: string): number | null {
-  if (pathname === '/' || pathname === '/index' || pathname === '/(tabs)') {
+  if (
+    pathname === '/' ||
+    pathname === '/index' ||
+    pathname === '/(tabs)' ||
+    pathname === '/xray'
+  ) {
     return 0
   }
   if (pathname === '/shield') {
@@ -71,6 +76,9 @@ export function MainPagerContainer() {
   const deepLinkKey = `${pathname}:${mintParam ?? ''}:${symbolParam ?? ''}:${nonceParam ?? ''}`
 
   const initialRouteIndex = routeIndexFromPathname(pathname) ?? 0
+  const initialXrayMint = initialRouteIndex === 0 && mintParam ? mintParam : null
+  const initialXrayNonce =
+    initialRouteIndex === 0 && mintParam ? (nonceParam ?? deepLinkKey) : null
   const initialWatchPrefill: WatchPrefillAlert | null =
     initialRouteIndex === 2 && mintParam
       ? {
@@ -81,6 +89,8 @@ export function MainPagerContainer() {
       : null
 
   const [activeIndex, setActiveIndex] = useState<number>(initialRouteIndex)
+  const [xrayMint, setXrayMint] = useState<string | null>(initialXrayMint)
+  const [xrayNonce, setXrayNonce] = useState<string | number | null>(initialXrayNonce)
   const [watchPrefill, setWatchPrefill] = useState<WatchPrefillAlert | null>(initialWatchPrefill)
   const [seekerVerified, setSeekerVerified] = useState(false)
   const [dailyStreakDays, setDailyStreakDays] = useState(0)
@@ -95,7 +105,10 @@ export function MainPagerContainer() {
     const targetIndex = routeIndexFromPathname(pathname)
     if (targetIndex !== null) {
       setActiveIndex(targetIndex)
-      if (targetIndex === 2 && mintParam) {
+      if (targetIndex === 0 && mintParam) {
+        setXrayMint(mintParam)
+        setXrayNonce(nonceParam ?? deepLinkKey)
+      } else if (targetIndex === 2 && mintParam) {
         setWatchPrefill({
           mint: mintParam,
           symbol: symbolParam ?? '',
@@ -264,6 +277,8 @@ export function MainPagerContainer() {
                   dailyStreakDays={dailyStreakDays}
                   endlessBestStreak={endlessBestStreak}
                   rankTier={rankTier}
+                  externalSelectedMint={xrayMint}
+                  externalMintNonce={xrayNonce}
                   onSetBuyBackAlert={handleNavigateToWatch}
                 />
               </ScreenErrorBoundary>

@@ -11,6 +11,7 @@ import {
   type ExitTimingVerdict,
   type InstinctRankTier,
   type TokenAuditResponse,
+  type TokenSearchItem,
   type WalletMirrorResponse,
 } from '@tapcheck/shared'
 import * as WebBrowser from 'expo-web-browser'
@@ -32,9 +33,11 @@ import { ExitHorizonGauge } from '@/src/components/ExitHorizonGauge'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import { InteractiveLiquidSheet } from '@/src/components/InteractiveLiquidSheet'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
+import { QrScannerModal } from '@/src/components/QrScannerModal'
 import { SpringPressable } from '@/src/components/SpringPressable'
 import { WrappedShareCard } from '@/src/components/WrappedShareCard'
 import { YouSoldHereChart } from '@/src/components/YouSoldHereChart'
+import { filterPopularCoins } from '@/src/constants/popularCoins'
 import { apiClient, type ApiError, isApiError } from '@/src/services/apiClient'
 import { getCachedTokenAudit, saveCachedTokenAudit } from '@/src/services/auditCache'
 import { triggerSuccessHaptic } from '@/src/services/haptics'
@@ -81,6 +84,8 @@ export interface MirrorScreenProps {
   dailyStreakDays?: number
   endlessBestStreak?: number
   rankTier?: InstinctRankTier
+  externalSelectedMint?: string | null
+  externalMintNonce?: number | string | null
   onSetBuyBackAlert?: (prefill: {
     mint: string
     symbol: string
@@ -144,13 +149,19 @@ export function MirrorScreen({
   dailyStreakDays = 0,
   endlessBestStreak = 0,
   rankTier,
+  externalSelectedMint,
+  externalMintNonce,
   onSetBuyBackAlert,
 }: MirrorScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
 
   // Above-the-fold Sell Check state
-  const [selectedMint, setSelectedMint] = useState<string>(SELL_CHECK_COINS[1].mint)
+  const [selectedMint, setSelectedMint] = useState<string>(
+    externalSelectedMint && isValidSolanaAddress(externalSelectedMint)
+      ? externalSelectedMint
+      : SELL_CHECK_COINS[1].mint,
+  )
   const [sellAudit, setSellAudit] = useState<TokenAuditResponse | null>(null)
   const [auditLoading, setAuditLoading] = useState<boolean>(true)
   const [auditError, setAuditError] = useState<string | null>(null)
@@ -158,8 +169,27 @@ export function MirrorScreen({
   const [anyCoinSheetOpen, setAnyCoinSheetOpen] = useState(false)
   const [anyCoinInput, setAnyCoinInput] = useState('')
   const [anyCoinError, setAnyCoinError] = useState<string | null>(null)
+  const [qrScannerOpen, setQrScannerOpen] = useState(false)
+  const [remoteSearchItems, setRemoteSearchItems] = useState<TokenSearchItem[]>([])
+  const [remoteSearchLoading, setRemoteSearchLoading] = useState(false)
   const [guardSheetOpen, setGuardSheetOpen] = useState(false)
+  const [pinNotice, setPinNotice] = useState<string | null>(null)
   const auditRequestIdRef = useRef(0)
+  const lastAutoSwitchedAddressRef = useRef<string | null>(null)
+
+  const externalSyncKey = externalSelectedMint
+    ? `${externalSelectedMint}:${externalMintNonce ?? ''}`
+    : null
+  const [prevExternalSyncKey, setPrevExternalSyncKey] = useState<string | null>(
+    externalSyncKey,
+  )
+  if (externalSyncKey && externalSyncKey !== prevExternalSyncKey) {
+    setPrevExternalSyncKey(externalSyncKey)
+    if (externalSelectedMint && isValidSolanaAddress(externalSelectedMint)) {
+      setSelectedMint(externalSelectedMint)
+      setPinNotice(null)
+    }
+  }
 
   // Below-the-fold Past Exits state
   const mirrorCacheRef = useRef<Map<string, WalletMirrorResponse>>(new Map())
@@ -182,7 +212,6 @@ export function MirrorScreen({
   const [airdropNotice, setAirdropNotice] = useState<string | null>(null)
   const [faucetCopiedAddress, setFaucetCopiedAddress] = useState<string | null>(null)
   const [shareBusy, setShareBusy] = useState(false)
-  const [pinNotice, setPinNotice] = useState<string | null>(null)
   const [showGotAwayChart, setShowGotAwayChart] = useState(false)
   const [showDodgeChart, setShowDodgeChart] = useState(false)
 
@@ -301,6 +330,88 @@ export function MirrorScreen({
     setPinNotice(null)
   }, [])
 
+  const trimmedCoinQuery = anyCoinInput.trim()
+  const resolvedInputMint = useMemo(
+    () => extractSolanaMintFromInput(trimmedCoinQuery),
+    [trimmedCoinQuery],
+  )
+  const localCoinMatches = useMemo(() => filterPopularCoins(trimmedCoinQuery), [trimmedCoinQuery])
+
+  useEffect(() => {
+    if (!anyCoinSheetOpen) {
+      return
+    }
+    if (trimmedCoinQuery.length < 2 || resolvedInputMint !== null) {
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      setRemoteSearchLoading(true)
+      void apiClient
+        .searchTokens(trimmedCoinQuery)
+        .then((res) => {
+          if (!cancelled) {
+            setRemoteSearchItems(res.items)
+            setRemoteSearchLoading(false)
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSearchItems([])
+            setRemoteSearchLoading(false)
+          }
+        })
+    }, 320)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [anyCoinSheetOpen, resolvedInputMint, trimmedCoinQuery])
+
+  const combinedCoinGridItems = useMemo(() => {
+    const activeRemote =
+      anyCoinSheetOpen && trimmedCoinQuery.length >= 2 && resolvedInputMint === null
+        ? remoteSearchItems
+        : []
+    const remotePriceByMint = new Map<string, number | null>()
+    for (const item of activeRemote) {
+      remotePriceByMint.set(item.mint, item.priceUsd)
+    }
+
+    const merged: { mint: string; symbol: string; name: string; priceUsd: number | null }[] = []
+    const seen = new Set<string>()
+    for (const coin of localCoinMatches) {
+      seen.add(coin.mint)
+      merged.push({
+        mint: coin.mint,
+        symbol: coin.symbol,
+        name: coin.name,
+        priceUsd: remotePriceByMint.get(coin.mint) ?? null,
+      })
+    }
+    for (const item of activeRemote) {
+      if (seen.has(item.mint) || !isValidSolanaAddress(item.mint)) {
+        continue
+      }
+      seen.add(item.mint)
+      merged.push({
+        mint: item.mint,
+        symbol: item.symbol,
+        name: item.name,
+        priceUsd: item.priceUsd,
+      })
+    }
+    return merged
+  }, [anyCoinSheetOpen, localCoinMatches, remoteSearchItems, resolvedInputMint, trimmedCoinQuery])
+
+  const coinGridRows = useMemo(() => {
+    const rows: (typeof combinedCoinGridItems)[] = []
+    for (let i = 0; i < combinedCoinGridItems.length; i += 2) {
+      rows.push(combinedCoinGridItems.slice(i, i + 2))
+    }
+    return rows
+  }, [combinedCoinGridItems])
+
   const handleApplyAnyCoin = () => {
     const extracted = extractSolanaMintFromInput(anyCoinInput)
     if (!extracted || !isValidSolanaAddress(extracted)) {
@@ -331,6 +442,32 @@ export function MirrorScreen({
     },
     [activeWallet, fetchAndSetMirror],
   )
+
+  const connectedWalletAddress = wallet.account?.address ? String(wallet.account.address) : null
+  useEffect(() => {
+    if (!connectedWalletAddress) {
+      lastAutoSwitchedAddressRef.current = null
+      return
+    }
+    if (lastAutoSwitchedAddressRef.current === connectedWalletAddress) {
+      return
+    }
+    lastAutoSwitchedAddressRef.current = connectedWalletAddress
+    const isPreset =
+      activeWallet === 'demo' || activeWallet === 'degen' || activeWallet === 'diamond'
+    if (!isPreset) {
+      return
+    }
+    let cancelled = false
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        selectWallet(connectedWalletAddress)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [activeWallet, connectedWalletAddress, selectWallet])
 
   const handleApplyPastedWallet = () => {
     const trimmed = walletInput.trim()
@@ -717,6 +854,9 @@ export function MirrorScreen({
                   high24hUsd={exitSignal.high24hUsd}
                   verdict={exitSignal.verdict}
                   targetPriceUsd={effectiveTargetPriceUsd}
+                  onTargetPriceChange={(nextPrice) =>
+                    setManualTarget({ mint: selectedMint, priceUsd: nextPrice })
+                  }
                 />
 
                 <View style={styles.bulletsStack}>
@@ -846,12 +986,19 @@ export function MirrorScreen({
           ) : mirror ? (
             <>
               <GlassCard style={styles.pastVerdictCard}>
-                <View style={styles.modeTag}>
-                  <Text style={styles.modeTagText}>
-                    {mirror.isDemo
-                      ? `SAMPLE · ${getCleanSampleLabel(activeWallet, mirror.displayLabel)}`
-                      : `WALLET · ${mirror.displayLabel}`}
-                  </Text>
+                <View style={styles.modeTagRow}>
+                  <View style={styles.modeTag}>
+                    <Text style={styles.modeTagText}>
+                      {mirror.isDemo
+                        ? `SAMPLE · ${getCleanSampleLabel(activeWallet, mirror.displayLabel)}`
+                        : `WALLET · ${mirror.displayLabel}`}
+                    </Text>
+                  </View>
+                  {mirror.isDemo ? (
+                    <Text testID="mirror-sample-disclaimer" style={styles.sampleDisclaimerText}>
+                      SAMPLE SIMULATION · REAL COINGECKO PRICES
+                    </Text>
+                  ) : null}
                 </View>
                 <Text selectable testID="mirror-verdict-title" style={styles.verdictTitle}>
                   {verdictLine}
@@ -909,6 +1056,7 @@ export function MirrorScreen({
                         currentPriceUsd={topMissed.currentPriceUsd}
                         kind={topMissed.kind}
                         candles={topMissed.exitOhlcvCandles}
+                        exitCandleIndex={topMissed.exitCandleIndex}
                       />
                     ) : null}
 
@@ -991,6 +1139,7 @@ export function MirrorScreen({
                         currentPriceUsd={topDodge.currentPriceUsd}
                         kind={topDodge.kind}
                         candles={topDodge.exitOhlcvCandles}
+                        exitCandleIndex={topDodge.exitCandleIndex}
                       />
                     ) : null}
                   </>
@@ -1049,6 +1198,12 @@ export function MirrorScreen({
                     {formatCompactUsd(mirror.ifHeldSolUsd)}
                   </Text>
                 </View>
+
+                <Text testID="mirror-benchmark-footnote" style={styles.benchmarkFootnote}>
+                  {mirror.isDemo
+                    ? 'Simulated $5k + 5 SOL sample vs. live CoinGecko prices'
+                    : 'Based on your real 30d Solana DEX exits & wallet balances'}
+                </Text>
               </GlassCard>
 
               {/* Action Strip */}
@@ -1078,6 +1233,10 @@ export function MirrorScreen({
                   <Text style={styles.secondaryActionText}>Share Wrapped Card</Text>
                 </GlassPill>
               </View>
+
+              <Text testID="mirror-seal-caption" style={styles.sealCaption}>
+                Records a timestamped proof of your result on Solana Devnet Memo (verifiable on Solscan).
+              </Text>
 
               {sealResult ? (
                 <GlassCard testID="mirror-seal-success" style={styles.feedbackCard}>
@@ -1153,29 +1312,65 @@ export function MirrorScreen({
           visible={anyCoinSheetOpen}
           onClose={() => setAnyCoinSheetOpen(false)}
           title="Check Any Solana Coin"
-          subtitle="Paste a token mint address or DexScreener / Birdeye / Solscan link"
+          subtitle="Search by ticker or name, scan a QR, or paste a mint / DEX link"
           testID="sell-any-coin-sheet"
         >
           <View style={styles.sheetContent}>
             <View style={styles.pasteRow}>
               <TextInput
-                testID="sell-any-coin-input"
+                testID="sell-coin-search-input"
                 value={anyCoinInput}
-                onChangeText={setAnyCoinInput}
-                placeholder="Paste mint address or DEX link"
+                onChangeText={(text) => {
+                  setAnyCoinInput(text)
+                  if (anyCoinError) {
+                    setAnyCoinError(null)
+                  }
+                }}
+                onSubmitEditing={handleApplyAnyCoin}
+                placeholder="Search coin, ticker, or paste mint / DEX link"
                 placeholderTextColor={SUNLIT_COLORS.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
+                returnKeyType="search"
                 style={styles.walletTextInput}
               />
               <SpringPressable
-                testID="sell-any-coin-submit"
-                onPress={handleApplyAnyCoin}
-                style={styles.pasteGoBtn}
+                testID="sell-scan-qr-btn"
+                accessibilityLabel="Scan token QR code"
+                onPress={() => {
+                  setAnyCoinSheetOpen(false)
+                  setQrScannerOpen(true)
+                }}
+                style={styles.scanQrBtn}
               >
-                <Text style={styles.pasteGoText}>Check</Text>
+                <Ionicons name="qr-code-outline" size={16} color={SUNLIT_COLORS.accent} />
+                <Text style={styles.scanQrText}>Scan QR</Text>
               </SpringPressable>
             </View>
+
+            {resolvedInputMint && isValidSolanaAddress(resolvedInputMint) ? (
+              <SpringPressable
+                testID="sell-any-coin-submit"
+                onPress={() => {
+                  setAnyCoinError(null)
+                  setAnyCoinInput('')
+                  setAnyCoinSheetOpen(false)
+                  handleSelectCoin(resolvedInputMint)
+                }}
+                style={styles.instantMintBanner}
+              >
+                <View style={styles.instantMintInfo}>
+                  <Ionicons name="checkmark-circle" size={16} color={SUNLIT_COLORS.safeFg} />
+                  <Text style={styles.instantMintText} numberOfLines={1}>
+                    {`Mint ready · ${shortenAddress(resolvedInputMint, 4)}`}
+                  </Text>
+                </View>
+                <View style={styles.instantSelectBadge}>
+                  <Text style={styles.instantSelectBadgeText}>Select</Text>
+                </View>
+              </SpringPressable>
+            ) : null}
+
             {anyCoinError ? (
               <Text selectable testID="sell-any-coin-error" style={styles.errorText}>
                 {anyCoinError}
@@ -1183,26 +1378,93 @@ export function MirrorScreen({
             ) : null}
 
             <View style={styles.presetSection}>
-              <Text style={styles.pasteLabel}>Quick Picks</Text>
-              <View style={styles.presetChipRow}>
-                {SELL_CHECK_COINS.map((coin) => (
-                  <GlassPill
-                    key={coin.mint}
-                    tone={selectedMint === coin.mint ? 'accent' : 'neutral'}
-                    active={selectedMint === coin.mint}
-                    onPress={() => {
-                      setAnyCoinSheetOpen(false)
-                      handleSelectCoin(coin.mint)
-                    }}
-                    style={styles.presetChip}
-                  >
-                    <Text style={styles.presetChipText}>{coin.symbol}</Text>
-                  </GlassPill>
-                ))}
+              <View style={styles.gridHeaderRow}>
+                <Text style={styles.pasteLabel}>
+                  {trimmedCoinQuery.length >= 2 && !resolvedInputMint
+                    ? 'Matching Coins'
+                    : 'Popular Solana Coins'}
+                </Text>
+                {remoteSearchLoading ? (
+                  <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
+                ) : null}
               </View>
+
+              <ScrollView
+                style={styles.coinGridScroll}
+                contentContainerStyle={styles.coinGridContent}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                {coinGridRows.length > 0 ? (
+                  coinGridRows.map((row, rowIdx) => (
+                    <View key={rowIdx} style={styles.coinGridRow}>
+                      {row.map((coin) => {
+                        const isSelected = selectedMint === coin.mint
+                        return (
+                          <SpringPressable
+                            key={coin.mint}
+                            testID={`sell-coin-option-${coin.symbol}`}
+                            onPress={() => {
+                              setAnyCoinError(null)
+                              setAnyCoinInput('')
+                              setAnyCoinSheetOpen(false)
+                              handleSelectCoin(coin.mint)
+                            }}
+                            style={[
+                              styles.coinGridCard,
+                              isSelected ? styles.coinGridCardActive : undefined,
+                            ]}
+                          >
+                            <View style={styles.coinGridCardTop}>
+                              <Text
+                                style={[
+                                  styles.coinGridSymbol,
+                                  isSelected ? { color: SUNLIT_COLORS.accent } : undefined,
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {formatTicker(coin.symbol)}
+                              </Text>
+                              {coin.priceUsd !== null ? (
+                                <Text style={styles.coinGridPrice} numberOfLines={1}>
+                                  {formatUsd(coin.priceUsd)}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <Text style={styles.coinGridName} numberOfLines={1}>
+                              {coin.name}
+                            </Text>
+                          </SpringPressable>
+                        )
+                      })}
+                      {row.length === 1 ? <View style={styles.coinGridSpacer} /> : null}
+                    </View>
+                  ))
+                ) : (
+                  <Text style={styles.emptySearchText}>
+                    {remoteSearchLoading
+                      ? 'Searching Solana pools...'
+                      : 'No matching coins found. Paste a Solana mint or DEX link.'}
+                  </Text>
+                )}
+              </ScrollView>
             </View>
           </View>
         </InteractiveLiquidSheet>
+
+        {qrScannerOpen ? (
+          <QrScannerModal
+            visible={qrScannerOpen}
+            onClose={() => setQrScannerOpen(false)}
+            onMintDetected={(mint) => {
+              setQrScannerOpen(false)
+              setAnyCoinSheetOpen(false)
+              setAnyCoinInput('')
+              setAnyCoinError(null)
+              handleSelectCoin(mint)
+            }}
+          />
+        ) : null}
 
         {/* Wallet / Sample Portfolio Sheet */}
         <InteractiveLiquidSheet
@@ -1542,6 +1804,18 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 6,
   },
+  modeTagRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sampleDisclaimerText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    color: SUNLIT_COLORS.textMuted,
+  },
   modeTag: {
     backgroundColor: SUNLIT_COLORS.recessedTrack,
     borderRadius: 999,
@@ -1662,6 +1936,18 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
+  },
+  benchmarkFootnote: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textMuted,
+    paddingTop: 2,
+  },
+  sealCaption: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textMuted,
+    textAlign: 'center',
   },
   actionStrip: {
     flexDirection: 'row',
@@ -1838,5 +2124,124 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  scanQrBtn: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(0, 122, 255, 0.28)',
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  scanQrText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+  },
+  instantMintBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(22, 163, 74, 0.28)',
+    backgroundColor: SUNLIT_COLORS.safeBg,
+  },
+  instantMintInfo: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  instantMintText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.safeFg,
+  },
+  instantSelectBadge: {
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.safe,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  instantSelectBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  gridHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  coinGridScroll: {
+    maxHeight: 270,
+  },
+  coinGridContent: {
+    gap: 8,
+    paddingBottom: 6,
+  },
+  coinGridRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  coinGridCard: {
+    flex: 1,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.elevated,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 2,
+  },
+  coinGridCardActive: {
+    borderColor: SUNLIT_COLORS.accent,
+    backgroundColor: SUNLIT_COLORS.accentBg,
+  },
+  coinGridCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  coinGridSymbol: {
+    flexShrink: 1,
+    fontSize: 13,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  coinGridPrice: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  coinGridName: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textMuted,
+  },
+  coinGridSpacer: {
+    flex: 1,
+  },
+  emptySearchText: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textMuted,
+    paddingVertical: 14,
+    textAlign: 'center',
   },
 })

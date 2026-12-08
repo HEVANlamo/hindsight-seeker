@@ -437,16 +437,43 @@ function findPriceNearTimestamp(
   return best.close > 0 ? best.close : fallbackPrice;
 }
 
+function findCandleIndexNearTimestamp(
+  targetTsMs: number,
+  candles: readonly OhlcvCandle[],
+): number {
+  if (candles.length === 0) {
+    return 0;
+  }
+  const targetSec = Math.floor(targetTsMs / 1000);
+  let bestIdx = 0;
+  let bestDiff = Math.abs(candles[0].timestamp - targetSec);
+  for (let i = 1; i < candles.length; i += 1) {
+    const diff = Math.abs(candles[i].timestamp - targetSec);
+    if (diff < bestDiff) {
+      bestIdx = i;
+      bestDiff = diff;
+    }
+  }
+  return bestIdx;
+}
+
 function sliceExitOhlcvCandles(
   candles: readonly OhlcvCandle[],
-  startIndex = 0,
-): OhlcvCandle[] | undefined {
+  exitIndex = 0,
+): { candles: OhlcvCandle[]; exitCandleIndex: number } | undefined {
   if (candles.length < 2) {
     return undefined;
   }
-  const safeStart = Math.max(0, Math.min(candles.length - 2, startIndex));
-  const slice = candles.slice(safeStart, safeStart + 24);
-  return slice.length >= 2 ? slice : undefined;
+  const safeExitIdx = Math.max(0, Math.min(candles.length - 1, Math.floor(exitIndex)));
+  const start = Math.max(0, safeExitIdx - 6);
+  const sliced = candles.slice(start, start + 30);
+  if (sliced.length < 2) {
+    return undefined;
+  }
+  return {
+    candles: sliced,
+    exitCandleIndex: Math.max(0, Math.min(sliced.length - 1, safeExitIdx - start)),
+  };
 }
 
 function buildMissedTradeItem(params: {
@@ -458,6 +485,7 @@ function buildMissedTradeItem(params: {
   currentPriceUsd: number;
   tradedAt: string;
   exitOhlcvCandles?: OhlcvCandle[];
+  exitCandleIndex?: number;
 }): MissedTradeItem {
   const exitValueUsd = round2(params.soldQty * params.exitPriceUsd);
   const currentValueUsd = round2(params.soldQty * params.currentPriceUsd);
@@ -479,7 +507,12 @@ function buildMissedTradeItem(params: {
     kind: missedDeltaUsd >= 0 ? 'PAPER_HANDS' : 'BEST_DODGE',
     tradedAt: params.tradedAt,
     ...(params.exitOhlcvCandles && params.exitOhlcvCandles.length >= 2
-      ? { exitOhlcvCandles: params.exitOhlcvCandles }
+      ? {
+          exitOhlcvCandles: params.exitOhlcvCandles,
+          ...(typeof params.exitCandleIndex === 'number'
+            ? { exitCandleIndex: params.exitCandleIndex }
+            : {}),
+        }
       : {}),
   };
 }
@@ -514,7 +547,7 @@ async function buildPresetWalletMirror(
     httpOpts,
   );
 
-  const candleLimit = Math.max(30, preset.horizonDays + 2);
+  const candleLimit = Math.max(36, preset.horizonDays + 8);
   const tokenCandlesList = await Promise.all(
     preset.tokens.map(async (token) => {
       const info = liveMap.get(token.mint);
@@ -564,6 +597,7 @@ async function buildPresetWalletMirror(
     const tradedAtMs = historicalCandle.timestamp * 1000;
     const tradedAt = new Date(tradedAtMs).toISOString();
 
+    const slicedExit = sliceExitOhlcvCandles(entry.candles, exitIdx);
     const item = buildMissedTradeItem({
       mint: entry.token.mint,
       symbol: entry.info?.symbol ?? entry.token.symbol,
@@ -572,7 +606,8 @@ async function buildPresetWalletMirror(
       exitPriceUsd,
       currentPriceUsd: spotPriceUsd,
       tradedAt,
-      exitOhlcvCandles: sliceExitOhlcvCandles(entry.candles, exitIdx),
+      exitOhlcvCandles: slicedExit?.candles,
+      exitCandleIndex: slicedExit?.exitCandleIndex,
     });
     items.push(item);
 
@@ -596,7 +631,7 @@ async function buildPresetWalletMirror(
     .map((item, idx) =>
       idx < 3
         ? item
-        : { ...item, exitOhlcvCandles: undefined },
+        : { ...item, exitOhlcvCandles: undefined, exitCandleIndex: undefined },
     );
 
   const bestDodges = items
@@ -606,7 +641,7 @@ async function buildPresetWalletMirror(
     .map((item, idx) =>
       idx < 3
         ? item
-        : { ...item, exitOhlcvCandles: undefined },
+        : { ...item, exitOhlcvCandles: undefined, exitCandleIndex: undefined },
     );
 
   const totalMissedUsd = round2(
@@ -867,7 +902,7 @@ async function buildRealWalletMirror(
 
   // Attach real daily OHLCV candles on top 3 paperHandsTop and top 3 bestDodges
   const itemsToEnrich = [...paperHandsTopRaw.slice(0, 3), ...bestDodgesRaw.slice(0, 3)];
-  const enrichedMap = new Map<string, OhlcvCandle[]>();
+  const enrichedMap = new Map<string, { candles: OhlcvCandle[]; exitCandleIndex: number }>();
   await Promise.all(
     itemsToEnrich.map(async (item) => {
       const info = liveMap.get(item.mint);
@@ -876,13 +911,17 @@ async function buildRealWalletMirror(
         const candles = await fetchPoolOhlcv(
           info.topPoolAddress,
           'day',
-          18,
+          30,
           info.topPoolIsBase,
           cfg.onchainBase,
           cfg.onchainHeaders,
           httpOpts,
         );
-        const sliced = sliceExitOhlcvCandles(candles, 0);
+        const tradedAtMs = Date.parse(item.tradedAt);
+        const exitIdx = Number.isFinite(tradedAtMs)
+          ? findCandleIndexNearTimestamp(tradedAtMs, candles)
+          : 0;
+        const sliced = sliceExitOhlcvCandles(candles, exitIdx);
         if (sliced) {
           enrichedMap.set(item.mint, sliced);
         }
@@ -893,8 +932,14 @@ async function buildRealWalletMirror(
   );
 
   const attachCandles = (item: MissedTradeItem): MissedTradeItem => {
-    const exitOhlcvCandles = enrichedMap.get(item.mint);
-    return exitOhlcvCandles ? { ...item, exitOhlcvCandles } : item;
+    const enriched = enrichedMap.get(item.mint);
+    return enriched
+      ? {
+          ...item,
+          exitOhlcvCandles: enriched.candles,
+          exitCandleIndex: enriched.exitCandleIndex,
+        }
+      : item;
   };
   const paperHandsTop = paperHandsTopRaw.map(attachCandles);
   const bestDodges = bestDodgesRaw.map(attachCandles);
@@ -1296,6 +1341,7 @@ function buildCardFromCandles(
   dateKey: string,
   suffix: string,
   cardIndex: number,
+  timeframeLabel?: string,
 ): DailyCandleCard | null {
   const split = splitCandlesForReveal(candles);
   if (!split) {
@@ -1320,12 +1366,13 @@ function buildCardFromCandles(
     liquidityUsd: round2(candidate.liquidityUsd),
     exit1kSlippagePct: estimateExit1kSlippageFromLiquidity(candidate.liquidityUsd),
     quickRiskLabel: `${quick.quickStatus} · ${quick.quickReason}`,
+    ...(timeframeLabel ? { timeframeLabel } : {}),
   };
 }
 
 /**
- * Serves an infinite quota-safe Endless Arena deck backed by a shared 30-40 setup KV deck
- * (`TTL 300s` + `:stale` `3600s`) with deterministic paginated wrap-around (`hasMore: true`).
+ * Serves an infinite quota-safe Endless Arena deck backed by a shared mixed-timeframe KV deck
+ * (`TTL 1800s` + `:stale` `7200s`) with deterministic paginated wrap-around (`hasMore: true`).
  */
 export async function getHindsightEndlessDeck(
   cursorParam: number,
@@ -1336,7 +1383,7 @@ export async function getHindsightEndlessDeck(
   const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
   const dateKey = new Date(nowMs).toISOString().slice(0, 10);
   const mode = resolveCoingeckoMode(env);
-  const cacheKey = `hindsight:endless:deck:v1:${mode}`;
+  const cacheKey = `hindsight:endless:v2:${mode}:${dateKey}`;
 
   const safeCursor = Number.isFinite(cursorParam) ? Math.max(0, Math.floor(cursorParam)) : 0;
   const safeLimit = Number.isFinite(limitParam)
@@ -1392,7 +1439,7 @@ export async function getHindsightEndlessDeck(
       ]);
       proResults.forEach(collect);
 
-      if (candidates.length < 15 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+      if (candidates.length < 12 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
         const gtResults = await Promise.allSettled([
           fetchJsonWithBackoff<any>(
             `${GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=24h`,
@@ -1421,85 +1468,153 @@ export async function getHindsightEndlessDeck(
           if (ha !== hb) return ha - hb;
           return a.mint.localeCompare(b.mint);
         })
-        .slice(0, 24);
+        .slice(0, 12);
 
-      const windowLatest: DailyCandleCard[] = [];
-      const windowEarlier: DailyCandleCard[] = [];
+      const hourlyRecent: DailyCandleCard[] = [];
+      const hourlyEarlier: DailyCandleCard[] = [];
+      const dailyRecent: DailyCandleCard[] = [];
+      const dailyEarlier: DailyCandleCard[] = [];
       const BATCH_SIZE = 6;
+
+      const fetchCandidateTimeframe = async (
+        candidate: DailyPoolCandidate,
+        timeframe: 'hour' | 'day',
+        limit: number,
+      ): Promise<OhlcvCandle[]> => {
+        let candles = await fetchPoolOhlcv(
+          candidate.poolAddress,
+          timeframe,
+          limit,
+          candidate.isBaseToken,
+          cfg.onchainBase,
+          cfg.onchainHeaders,
+          httpOpts,
+        );
+        if (candles.length < 4 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+          candles = await fetchPoolOhlcv(
+            candidate.poolAddress,
+            timeframe,
+            limit,
+            candidate.isBaseToken,
+            GECKOTERMINAL_BASE,
+            {},
+            httpOpts,
+          );
+        }
+        return candles;
+      };
 
       for (let offset = 0; offset < selectedCandidates.length; offset += BATCH_SIZE) {
         const batch = selectedCandidates.slice(offset, offset + BATCH_SIZE);
-        const batchRes = await Promise.allSettled(
+        const batchRes = await Promise.all(
           batch.map(async (candidate) => {
-            let candles = await fetchPoolOhlcv(
-              candidate.poolAddress,
-              'hour',
-              48,
-              candidate.isBaseToken,
-              cfg.onchainBase,
-              cfg.onchainHeaders,
-              httpOpts,
-            );
-            if (candles.length < 4 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
-              candles = await fetchPoolOhlcv(
-                candidate.poolAddress,
-                'hour',
-                48,
-                candidate.isBaseToken,
-                GECKOTERMINAL_BASE,
-                {},
-                httpOpts,
-              );
+            const [hourlySettled, dailySettled] = await Promise.allSettled([
+              fetchCandidateTimeframe(candidate, 'hour', 48),
+              fetchCandidateTimeframe(candidate, 'day', 30),
+            ]);
+            if (hourlySettled.status === 'rejected' && hourlySettled.reason instanceof RateLimitError) {
+              sawRateLimit = true;
             }
-            return { candidate, candles };
+            if (dailySettled.status === 'rejected' && dailySettled.reason instanceof RateLimitError) {
+              sawRateLimit = true;
+            }
+            return {
+              candidate,
+              hourlyCandles: hourlySettled.status === 'fulfilled' ? hourlySettled.value : [],
+              dailyCandles: dailySettled.status === 'fulfilled' ? dailySettled.value : [],
+            };
           }),
         );
 
-        for (const res of batchRes) {
-          if (res.status === 'rejected') {
-            if (res.reason instanceof RateLimitError) {
-              sawRateLimit = true;
-            }
-            continue;
-          }
-          const { candidate, candles } = res.value;
-          if (candles.length < 4) continue;
-
-          if (candles.length >= 30) {
-            const half = Math.floor(candles.length / 2);
-            const firstHalf = candles.slice(0, half);
-            const secondHalf = candles.slice(half);
+        for (const { candidate, hourlyCandles, dailyCandles } of batchRes) {
+          if (hourlyCandles.length >= 30) {
+            const half = Math.floor(hourlyCandles.length / 2);
+            const firstHalf = hourlyCandles.slice(0, half);
+            const secondHalf = hourlyCandles.slice(half);
             const cardA = buildCardFromCandles(
               candidate,
               secondHalf,
               dateKey,
-              'w2',
-              windowLatest.length,
+              'h2',
+              hourlyRecent.length,
+              'Recent 1h',
             );
             const cardB = buildCardFromCandles(
               candidate,
               firstHalf,
               dateKey,
-              'w1',
-              windowEarlier.length,
+              'h1',
+              hourlyEarlier.length,
+              'Recent 1h',
             );
-            if (cardA) windowLatest.push(cardA);
-            if (cardB) windowEarlier.push(cardB);
-          } else {
+            if (cardA) hourlyRecent.push(cardA);
+            if (cardB) hourlyEarlier.push(cardB);
+          } else if (hourlyCandles.length >= 4) {
             const single = buildCardFromCandles(
               candidate,
-              candles,
+              hourlyCandles,
               dateKey,
-              'w0',
-              windowLatest.length,
+              'h0',
+              hourlyRecent.length,
+              'Recent 1h',
             );
-            if (single) windowLatest.push(single);
+            if (single) hourlyRecent.push(single);
+          }
+
+          if (dailyCandles.length >= 20) {
+            const half = Math.floor(dailyCandles.length / 2);
+            const firstHalf = dailyCandles.slice(0, half);
+            const secondHalf = dailyCandles.slice(half);
+            const cardA = buildCardFromCandles(
+              candidate,
+              secondHalf,
+              dateKey,
+              'd2',
+              dailyRecent.length,
+              '30d History',
+            );
+            const cardB = buildCardFromCandles(
+              candidate,
+              firstHalf,
+              dateKey,
+              'd1',
+              dailyEarlier.length,
+              '30d History',
+            );
+            if (cardA) dailyRecent.push(cardA);
+            if (cardB) dailyEarlier.push(cardB);
+          } else if (dailyCandles.length >= 4) {
+            const single = buildCardFromCandles(
+              candidate,
+              dailyCandles,
+              dateKey,
+              'd0',
+              dailyRecent.length,
+              '30d History',
+            );
+            if (single) dailyRecent.push(single);
           }
         }
       }
 
-      // Alternate batches so consecutive cards come from distinct pools
-      const builtCards = [...windowLatest, ...windowEarlier].slice(0, 40);
+      const rotateCards = (arr: DailyCandleCard[]): DailyCandleCard[] => {
+        if (arr.length <= 1) return arr;
+        const shift = Math.max(1, Math.floor(arr.length / 2));
+        return [...arr.slice(shift), ...arr.slice(0, shift)];
+      };
+      const interleaveCards = (a: DailyCandleCard[], b: DailyCandleCard[]): DailyCandleCard[] => {
+        const out: DailyCandleCard[] = [];
+        const maxLen = Math.max(a.length, b.length);
+        for (let i = 0; i < maxLen; i += 1) {
+          if (i < a.length) out.push(a[i]);
+          if (i < b.length) out.push(b[i]);
+        }
+        return out;
+      };
+
+      const recentMixed = interleaveCards(hourlyRecent, rotateCards(dailyRecent));
+      const earlierMixed = interleaveCards(hourlyEarlier, rotateCards(dailyEarlier));
+      const builtCards = [...recentMixed, ...earlierMixed].slice(0, 40);
       if (builtCards.length < 5) {
         if (sawRateLimit) {
           throw new RateLimitError(
@@ -1526,6 +1641,7 @@ export async function getHindsightEndlessDeck(
         CACHE_TTLS.HINDSIGHT_ENDLESS_SEC,
         env.TAPCHECK_KV,
         nowMs,
+        CACHE_TTLS.HINDSIGHT_ENDLESS_STALE_SEC,
       );
     } catch (err) {
       const stale = await cacheGetStale<EndlessCachedDeck>(cacheKey, env.TAPCHECK_KV, nowMs);

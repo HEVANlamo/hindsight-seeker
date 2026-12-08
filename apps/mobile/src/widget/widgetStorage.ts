@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import {
+  type AlertRule,
   computeExitTimingSignal,
   type ExitTimingShortBadge,
   type InstinctRankTier,
@@ -141,6 +142,22 @@ export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot 
           ? parsed.rankTier
           : null,
       tagline: typeof parsed.tagline === 'string' ? parsed.tagline : null,
+      activeTargetPriceUsd:
+        typeof parsed.activeTargetPriceUsd === 'number' &&
+        Number.isFinite(parsed.activeTargetPriceUsd) &&
+        parsed.activeTargetPriceUsd > 0
+          ? parsed.activeTargetPriceUsd
+          : null,
+      activeTargetCondition:
+        parsed.activeTargetCondition === 'above' || parsed.activeTargetCondition === 'below'
+          ? parsed.activeTargetCondition
+          : null,
+      activeAlertsCount:
+        typeof parsed.activeAlertsCount === 'number' &&
+        Number.isFinite(parsed.activeAlertsCount) &&
+        parsed.activeAlertsCount >= 0
+          ? Math.floor(parsed.activeAlertsCount)
+          : null,
       ...(sparklinePrices ? { sparklinePrices } : {}),
       updatedAt:
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -164,6 +181,22 @@ export async function savePinnedWidgetSnapshot(
     endlessBestStreak: snapshot.endlessBestStreak ?? null,
     rankTier: snapshot.rankTier ?? null,
     tagline: snapshot.tagline ?? null,
+    activeTargetPriceUsd:
+      typeof snapshot.activeTargetPriceUsd === 'number' &&
+      Number.isFinite(snapshot.activeTargetPriceUsd) &&
+      snapshot.activeTargetPriceUsd > 0
+        ? snapshot.activeTargetPriceUsd
+        : null,
+    activeTargetCondition:
+      snapshot.activeTargetCondition === 'above' || snapshot.activeTargetCondition === 'below'
+        ? snapshot.activeTargetCondition
+        : null,
+    activeAlertsCount:
+      typeof snapshot.activeAlertsCount === 'number' &&
+      Number.isFinite(snapshot.activeAlertsCount) &&
+      snapshot.activeAlertsCount >= 0
+        ? Math.floor(snapshot.activeAlertsCount)
+        : null,
     ...(sparklinePrices ? { sparklinePrices } : { sparklinePrices: undefined }),
   }
   if (!sparklinePrices) {
@@ -187,6 +220,76 @@ export async function syncEndlessStatsToWidget(
     endlessBestStreak: bestStreak > 0 ? Math.floor(bestStreak) : null,
     rankTier,
     updatedAt: new Date().toISOString(),
+  })
+}
+
+export async function syncAlarmsToWidget(
+  rules: readonly AlertRule[],
+  priceByMint: Record<string, number>,
+): Promise<void> {
+  const existing = await getPinnedWidgetSnapshot()
+  const nowIso = new Date().toISOString()
+
+  if (existing) {
+    const matchingRule = rules.find(
+      (rule) =>
+        rule.mint === existing.mint &&
+        rule.metric === 'price_usd' &&
+        (rule as { active?: boolean }).active !== false,
+    )
+    const latestPrice = priceByMint[existing.mint]
+    const nextPriceUsd =
+      typeof latestPrice === 'number' && Number.isFinite(latestPrice) && latestPrice > 0
+        ? latestPrice
+        : existing.priceUsd
+
+    await savePinnedWidgetSnapshot({
+      ...existing,
+      priceUsd: nextPriceUsd,
+      activeTargetPriceUsd: matchingRule ? matchingRule.threshold : null,
+      activeTargetCondition: matchingRule ? matchingRule.condition : null,
+      activeAlertsCount: rules.length,
+      updatedAt: nowIso,
+    })
+    return
+  }
+
+  if (rules.length === 0) {
+    return
+  }
+
+  const primaryRule =
+    rules.find(
+      (rule) =>
+        rule.metric === 'price_usd' && (rule as { active?: boolean }).active !== false,
+    ) ?? rules[0]
+  if (!primaryRule) {
+    return
+  }
+
+  const trimmedSymbol = primaryRule.symbol?.trim()
+  const symbol =
+    trimmedSymbol && trimmedSymbol.length > 0
+      ? trimmedSymbol
+      : `${primaryRule.mint.slice(0, 4)}...${primaryRule.mint.slice(-4)}`
+  const livePrice = priceByMint[primaryRule.mint]
+
+  await savePinnedWidgetSnapshot({
+    mint: primaryRule.mint,
+    symbol,
+    name: null,
+    priceUsd:
+      typeof livePrice === 'number' && Number.isFinite(livePrice) && livePrice > 0
+        ? livePrice
+        : null,
+    priceChange24hPct: null,
+    riskScore: null,
+    overallStatus: 'SAFE',
+    exitBadge: 'SET TARGET',
+    activeTargetPriceUsd: primaryRule.metric === 'price_usd' ? primaryRule.threshold : null,
+    activeTargetCondition: primaryRule.condition,
+    activeAlertsCount: rules.length,
+    updatedAt: nowIso,
   })
 }
 

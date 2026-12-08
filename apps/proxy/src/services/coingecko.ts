@@ -15,6 +15,8 @@ import {
   type RadarTokenItem,
   type TokenAuditResponse,
   type TokenMetadata,
+  type TokenSearchItem,
+  type TokenSearchResponse,
   type TradeItem,
   type WalletBalanceItem,
   type WalletRiskFlag,
@@ -29,7 +31,7 @@ import {
   type CoingeckoMode,
   type Env,
 } from '../types';
-import { CACHE_TTLS, cacheGet, cacheSet } from './cache';
+import { CACHE_TTLS, cacheGet, cacheGetStale, cacheSet, cacheSetWithStale } from './cache';
 import { getMintOnchainStatus, getSolBalance } from './rpc';
 
 export const CG_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
@@ -1437,4 +1439,206 @@ export async function getSolanaLongTailRadar(
   }
 
   return result;
+}
+
+const EXCLUDED_SEARCH_MINTS = new Set<string>([
+  SAMPLE_MINTS.USDC,
+  SAMPLE_MINTS.USDT,
+]);
+
+function normalizeTokenSearchResults(rawPayload: any): TokenSearchItem[] {
+  if (!rawPayload || !Array.isArray(rawPayload.data)) {
+    return [];
+  }
+
+  const tokenMap = new Map<string, any>();
+  if (Array.isArray(rawPayload.included)) {
+    for (const inc of rawPayload.included) {
+      if (inc && inc.type === 'token' && typeof inc.id === 'string') {
+        tokenMap.set(inc.id, inc);
+      }
+    }
+  }
+
+  const bestByMint = new Map<string, TokenSearchItem>();
+
+  for (const pool of rawPayload.data) {
+    const networkId =
+      typeof pool?.relationships?.network?.data?.id === 'string'
+        ? pool.relationships.network.data.id.trim().toLowerCase()
+        : null;
+    if (networkId && networkId !== 'solana') {
+      continue;
+    }
+
+    const baseTokenId =
+      typeof pool?.relationships?.base_token?.data?.id === 'string'
+        ? pool.relationships.base_token.data.id
+        : undefined;
+    const includedToken = baseTokenId ? tokenMap.get(baseTokenId) : undefined;
+    const includedAttrs = includedToken?.attributes;
+    const attrs = pool?.attributes ?? {};
+
+    const rawMint =
+      extractAddressFromRelationshipId(baseTokenId) ??
+      (typeof includedAttrs?.address === 'string' ? includedAttrs.address : null) ??
+      (typeof attrs.base_token_address === 'string' ? attrs.base_token_address : null);
+    const mint = rawMint ? rawMint.trim() : null;
+
+    if (!mint || !isValidSolanaAddress(mint) || EXCLUDED_SEARCH_MINTS.has(mint)) {
+      continue;
+    }
+
+    const liquidityUsd = toFiniteNumber(attrs.reserve_in_usd);
+    const priceUsd =
+      toFiniteNumber(attrs.base_token_price_usd) ??
+      toFiniteNumber(includedAttrs?.price_usd) ??
+      toFiniteNumber(attrs.token_price_usd);
+
+    const includedSymbol =
+      typeof includedAttrs?.symbol === 'string' && includedAttrs.symbol.trim().length > 0
+        ? includedAttrs.symbol.trim()
+        : null;
+    const poolNameSymbol =
+      !includedSymbol && typeof attrs.name === 'string'
+        ? attrs.name.split(/[\/\s]+/)[0]?.trim() || null
+        : null;
+    const symbol = includedSymbol ?? poolNameSymbol ?? mint.slice(0, 6);
+
+    const poolBaseName =
+      typeof attrs.name === 'string'
+        ? attrs.name.split('/')[0]?.trim() || null
+        : null;
+    const name =
+      typeof includedAttrs?.name === 'string' && includedAttrs.name.trim().length > 0
+        ? includedAttrs.name.trim()
+        : poolBaseName ?? symbol;
+
+    const existing = bestByMint.get(mint);
+    if (!existing) {
+      bestByMint.set(mint, {
+        mint,
+        symbol,
+        name,
+        priceUsd,
+        liquidityUsd,
+      });
+    } else {
+      const existingLiq = existing.liquidityUsd ?? -1;
+      const nextLiq = liquidityUsd ?? -1;
+      if (nextLiq > existingLiq) {
+        bestByMint.set(mint, {
+          mint,
+          symbol: symbol || existing.symbol,
+          name: name || existing.name,
+          priceUsd: priceUsd ?? existing.priceUsd,
+          liquidityUsd,
+        });
+      }
+    }
+  }
+
+  return Array.from(bestByMint.values())
+    .sort((a, b) => (b.liquidityUsd ?? -1) - (a.liquidityUsd ?? -1))
+    .slice(0, 15);
+}
+
+/**
+ * Searches Solana pools on CoinGecko Onchain / GeckoTerminal, deduplicates by valid base mint,
+ * excludes USDC/USDT quote-only duplicates, sorts by liquidity descending, and caches in KV.
+ */
+export async function searchSolanaTokens(
+  query: string,
+  env: Env,
+  opts: CoingeckoServiceOptions = {},
+): Promise<TokenSearchResponse> {
+  const q = typeof query === 'string' ? query.trim() : '';
+  if (q.length === 0) {
+    throw new AppError(400, 'INVALID_QUERY', 'Query parameter "q" must not be empty');
+  }
+
+  const nowMs = Date.now();
+  const mode = resolveCoingeckoMode(env);
+  const cfg = getRequestConfig(mode, env.COINGECKO_API_KEY);
+  const cacheKey = `token_search:v1:${mode}:${q.toLowerCase()}`;
+
+  const fresh = await cacheGet<TokenSearchResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
+  if (fresh) {
+    return fresh;
+  }
+
+  const fetchFn = opts.fetchFn ?? defaultFetch;
+  const sleepFn = opts.sleepFn ?? defaultSleep;
+  const randomFn = opts.randomFn ?? defaultRandom;
+  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const encodedQuery = encodeURIComponent(q);
+
+  try {
+    let items: TokenSearchItem[] = [];
+    let succeeded = false;
+    let primaryError: unknown = null;
+
+    try {
+      const primaryRes = await fetchJsonWithBackoff<any>(
+        `${cfg.onchainBase}/search/pools?query=${encodedQuery}&network=solana`,
+        cfg.onchainHeaders,
+        httpOpts,
+      );
+      if (primaryRes.ok && primaryRes.data) {
+        succeeded = true;
+        items = normalizeTokenSearchResults(primaryRes.data);
+      }
+    } catch (err) {
+      primaryError = err;
+    }
+
+    if ((!succeeded || items.length === 0) && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+      try {
+        const fallbackRes = await fetchJsonWithBackoff<any>(
+          `${GECKOTERMINAL_BASE}/search/pools?query=${encodedQuery}&network=solana`,
+          {},
+          httpOpts,
+        );
+        if (fallbackRes.ok && fallbackRes.data) {
+          succeeded = true;
+          const fallbackItems = normalizeTokenSearchResults(fallbackRes.data);
+          if (fallbackItems.length > 0) {
+            items = fallbackItems;
+          }
+        }
+      } catch (fallbackErr) {
+        if (!primaryError) {
+          primaryError = fallbackErr;
+        }
+      }
+    }
+
+    if (!succeeded) {
+      if (primaryError) {
+        throw primaryError;
+      }
+      throw new AppError(502, 'UPSTREAM_UNAVAILABLE', 'Token search upstream failed');
+    }
+
+    const response: TokenSearchResponse = {
+      query: q,
+      items,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    await cacheSetWithStale(
+      cacheKey,
+      response,
+      CACHE_TTLS.TOKEN_SEARCH_SEC,
+      env.TAPCHECK_KV,
+      nowMs,
+    );
+    return response;
+  } catch (err) {
+    const stale = await cacheGetStale<TokenSearchResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
+    if (stale) {
+      return { ...stale, stale: true };
+    }
+    throw err;
+  }
 }

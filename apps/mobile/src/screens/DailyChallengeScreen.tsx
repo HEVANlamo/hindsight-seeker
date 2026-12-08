@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons'
 import Clipboard from '@react-native-clipboard/clipboard'
 import {
   formatTicker,
-  formatWordleShareText,
   INITIAL_ENDLESS_RUN_STATS,
   type AlertCondition,
   type DailyCandleCard,
@@ -12,12 +11,11 @@ import {
   type InstinctRankTier,
 } from '@tapcheck/shared'
 import * as WebBrowser from 'expo-web-browser'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Linking,
   ScrollView,
-  Share,
   StyleSheet,
   Text,
   View,
@@ -34,10 +32,13 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
-import Svg, { Circle } from 'react-native-svg'
 import { scheduleOnRN } from 'react-native-worklets'
 import { BlindCandlestickChart } from '@/src/components/BlindCandlestickChart'
 import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
+import {
+  DailyResultShareCard,
+  ExitAccuracyRing,
+} from '@/src/components/DailyResultShareCard'
 import { ErrorStateCard } from '@/src/components/ErrorStateCard'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import {
@@ -59,6 +60,7 @@ import {
   saveEndlessStats,
 } from '@/src/services/endlessStorage'
 import { triggerRiskHaptic, triggerSuccessHaptic } from '@/src/services/haptics'
+import { shareDailyResultCardPng } from '@/src/services/hindsightShare'
 import {
   buildHindsightEndlessMemoText,
   buildHindsightStreakMemoText,
@@ -86,7 +88,7 @@ const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1)
 type ArenaMode = 'daily' | 'endless'
 
 const ARENA_MODE_OPTIONS: readonly LiquidSegmentOption<ArenaMode>[] = [
-  { value: 'daily', label: 'Daily 5', testID: 'daily-mode-daily' },
+  { value: 'daily', label: 'Daily', testID: 'daily-mode-daily' },
   { value: 'endless', label: 'Endless', testID: 'daily-mode-endless' },
 ]
 
@@ -100,6 +102,22 @@ export interface DailyChallengeScreenProps {
     targetPriceUsd: number
     condition?: AlertCondition
   }) => void
+}
+
+function buildWatchPrefillFromCard(card: DailyCandleCard): {
+  mint: string
+  symbol: string
+  targetPriceUsd: number
+  condition: AlertCondition
+} {
+  const lastClose = card.revealCandles[card.revealCandles.length - 1]?.close ?? 0.5
+  const anchorClose = card.visibleCandles[card.visibleCandles.length - 1]?.close ?? lastClose
+  return {
+    mint: card.mint,
+    symbol: card.symbol,
+    targetPriceUsd: lastClose,
+    condition: lastClose >= anchorClose ? 'above' : 'below',
+  }
 }
 
 function getCompletionVerdict(correctCount: number, totalCards: number): string {
@@ -132,79 +150,6 @@ function formatExitOutcomeHeadline(
   return outcome === 'PUMP'
     ? `Great Hold! +${pct}%`
     : `Held Too Long! -${pct}%`
-}
-
-interface ExitAccuracyRingProps {
-  correctCount: number
-  totalCount: number
-  size?: number
-  labelText?: string
-  testID?: string
-}
-
-function ExitAccuracyRing({
-  correctCount,
-  totalCount,
-  size = 48,
-  labelText,
-  testID,
-}: ExitAccuracyRingProps) {
-  const safeTotal = Math.max(1, totalCount)
-  const ratio = Math.min(1, Math.max(0, correctCount / safeTotal))
-  const radius = 38
-  const circumference = 2 * Math.PI * radius
-  const strokeDashoffset = circumference * (1 - ratio)
-  const strokeColor =
-    ratio >= 0.8
-      ? SUNLIT_COLORS.safe
-      : ratio >= 0.5
-        ? SUNLIT_COLORS.accent
-        : ratio > 0
-          ? SUNLIT_COLORS.warn
-          : SUNLIT_COLORS.textMuted
-  const centerLabel = labelText ?? `${correctCount}/${totalCount}`
-  const isCompact = size <= 64
-
-  return (
-    <View
-      testID={testID}
-      style={[
-        styles.accuracyRingWrap,
-        { width: size, height: size },
-      ]}
-    >
-      <Svg width={size} height={size} viewBox="0 0 100 100">
-        <Circle
-          cx={50}
-          cy={50}
-          r={radius}
-          stroke={SUNLIT_COLORS.recessedTrack}
-          strokeWidth={isCompact ? 11 : 9}
-          fill="none"
-        />
-        <Circle
-          cx={50}
-          cy={50}
-          r={radius}
-          stroke={strokeColor}
-          strokeWidth={isCompact ? 11 : 9}
-          strokeLinecap="round"
-          strokeDasharray={`${circumference} ${circumference}`}
-          strokeDashoffset={strokeDashoffset}
-          transform="rotate(-90 50 50)"
-          fill="none"
-        />
-      </Svg>
-      <View pointerEvents="none" style={styles.accuracyRingCenter}>
-        <Text style={isCompact ? styles.accuracyRingCompactText : styles.accuracyRingHeroText}>
-          {centerLabel}
-        </Text>
-        {!isCompact ? (
-          <Text style={styles.accuracyRingCaption}>EXIT ACCURACY</Text>
-        ) : null}
-      </View>
-    </View>
-  )
 }
 
 export function DailyChallengeScreen({
@@ -250,6 +195,8 @@ export function DailyChallengeScreen({
   const [airdropBusy, setAirdropBusy] = useState(false)
   const [airdropNotice, setAirdropNotice] = useState<string | null>(null)
   const [faucetCopiedAddress, setFaucetCopiedAddress] = useState<string | null>(null)
+  const [shareBusy, setShareBusy] = useState(false)
+  const dailyShareCardRef = useRef<ComponentRef<typeof View> | null>(null)
 
   const swipeX = useSharedValue(0)
   const revealAnim = useSharedValue(0)
@@ -326,7 +273,11 @@ export function DailyChallengeScreen({
     let cancelled = false
     void Promise.resolve().then(() => {
       if (!cancelled) {
-        void loadChallenge()
+        void loadChallenge().finally(() => {
+          if (!cancelled) {
+            void loadEndlessInitial()
+          }
+        })
         void loadEndlessStats().then((loaded) => {
           if (!cancelled) {
             setEndlessStats(loaded)
@@ -338,7 +289,7 @@ export function DailyChallengeScreen({
     return () => {
       cancelled = true
     }
-  }, [loadChallenge, onEndlessStatsChange])
+  }, [loadChallenge, loadEndlessInitial, onEndlessStatsChange])
 
   useEffect(() => {
     if (arenaMode !== 'endless' || endlessCards.length > 0 || endlessLoading) {
@@ -587,22 +538,20 @@ export function DailyChallengeScreen({
     return cards.map((c) => Boolean(storedState.picks[c.id]?.correct))
   }, [cards, storedState])
 
-  const shareText = useMemo(() => {
-    if (!daily || !storedState) return ''
-    return formatWordleShareText(
-      daily.challengeNumber,
-      resultsArray,
-      storedState.streakDays,
-      seekerVerified,
-    )
-  }, [daily, resultsArray, seekerVerified, storedState])
-
   const handleShareResult = async () => {
-    if (!shareText) return
-    await Share.share({
-      message: `${shareText}\nPlay Hindsight Exit Timing on Solana Seeker.`,
-      title: 'Hindsight Exit Timing Result',
-    })
+    if (!daily || !storedState || shareBusy) return
+    setShareBusy(true)
+    try {
+      await shareDailyResultCardPng({
+        viewRef: dailyShareCardRef,
+        challengeNumber: daily.challengeNumber,
+        results: resultsArray,
+        streakDays: storedState.streakDays,
+        seekerVerified,
+      })
+    } finally {
+      setShareBusy(false)
+    }
   }
 
   const sendSealMemo = async (memoText: string) => {
@@ -742,13 +691,27 @@ export function DailyChallengeScreen({
                     ? `${endlessAccPct}%`
                     : `${correctCount}/${totalCardsCount}`
                 }
-                size={46}
+                size={42}
+                strokeWidth={8}
               />
-              <View>
-                <Text style={styles.overline}>
-                  {arenaMode === 'endless' ? 'ENDLESS EXIT TRAINING' : 'EXIT TIMING TRAINER'}
-                </Text>
-                <Text style={styles.titleText}>
+              <View style={styles.headerTextCol}>
+                <View style={styles.headerOverlineRow}>
+                  <Text numberOfLines={1} style={styles.overline}>
+                    {arenaMode === 'endless' ? 'ENDLESS ARENA' : 'EXIT TRAINER'}
+                  </Text>
+                  <View testID="daily-streak-pill" style={styles.frostedStreakPill}>
+                    <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.warn }]} />
+                    <Text style={styles.frostedStreakText}>
+                      {arenaMode === 'endless' ? `${endlessStats.currentStreak}` : `${streakDays}d`}
+                    </Text>
+                  </View>
+                </View>
+                <Text
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.8}
+                  style={styles.titleText}
+                >
                   {arenaMode === 'endless'
                     ? `${endlessStats.rankTier} Instinct`
                     : daily
@@ -758,25 +721,21 @@ export function DailyChallengeScreen({
               </View>
             </View>
 
-            <GlassPill testID="daily-streak-pill" tone="warn" active style={styles.streakPill}>
-              <Ionicons name="flame" size={14} color={SUNLIT_COLORS.warnFg} />
-              <Text style={styles.streakText}>
-                {arenaMode === 'endless' ? `${endlessStats.currentStreak}` : `${streakDays}d`}
-              </Text>
-            </GlassPill>
+            <LiquidSegmentedControl
+              testID="daily-mode-control"
+              options={ARENA_MODE_OPTIONS}
+              value={arenaMode}
+              height={34}
+              outerRadius={17}
+              style={styles.headerModeControl}
+              onChange={(nextMode) => {
+                setArenaMode(nextMode)
+                setSealResult(null)
+                setSealError(null)
+                swipeX.set(0)
+              }}
+            />
           </View>
-
-          <LiquidSegmentedControl
-            testID="daily-mode-control"
-            options={ARENA_MODE_OPTIONS}
-            value={arenaMode}
-            onChange={(nextMode) => {
-              setArenaMode(nextMode)
-              setSealResult(null)
-              setSealError(null)
-              swipeX.set(0)
-            }}
-          />
 
           {arenaMode === 'daily' ? (
             <>
@@ -827,6 +786,7 @@ export function DailyChallengeScreen({
                       totalCount={cards.length}
                       labelText={`${correctCount}/${cards.length}`}
                       size={136}
+                      strokeWidth={7}
                     />
 
                     <Text testID="daily-completion-score" style={styles.completionScore}>
@@ -837,15 +797,15 @@ export function DailyChallengeScreen({
                     </Text>
 
                     <View style={styles.completionMetaRow}>
-                      <GlassPill tone="warn" active style={styles.completionMetaPill}>
-                        <Ionicons name="flame" size={13} color={SUNLIT_COLORS.warnFg} />
-                        <Text style={styles.completionMetaWarnText}>{`${streakDays}d Streak`}</Text>
-                      </GlassPill>
+                      <View style={styles.frostedMetaPill}>
+                        <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.warn }]} />
+                        <Text style={styles.frostedMetaText}>{`${streakDays}d Streak`}</Text>
+                      </View>
                       {seekerVerified ? (
-                        <GlassPill tone="safe" active style={styles.completionMetaPill}>
-                          <Ionicons name="shield-checkmark" size={13} color={SUNLIT_COLORS.safeFg} />
-                          <Text style={styles.completionMetaSafeText}>Seeker SGT</Text>
-                        </GlassPill>
+                        <View style={styles.frostedMetaPill}>
+                          <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.safe }]} />
+                          <Text style={styles.frostedMetaText}>Seeker SGT</Text>
+                        </View>
                       ) : null}
                     </View>
                   </View>
@@ -915,26 +875,11 @@ export function DailyChallengeScreen({
                           testID="daily-tile-watch-btn"
                           tone="accent"
                           active
-                          onPress={() => {
-                            const lastClose =
-                              selectedTileCard.revealCandles[
-                                selectedTileCard.revealCandles.length - 1
-                              ]?.close ?? 0.5
-                            const anchorClose =
-                              selectedTileCard.visibleCandles[
-                                selectedTileCard.visibleCandles.length - 1
-                              ]?.close ?? lastClose
-                            onWatchToken({
-                              mint: selectedTileCard.mint,
-                              symbol: selectedTileCard.symbol,
-                              targetPriceUsd: lastClose,
-                              condition: lastClose >= anchorClose ? 'above' : 'below',
-                            })
-                          }}
+                          onPress={() => onWatchToken(buildWatchPrefillFromCard(selectedTileCard))}
                           style={styles.tileWatchPill}
                         >
                           <Ionicons name="notifications-outline" size={14} color={SUNLIT_COLORS.accent} />
-                          <Text style={styles.watchBtnText}>Alarm</Text>
+                          <Text style={styles.watchBtnText}>Set Price Alarm</Text>
                         </GlassPill>
                       ) : null}
                     </View>
@@ -953,10 +898,15 @@ export function DailyChallengeScreen({
                   <View style={styles.completionActions}>
                     <SpringPressable
                       testID="daily-share-result-btn"
+                      disabled={shareBusy}
                       onPress={handleShareResult}
-                      style={styles.primaryBtn}
+                      style={[styles.primaryBtn, shareBusy ? styles.disabled : undefined]}
                     >
-                      <Ionicons name="share-social-outline" size={17} color="#FFFFFF" />
+                      {shareBusy ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <Ionicons name="share-social-outline" size={17} color="#FFFFFF" />
+                      )}
                       <Text style={styles.primaryBtnText}>Share Result</Text>
                     </SpringPressable>
 
@@ -1091,30 +1041,25 @@ export function DailyChallengeScreen({
                                 : '--'}
                             </Text>
                           </View>
-                          <Text style={styles.riskLabel}>{activeCard.quickRiskLabel}</Text>
+                          <View style={styles.revealTagRow}>
+                            <Text style={styles.riskLabel}>{activeCard.quickRiskLabel}</Text>
+                            {activeCard.timeframeLabel ? (
+                              <View testID="daily-timeframe-pill" style={styles.timeframePill}>
+                                <Ionicons name="time-outline" size={11} color={SUNLIT_COLORS.textSecondary} />
+                                <Text style={styles.timeframePillText}>{activeCard.timeframeLabel}</Text>
+                              </View>
+                            ) : null}
+                          </View>
 
                           <View style={styles.revealActions}>
                             {onWatchToken ? (
                               <GlassPill
                                 testID="daily-watch-token-btn"
-                                onPress={() => {
-                                  const lastClose =
-                                    activeCard.revealCandles[activeCard.revealCandles.length - 1]
-                                      ?.close ?? 0.5
-                                  const anchorClose =
-                                    activeCard.visibleCandles[activeCard.visibleCandles.length - 1]
-                                      ?.close ?? lastClose
-                                  onWatchToken({
-                                    mint: activeCard.mint,
-                                    symbol: activeCard.symbol,
-                                    targetPriceUsd: lastClose,
-                                    condition: lastClose >= anchorClose ? 'above' : 'below',
-                                  })
-                                }}
+                                onPress={() => onWatchToken(buildWatchPrefillFromCard(activeCard))}
                                 style={styles.watchBtn}
                               >
                                 <Ionicons name="notifications-outline" size={15} color={SUNLIT_COLORS.accent} />
-                                <Text style={styles.watchBtnText}>Set Alarm</Text>
+                                <Text style={styles.watchBtnText}>Set Price Alarm</Text>
                               </GlassPill>
                             ) : null}
 
@@ -1375,30 +1320,25 @@ export function DailyChallengeScreen({
                             </Text>
                           </View>
 
+                          {endlessActiveCard.timeframeLabel ? (
+                            <View style={styles.revealTagRow}>
+                              <Text style={styles.riskLabel}>{endlessActiveCard.quickRiskLabel}</Text>
+                              <View testID="endless-timeframe-pill" style={styles.timeframePill}>
+                                <Ionicons name="time-outline" size={11} color={SUNLIT_COLORS.textSecondary} />
+                                <Text style={styles.timeframePillText}>{endlessActiveCard.timeframeLabel}</Text>
+                              </View>
+                            </View>
+                          ) : null}
+
                           <View style={styles.revealActions}>
                             {onWatchToken ? (
                               <GlassPill
                                 testID="endless-watch-token-btn"
-                                onPress={() => {
-                                  const lastClose =
-                                    endlessActiveCard.revealCandles[
-                                      endlessActiveCard.revealCandles.length - 1
-                                    ]?.close ?? 0.5
-                                  const anchorClose =
-                                    endlessActiveCard.visibleCandles[
-                                      endlessActiveCard.visibleCandles.length - 1
-                                    ]?.close ?? lastClose
-                                  onWatchToken({
-                                    mint: endlessActiveCard.mint,
-                                    symbol: endlessActiveCard.symbol,
-                                    targetPriceUsd: lastClose,
-                                    condition: lastClose >= anchorClose ? 'above' : 'below',
-                                  })
-                                }}
+                                onPress={() => onWatchToken(buildWatchPrefillFromCard(endlessActiveCard))}
                                 style={styles.watchBtn}
                               >
                                 <Ionicons name="notifications-outline" size={15} color={SUNLIT_COLORS.accent} />
-                                <Text style={styles.watchBtnText}>Set Alarm</Text>
+                                <Text style={styles.watchBtnText}>Set Price Alarm</Text>
                               </GlassPill>
                             ) : null}
 
@@ -1476,6 +1416,21 @@ export function DailyChallengeScreen({
 
           <CoinGeckoAttribution />
         </ScrollView>
+
+        {isComplete && daily && storedState ? (
+          <View pointerEvents="none" style={styles.offscreenHost}>
+            <DailyResultShareCard
+              cardRef={dailyShareCardRef}
+              challengeNumber={daily.challengeNumber}
+              correctCount={correctCount}
+              totalCount={cards.length}
+              streakDays={storedState.streakDays}
+              seekerVerified={seekerVerified}
+              cards={cards}
+              picks={storedState.picks}
+            />
+          </View>
+        ) : null}
       </SafeAreaView>
     </AmbientBackdrop>
   )
@@ -1486,75 +1441,71 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: 18,
-    paddingTop: 10,
-    gap: 14,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    gap: 12,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   headerTitleGroup: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
+    minWidth: 0,
   },
-  accuracyRingWrap: {
-    position: 'relative',
+  headerTextCol: {
+    flex: 1,
+    gap: 1,
+    minWidth: 0,
+  },
+  headerOverlineRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  accuracyRingCenter: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  accuracyRingCompactText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  accuracyRingHeroText: {
-    fontSize: 28,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  accuracyRingCaption: {
-    fontSize: 9,
-    fontWeight: '800',
-    letterSpacing: 0.7,
-    color: SUNLIT_COLORS.textMuted,
+    gap: 6,
   },
   overline: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '800',
-    letterSpacing: 0.9,
+    letterSpacing: 0.8,
     color: SUNLIT_COLORS.textMuted,
   },
   titleText: {
-    fontSize: 20,
+    fontSize: 17,
     fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
-  streakPill: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    gap: 5,
+  frostedStreakPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: 'rgba(255, 255, 255, 0.80)',
+    borderWidth: 1,
+    borderColor: 'rgba(11, 18, 32, 0.08)',
   },
-  streakText: {
-    fontSize: 13,
+  frostedDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  frostedStreakText: {
+    fontSize: 10,
     fontWeight: '800',
-    color: SUNLIT_COLORS.warnFg,
+    color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
+  },
+  headerModeControl: {
+    width: 144,
+    backgroundColor: 'rgba(255, 255, 255, 0.72)',
+    borderColor: 'rgba(11, 18, 32, 0.08)',
   },
   progressRow: {
     flexDirection: 'row',
@@ -1689,9 +1640,33 @@ const styles = StyleSheet.create({
     ...TABULAR_NUMS_STYLE,
   },
   riskLabel: {
+    flex: 1,
     fontSize: 12,
     fontWeight: '600',
     color: SUNLIT_COLORS.textMuted,
+  },
+  revealTagRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  timeframePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: 'rgba(255, 255, 255, 0.80)',
+    borderWidth: 1,
+    borderColor: 'rgba(11, 18, 32, 0.08)',
+  },
+  timeframePillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
   },
   revealActions: {
     flexDirection: 'row',
@@ -1832,22 +1807,23 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 4,
   },
-  completionMetaPill: {
+  frostedMetaPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
     minHeight: 28,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    gap: 5,
+    gap: 6,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: 'rgba(255, 255, 255, 0.80)',
+    borderWidth: 1,
+    borderColor: 'rgba(11, 18, 32, 0.08)',
   },
-  completionMetaWarnText: {
+  frostedMetaText: {
     fontSize: 11,
     fontWeight: '700',
-    color: SUNLIT_COLORS.warnFg,
+    color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
-  },
-  completionMetaSafeText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.safeFg,
   },
   tilesRow: {
     flexDirection: 'row',
@@ -1996,5 +1972,10 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.5,
+  },
+  offscreenHost: {
+    position: 'absolute',
+    left: -9999,
+    top: 0,
   },
 })
