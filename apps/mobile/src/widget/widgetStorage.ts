@@ -1,0 +1,212 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import {
+  computeExitTimingSignal,
+  type ExitTimingShortBadge,
+  type InstinctRankTier,
+  type MissedTradeItem,
+  type TokenAuditResponse,
+} from '@tapcheck/shared'
+import React from 'react'
+import { requestWidgetUpdate } from 'react-native-android-widget'
+import { TapCheckWidget, type TapCheckWidgetSnapshot } from './TapCheckWidget'
+
+export const TAPCHECK_WIDGET_NAME = 'TapCheckWidget'
+export const WIDGET_SNAPSHOT_STORAGE_KEY = 'tapcheck:widget:pinned_snapshot:v1'
+
+const VALID_EXIT_BADGES = new Set<ExitTimingShortBadge>([
+  'SELL ZONE',
+  'HOLD DIP',
+  'SPLIT SELL',
+  'SET TARGET',
+])
+
+export function sanitizeSparklinePrices(prices: unknown): number[] | undefined {
+  if (!Array.isArray(prices)) {
+    return undefined
+  }
+  const filtered = prices
+    .filter((p): p is number => typeof p === 'number' && Number.isFinite(p) && p > 0)
+    .slice(-24)
+  return filtered.length > 0 ? filtered : undefined
+}
+
+export function snapshotFromTokenAudit(audit: TokenAuditResponse): TapCheckWidgetSnapshot {
+  const candles = audit.ohlcvHourly?.candles ?? []
+  const sparklinePrices = sanitizeSparklinePrices(candles.slice(-24).map((c) => c.close))
+  const priceUsd =
+    audit.token?.priceUsd ??
+    audit.primaryPool?.priceUsd ??
+    (candles.length > 0 ? candles[candles.length - 1].close : null)
+  const exitSlippagePct = audit.exitReality?.available ? audit.exitReality.exitSlippagePct : null
+  const exit1kUsd = audit.exitReality?.available ? audit.exitReality.exit1kUsd : null
+
+  const exitSignal = computeExitTimingSignal({
+    priceUsd,
+    candles24h: candles,
+    liquidityUsd: audit.primaryPool?.reserveUsd ?? null,
+    exit1kSlippagePct: exitSlippagePct,
+    recentTrades: audit.recentTrades?.available ? audit.recentTrades.trades : undefined,
+  })
+
+  return {
+    mint: audit.mint,
+    symbol: audit.token?.symbol ?? audit.mint.slice(0, 6),
+    name: audit.token?.name ?? null,
+    priceUsd,
+    priceChange24hPct:
+      audit.token?.priceChange24hPct ?? audit.primaryPool?.priceChange24hPct ?? null,
+    riskScore: audit.riskScore.totalScore,
+    overallStatus: audit.riskScore.overallStatus,
+    exitBadge: exitSignal.shortBadge,
+    exitSlippagePct,
+    exit1kUsd,
+    ...(sparklinePrices ? { sparklinePrices } : {}),
+    updatedAt: audit.fetchedAt,
+  }
+}
+
+export function snapshotFromMissedTrade(
+  item: MissedTradeItem,
+  streakDays = 0,
+  sparklinePrices?: number[],
+  endlessBestStreak = 0,
+  rankTier?: InstinctRankTier,
+): TapCheckWidgetSnapshot {
+  const sanitized = sanitizeSparklinePrices(sparklinePrices)
+  return {
+    mint: item.mint,
+    symbol: item.symbol,
+    name: item.name,
+    priceUsd: item.currentPriceUsd,
+    priceChange24hPct: item.missedDeltaPct,
+    riskScore: null,
+    overallStatus: item.missedDeltaUsd >= 0 ? 'WARN' : 'SAFE',
+    exitBadge: null,
+    missedDeltaUsd: item.missedDeltaUsd,
+    dailyStreakDays: streakDays > 0 ? streakDays : null,
+    endlessBestStreak: endlessBestStreak > 0 ? endlessBestStreak : null,
+    rankTier: rankTier ?? null,
+    tagline: 'The One That Got Away',
+    ...(sanitized ? { sparklinePrices: sanitized } : {}),
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot | null> {
+  try {
+    const raw = await AsyncStorage.getItem(WIDGET_SNAPSHOT_STORAGE_KEY)
+    if (!raw) {
+      return null
+    }
+    const parsed = JSON.parse(raw) as Partial<TapCheckWidgetSnapshot> | null
+    if (!parsed || typeof parsed.mint !== 'string' || typeof parsed.symbol !== 'string') {
+      return null
+    }
+    const sparklinePrices = sanitizeSparklinePrices(parsed.sparklinePrices)
+    const parsedBadge =
+      typeof parsed.exitBadge === 'string' &&
+      VALID_EXIT_BADGES.has(parsed.exitBadge as ExitTimingShortBadge)
+        ? (parsed.exitBadge as ExitTimingShortBadge)
+        : null
+    return {
+      mint: parsed.mint,
+      symbol: parsed.symbol,
+      name: typeof parsed.name === 'string' ? parsed.name : null,
+      priceUsd: typeof parsed.priceUsd === 'number' ? parsed.priceUsd : null,
+      priceChange24hPct:
+        typeof parsed.priceChange24hPct === 'number' ? parsed.priceChange24hPct : null,
+      riskScore: typeof parsed.riskScore === 'number' ? parsed.riskScore : null,
+      overallStatus:
+        parsed.overallStatus === 'SAFE' ||
+        parsed.overallStatus === 'WARN' ||
+        parsed.overallStatus === 'DANGER'
+          ? parsed.overallStatus
+          : null,
+      exitBadge: parsedBadge,
+      exitSlippagePct:
+        typeof parsed.exitSlippagePct === 'number' ? parsed.exitSlippagePct : null,
+      exit1kUsd: typeof parsed.exit1kUsd === 'number' ? parsed.exit1kUsd : null,
+      missedDeltaUsd:
+        typeof parsed.missedDeltaUsd === 'number' ? parsed.missedDeltaUsd : null,
+      dailyStreakDays:
+        typeof parsed.dailyStreakDays === 'number' ? parsed.dailyStreakDays : null,
+      endlessBestStreak:
+        typeof parsed.endlessBestStreak === 'number' ? parsed.endlessBestStreak : null,
+      rankTier:
+        parsed.rankTier === 'ROOKIE' ||
+        parsed.rankTier === 'SCOUT' ||
+        parsed.rankTier === 'SHARK' ||
+        parsed.rankTier === 'ORACLE' ||
+        parsed.rankTier === 'SOVEREIGN'
+          ? parsed.rankTier
+          : null,
+      tagline: typeof parsed.tagline === 'string' ? parsed.tagline : null,
+      ...(sparklinePrices ? { sparklinePrices } : {}),
+      updatedAt:
+        typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function savePinnedWidgetSnapshot(
+  snapshot: TapCheckWidgetSnapshot,
+): Promise<TapCheckWidgetSnapshot> {
+  const sparklinePrices = sanitizeSparklinePrices(snapshot.sparklinePrices)
+  const normalized: TapCheckWidgetSnapshot = {
+    ...snapshot,
+    exitBadge: snapshot.exitBadge ?? null,
+    exitSlippagePct: snapshot.exitSlippagePct ?? null,
+    exit1kUsd: snapshot.exit1kUsd ?? null,
+    missedDeltaUsd: snapshot.missedDeltaUsd ?? null,
+    dailyStreakDays: snapshot.dailyStreakDays ?? null,
+    endlessBestStreak: snapshot.endlessBestStreak ?? null,
+    rankTier: snapshot.rankTier ?? null,
+    tagline: snapshot.tagline ?? null,
+    ...(sparklinePrices ? { sparklinePrices } : { sparklinePrices: undefined }),
+  }
+  if (!sparklinePrices) {
+    delete normalized.sparklinePrices
+  }
+  await AsyncStorage.setItem(WIDGET_SNAPSHOT_STORAGE_KEY, JSON.stringify(normalized))
+  await refreshTapCheckWidget(normalized)
+  return normalized
+}
+
+export async function syncEndlessStatsToWidget(
+  bestStreak: number,
+  rankTier: InstinctRankTier,
+): Promise<void> {
+  const existing = await getPinnedWidgetSnapshot()
+  if (!existing) {
+    return
+  }
+  await savePinnedWidgetSnapshot({
+    ...existing,
+    endlessBestStreak: bestStreak > 0 ? Math.floor(bestStreak) : null,
+    rankTier,
+    updatedAt: new Date().toISOString(),
+  })
+}
+
+export async function clearPinnedWidgetSnapshot(): Promise<void> {
+  await AsyncStorage.removeItem(WIDGET_SNAPSHOT_STORAGE_KEY)
+  await refreshTapCheckWidget(null)
+}
+
+export async function refreshTapCheckWidget(
+  snapshotOverride?: TapCheckWidgetSnapshot | null,
+): Promise<void> {
+  const snapshot =
+    snapshotOverride !== undefined ? snapshotOverride : await getPinnedWidgetSnapshot()
+
+  try {
+    await requestWidgetUpdate({
+      widgetName: TAPCHECK_WIDGET_NAME,
+      renderWidget: () => React.createElement(TapCheckWidget, { snapshot }),
+    })
+  } catch {
+    // Ignore when no widget is pinned or outside Android runtime (e.g. unit tests)
+  }
+}

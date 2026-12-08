@@ -1,0 +1,29 @@
+{
+  "name": "@tapcheck/proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers + Hono API proxy for TapCheck (CoinGecko Onchain, Jupiter Pre-Trade Guard, SIWS + SGT/SKR verification, Alerts).",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "smoke": "node scripts/smoke_live.mjs"
+  },
+  "dependencies": {
+    "@solana-mobile/skr-domain": "^1.1.1",
+    "@solana-mobile/skr-genesis-token": "^1.0.1",
+    "@solana/kit": "^8.6.0",
+    "@solana/wallet-standard-util": "^1.2.0",
+    "@tapcheck/shared": "*",
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.171.0"
+  }
+}

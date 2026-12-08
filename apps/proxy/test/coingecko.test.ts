@@ -1,0 +1,817 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import {
+  SAMPLE_MINTS,
+  TokenAuditResponseSchema,
+  WalletShieldResponseSchema,
+} from '@tapcheck/shared';
+import { clearMemoryCache } from '../src/services/cache';
+import { getTokenAudit, getWalletShield } from '../src/services/coingecko';
+import { AppError, RateLimitError, type Env } from '../src/types';
+import { createMockKv, jsonResponse } from './helpers';
+
+const TEST_WALLET = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+const TEST_POOL = 'C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg';
+
+function buildCoinGeckoMockFetch(options: {
+  mode: 'pro' | 'demo' | 'keyless';
+  unpooled?: boolean;
+  unknown?: boolean;
+  analystStatus?: number;
+  rateLimitFailuresBeforeSuccess?: number;
+  always429?: boolean;
+}) {
+  const calls: Array<{ url: string; headers: Headers }> = [];
+  let token429Count = 0;
+
+  const fetchFn: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    calls.push({ url, headers });
+
+    // Solana RPC
+    if (url.includes('solana.com') || url.includes('rpc.mock')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (body.method === 'getAccountInfo') {
+        if (options.unknown) {
+          return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+        }
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+              data: {
+                parsed: {
+                  type: 'mint',
+                  info: { decimals: 6, mintAuthority: null, freezeAuthority: null },
+                },
+              },
+            },
+          },
+        });
+      }
+      if (body.method === 'getBalance') {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: 2_500_000_000 } });
+      }
+      if (body.method === 'getTokenAccountsByOwner') {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: [] } });
+      }
+    }
+
+    // 429 simulation on /tokens/{mint}
+    if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`) && !url.includes('/info') && !url.includes('/pools') && !url.includes('/top_holders') && !url.includes('/holders_chart')) {
+      if (options.always429) {
+        return jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '1' });
+      }
+      if (
+        options.rateLimitFailuresBeforeSuccess &&
+        token429Count < options.rateLimitFailuresBeforeSuccess
+      ) {
+        token429Count += 1;
+        return jsonResponse({ error: 'rate limited' }, 429);
+      }
+    }
+
+    if (options.unknown) {
+      return jsonResponse({ error: 'not found' }, 404);
+    }
+
+    // Endpoint 3: top_holders
+    if (url.includes('/top_holders')) {
+      if (options.analystStatus && options.analystStatus !== 200) {
+        return jsonResponse({ error: 'forbidden' }, options.analystStatus);
+      }
+      return jsonResponse({
+        data: {
+          attributes: {
+            holders: [
+              { rank: 1, address: 'Holder1111111111111111111111111111111111111', amount: '120000', percentage: '12.5', label: 'Vault' },
+              { rank: 2, address: 'Holder2222222222222222222222222222222222222', amount: '80000', percentage: '8.5', label: null },
+            ],
+          },
+        },
+      });
+    }
+
+    // Endpoint 4: holders_chart
+    if (url.includes('/holders_chart')) {
+      if (options.analystStatus && options.analystStatus !== 200) {
+        return jsonResponse({ error: 'forbidden' }, options.analystStatus);
+      }
+      return jsonResponse({
+        data: {
+          attributes: {
+            token_holders_list: [
+              ['2026-12-01T00:00:00.000Z', 10000],
+              ['2026-12-02T00:00:00.000Z', 10450],
+            ],
+          },
+        },
+      });
+    }
+
+    // Endpoint 2: /info
+    if (url.includes('/info')) {
+      return jsonResponse({
+        data: {
+          attributes: {
+            gt_score: 88.5,
+            mint_authority: 'no',
+            freeze_authority: 'no',
+          },
+        },
+      });
+    }
+
+    // Endpoint 5: /pools
+    if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}/pools`)) {
+      if (options.unpooled) {
+        return jsonResponse({ data: [] });
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: `solana_${TEST_POOL}`,
+            attributes: {
+              address: TEST_POOL,
+              name: 'JUP / SOL',
+              pool_created_at: '2024-03-19T03:11:43Z',
+              base_token_price_usd: '0.20',
+              reserve_in_usd: '1500000',
+              volume_usd: { h24: '5000000' },
+              price_change_percentage: { h24: '2.5' },
+              transactions: { h1: { buys: 40, sells: 30 } },
+            },
+            relationships: {
+              base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+              quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              dex: { data: { id: 'raydium-clmm' } },
+            },
+          },
+        ],
+      });
+    }
+
+    // OHLCV
+    if (url.includes('/ohlcv/hour')) {
+      return jsonResponse({
+        data: {
+          attributes: {
+            ohlcv_list: [
+              [1796540400, 0.19, 0.21, 0.18, 0.20, 22000],
+              [1796544000, 0.20, 0.22, 0.195, 0.21, 18000],
+            ],
+          },
+        },
+      });
+    }
+
+    // Pool trades
+    if (url.includes(`/pools/${TEST_POOL}/trades`)) {
+      return jsonResponse({
+        data: [
+          {
+            id: 't1',
+            attributes: {
+              tx_hash: 'txHash1',
+              kind: 'buy',
+              volume_in_usd: '125.5',
+              price_to_in_usd: '0.20',
+              block_timestamp: '2026-12-06T08:00:00Z',
+              tx_from_address: TEST_WALLET,
+            },
+          },
+        ],
+      });
+    }
+
+    // Endpoint 6: wallet balances
+    if (url.includes(`/wallets/${TEST_WALLET}/balances`)) {
+      if (options.analystStatus && options.analystStatus !== 200) {
+        return jsonResponse({ error: 'forbidden' }, options.analystStatus);
+      }
+      return jsonResponse({
+        data: {
+          attributes: {
+            balances: [
+              {
+                address: SAMPLE_MINTS.JUP,
+                symbol: 'JUP',
+                name: 'Jupiter',
+                decimals: 6,
+                balance: '100.5',
+                price_usd: '0.20',
+                value_usd: '20.1',
+                total_reserve_in_usd: '1500000',
+              },
+              {
+                address: 'ThinMint11111111111111111111111111111111111',
+                symbol: 'RUG',
+                name: 'Thin Token',
+                decimals: 6,
+                balance: '1000',
+                price_usd: null,
+                value_usd: null,
+                total_reserve_in_usd: '1200',
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    // Endpoint 7a: wallet pnl
+    if (url.includes(`/wallets/${TEST_WALLET}/pnl`)) {
+      if (options.analystStatus && options.analystStatus !== 200) {
+        return jsonResponse({ error: 'forbidden' }, options.analystStatus);
+      }
+      return jsonResponse({
+        data: {
+          attributes: {
+            total_realized_pnl_usd: '450.25',
+            total_unrealized_pnl_usd: '120.75',
+            token_stats: [
+              { realized_pnl_usd: '450.25', unrealized_pnl_usd: '120.75' },
+            ],
+          },
+        },
+      });
+    }
+
+    // Endpoint 7b: wallet trades
+    if (url.includes(`/wallets/${TEST_WALLET}/trades`)) {
+      if (options.analystStatus && options.analystStatus !== 200) {
+        return jsonResponse({ error: 'forbidden' }, options.analystStatus);
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: 'wt1',
+            attributes: {
+              tx_hash: 'walletTx1',
+              block_timestamp: '2026-12-06T07:00:00Z',
+              kind: 'buy',
+              to_token_address: SAMPLE_MINTS.JUP,
+              volume_in_usd: '50.0',
+              pool_address: TEST_POOL,
+            },
+          },
+        ],
+      });
+    }
+
+    // Endpoint 1: /tokens/{mint}
+    if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+      return jsonResponse({
+        data: {
+          attributes: {
+            name: 'Jupiter',
+            symbol: 'JUP',
+            decimals: 6,
+            image_url: 'https://example.com/jup.png',
+            price_usd: '0.20',
+            fdv_usd: '1000000000',
+            market_cap_usd: '500000000',
+            volume_usd: { h24: '5000000' },
+            coingecko_coin_id: 'jupiter-exchange-solana',
+          },
+        },
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  return { fetchFn, calls };
+}
+
+describe('coingecko service', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+  });
+
+  it('calls all 7 Pro Analyst endpoints with x-cg-pro-api-key and validates schemas', async () => {
+    const kv = createMockKv();
+    const { fetchFn, calls } = buildCoinGeckoMockFetch({ mode: 'pro' });
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-placeholder-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      exitRealityLookupFn: async () => ({
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 997.4,
+        exitSlippagePct: 0.26,
+        exitLossUsd: 2.6,
+        priceImpactPct: 0.12,
+      }),
+    });
+    expect(TokenAuditResponseSchema.safeParse(audit).success).toBe(true);
+    expect(audit.exitReality.available).toBe(true);
+    expect(audit.exitReality.exit1kUsd).toBe(997.4);
+    expect(audit.dataSource).toBe('coingecko_pro');
+    expect(audit.topHolders.available).toBe(true);
+    expect(audit.topHolders.top10Pct).toBeCloseTo(21.0, 2);
+    expect(audit.holdersChart.available).toBe(true);
+    expect(audit.ohlcvHourly.candles).toHaveLength(2);
+    expect(audit.recentTrades.trades).toHaveLength(1);
+    expect(audit.riskScore.isPartial).toBe(false);
+    expect(audit.riskScore.availableMaxScore).toBe(100);
+
+    const shield = await getWalletShield(TEST_WALLET, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+    expect(WalletShieldResponseSchema.safeParse(shield).success).toBe(true);
+    expect(shield.dataSource).toBe('coingecko_pro');
+    expect(shield.solBalance).toBeCloseTo(2.5, 4);
+    expect(shield.balances.available).toBe(true);
+    expect(shield.pnl.totalPnlUsd).toBeCloseTo(571.0, 2);
+    expect(shield.recentTrades.available).toBe(true);
+    expect(shield.riskFlags.length).toBeGreaterThan(0);
+
+    const cgCalls = calls.filter((c) => c.url.includes('pro-api.coingecko.com/api/v3/onchain'));
+    expect(cgCalls.length).toBeGreaterThanOrEqual(8);
+    expect(cgCalls.every((c) => c.headers.get('x-cg-pro-api-key') === 'test-pro-placeholder-key')).toBe(true);
+  });
+
+  it('routes demo mode onchain calls to GeckoTerminal and degrades Analyst endpoints cleanly', async () => {
+    const { fetchFn, calls } = buildCoinGeckoMockFetch({ mode: 'demo' });
+    const env: Env = {
+      COINGECKO_API_KEY: 'test-demo-placeholder-key',
+      COINGECKO_API_TIER: 'demo',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn });
+    expect(audit.dataSource).toBe('coingecko_demo');
+    expect(audit.topHolders.available).toBe(false);
+    expect(audit.topHolders.unavailableReason).toBe('ANALYST_PLAN_REQUIRED');
+    expect(audit.holdersChart.available).toBe(false);
+    expect(calls.some((c) => c.url.startsWith('https://api.geckoterminal.com/api/v2/networks/solana'))).toBe(true);
+    expect(calls.some((c) => c.url.includes('/onchain'))).toBe(false);
+  });
+
+  it('uses keyless GeckoTerminal fallback and returns cached: true on repeat lookup', async () => {
+    const kv = createMockKv();
+    const { fetchFn, calls } = buildCoinGeckoMockFetch({ mode: 'keyless' });
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const first = await getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn });
+    expect(first.cached).toBe(false);
+    expect(first.dataSource).toBe('geckoterminal_public');
+    expect(first.topHolders.unavailableReason).toBe('UNSUPPORTED_IN_KEYLESS_MODE');
+
+    const callCountAfterFirst = calls.length;
+    const second = await getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn });
+    expect(second.cached).toBe(true);
+    expect(calls.length).toBe(callCountAfterFirst);
+  });
+
+  it('degrades gracefully when Analyst-only endpoints return 401/403 in Pro mode', async () => {
+    const { fetchFn } = buildCoinGeckoMockFetch({ mode: 'pro', analystStatus: 403 });
+    const env: Env = {
+      COINGECKO_API_KEY: 'mock-basic-tier-placeholder',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn });
+    expect(audit.found).toBe(true);
+    expect(audit.topHolders.available).toBe(false);
+    expect(audit.topHolders.unavailableReason).toBe('ANALYST_PLAN_REQUIRED');
+    expect(audit.holdersChart.available).toBe(false);
+  });
+
+  it('distinguishes unpooled mint (200 pooled:false) from unknown mint (404 TOKEN_NOT_FOUND)', async () => {
+    const unpooledMock = buildCoinGeckoMockFetch({ mode: 'keyless', unpooled: true });
+    const env: Env = { SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com' };
+
+    const unpooled = await getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn: unpooledMock.fetchFn });
+    expect(unpooled.found).toBe(true);
+    expect(unpooled.pooled).toBe(false);
+    expect(unpooled.primaryPool).toBeNull();
+    expect(unpooled.warnings[0]).toContain('UNPOOLED_MINT');
+
+    clearMemoryCache();
+    const unknownMock = buildCoinGeckoMockFetch({ mode: 'keyless', unknown: true });
+    await expect(
+      getTokenAudit(SAMPLE_MINTS.JUP, env, { fetchFn: unknownMock.fetchFn }),
+    ).rejects.toMatchObject({ status: 404, code: 'TOKEN_NOT_FOUND' });
+  });
+
+  it('retries HTTP 429 with exponential backoff + jitter and throws RateLimitError when exhausted', async () => {
+    const sleepDelays: number[] = [];
+    const { fetchFn } = buildCoinGeckoMockFetch({
+      mode: 'keyless',
+      rateLimitFailuresBeforeSuccess: 2,
+    });
+    const env: Env = { SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com' };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      randomFn: () => 0.5,
+      sleepFn: async (ms) => {
+        sleepDelays.push(ms);
+      },
+    });
+    expect(audit.found).toBe(true);
+    expect(sleepDelays).toEqual([300, 900]);
+
+    clearMemoryCache();
+    const exhaustedDelays: number[] = [];
+    const always429 = buildCoinGeckoMockFetch({ mode: 'keyless', always429: true });
+    await expect(
+      getTokenAudit(SAMPLE_MINTS.JUP, env, {
+        fetchFn: always429.fetchFn,
+        randomFn: () => 0.5,
+        sleepFn: async (ms) => {
+          exhaustedDelays.push(ms);
+        },
+      }),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    expect(exhaustedDelays).toHaveLength(3);
+  });
+
+  it('throws 400 AppError for invalid Base58 mint', async () => {
+    await expect(getTokenAudit('0x12345', {})).rejects.toBeInstanceOf(AppError);
+  });
+
+  it('extracts included top_pools from tokens/{mint}?include=top_pools without calling /pools', async () => {
+    const calls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push(url);
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 85, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes('/ohlcv/hour')) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: [[1796544000, 0.2, 0.21, 0.19, 0.2, 1000]] } } });
+      }
+      if (url.includes('/trades')) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: {
+            attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.20' },
+          },
+          included: [
+            {
+              id: `solana_${TEST_POOL}`,
+              type: 'pool',
+              attributes: {
+                address: TEST_POOL,
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.20',
+                reserve_in_usd: '1200000',
+                transactions: { h1: { buys: 10, sells: 5 } },
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+                dex: { data: { id: 'raydium-clmm' } },
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, {}, { fetchFn });
+    expect(audit.found).toBe(true);
+    expect(audit.pooled).toBe(true);
+    expect(audit.primaryPool?.address).toBe(TEST_POOL);
+    expect(calls.some((u) => u.includes('/pools?page=1'))).toBe(false);
+  });
+
+  it('degrades optional Analyst endpoints cleanly on 429/502 without aborting token audit or wallet shield', async () => {
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: 1_500_000_000 } });
+      }
+      if (url.includes('/top_holders')) {
+        return jsonResponse({ error: 'rate limited' }, 429);
+      }
+      if (url.includes('/holders_chart')) {
+        throw new Error('network timeout');
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 90, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: { attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.20' } },
+          included: [
+            {
+              id: `solana_${TEST_POOL}`,
+              type: 'pool',
+              attributes: {
+                address: TEST_POOL,
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.20',
+                reserve_in_usd: '1200000',
+                transactions: { h1: { buys: 10, sells: 5 } },
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/ohlcv/hour') || url.includes(`/pools/${TEST_POOL}/trades`)) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes(`/wallets/${TEST_WALLET}/balances`)) {
+        return jsonResponse({
+          data: {
+            attributes: {
+              balances: [
+                {
+                  address: SAMPLE_MINTS.JUP,
+                  symbol: 'JUP',
+                  name: 'Jupiter',
+                  decimals: 6,
+                  balance: '50',
+                  price_usd: '0.20',
+                  value_usd: '10',
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (url.includes(`/wallets/${TEST_WALLET}/pnl`)) {
+        return jsonResponse({ error: 'rate limited' }, 429);
+      }
+      if (url.includes(`/wallets/${TEST_WALLET}/trades`)) {
+        throw new Error('upstream reset');
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      COINGECKO_API_KEY: 'test-pro-placeholder-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+    expect(audit.found).toBe(true);
+    expect(audit.topHolders.available).toBe(false);
+    expect(audit.topHolders.unavailableReason).toBe('RATE_LIMITED');
+    expect(audit.holdersChart.available).toBe(false);
+    expect(audit.holdersChart.unavailableReason).toBe('UPSTREAM_UNAVAILABLE');
+
+    const shield = await getWalletShield(TEST_WALLET, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+    expect(shield.solBalance).toBeCloseTo(1.5, 4);
+    expect(shield.balances.available).toBe(true);
+    expect(shield.balances.items).toHaveLength(1);
+    expect(shield.pnl.available).toBe(false);
+    expect(shield.pnl.unavailableReason).toBe('RATE_LIMITED');
+    expect(shield.recentTrades.available).toBe(false);
+    expect(shield.recentTrades.unavailableReason).toBe('UPSTREAM_UNAVAILABLE');
+  });
+
+  it('uses &token=quote for quote-side pools, falls back to GeckoTerminal and pools[1]', async () => {
+    const POOL_0 = 'PoolZero11111111111111111111111111111111111';
+    const POOL_1 = 'PoolOne111111111111111111111111111111111111';
+    const ohlcvCalls: string[] = [];
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 90, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes('/top_holders')) {
+        return jsonResponse({ data: { attributes: { holders: [] } } });
+      }
+      if (url.includes('/holders_chart')) {
+        return jsonResponse({ data: { attributes: { token_holders_list: [] } } });
+      }
+      if (url.includes('/trades')) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: {
+            attributes: {
+              name: 'Jupiter',
+              symbol: 'JUP',
+              decimals: 6,
+              price_usd: '0.25',
+              coingecko_coin_id: 'jupiter-exchange-solana',
+            },
+          },
+          included: [
+            {
+              id: `solana_${POOL_0}`,
+              type: 'pool',
+              attributes: {
+                address: POOL_0,
+                name: 'USDC / JUP',
+                quote_token_price_usd: '0.25',
+                reserve_in_usd: '2000000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+              },
+            },
+            {
+              id: `solana_${POOL_1}`,
+              type: 'pool',
+              attributes: {
+                address: POOL_1,
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.25',
+                reserve_in_usd: '1200000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/ohlcv/hour')) {
+        ohlcvCalls.push(url);
+        // Pool 0: empty on pro-api, 2 candles on GeckoTerminal (< 6, so keeps searching Pool 1)
+        if (url.includes(POOL_0) && url.includes('pro-api.coingecko.com')) {
+          return jsonResponse({ data: { attributes: { ohlcv_list: [] } } });
+        }
+        if (url.includes(POOL_0) && url.includes('api.geckoterminal.com')) {
+          return jsonResponse({
+            data: {
+              attributes: {
+                ohlcv_list: [
+                  [1796540400, 0.24, 0.25, 0.23, 0.24, 500],
+                  [1796544000, 0.24, 0.26, 0.24, 0.25, 600],
+                ],
+              },
+            },
+          });
+        }
+        // Pool 1: fails on pro-api (500), succeeds with 6 candles on GeckoTerminal
+        if (url.includes(POOL_1) && url.includes('pro-api.coingecko.com')) {
+          return jsonResponse({ error: 'upstream error' }, 500);
+        }
+        if (url.includes(POOL_1) && url.includes('api.geckoterminal.com')) {
+          return jsonResponse({
+            data: {
+              attributes: {
+                ohlcv_list: Array.from({ length: 6 }, (_, i) => [
+                  1796540400 + (5 - i) * 3600,
+                  0.20 + i * 0.01,
+                  0.22 + i * 0.01,
+                  0.19 + i * 0.01,
+                  0.21 + i * 0.01,
+                  1000 + i * 100,
+                ]),
+              },
+            },
+          });
+        }
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+
+    expect(audit.ohlcvHourly.available).toBe(true);
+    expect(audit.ohlcvHourly.candles).toHaveLength(6);
+    // Sorted ascending by timestamp
+    expect(audit.ohlcvHourly.candles[0].timestamp).toBeLessThan(audit.ohlcvHourly.candles[5].timestamp);
+    // Pool 0 used &token=quote on both Pro and GeckoTerminal; Pool 1 did not
+    expect(ohlcvCalls).toEqual([
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=24&token=quote`,
+      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=24&token=quote`,
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=24`,
+      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=24`,
+    ]);
+  });
+
+  it('falls back to /coins/{id}/market_chart when all candidate pools yield 0 OHLCV candles', async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push({ url, headers: new Headers(init?.headers) });
+
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 90, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes('/top_holders')) {
+        return jsonResponse({ data: { attributes: { holders: [] } } });
+      }
+      if (url.includes('/holders_chart')) {
+        return jsonResponse({ data: { attributes: { token_holders_list: [] } } });
+      }
+      if (url.includes('/trades')) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: {
+            attributes: {
+              name: 'Jupiter',
+              symbol: 'JUP',
+              decimals: 6,
+              price_usd: '0.50',
+              coingecko_coin_id: 'jupiter-exchange-solana',
+            },
+          },
+          included: [
+            {
+              id: `solana_${TEST_POOL}`,
+              type: 'pool',
+              attributes: { address: TEST_POOL, name: 'JUP / SOL', base_token_price_usd: '0.50', reserve_in_usd: '1000000' },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/ohlcv/hour')) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: [] } } });
+      }
+      if (url.includes('/coins/jupiter-exchange-solana/market_chart?vs_currency=usd&days=1')) {
+        const hour1Ms = 1796540400 * 1000;
+        const hour2Ms = 1796544000 * 1000;
+        return jsonResponse({
+          prices: [
+            [hour2Ms + 600_000, 0.55],
+            [hour1Ms + 100_000, 0.40],
+            [hour1Ms + 1_200_000, 0.48],
+            [hour1Ms + 2_400_000, 0.38],
+            [hour1Ms + 3_000_000, 0.44],
+            [hour2Ms + 1_800_000, 0.58],
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+
+    expect(audit.ohlcvHourly.available).toBe(true);
+    expect(audit.ohlcvHourly.candles).toEqual([
+      { timestamp: 1796540400, open: 0.40, high: 0.48, low: 0.38, close: 0.44, volume: 0 },
+      { timestamp: 1796544000, open: 0.55, high: 0.58, low: 0.55, close: 0.58, volume: 0 },
+    ]);
+    const chartCall = calls.find((c) => c.url.includes('/market_chart'));
+    expect(chartCall?.url).toBe(
+      'https://pro-api.coingecko.com/api/v3/coins/jupiter-exchange-solana/market_chart?vs_currency=usd&days=1',
+    );
+    expect(chartCall?.headers.get('x-cg-pro-api-key')).toBe('test-pro-key');
+  });
+});

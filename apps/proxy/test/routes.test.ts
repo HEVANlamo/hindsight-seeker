@@ -1,0 +1,1105 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import { HealthResponseSchema, SAMPLE_MINTS, TokenAuditResponseSchema } from '@tapcheck/shared';
+import { createApp } from '../src/index';
+import { clearAlertsMemoryStore } from '../src/services/alerts';
+import { clearMemoryCache } from '../src/services/cache';
+import {
+  ALLOWED_RPC_METHODS,
+  DEVNET_ONLY_RPC_METHODS,
+  clearRpcRateLimitStore,
+} from '../src/services/rpc';
+import { clearSeekerMemoryStores } from '../src/services/seeker';
+import { resolveDevnetRpcUrls, type Env } from '../src/types';
+import { createMockKv, jsonResponse } from './helpers';
+
+const WALLET_FREE = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+const WALLET_PRO = '9XLcx4qeRMef4S1uMTsyv5Uv8SAXpo8aE9d97NDxYRvL';
+const MOCK_HELIUS_DEVNET_URL = ['https:', '//devnet.helius-rpc.com/?api-key=mock-helius-key'].join('');
+const MOCK_HELIUS_MAINNET_URL = ['https:', '//mainnet.helius-rpc.com/?api-key=mock-helius-key'].join('');
+const MOCK_CUSTOM_MAINNET_URL = ['https:', '//custom-mainnet.example.com'].join('');
+const MOCK_SECRET_DEVNET_URL = ['https:', '//devnet.helius-rpc.com/?api-key=mock-super-secret-123'].join('');
+const MOCK_AUTH_DEVNET_URL = ['https:', '//devnet.helius-rpc.com/?api-key=mock-key'].join('');
+const MOCK_AUTH_MAINNET_URL = ['https:', '//mainnet.helius-rpc.com/?api-key=mock-key'].join('');
+const MOCK_PRIMARY_MAINNET_URL = ['https:', '//mainnet.helius-rpc.com/?api-key=mock-mainnet-secret-999'].join('');
+
+describe('Hono API routes', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+    clearSeekerMemoryStores();
+    clearAlertsMemoryStore();
+    clearRpcRateLimitStore();
+  });
+
+  it('GET /health returns valid HealthResponse without leaking secrets', async () => {
+    const app = createApp();
+    const kv = createMockKv();
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'dummy-secret-never-returned',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_CLUSTER: 'mainnet-beta',
+    };
+
+    const res = await app.request('http://localhost/health', {}, env);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as Record<string, unknown>;
+    expect(HealthResponseSchema.safeParse(json).success).toBe(true);
+    expect(json.coingeckoMode).toBe('pro_analyst');
+    expect(json.kvBound).toBe(true);
+    expect(JSON.stringify(json)).not.toContain('dummy-secret-never-returned');
+  });
+
+  it('GET /api/token/:mint/audit validates mint and maps 429 cleanly', async () => {
+    const app = createApp({
+      coingeckoOpts: {
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('solana.com')) {
+            return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+          }
+          return jsonResponse({ error: 'too many requests' }, 429, { 'Retry-After': '2' });
+        },
+      },
+    });
+
+    const badRes = await app.request('http://localhost/api/token/not-a-mint/audit', {}, {});
+    expect(badRes.status).toBe(400);
+
+    const rateRes = await app.request(`http://localhost/api/token/${SAMPLE_MINTS.JUP}/audit`, {}, {});
+    expect(rateRes.status).toBe(429);
+    const rateJson = (await rateRes.json()) as Record<string, unknown>;
+    expect(rateJson.error).toBe('RATE_LIMITED');
+    expect(rateJson.retryAfterSeconds).toBe(2);
+  });
+
+  it('GET /api/token/:mint/audit populates exitReality via computeExitReality1k', async () => {
+    const app = createApp({
+      coingeckoOpts: {
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('solana.com')) {
+            return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+          }
+          if (url.includes('/swap/v1/quote')) {
+            const parsedUrl = new URL(url);
+            if (parsedUrl.searchParams.get('inputMint') === SAMPLE_MINTS.JUP) {
+              return jsonResponse({
+                inputMint: SAMPLE_MINTS.JUP,
+                inAmount: '5000000000',
+                outputMint: SAMPLE_MINTS.USDC,
+                outAmount: '996000000',
+                priceImpactPct: '0.004',
+              });
+            }
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.USDC,
+              inAmount: '10000000',
+              outputMint: SAMPLE_MINTS.JUP,
+              outAmount: '50000000',
+              priceImpactPct: '0.001',
+            });
+          }
+          if (url.includes('/info')) {
+            return jsonResponse({ data: { attributes: { gt_score: 90, mint_authority: 'no', freeze_authority: 'no' } } });
+          }
+          if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+            return jsonResponse({
+              data: { attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.20' } },
+              included: [
+                {
+                  id: 'solana_C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg',
+                  type: 'pool',
+                  attributes: {
+                    address: 'C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg',
+                    name: 'JUP / SOL',
+                    base_token_price_usd: '0.20',
+                    reserve_in_usd: '1200000',
+                    transactions: { h1: { buys: 20, sells: 10 } },
+                  },
+                  relationships: {
+                    base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                    quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+                  },
+                },
+              ],
+            });
+          }
+          if (url.includes('/ohlcv/hour') || url.includes('/trades')) {
+            return jsonResponse({ data: [] });
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    });
+
+    const res = await app.request(`http://localhost/api/token/${SAMPLE_MINTS.JUP}/audit`, {}, {});
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const parsed = TokenAuditResponseSchema.safeParse(body);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.exitReality.available).toBe(true);
+      expect(parsed.data.exitReality.exit1kUsd).toBe(996);
+      expect(parsed.data.exitReality.exitLossUsd).toBe(4);
+      expect(parsed.data.exitReality.exitSlippagePct).toBe(0.4);
+    }
+  });
+
+  it('POST /api/seeker/nonce issues pinned mainnet SIWS payload and /verify rejects malformed body', async () => {
+    const app = createApp();
+    const env: Env = { TAPCHECK_KV: createMockKv(), SIWS_DOMAIN: 'tapcheck.app', SIWS_URI: 'https://tapcheck.app' };
+
+    const nonceRes = await app.request('http://localhost/api/seeker/nonce', { method: 'POST' }, env);
+    expect(nonceRes.status).toBe(200);
+    const nonceJson = (await nonceRes.json()) as Record<string, unknown>;
+    expect(nonceJson.chainId).toBe('solana:mainnet');
+    expect(nonceJson.domain).toBe('tapcheck.app');
+
+    const badVerify = await app.request(
+      'http://localhost/api/seeker/verify',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: WALLET_FREE, nonce: nonceJson.nonce, signature: [1, 2], signedMessage: [1] }),
+      },
+      env,
+    );
+    expect(badVerify.status).toBe(400);
+  });
+
+  it('enforces 3-rule limit for FREE tier and unlimited rules for SEEKER_PRO in /api/alerts', async () => {
+    const app = createApp();
+    const env: Env = {
+      TAPCHECK_KV: createMockKv(),
+      ALLOWED_DEV_SGT_WALLETS: WALLET_PRO,
+    };
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const res = await app.request(
+        'http://localhost/api/alerts',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            walletAddress: WALLET_FREE,
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            metric: 'price_usd',
+            condition: 'above',
+            threshold: 0.25 + i,
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(201);
+      const data = (await res.json()) as { rule: { id: string } };
+      createdIds.push(data.rule.id);
+    }
+
+    // 4th alert for FREE wallet MUST be rejected with 403
+    const fourth = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walletAddress: WALLET_FREE,
+          mint: SAMPLE_MINTS.JUP,
+          metric: 'risk_score',
+          condition: 'below',
+          threshold: 50,
+        }),
+      },
+      env,
+    );
+    expect(fourth.status).toBe(403);
+    expect(((await fourth.json()) as { error: string }).error).toBe('ALERT_LIMIT_REACHED');
+
+    // Deleting 1 rule frees a slot
+    const delRes = await app.request(`http://localhost/api/alerts/${createdIds[0]}`, { method: 'DELETE' }, env);
+    expect(delRes.status).toBe(200);
+
+    const listFree = await app.request(`http://localhost/api/alerts?wallet=${WALLET_FREE}`, {}, env);
+    expect(listFree.status).toBe(200);
+    expect(((await listFree.json()) as { rules: unknown[] }).rules).toHaveLength(2);
+
+    // PRO wallet can create 4+ alerts
+    for (let i = 0; i < 4; i += 1) {
+      const proRes = await app.request(
+        'http://localhost/api/alerts',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            walletAddress: WALLET_PRO,
+            mint: SAMPLE_MINTS.SOL,
+            metric: 'liquidity_usd',
+            condition: 'below',
+            threshold: 50000 + i,
+          }),
+        },
+        env,
+      );
+      expect(proRes.status).toBe(201);
+    }
+    const listPro = await app.request(`http://localhost/api/alerts?wallet=${WALLET_PRO}`, {}, env);
+    const listProJson = (await listPro.json()) as {
+      tier: string;
+      maxRules: number | null;
+      rules: unknown[];
+    };
+    expect(listProJson.tier).toBe('SEEKER_PRO');
+    expect(listProJson.maxRules).toBeNull();
+    expect(listProJson.rules).toHaveLength(4);
+  });
+
+  it('resolveDevnetRpcUrls orders and deduplicates configured, official, and Ankr URLs', () => {
+    expect(resolveDevnetRpcUrls({})).toEqual([
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+
+    expect(
+      resolveDevnetRpcUrls({ SOLANA_DEVNET_RPC_URL: `  ${MOCK_HELIUS_DEVNET_URL}  ` }),
+    ).toEqual([
+      MOCK_HELIUS_DEVNET_URL,
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+
+    expect(
+      resolveDevnetRpcUrls({ SOLANA_DEVNET_RPC_URL: 'https://api.devnet.solana.com' }),
+    ).toEqual([
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+
+    expect(
+      resolveDevnetRpcUrls({ SOLANA_MAINNET_RPC_URL: MOCK_HELIUS_MAINNET_URL }),
+    ).toEqual([
+      MOCK_HELIUS_DEVNET_URL,
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+
+    expect(
+      resolveDevnetRpcUrls({
+        SOLANA_DEVNET_RPC_URL: 'https://custom-devnet.example.com',
+        SOLANA_MAINNET_RPC_URL: MOCK_HELIUS_MAINNET_URL,
+      }),
+    ).toEqual([
+      'https://custom-devnet.example.com',
+      MOCK_HELIUS_DEVNET_URL,
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+
+    expect(
+      resolveDevnetRpcUrls({ SOLANA_MAINNET_RPC_URL: MOCK_CUSTOM_MAINNET_URL }),
+    ).toEqual([
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+  });
+
+  it('POST /api/rpc/devnet & /mainnet allow 6 shared methods, allow requestAirdrop on devnet only, and reject disallowed methods with 403', async () => {
+    const calledUrls: string[] = [];
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (input, init) => {
+          calledUrls.push(typeof input === 'string' ? input : input.toString());
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: body.id ?? 1,
+            result:
+              body.method === 'requestAirdrop'
+                ? '5AirdropTxSig11111111111111111111111111111111'
+                : { context: { slot: 123 }, method: body.method },
+          });
+        },
+      },
+    });
+
+    const allowlisted = [
+      'getLatestBlockhash',
+      'sendTransaction',
+      'getSignatureStatuses',
+      'getBalance',
+      'getAccountInfo',
+      'simulateTransaction',
+    ];
+    expect(Array.from(ALLOWED_RPC_METHODS).sort()).toEqual([...allowlisted].sort());
+    expect(Array.from(DEVNET_ONLY_RPC_METHODS)).toEqual(['requestAirdrop']);
+
+    for (const method of allowlisted) {
+      const res = await app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method, params: [] }),
+        },
+        {},
+      );
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { id: number; result: { method: string } };
+      expect(json.id).toBe(7);
+      expect(json.result.method).toBe(method);
+    }
+
+    // requestAirdrop IS allowed on devnet with valid params
+    const devnetAirdropRes = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      {},
+    );
+    expect(devnetAirdropRes.status).toBe(200);
+    const devnetAirdropJson = (await devnetAirdropRes.json()) as { id: number; result: string };
+    expect(devnetAirdropJson.id).toBe(8);
+    expect(devnetAirdropJson.result).toContain('5AirdropTxSig');
+
+    const callsBeforeForbidden = calledUrls.length;
+    for (const forbidden of ['getBlockHeight', 'getProgramAccounts']) {
+      const res = await app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: forbidden, params: [] }),
+        },
+        {},
+      );
+      expect(res.status).toBe(403);
+      const json = (await res.json()) as { error: string; message: string };
+      expect(json.error).toBe('RPC_METHOD_FORBIDDEN');
+      expect(json.message).toContain(forbidden);
+    }
+
+    // requestAirdrop MUST remain FORBIDDEN on mainnet (single and batch)
+    const mainnetAirdropRes = await app.request(
+      'http://localhost/api/rpc/mainnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      {},
+    );
+    expect(mainnetAirdropRes.status).toBe(403);
+    expect(((await mainnetAirdropRes.json()) as { error: string }).error).toBe('RPC_METHOD_FORBIDDEN');
+
+    const mainnetAirdropBatch = await app.request(
+      'http://localhost/api/rpc/mainnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] },
+          { jsonrpc: '2.0', id: 2, method: 'requestAirdrop', params: [WALLET_FREE, 1_000_000_000] },
+        ]),
+      },
+      {},
+    );
+    expect(mainnetAirdropBatch.status).toBe(403);
+    expect(((await mainnetAirdropBatch.json()) as { error: string }).error).toBe('RPC_METHOD_FORBIDDEN');
+
+    // Batch with one disallowed method must be rejected 403 without hitting upstream
+    const badBatch = await app.request(
+      'http://localhost/api/rpc/mainnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] },
+          { jsonrpc: '2.0', id: 2, method: 'getBlockHeight', params: [] },
+        ]),
+      },
+      {},
+    );
+    expect(badBatch.status).toBe(403);
+    expect(((await badBatch.json()) as { error: string }).error).toBe('RPC_METHOD_FORBIDDEN');
+    expect(calledUrls.length).toBe(callsBeforeForbidden);
+  });
+
+  it('POST /api/rpc/devnet validates requestAirdrop params (address & 2 SOL cap) with 400 INVALID_RPC_REQUEST', async () => {
+    let upstreamCalls = 0;
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (_input, init) => {
+          upstreamCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number };
+          return jsonResponse({ jsonrpc: '2.0', id: body.id ?? 1, result: 'AirdropOkSig' });
+        },
+      },
+    });
+
+    const invalidParamsCases: unknown[] = [
+      undefined,
+      [],
+      [WALLET_FREE],
+      ['not-a-valid-address', 1_000_000_000],
+      [` ${WALLET_FREE} `, 1_000_000_000],
+      [12345, 1_000_000_000],
+      [WALLET_FREE, 0],
+      [WALLET_FREE, -1_000_000],
+      [WALLET_FREE, 1.5],
+      [WALLET_FREE, '1000000000'],
+      [WALLET_FREE, null],
+      [WALLET_FREE, 2_000_000_001], // exceeds 2 SOL cap
+    ];
+
+    for (const params of invalidParamsCases) {
+      const res = await app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'requestAirdrop',
+            ...(params !== undefined ? { params } : {}),
+          }),
+        },
+        {},
+      );
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { error: string };
+      expect(json.error).toBe('INVALID_RPC_REQUEST');
+    }
+    expect(upstreamCalls).toBe(0);
+
+    // Exact 2 SOL cap (2_000_000_000 lamports) is valid
+    const maxCapRes = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 2_000_000_000],
+        }),
+      },
+      {},
+    );
+    expect(maxCapRes.status).toBe(200);
+    expect(upstreamCalls).toBe(1);
+  });
+
+  it('POST /api/rpc/devnet enforces dedicated airdrop:<clientIp> rate limit across single and batch requests', async () => {
+    let now = 2_000_000;
+    let upstreamCalls = 0;
+    const app = createApp({
+      rpcOpts: {
+        nowFn: () => now,
+        airdropRateLimitMax: 3,
+        airdropRateLimitWindowMs: 10_000,
+        fetchFn: async (_input, init) => {
+          upstreamCalls += 1;
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as
+            | { id?: number }
+            | Array<{ id?: number }>;
+          if (Array.isArray(parsed)) {
+            return jsonResponse(
+              parsed.map((item) => ({ jsonrpc: '2.0', id: item.id ?? 1, result: 'BatchSig' })),
+            );
+          }
+          return jsonResponse({ jsonrpc: '2.0', id: parsed.id ?? 1, result: 'SingleSig' });
+        },
+      },
+    });
+
+    const postAirdrop = (ip: string, count = 1) =>
+      app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': ip,
+          },
+          body: JSON.stringify(
+            count === 1
+              ? { jsonrpc: '2.0', id: 1, method: 'requestAirdrop', params: [WALLET_FREE, 1_000_000_000] }
+              : Array.from({ length: count }, (_, idx) => ({
+                  jsonrpc: '2.0',
+                  id: idx + 1,
+                  method: 'requestAirdrop',
+                  params: [WALLET_FREE, 500_000_000],
+                })),
+          ),
+        },
+        {},
+      );
+
+    // Single requests: 3 succeed, 4th returns 429 without hitting upstream
+    expect((await postAirdrop('10.0.0.1')).status).toBe(200);
+    expect((await postAirdrop('10.0.0.1')).status).toBe(200);
+    expect((await postAirdrop('10.0.0.1')).status).toBe(200);
+    const callsAtLimit = upstreamCalls;
+
+    const fourthSingle = await postAirdrop('10.0.0.1');
+    expect(fourthSingle.status).toBe(429);
+    expect(fourthSingle.headers.get('Retry-After')).toBe('10');
+    const fourthJson = (await fourthSingle.json()) as { error: string; retryAfterSeconds: number };
+    expect(fourthJson.error).toBe('RATE_LIMITED');
+    expect(fourthJson.retryAfterSeconds).toBe(10);
+    expect(upstreamCalls).toBe(callsAtLimit);
+
+    // Non-airdrop RPC call from same IP uses separate bucket and still succeeds
+    const balanceRes = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.0.0.1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'getBalance', params: [WALLET_FREE] }),
+      },
+      {},
+    );
+    expect(balanceRes.status).toBe(200);
+
+    // Batching cannot bypass airdropRateLimitMax: batch of 2 + batch of 2 -> 429 on 2nd batch
+    expect((await postAirdrop('10.0.0.2', 2)).status).toBe(200);
+    const callsBeforeBatchOverflow = upstreamCalls;
+    const batchOverflow = await postAirdrop('10.0.0.2', 2);
+    expect(batchOverflow.status).toBe(429);
+    expect(((await batchOverflow.json()) as { error: string }).error).toBe('RATE_LIMITED');
+    expect(upstreamCalls).toBe(callsBeforeBatchOverflow);
+
+    // Remaining 1 unit for 10.0.0.2 still succeeds (2 + 1 = 3)
+    expect((await postAirdrop('10.0.0.2', 1)).status).toBe(200);
+
+    // Single batch exceeding max (4 > 3) on fresh IP is rejected immediately
+    const callsBeforeHugeBatch = upstreamCalls;
+    const hugeBatch = await postAirdrop('10.0.0.3', 4);
+    expect(hugeBatch.status).toBe(429);
+    expect(upstreamCalls).toBe(callsBeforeHugeBatch);
+
+    // Window expiry resets airdrop quota
+    now += 10_001;
+    expect((await postAirdrop('10.0.0.1')).status).toBe(200);
+  });
+
+  it('POST /api/rpc/devnet fails over requestAirdrop on -32601/-32600/429 and returns 429 RATE_LIMITED when all upstreams rate-limit', async () => {
+    const secretUrl = MOCK_SECRET_DEVNET_URL;
+    const attemptedFailover: string[] = [];
+
+    const failoverApp = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          attemptedFailover.push(url);
+          if (url === secretUrl) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              error: { code: -32601, message: 'Method not found' },
+            });
+          }
+          if (url === 'https://api.devnet.solana.com') {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              error: { code: -32600, message: 'Invalid Request' },
+            });
+          }
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            result: 'AnkrAirdropSig111',
+          });
+        },
+      },
+    });
+
+    const failoverRes = await failoverApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(failoverRes.status).toBe(200);
+    expect(attemptedFailover).toEqual([
+      secretUrl,
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+    expect(((await failoverRes.json()) as { result: string }).result).toBe('AnkrAirdropSig111');
+
+    // Non-airdrop -32601 still passes through with HTTP 200 without failover
+    const nonAirdropAttempted: string[] = [];
+    const nonAirdropApp = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          nonAirdropAttempted.push(typeof input === 'string' ? input : input.toString());
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 2,
+            error: { code: -32601, message: 'Method not found' },
+          });
+        },
+      },
+    });
+    const nonAirdropRes = await nonAirdropApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'getBalance', params: [WALLET_FREE] }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(nonAirdropRes.status).toBe(200);
+    expect(nonAirdropAttempted).toEqual([secretUrl]);
+    expect(((await nonAirdropRes.json()) as { error: { code: number } }).error.code).toBe(-32601);
+
+    // All upstreams fail with -32601 + HTTP 429 / JSON-RPC -32000 -> 429 RATE_LIMITED (not 503), no secret leak
+    const rateLimitedApp = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url === secretUrl) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              error: { code: -32601, message: 'Method not found' },
+            });
+          }
+          if (url === 'https://api.devnet.solana.com') {
+            return jsonResponse(
+              { jsonrpc: '2.0', id: 1, error: { code: 429, message: 'Too many requests' } },
+              429,
+              { 'Retry-After': '15' },
+            );
+          }
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32000, message: 'airdrop request limit reached' },
+          });
+        },
+      },
+    });
+
+    const rateLimitedRes = await rateLimitedApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.0.0.9' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(rateLimitedRes.status).toBe(429);
+    expect(rateLimitedRes.headers.get('Retry-After')).toBe('15');
+    const rateLimitedText = await rateLimitedRes.text();
+    const rateLimitedJson = JSON.parse(rateLimitedText) as {
+      error: string;
+      retryAfterSeconds: number;
+    };
+    expect(rateLimitedJson.error).toBe('RATE_LIMITED');
+    expect(rateLimitedJson.retryAfterSeconds).toBe(15);
+    expect(rateLimitedText).not.toContain('mock-super-secret-123');
+    expect(rateLimitedText).not.toContain('helius');
+
+    // All upstreams fail with non-rate-limit errors -> 503 RPC_UNAVAILABLE without leaking secrets
+    const deadApp = createApp({
+      rpcOpts: {
+        fetchFn: async () => new Response('upstream error', { status: 502 }),
+      },
+    });
+    const deadRes = await deadApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.0.0.10' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(deadRes.status).toBe(503);
+    const deadText = await deadRes.text();
+    expect((JSON.parse(deadText) as { error: string }).error).toBe('RPC_UNAVAILABLE');
+    expect(deadText).not.toContain('mock-super-secret-123');
+    expect(deadText).not.toContain('helius');
+  });
+
+  it('POST /api/rpc/* supports valid JSON-RPC batch arrays and rejects malformed bodies with 400 INVALID_RPC_REQUEST', async () => {
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (_input, init) => {
+          const batch = JSON.parse(String(init?.body ?? '[]')) as Array<{ id: number; method: string }>;
+          return jsonResponse(
+            batch.map((item) => ({
+              jsonrpc: '2.0',
+              id: item.id,
+              result: { method: item.method },
+            })),
+          );
+        },
+      },
+    });
+
+    const invalidBodies = ['', '{bad json', 'null', '{}', '[]', JSON.stringify({ jsonrpc: '1.0', method: 'getBalance' }), JSON.stringify([{ method: '' }])];
+    for (const rawBody of invalidBodies) {
+      const res = await app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: rawBody,
+        },
+        {},
+      );
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { error: string };
+      expect(json.error).toBe('INVALID_RPC_REQUEST');
+    }
+
+    const validBatch = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] },
+          { jsonrpc: '2.0', id: 2, method: 'getBalance', params: [WALLET_FREE] },
+        ]),
+      },
+      {},
+    );
+    expect(validBatch.status).toBe(200);
+    const batchJson = (await validBatch.json()) as Array<{ id: number; result: { method: string } }>;
+    expect(batchJson).toHaveLength(2);
+    expect(batchJson[0].result.method).toBe('getLatestBlockhash');
+    expect(batchJson[1].result.method).toBe('getBalance');
+  });
+
+  it('POST /api/rpc/devnet fails over across configured -> api.devnet -> ankr and never leaks secret URLs on 503', async () => {
+    const attempted: string[] = [];
+    const secretUrl = MOCK_SECRET_DEVNET_URL;
+
+    const failoverApp = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          attempted.push(url);
+          if (url === secretUrl) {
+            return jsonResponse({ error: 'rate limited' }, 429);
+          }
+          if (url === 'https://api.devnet.solana.com') {
+            throw new Error('network timeout');
+          }
+          if (url === 'https://rpc.ankr.com/solana_devnet') {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { value: { blockhash: 'DevnetBlockhash111', lastValidBlockHeight: 999 } },
+            });
+          }
+          return jsonResponse({}, 500);
+        },
+      },
+    });
+
+    const okRes = await failoverApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(okRes.status).toBe(200);
+    expect(attempted).toEqual([
+      secretUrl,
+      'https://api.devnet.solana.com',
+      'https://rpc.ankr.com/solana_devnet',
+    ]);
+    const okJson = (await okRes.json()) as { result: { value: { blockhash: string } } };
+    expect(okJson.result.value.blockhash).toBe('DevnetBlockhash111');
+
+    // All upstreams failing -> 503 RPC_UNAVAILABLE without leaking secret URL or API key
+    const deadApp = createApp({
+      rpcOpts: {
+        fetchFn: async () => new Response('not-json', { status: 502 }),
+      },
+    });
+    const failRes = await deadApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] }),
+      },
+      { SOLANA_DEVNET_RPC_URL: secretUrl },
+    );
+    expect(failRes.status).toBe(503);
+    const failText = await failRes.text();
+    const failJson = JSON.parse(failText) as { error: string };
+    expect(failJson.error).toBe('RPC_UNAVAILABLE');
+    expect(failText).not.toContain('mock-super-secret-123');
+    expect(failText).not.toContain('helius');
+  });
+
+  it('POST /api/rpc/devnet retries next upstream on HTTP 200 JSON-RPC auth error (-32000) while passing through -32602', async () => {
+    const attempted: string[] = [];
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          attempted.push(url);
+          if (url === MOCK_AUTH_DEVNET_URL) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              error: {
+                code: -32000,
+                message: 'Unauthorized: You must authenticate your request with an API key',
+              },
+              id: null,
+            });
+          }
+          if (url === 'https://api.devnet.solana.com') {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { value: { blockhash: 'FallbackDevnetHash', lastValidBlockHeight: 777 } },
+            });
+          }
+          return jsonResponse({}, 500);
+        },
+      },
+    });
+
+    const retryRes = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [] }),
+      },
+      { SOLANA_MAINNET_RPC_URL: MOCK_AUTH_MAINNET_URL },
+    );
+    expect(retryRes.status).toBe(200);
+    expect(attempted).toEqual([
+      MOCK_AUTH_DEVNET_URL,
+      'https://api.devnet.solana.com',
+    ]);
+    const retryJson = (await retryRes.json()) as { result: { value: { blockhash: string } } };
+    expect(retryJson.result.value.blockhash).toBe('FallbackDevnetHash');
+
+    // Normal JSON-RPC -32602 invalid params must pass through with HTTP 200 without failover
+    const invalidParamsAttempted: string[] = [];
+    const invalidParamsApp = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          invalidParamsAttempted.push(typeof input === 'string' ? input : input.toString());
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 9,
+            error: { code: -32602, message: 'Invalid params: invalid base58 pubkey' },
+          });
+        },
+      },
+    });
+    const invalidParamsRes = await invalidParamsApp.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'getBalance', params: ['bad'] }),
+      },
+      {},
+    );
+    expect(invalidParamsRes.status).toBe(200);
+    expect(invalidParamsAttempted).toEqual(['https://api.devnet.solana.com']);
+    const invalidParamsJson = (await invalidParamsRes.json()) as { error: { code: number } };
+    expect(invalidParamsJson.error.code).toBe(-32602);
+  });
+
+  it('POST /api/rpc/mainnet relays with primary -> public fallback and passes through JSON-RPC errors with 200', async () => {
+    const attempted: string[] = [];
+    const primaryUrl = MOCK_PRIMARY_MAINNET_URL;
+
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          attempted.push(url);
+          if (url === primaryUrl) {
+            return jsonResponse({ error: 'upstream error' }, 503);
+          }
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 42,
+            error: { code: -32002, message: 'Transaction simulation failed' },
+          });
+        },
+      },
+    });
+
+    const res = await app.request(
+      'http://localhost/api/rpc/mainnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'simulateTransaction', params: ['abc'] }),
+      },
+      { SOLANA_MAINNET_RPC_URL: primaryUrl },
+    );
+
+    expect(res.status).toBe(200);
+    expect(attempted).toEqual([primaryUrl, 'https://api.mainnet-beta.solana.com']);
+    const json = (await res.json()) as { id: number; error: { code: number } };
+    expect(json.id).toBe(42);
+    expect(json.error.code).toBe(-32002);
+  });
+
+  it('POST /api/rpc/* enforces per-IP rate limiting (429 + Retry-After) and resets after window expires', async () => {
+    let now = 1_000_000;
+    const app = createApp({
+      rpcOpts: {
+        nowFn: () => now,
+        rateLimitMax: 2,
+        rateLimitWindowMs: 10_000,
+        fetchFn: async () => jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: 42 } }),
+      },
+    });
+
+    const makeReq = (ip: string) =>
+      app.request(
+        'http://localhost/api/rpc/devnet',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': ip,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [WALLET_FREE] }),
+        },
+        {},
+      );
+
+    expect((await makeReq('1.2.3.4')).status).toBe(200);
+    expect((await makeReq('1.2.3.4')).status).toBe(200);
+
+    const limited = await makeReq('1.2.3.4');
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('Retry-After')).toBe('10');
+    const limitedJson = (await limited.json()) as { error: string; retryAfterSeconds: number };
+    expect(limitedJson.error).toBe('RATE_LIMITED');
+    expect(limitedJson.retryAfterSeconds).toBe(10);
+
+    // Different IP is unaffected
+    expect((await makeReq('5.6.7.8')).status).toBe(200);
+
+    // After window expires, pruned bucket allows requests again
+    now += 10_001;
+    expect((await makeReq('1.2.3.4')).status).toBe(200);
+  });
+
+  it('POST /api/rpc/devnet derives Helius Devnet URL from mainnet Helius api-key and classifies -32603/429 faucet busy as RATE_LIMITED without key leaks', async () => {
+    const attempted: string[] = [];
+    const mainnetHelius = 'https://rpc.helius-custom.example.com/?api-key=mock-helius-key-999';
+    const expectedDerivedDevnet = 'https://devnet.helius-rpc.com/?api-key=mock-helius-key-999';
+
+    const app = createApp({
+      rpcOpts: {
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          attempted.push(url);
+          if (url === expectedDerivedDevnet) {
+            return jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              error: { code: -32603, message: 'Internal error' },
+            });
+          }
+          if (url === 'https://api.devnet.solana.com') {
+            return jsonResponse({ error: 'faucet busy try again' }, 429, { 'Retry-After': '12' });
+          }
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32000, message: 'airdrop limit reached' },
+          });
+        },
+      },
+    });
+
+    const res = await app.request(
+      'http://localhost/api/rpc/devnet',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.0.0.44' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'requestAirdrop',
+          params: [WALLET_FREE, 1_000_000_000],
+        }),
+      },
+      { SOLANA_MAINNET_RPC_URL: mainnetHelius },
+    );
+
+    expect(res.status).toBe(429);
+    expect(attempted[0]).toBe(expectedDerivedDevnet);
+    const text = await res.text();
+    const json = JSON.parse(text) as { error: string; message: string; retryAfterSeconds: number };
+    expect(json.error).toBe('RATE_LIMITED');
+    expect(json.message).toContain('Devnet faucet is temporarily busy');
+    expect(json.retryAfterSeconds).toBe(12);
+    expect(text).not.toContain('mock-helius-key-999');
+  });
+
+  it('OPTIONS /api/rpc/devnet includes CORS headers', async () => {
+    const app = createApp();
+    const res = await app.request(
+      'http://localhost/api/rpc/devnet',
+      { method: 'OPTIONS', headers: { Origin: 'https://tapcheck.app' } },
+      {},
+    );
+    expect(res.status).toBe(204);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(res.headers.get('Access-Control-Allow-Methods')).toContain('POST');
+  });
+});

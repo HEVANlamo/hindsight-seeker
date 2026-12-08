@@ -1,0 +1,338 @@
+import type {
+  AlertRule,
+  AlertsListResponse,
+  CreateAlertRequest,
+  DailyChallengeResponse,
+  EndlessDeckResponse,
+  HealthResponse,
+  RadarResponse,
+  SeekerNonceResponse,
+  SeekerVerifyRequest,
+  SeekerVerifyResponse,
+  TokenAuditResponse,
+  TradeGuardRequest,
+  TradeGuardResponse,
+  TradeSwapRequest,
+  TradeSwapResponse,
+  WalletMirrorResponse,
+  WalletShieldResponse,
+} from '@tapcheck/shared'
+
+export type ApiErrorKind =
+  | 'OFFLINE'
+  | 'RATE_LIMITED'
+  | 'UNKNOWN_MINT'
+  | 'WARN_CONFIRM_REQUIRED'
+  | 'GUARD_BLOCKED'
+  | 'RPC_UNAVAILABLE'
+  | 'UNAUTHORIZED'
+  | 'ALERT_LIMIT_REACHED'
+  | 'VALIDATION_ERROR'
+  | 'HTTP_ERROR'
+
+export interface ApiErrorOptions {
+  kind: ApiErrorKind
+  message: string
+  code: string
+  status?: number
+  retryAfterSeconds?: number
+  guard?: TradeGuardResponse
+  details?: Record<string, unknown>
+  cause?: unknown
+}
+
+export class ApiError extends Error {
+  public readonly kind: ApiErrorKind
+  public readonly code: string
+  public readonly status?: number
+  public readonly retryAfterSeconds?: number
+  public readonly guard?: TradeGuardResponse
+  public readonly details?: Record<string, unknown>
+
+  constructor(opts: ApiErrorOptions) {
+    super(opts.message, opts.cause !== undefined ? { cause: opts.cause } : undefined)
+    this.name = 'ApiError'
+    this.kind = opts.kind
+    this.code = opts.code
+    this.status = opts.status
+    this.retryAfterSeconds = opts.retryAfterSeconds
+    this.guard = opts.guard
+    this.details = opts.details
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError
+}
+
+export interface ApiClientOptions {
+  baseUrl?: string
+  fetchFn?: typeof fetch
+  timeoutMs?: number
+}
+
+export interface DeleteAlertResponse {
+  deleted: boolean
+  id: string
+  walletAddress: string
+}
+
+export interface CreateAlertResponse {
+  rule: AlertRule
+  list: AlertsListResponse
+}
+
+export function getDefaultProxyUrl(): string {
+  const configured = process.env.EXPO_PUBLIC_PROXY_URL?.trim()
+  const url = configured && configured.length > 0 ? configured : 'https://tapcheck-proxy.tapcheck-proxy.workers.dev'
+  return url.replace(/\/+$/, '')
+}
+
+function parseRetryAfterSeconds(res: Response, body: Record<string, unknown> | null): number {
+  if (body && typeof body.retryAfterSeconds === 'number' && Number.isFinite(body.retryAfterSeconds)) {
+    return Math.max(1, Math.ceil(body.retryAfterSeconds))
+  }
+  const headerVal = res.headers.get('Retry-After')
+  if (headerVal) {
+    const parsed = Number(headerVal)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(1, Math.ceil(parsed))
+    }
+  }
+  return 5
+}
+
+function classifyHttpError(
+  status: number,
+  path: string,
+  res: Response,
+  body: Record<string, unknown> | null,
+): ApiError {
+  const code = typeof body?.error === 'string' ? body.error : `HTTP_${status}`
+  const message =
+    typeof body?.message === 'string' && body.message.trim().length > 0
+      ? body.message
+      : `Request failed with HTTP ${status}`
+
+  if (status === 429 || code === 'RATE_LIMITED') {
+    return new ApiError({
+      kind: 'RATE_LIMITED',
+      code,
+      status,
+      message,
+      retryAfterSeconds: parseRetryAfterSeconds(res, body),
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 404 && (code === 'TOKEN_NOT_FOUND' || path.startsWith('/api/token/'))) {
+    return new ApiError({
+      kind: 'UNKNOWN_MINT',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 409 || code === 'TRADE_GUARD_WARN_CONFIRM_REQUIRED') {
+    return new ApiError({
+      kind: 'WARN_CONFIRM_REQUIRED',
+      code,
+      status,
+      message,
+      guard: (body?.guard as TradeGuardResponse | undefined) ?? undefined,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 422 || code === 'TRADE_GUARD_BLOCKED') {
+    return new ApiError({
+      kind: 'GUARD_BLOCKED',
+      code,
+      status,
+      message,
+      guard: (body?.guard as TradeGuardResponse | undefined) ?? undefined,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 503 || code === 'RPC_UNAVAILABLE') {
+    return new ApiError({
+      kind: 'RPC_UNAVAILABLE',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 401) {
+    return new ApiError({
+      kind: 'UNAUTHORIZED',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 403 && code === 'ALERT_LIMIT_REACHED') {
+    return new ApiError({
+      kind: 'ALERT_LIMIT_REACHED',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 400) {
+    return new ApiError({
+      kind: 'VALIDATION_ERROR',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  return new ApiError({
+    kind: 'HTTP_ERROR',
+    code,
+    status,
+    message,
+    details: body ?? undefined,
+  })
+}
+
+export function createApiClient(options: ApiClientOptions = {}) {
+  const baseUrl = (options.baseUrl?.trim() || getDefaultProxyUrl()).replace(/\/+$/, '')
+  const fetchFn: typeof fetch = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init))
+  const timeoutMs = options.timeoutMs ?? 15_000
+
+  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+
+    const headers = new Headers(init.headers)
+    headers.set('Accept', 'application/json')
+    if (init.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+
+    let response: Response
+    try {
+      response = await fetchFn(`${baseUrl}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      })
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError'
+      throw new ApiError({
+        kind: 'OFFLINE',
+        code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
+        message: isTimeout
+          ? 'Request timed out. Check your internet connection and retry.'
+          : 'Unable to reach TapCheck server. Check your internet connection.',
+        cause: err,
+      })
+    } finally {
+      clearTimeout(timer)
+    }
+
+    let body: unknown = null
+    const text = await response.text().catch(() => '')
+    if (text.length > 0) {
+      try {
+        body = JSON.parse(text) as unknown
+      } catch {
+        body = null
+      }
+    }
+
+    if (!response.ok) {
+      const record = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : null
+      throw classifyHttpError(response.status, path, response, record)
+    }
+
+    return body as T
+  }
+
+  return {
+    baseUrl,
+    getHealth(): Promise<HealthResponse> {
+      return request<HealthResponse>('/health', { method: 'GET' })
+    },
+    getTokenAudit(mint: string): Promise<TokenAuditResponse> {
+      return request<TokenAuditResponse>(`/api/token/${encodeURIComponent(mint.trim())}/audit`, {
+        method: 'GET',
+      })
+    },
+    getSolanaRadar(): Promise<RadarResponse> {
+      return request<RadarResponse>('/api/radar/solana', { method: 'GET' })
+    },
+    getWalletShield(address: string): Promise<WalletShieldResponse> {
+      return request<WalletShieldResponse>(`/api/wallet/${encodeURIComponent(address.trim())}/shield`, {
+        method: 'GET',
+      })
+    },
+    getHindsightMirror(wallet: string): Promise<WalletMirrorResponse> {
+      return request<WalletMirrorResponse>(`/api/hindsight/mirror/${encodeURIComponent(wallet.trim())}`, {
+        method: 'GET',
+      })
+    },
+    getHindsightDaily(): Promise<DailyChallengeResponse> {
+      return request<DailyChallengeResponse>('/api/hindsight/daily', { method: 'GET' })
+    },
+    getHindsightEndless(cursor = 0, limit = 10): Promise<EndlessDeckResponse> {
+      return request<EndlessDeckResponse>(
+        `/api/hindsight/endless?cursor=${encodeURIComponent(String(Math.max(0, Math.floor(cursor))))}&limit=${encodeURIComponent(String(limit))}`,
+        { method: 'GET' },
+      )
+    },
+    checkTradeGuard(payload: TradeGuardRequest): Promise<TradeGuardResponse> {
+      return request<TradeGuardResponse>('/api/trade/guard', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    buildTradeSwap(payload: TradeSwapRequest): Promise<TradeSwapResponse> {
+      return request<TradeSwapResponse>('/api/trade/swap', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    requestSeekerNonce(): Promise<SeekerNonceResponse> {
+      return request<SeekerNonceResponse>('/api/seeker/nonce', {
+        method: 'POST',
+      })
+    },
+    verifySeekerWallet(payload: SeekerVerifyRequest): Promise<SeekerVerifyResponse> {
+      return request<SeekerVerifyResponse>('/api/seeker/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    listAlerts(walletAddress: string): Promise<AlertsListResponse> {
+      return request<AlertsListResponse>(`/api/alerts?wallet=${encodeURIComponent(walletAddress.trim())}`, {
+        method: 'GET',
+      })
+    },
+    createAlert(payload: CreateAlertRequest): Promise<CreateAlertResponse> {
+      return request<CreateAlertResponse>('/api/alerts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    deleteAlert(id: string, walletAddress?: string): Promise<DeleteAlertResponse> {
+      const query = walletAddress ? `?wallet=${encodeURIComponent(walletAddress.trim())}` : ''
+      return request<DeleteAlertResponse>(`/api/alerts/${encodeURIComponent(id.trim())}${query}`, {
+        method: 'DELETE',
+      })
+    },
+  }
+}
+
+export const apiClient = createApiClient()

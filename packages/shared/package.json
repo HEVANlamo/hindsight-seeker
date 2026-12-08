@@ -1,0 +1,23 @@
+{
+  "name": "@tapcheck/shared",
+  "version": "1.0.0",
+  "description": "Shared TypeScript contracts, Base58/URL mint extractor, and deterministic Pocket Risk Score engine for TapCheck.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

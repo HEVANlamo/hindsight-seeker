@@ -1,0 +1,309 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { computePocketRiskScore, SAMPLE_MINTS, type TokenAuditResponse } from '@tapcheck/shared'
+import fs from 'node:fs'
+import path from 'node:path'
+import React from 'react'
+import { requestWidgetUpdate } from 'react-native-android-widget'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildSparklineSvg, TapCheckWidget } from './TapCheckWidget'
+import {
+  getPinnedWidgetSnapshot,
+  savePinnedWidgetSnapshot,
+  snapshotFromTokenAudit,
+  WIDGET_SNAPSHOT_STORAGE_KEY,
+} from './widgetStorage'
+import { handleTapCheckWidgetTask } from './widgetTaskHandler'
+
+vi.mock('react-native-android-widget', () => ({
+  FlexWidget: ({ children, ...props }: Record<string, unknown>) =>
+    React.createElement('FlexWidget', props, children as React.ReactNode),
+  TextWidget: (props: Record<string, unknown>) => React.createElement('TextWidget', props),
+  SvgWidget: (props: Record<string, unknown>) => React.createElement('SvgWidget', props),
+  registerWidgetTaskHandler: vi.fn(),
+  requestWidgetUpdate: vi.fn(async () => undefined),
+}))
+
+interface WidgetNode {
+  type: unknown
+  props: Record<string, unknown>
+}
+
+function collectNodes(node: unknown, out: WidgetNode[] = []): WidgetNode[] {
+  if (!node || typeof node !== 'object') {
+    return out
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectNodes(item, out)
+    }
+    return out
+  }
+  const el = node as { type?: unknown; props?: Record<string, unknown> }
+  if (el.type !== undefined && el.props) {
+    out.push({ type: el.type, props: el.props })
+    if (el.props.children) {
+      collectNodes(el.props.children, out)
+    }
+  }
+  return out
+}
+
+function expandElementTree(element: React.ReactElement): WidgetNode[] {
+  const rendered =
+    typeof element.type === 'function'
+      ? (element.type as (p: Record<string, unknown>) => React.ReactElement)(
+          element.props as Record<string, unknown>,
+        )
+      : element
+  return collectNodes(rendered)
+}
+
+describe('TapCheckWidget', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    await AsyncStorage.clear()
+  })
+
+  it('starts on line 1 with the React Compiler opt-out directive', () => {
+    const fileContent = fs.readFileSync(path.resolve(__dirname, 'TapCheckWidget.tsx'), 'utf8')
+    const firstLine = fileContent.split(/\r?\n/)[0]?.trim()
+    expect(firstLine).toBe("'use no memo';")
+  })
+
+  it('builds valid sparkline SVG, returns null for <2 valid points, and draws flat line without NaN when max === min', () => {
+    expect(buildSparklineSvg([], '#30D158')).toBeNull()
+    expect(buildSparklineSvg([1.25], '#30D158')).toBeNull()
+    expect(buildSparklineSvg([Number.NaN, -1, 0, 1.5], '#30D158')).toBeNull()
+
+    const flatSvg = buildSparklineSvg([2.5, 2.5, 2.5], '#30D158')
+    expect(flatSvg).toBeTruthy()
+    expect(flatSvg).not.toContain('NaN')
+    expect(flatSvg).toContain('<polyline')
+    expect(flatSvg).toContain('points="2,16 48,16 94,16"')
+
+    const trendSvg = buildSparklineSvg([1.1, 1.3, 1.2, 1.5], '#30D158')
+    expect(trendSvg).toBeTruthy()
+    expect(trendSvg).not.toContain('NaN')
+    expect(trendSvg).toContain('<svg width="96" height="32"')
+    expect(trendSvg).toContain('<linearGradient')
+    expect(trendSvg).toContain('<path')
+    expect(trendSvg).toContain('<polyline')
+  })
+
+  it('renders Sunlit Frosted Porcelain (#FAFBFD / #DCE5F2) widget with TextWidget fontSize >= 10, SvgWidget sparkline, and clickable CoinGecko/GeckoTerminal OPEN_URI links', () => {
+    const tree = expandElementTree(
+      React.createElement(TapCheckWidget, {
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          name: 'Jupiter',
+          priceUsd: 1.23,
+          priceChange24hPct: 4.5,
+          riskScore: 88,
+          overallStatus: 'SAFE',
+          exitSlippagePct: -1.4,
+          exit1kUsd: 986,
+          sparklinePrices: [1.1, 1.15, 1.2, 1.23],
+          updatedAt: '2026-12-06T09:00:00.000Z',
+        },
+      }),
+    )
+
+    const rootNode = tree[0]
+    const rootStyle = rootNode?.props.style as { backgroundColor?: string; borderColor?: string }
+    expect(rootStyle?.backgroundColor).toBe('#FAFBFD')
+    expect(rootStyle?.borderColor).toBe('#DCE5F2')
+
+    const svgNodes = tree.filter((n) => typeof n.props.svg === 'string')
+    expect(svgNodes).toHaveLength(1)
+    expect(String(svgNodes[0]?.props.svg)).toContain('<polyline')
+
+    const textNodes = tree.filter((n) => typeof n.props.text === 'string')
+    expect(textNodes.length).toBeGreaterThan(0)
+    expect(textNodes.some((n) => n.props.text === '$1k Exit -1.4%')).toBe(true)
+    const symbolNode = textNodes.find((n) => n.props.text === '$JUP')
+    expect(symbolNode).toBeTruthy()
+    expect((symbolNode?.props.style as { color?: string })?.color).toBe('#0B1220')
+
+    for (const textNode of textNodes) {
+      const style = textNode.props.style as { fontSize?: number } | undefined
+      expect(style?.fontSize).toBeGreaterThanOrEqual(10)
+    }
+
+    const cgLink = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
+    expect(cgLink?.props.clickAction).toBe('OPEN_URI')
+    expect(cgLink?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
+
+    const gtLink = textNodes.find((n) => n.props.text === 'GeckoTerminal')
+    expect(gtLink?.props.clickAction).toBe('OPEN_URI')
+    expect(gtLink?.props.clickActionData).toEqual({ uri: 'https://www.geckoterminal.com' })
+  })
+
+  it('renders HINDSIGHT "The One That Got Away" missed delta and daily streak pill', () => {
+    const tree = expandElementTree(
+      React.createElement(TapCheckWidget, {
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          name: 'Jupiter',
+          priceUsd: 1.45,
+          priceChange24hPct: 178.85,
+          riskScore: null,
+          overallStatus: 'WARN',
+          missedDeltaUsd: 930,
+          dailyStreakDays: 6,
+          tagline: 'The One That Got Away',
+          sparklinePrices: [0.52, 0.9, 1.2, 1.45],
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+      }),
+    )
+
+    const textNodes = tree.filter((n) => typeof n.props.text === 'string')
+    expect(textNodes.some((n) => n.props.text === 'The One That Got Away')).toBe(true)
+    expect(textNodes.some((n) => n.props.text === '+$930 Missed')).toBe(true)
+    expect(textNodes.some((n) => n.props.text === '🔥 6d')).toBe(true)
+
+    const rankedTree = expandElementTree(
+      React.createElement(TapCheckWidget, {
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          name: 'Jupiter',
+          priceUsd: 1.45,
+          priceChange24hPct: 12.5,
+          riskScore: null,
+          overallStatus: 'WARN',
+          missedDeltaUsd: 500,
+          dailyStreakDays: 6,
+          endlessBestStreak: 9,
+          rankTier: 'ORACLE',
+          tagline: 'The One That Got Away',
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+      }),
+    )
+    const rankedTexts = rankedTree.filter((n) => typeof n.props.text === 'string')
+    expect(rankedTexts.some((n) => n.props.text === '🔥 6d · Best 9 · ORACLE')).toBe(true)
+    for (const node of rankedTexts) {
+      expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
+    }
+
+    const wifTree = expandElementTree(
+      React.createElement(TapCheckWidget, {
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: '$WIF',
+          name: 'dogwifhat',
+          priceUsd: 2.1,
+          priceChange24hPct: 5,
+          riskScore: 80,
+          overallStatus: 'SAFE',
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+      }),
+    )
+    const wifTexts = wifTree.filter((n) => typeof n.props.text === 'string').map((n) => n.props.text)
+    expect(wifTexts).toContain('$WIF')
+    expect(wifTexts).not.toContain('$$WIF')
+  })
+
+  it('persists pinned token snapshot with sparklinePrices in AsyncStorage and refreshes widget via requestWidgetUpdate', async () => {
+    const riskScore = computePocketRiskScore({
+      liquidityUsd: 800_000,
+      top10HolderPct: 20,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      gtScore: 85,
+      poolAgeHours: 720,
+      h1Buys: 100,
+      h1Sells: 60,
+      priceDeviationBps: 10,
+      priceChange24hPct: 2.5,
+    })
+
+    const mockAudit: TokenAuditResponse = {
+      mint: SAMPLE_MINTS.SOL,
+      found: true,
+      pooled: true,
+      token: {
+        name: 'Wrapped SOL',
+        symbol: 'SOL',
+        decimals: 9,
+        imageUrl: null,
+        priceUsd: 195.42,
+        fdvUsd: 100_000_000,
+        marketCapUsd: 90_000_000,
+        volume24hUsd: 20_000_000,
+        priceChange24hPct: -1.25,
+        coingeckoCoinId: 'solana',
+      },
+      primaryPool: null,
+      pools: [],
+      ohlcvHourly: {
+        available: true,
+        candles: [
+          { timestamp: 1700000000, open: 190, high: 192, low: 189, close: 191.5, volume: 100 },
+          { timestamp: 1700003600, open: 191.5, high: 196, low: 191, close: 195.42, volume: 200 },
+        ],
+      },
+      recentTrades: { available: false, trades: [] },
+      topHolders: { available: false, top10Pct: null, holders: null },
+      holdersChart: { available: false, points: null },
+      security: { mintAuthorityActive: false, freezeAuthorityActive: false, gtScore: 85 },
+      jupiterSpread: { available: true, deviationBps: 10, jupiterImpliedPriceUsd: 195.45 },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 998,
+        exitSlippagePct: -0.2,
+        exitLossUsd: 2,
+        priceImpactPct: 0.2,
+      },
+      riskScore,
+      dataSource: 'coingecko_pro',
+      cached: false,
+      fetchedAt: '2026-12-06T09:00:00.000Z',
+      warnings: [],
+    }
+
+    const snap = snapshotFromTokenAudit(mockAudit)
+    expect(snap.sparklinePrices).toEqual([191.5, 195.42])
+    expect(snap.exitBadge).toBe('SELL ZONE')
+
+    const widgetWithBadge = expandElementTree(
+      React.createElement(TapCheckWidget, { snapshot: snap }),
+    )
+    const badgeTexts = widgetWithBadge
+      .filter((n) => typeof n.props.text === 'string')
+      .map((n) => n.props.text)
+    expect(badgeTexts).toContain('SELL ZONE')
+
+    const saved = await savePinnedWidgetSnapshot(snap)
+    const raw = await AsyncStorage.getItem(WIDGET_SNAPSHOT_STORAGE_KEY)
+    expect(raw).toBeTruthy()
+    expect(await getPinnedWidgetSnapshot()).toEqual(saved)
+    expect(requestWidgetUpdate).toHaveBeenCalledOnce()
+
+    const renderWidget = vi.fn()
+    await handleTapCheckWidgetTask({
+      widgetAction: 'WIDGET_UPDATE',
+      widgetInfo: {
+        widgetName: 'TapCheckWidget',
+        widgetId: 1,
+        height: 120,
+        width: 260,
+        screenInfo: {
+          screenHeightDp: 800,
+          screenWidthDp: 400,
+          density: 2,
+          densityDpi: 320,
+          fontScale: 1,
+        },
+      },
+      renderWidget,
+    })
+
+    expect(renderWidget).toHaveBeenCalledOnce()
+  })
+})

@@ -1,0 +1,47 @@
+{
+  "cli": {
+    "version": ">= 16.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+      }
+    },
+    "dapp-store": {
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+      }
+    },
+    "production": {
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+      }
+    }
+  }
+}

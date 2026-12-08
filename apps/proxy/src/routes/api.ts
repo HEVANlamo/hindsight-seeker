@@ -1,0 +1,257 @@
+import { Hono } from 'hono';
+import {
+  CreateAlertRequestSchema,
+  SeekerVerifyRequestSchema,
+  TradeGuardRequestSchema,
+  TradeSwapRequestSchema,
+  type HealthResponse,
+} from '@tapcheck/shared';
+import { AppError, resolveCoingeckoMode, type Env } from '../types';
+import {
+  getSolanaLongTailRadar,
+  getTokenAudit,
+  getWalletShield,
+  type CoingeckoServiceOptions,
+} from '../services/coingecko';
+import {
+  buildGuardedSwapTransaction,
+  computeExitReality1k,
+  computeTokenSpreadVsCoingecko,
+  runTradeGuard,
+} from '../services/jupiter';
+import {
+  issueSiwsNonce,
+  verifySeekerWallet,
+  type SeekerVerifyOptions,
+} from '../services/seeker';
+import {
+  createWalletAlert,
+  deleteWalletAlert,
+  listWalletAlerts,
+} from '../services/alerts';
+import {
+  relaySolanaRpc,
+  type RpcCluster,
+  type RpcRelayOptions,
+} from '../services/rpc';
+import { enforceKvIpRateLimit } from '../services/cache';
+import {
+  getHindsightDailyChallenge,
+  getHindsightEndlessDeck,
+  getHindsightMirror,
+  type HindsightServiceOptions,
+} from '../services/hindsight';
+
+export interface RouteDependencies {
+  coingeckoOpts?: CoingeckoServiceOptions;
+  seekerOpts?: SeekerVerifyOptions;
+  rpcOpts?: RpcRelayOptions;
+  hindsightOpts?: HindsightServiceOptions;
+}
+
+async function parseJsonBody(req: Request): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch {
+    throw new AppError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+  }
+}
+
+async function parseRpcJsonBody(req: Request): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch {
+    throw new AppError(400, 'INVALID_RPC_REQUEST', 'Request body must be a valid JSON-RPC payload');
+  }
+}
+
+export function createApiRouter(deps: RouteDependencies = {}) {
+  const api = new Hono<{ Bindings: Env }>();
+
+  api.get('/health', (c) => {
+    const env = c.env ?? ({} as Env);
+    const body: HealthResponse = {
+      ok: true,
+      service: 'tapcheck-proxy',
+      version: env.PROXY_VERSION?.trim() || '1.0.0',
+      cluster: env.SOLANA_CLUSTER?.trim() || 'mainnet-beta',
+      coingeckoMode: resolveCoingeckoMode(env),
+      mainnetRpcConfigured: Boolean(env.SOLANA_MAINNET_RPC_URL?.trim()),
+      kvBound: Boolean(env.TAPCHECK_KV),
+      timestamp: new Date().toISOString(),
+    };
+    return c.json(body, 200);
+  });
+
+  api.get('/api/radar/solana', async (c) => {
+    const radar = await getSolanaLongTailRadar(c.env ?? ({} as Env), deps.coingeckoOpts);
+    return c.json(radar, 200);
+  });
+
+  api.get('/api/hindsight/mirror/:wallet', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+      nowMs: deps.hindsightOpts?.nowFn?.(),
+      maxRequests: deps.hindsightOpts?.rateLimitMax,
+      windowSec: deps.hindsightOpts?.rateLimitWindowSec,
+    });
+    const mirror = await getHindsightMirror(c.req.param('wallet'), env, {
+      ...deps.coingeckoOpts,
+      ...deps.hindsightOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    return c.json(mirror, 200);
+  });
+
+  api.get('/api/hindsight/daily', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+      nowMs: deps.hindsightOpts?.nowFn?.(),
+      maxRequests: deps.hindsightOpts?.rateLimitMax,
+      windowSec: deps.hindsightOpts?.rateLimitWindowSec,
+    });
+    const daily = await getHindsightDailyChallenge(env, {
+      ...deps.coingeckoOpts,
+      ...deps.hindsightOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    return c.json(daily, 200);
+  });
+
+  api.get('/api/hindsight/endless', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+      nowMs: deps.hindsightOpts?.nowFn?.(),
+      maxRequests: deps.hindsightOpts?.rateLimitMax,
+      windowSec: deps.hindsightOpts?.rateLimitWindowSec,
+    });
+    const rawCursor = Number(c.req.query('cursor') ?? '0');
+    const rawLimit = Number(c.req.query('limit') ?? '10');
+    const cursor = Number.isFinite(rawCursor) ? Math.max(0, Math.floor(rawCursor)) : 0;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(15, Math.floor(rawLimit)))
+      : 10;
+    const endless = await getHindsightEndlessDeck(cursor, limit, env, {
+      ...deps.coingeckoOpts,
+      ...deps.hindsightOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=180');
+    return c.json(endless, 200);
+  });
+
+  api.get('/api/token/:mint/audit', async (c) => {
+    const mint = c.req.param('mint').trim();
+    const audit = await getTokenAudit(mint, c.env ?? ({} as Env), {
+      spreadLookupFn: computeTokenSpreadVsCoingecko,
+      exitRealityLookupFn: computeExitReality1k,
+      ...deps.coingeckoOpts,
+    });
+    return c.json(audit, 200);
+  });
+
+  api.get('/api/wallet/:addr/shield', async (c) => {
+    const addr = c.req.param('addr').trim();
+    const shield = await getWalletShield(addr, c.env ?? ({} as Env), deps.coingeckoOpts);
+    return c.json(shield, 200);
+  });
+
+  api.post('/api/trade/guard', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = TradeGuardRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid trade guard request', {
+        issues: parsed.error.issues,
+      });
+    }
+    const guard = await runTradeGuard(parsed.data, c.env ?? ({} as Env), deps.coingeckoOpts);
+    return c.json(guard, 200);
+  });
+
+  api.post('/api/trade/swap', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = TradeSwapRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid trade swap request', {
+        issues: parsed.error.issues,
+      });
+    }
+    const swap = await buildGuardedSwapTransaction(
+      parsed.data,
+      c.env ?? ({} as Env),
+      deps.coingeckoOpts,
+    );
+    return c.json(swap, 200);
+  });
+
+  api.post('/api/seeker/nonce', async (c) => {
+    const noncePayload = await issueSiwsNonce(c.env ?? ({} as Env));
+    return c.json(noncePayload, 200);
+  });
+
+  api.post('/api/seeker/verify', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = SeekerVerifyRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Seeker verification payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await verifySeekerWallet(parsed.data, c.env ?? ({} as Env), deps.seekerOpts);
+    return c.json(result, 200);
+  });
+
+  api.get('/api/alerts', async (c) => {
+    const wallet = c.req.query('wallet')?.trim() ?? '';
+    if (!wallet) {
+      throw new AppError(400, 'MISSING_WALLET', 'Query parameter "wallet" is required');
+    }
+    const list = await listWalletAlerts(wallet, c.env ?? ({} as Env));
+    return c.json(list, 200);
+  });
+
+  api.post('/api/alerts', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = CreateAlertRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid alert creation payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const created = await createWalletAlert(parsed.data, c.env ?? ({} as Env));
+    return c.json(created, 201);
+  });
+
+  api.delete('/api/alerts/:id', async (c) => {
+    const id = c.req.param('id').trim();
+    const wallet = c.req.query('wallet');
+    const deleted = await deleteWalletAlert(id, wallet, c.env ?? ({} as Env));
+    return c.json(deleted, 200);
+  });
+
+  const handleRpcRelay = async (cluster: RpcCluster, req: Request, env: Env, clientIp?: string) => {
+    const raw = await parseRpcJsonBody(req);
+    return relaySolanaRpc(cluster, raw, env, clientIp, deps.rpcOpts);
+  };
+
+  api.post('/api/rpc/devnet', async (c) => {
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    const result = await handleRpcRelay('devnet', c.req.raw, c.env ?? ({} as Env), clientIp);
+    return c.json(result, 200);
+  });
+
+  api.post('/api/rpc/mainnet', async (c) => {
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    const result = await handleRpcRelay('mainnet-beta', c.req.raw, c.env ?? ({} as Env), clientIp);
+    return c.json(result, 200);
+  });
+
+  return api;
+}

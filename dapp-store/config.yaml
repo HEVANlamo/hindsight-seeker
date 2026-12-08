@@ -1,0 +1,138 @@
+publisher:
+  name: TapCheck Contributors
+  website: https://tapcheck.app
+  email: support@tapcheck.app
+  support_email: support@tapcheck.app
+
+app:
+  name: TapCheck
+  address: "" # Populate with App NFT mint address from https://publish.solanamobile.com
+  android_package: com.tapcheck.app
+  urls:
+    license_url: https://github.com/OWNER/tapcheck-seeker/blob/main/apps/mobile/LICENSE
+    copyright_url: https://github.com/OWNER/tapcheck-seeker/blob/main/apps/mobile/LICENSE
+    privacy_policy_url: ./PRIVACY.md
+    website: https://tapcheck.app
+  media:
+    - purpose: icon
+      uri: ./assets/icon-512x512.png
+
+release:
+  address: "" # Populated automatically by @solana-mobile/dapp-store-cli on publish
+  media:
+    - purpose: icon
+      uri: ./assets/icon-512x512.png
+    - purpose: banner
+      uri: ./assets/banner-1200x600.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/01-xray.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/02-guard.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/03-wallet-shield.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/04-widget.png
+  files:
+    - purpose: install
+      uri: ../apps/mobile/app-release.apk # Download signed APK from EAS `dapp-store` profile
+  catalog:
+    en-US:
+      name: TapCheck
+      short_description: Instant Solana token risk X-Ray, Pre-Trade Price Guard & Home Widget.
+      long_description: |
+        TapCheck turns Android into an Art-First Sunlit Liquid Glass 2-way
+        pre-trade safety radar for Solana—giving you an instant traffic-light
+        Risk X-Ray Card in under 2 seconds before you open a DEX or confirm a
+        swap, plus a 1-tap Risk Receipt or VS Battle PNG you can share straight
+        back to Telegram or X.
+
+        Key Features:
+        - Art-First Sunlit Liquid Glass & Real GPU AGSL Refraction: Crafted on
+          a calm Sunlit Ceramic Pearl (#F5F7FB) canvas with studio 3D glass hero
+          sculptures (art-safe, art-warn, art-danger), a custom Kotlin Expo
+          module running GPU AGSL RuntimeShader + RenderNode/RenderEffect
+          refraction, blur, and chromatic aberration on Android 13+ (API 33+)
+          with graceful fallback, and silent refined haptics.
+        - 4-Element X-Ray Fold, Search Sheet & 2-Way Android Share Loop: Share
+          links from Telegram, X, Discord, DexScreener, Birdeye, Pump.fun,
+          Solscan, or Solana Pay URIs directly to TapCheck—or browse Live on
+          Solana and Your Glass Shelf (AsyncStorage) in the Search Sheet, tap the
+          Dynamic-Island clipboard auto-detect pill, or scan via Camera/Gallery
+          QR—and share back a crisp 1080x1350 Risk Receipt or VS Battle PNG.
+        - Immediate 60fps Scrubbing Chart & "What-If $1,000" Time Machine:
+          Touch-scrub CoinGecko hourly OHLCV price history immediately on the UI
+          thread with live hero readout and a "What-If $1,000" Time Machine pill,
+          paired with a Live Buy vs. Sell Pressure bar from recent DEX trades.
+        - 5-Factor Pocket Risk Score (0-100) & $100-$5,000 Exit Simulator:
+          Evaluates Liquidity Depth, Top-10 Holder Concentration, Mint/Freeze
+          Authorities & GT Score, Pool Age & 1h Sell Pressure, and Jupiter vs.
+          CoinGecko Market Integrity with an interactive $100-$5,000 real-money
+          exit simulator anchored on live Jupiter quotes.
+        - 1:1 Finger-Tracking Tab Pager, Gliding Dock & 0ms Cached VS Battle:
+          Swipe 1:1 across tabs synced to the gliding Liquid Glass dock capsule,
+          dismiss InteractiveLiquidSheet modals via the grabber, and compare any
+          token side-by-side in CompareTokenSheet with 0ms session Map caching.
+        - Pre-Trade Price Guard: Sign a 0-SOL-risk Devnet Risk Attestation Memo or run
+          Mainnet Safe Swaps guarded against >300 bps price spread and >5% impact.
+        - Wallet Shield & Seeker SGT/SKR Tier: Connect via Seeker Connect or Mobile
+          Wallet Adapter, verify Ed25519 SIWS + Seeker Genesis Token (SGT) on-chain,
+          and tap any holding row to inspect token risk.
+        - Sunlit Porcelain Home Screen Widget & Alerts: Pin live token risk
+          snapshots with a 24h sparkline to your Android launcher and set price,
+          liquidity, or risk-score alerts.
+
+        Data powered by CoinGecko & GeckoTerminal.
+      new_in_version: |
+        TapCheck v2.1.0 ("Art-First Sunlit Liquid Glass Edition") introduces a
+        Sunlit Ceramic Pearl (#F5F7FB) UI with studio 3D glass hero sculptures
+        and light icon/splash emblem, a custom local Expo Kotlin module
+        (liquid-glass-agsl) running GPU AGSL RuntimeShader + RenderNode /
+        RenderEffect refraction, blur, and chromatic aberration on Android 13+,
+        a 4-element above-the-fold XRayScreen + Search Sheet (Live on Solana +
+        Your Glass Shelf + Dynamic-Island clipboard), a 1:1 finger-tracking tab
+        pager with gliding Liquid Glass dock and zero-jelly segmented control,
+        immediate 60fps UI-thread chart scrubbing + CoinGecko OHLCV "What-If
+        $1,000" Time Machine, grabber-only InteractiveLiquidSheet, 0ms cached
+        CompareTokenSheet, silent refined haptics, and Sunlit Porcelain
+        TapCheckWidget.
+      saga_features: >-
+        Seeker Connect, Mobile Wallet Adapter, Seeker Genesis Token (SGT) SIWS
+        verification, Android 13+ AGSL GPU Liquid Glass, 2-Way Android Share Loop,
+        Refined Haptics, Android Home Widget
+  android_details:
+    android_package: com.tapcheck.app
+    min_sdk: 24
+    version_code: 6
+    version_name: 2.1.0
+    categories:
+      - finance
+      - utilities
+    locales:
+      - en-US
+    permissions:
+      - android.permission.CAMERA
+      - android.permission.POST_NOTIFICATIONS
+
+license:
+  type: Apache-2.0
+  file: ../apps/mobile/LICENSE
+
+solana_mobile_dapp_publisher_portal:
+  google_store_package: ""
+  testing_instructions: |
+    1. Launch TapCheck on Sunlit Ceramic Pearl (#F5F7FB) and open the Search
+       Sheet to browse Live on Solana (GET /api/radar/solana) and Your Glass
+       Shelf, copy a Solana mint to trigger the Dynamic-Island clipboard pill,
+       or share a Solana token URL directly to TapCheck.
+    2. Immediately touch-scrub the 60fps Price Chart (no long-press delay) to
+       inspect live candle prices + the CoinGecko OHLCV "What-If $1,000" Time
+       Machine pill + Buy/Sell pressure, tap across the $100-$5,000 Exit
+       Simulator stops, tap "VS" for 0ms session-cached token comparisons &
+       export a 1080x1350 VS Share Card (dismiss sheets via the top grabber),
+       and tap "Pin" to add the Sunlit Porcelain Home Widget.
+    3. Swipe 1:1 horizontally across tabs to observe the gliding AGSL Liquid
+       Glass dock capsule, then open "Trade Guard" -> "Devnet Memo (0 SOL Risk)"
+       to test 1-tap Devnet SOL airdrop and signing an attestation memo on
+       Solana Devnet with MWA/Seeker.
+    4. Swipe to the "Shield" tab to connect a wallet, run single-prompt Ed25519
+       SIWS + SGT verification, and tap any token holding row to X-Ray its risk.

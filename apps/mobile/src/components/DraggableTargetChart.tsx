@@ -1,0 +1,702 @@
+import { Ionicons } from '@expo/vector-icons'
+import type { OhlcvCandle } from '@tapcheck/shared'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  ActivityIndicator,
+  type LayoutChangeEvent,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
+import Animated, {
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated'
+import Svg, {
+  Circle,
+  Defs,
+  Line,
+  LinearGradient,
+  Path,
+  Stop,
+} from 'react-native-svg'
+import { scheduleOnRN } from 'react-native-worklets'
+import { buildSmoothChartPaths } from '@/src/components/InteractivePriceChart'
+import { SpringPressable } from '@/src/components/SpringPressable'
+import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
+import { triggerSelectionHaptic } from '@/src/services/haptics'
+import {
+  formatTicker,
+  formatUsd,
+  GLASS_RADII,
+  SUNLIT_COLORS,
+  SUNLIT_SHADOWS,
+  TABULAR_NUMS_STYLE,
+} from '@/src/theme/tokens'
+
+export interface DraggableTargetChartProps {
+  symbol: string
+  candles: readonly OhlcvCandle[]
+  currentPriceUsd: number | null
+  targetPriceUsd: number | null
+  exit1kSlippagePct: number | null
+  onTargetPriceChange: (priceUsd: number) => void
+  loading?: boolean
+  errorMessage?: string | null
+  onRetry?: () => void
+  testID?: string
+}
+
+const CHART_HEIGHT = 200
+const PLOT_TOP = 16
+const PLOT_BOTTOM = 16
+const PLOT_HEIGHT = CHART_HEIGHT - PLOT_TOP - PLOT_BOTTOM
+const PAD_HORIZONTAL = 6
+const RAIL_HEIGHT = 28
+
+const SKY_BLUE = '#0EA5E9'
+const SKY_BLUE_DARK = '#0369A1'
+
+const TARGET_SPRING_CONFIG = {
+  damping: 28,
+  stiffness: 320,
+  overshootClamping: true,
+  reduceMotion: ReduceMotion.System,
+} as const
+
+interface PresetConfig {
+  id: string
+  testID: string
+  label: string
+  multiplier: number
+  isDip?: boolean
+}
+
+const PRESET_CHIPS: readonly PresetConfig[] = [
+  { id: 'plus5', testID: 'target-preset-plus5', label: '+5%', multiplier: 1.05 },
+  { id: 'plus15', testID: 'target-preset-plus15', label: '+15%', multiplier: 1.15 },
+  { id: 'plus30', testID: 'target-preset-plus30', label: '+30%', multiplier: 1.3 },
+  { id: 'dip8', testID: 'target-preset-dip8', label: '-8% Dip', multiplier: 0.92, isDip: true },
+]
+
+function priceToPlotY(price: number, minBound: number, maxBound: number): number {
+  const range = Math.max(1e-12, maxBound - minBound)
+  const norm = Math.max(0, Math.min(1, (price - minBound) / range))
+  return PLOT_TOP + (1 - norm) * PLOT_HEIGHT
+}
+
+function plotYToPrice(y: number, minBound: number, maxBound: number): number {
+  'worklet'
+  const clampedY = Math.max(PLOT_TOP, Math.min(PLOT_TOP + PLOT_HEIGHT, y))
+  const norm = 1 - (clampedY - PLOT_TOP) / PLOT_HEIGHT
+  return minBound + norm * (maxBound - minBound)
+}
+
+function roundTargetPrice(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) {
+    return 0
+  }
+  if (price >= 100) {
+    return Number(price.toFixed(2))
+  }
+  if (price >= 1) {
+    return Number(price.toFixed(4))
+  }
+  return Number(price.toPrecision(4))
+}
+
+export function DraggableTargetChart({
+  symbol,
+  candles,
+  currentPriceUsd,
+  targetPriceUsd,
+  exit1kSlippagePct,
+  onTargetPriceChange,
+  loading = false,
+  errorMessage = null,
+  onRetry,
+  testID = 'draggable-target-chart',
+}: DraggableTargetChartProps) {
+  const outerPanRef = useOuterSwipeRef()
+  const [chartWidth, setChartWidth] = useState(320)
+  const [dragOverride, setDragOverride] = useState<{
+    baseProp: number | null
+    value: number
+  } | null>(null)
+
+  const validCandles = useMemo(
+    () =>
+      candles
+        .filter((c) => Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.timestamp))
+        .slice(-24),
+    [candles],
+  )
+
+  const hasCandles = validCandles.length > 0
+  const spotPrice = useMemo(() => {
+    if (currentPriceUsd !== null && Number.isFinite(currentPriceUsd) && currentPriceUsd > 0) {
+      return currentPriceUsd
+    }
+    if (validCandles.length > 0) {
+      return validCandles[validCandles.length - 1].close
+    }
+    return 0
+  }, [currentPriceUsd, validCandles])
+
+  const effectiveTarget = useMemo(() => {
+    if (dragOverride && dragOverride.baseProp === targetPriceUsd) {
+      return dragOverride.value
+    }
+    if (targetPriceUsd !== null && Number.isFinite(targetPriceUsd) && targetPriceUsd > 0) {
+      return targetPriceUsd
+    }
+    return spotPrice > 0 ? roundTargetPrice(spotPrice * 1.08) : 0
+  }, [dragOverride, spotPrice, targetPriceUsd])
+
+  const { minBound, maxBound, spotY, propTargetY, linePath, areaPath, lastPoint } = useMemo(() => {
+    if (!hasCandles || spotPrice <= 0) {
+      return {
+        minBound: 0,
+        maxBound: 1,
+        spotY: CHART_HEIGHT / 2,
+        propTargetY: CHART_HEIGHT / 2,
+        linePath: '',
+        areaPath: '',
+        lastPoint: null as { x: number; y: number } | null,
+      }
+    }
+
+    const closes = validCandles.map((c) => c.close)
+    const rawMin = Math.min(...closes, spotPrice)
+    const rawMax = Math.max(...closes, spotPrice)
+    const computedMin = rawMin * 0.85
+    const computedMax = rawMax * 1.15
+    const usableWidth = Math.max(40, chartWidth - PAD_HORIZONTAL * 2)
+
+    const points = validCandles.map((candle, idx) => {
+      const x =
+        validCandles.length === 1
+          ? PAD_HORIZONTAL + usableWidth / 2
+          : PAD_HORIZONTAL + (idx / (validCandles.length - 1)) * usableWidth
+      const y = priceToPlotY(candle.close, computedMin, computedMax)
+      return { x, y, candle }
+    })
+
+    const { linePath: lp, areaPath: ap } = buildSmoothChartPaths(points, CHART_HEIGHT)
+    const computedSpotY = priceToPlotY(spotPrice, computedMin, computedMax)
+    const computedTargetY = priceToPlotY(
+      effectiveTarget > 0 ? effectiveTarget : spotPrice * 1.08,
+      computedMin,
+      computedMax,
+    )
+    const last = points[points.length - 1]
+
+    return {
+      minBound: computedMin,
+      maxBound: computedMax,
+      spotY: computedSpotY,
+      propTargetY: computedTargetY,
+      linePath: lp,
+      areaPath: ap,
+      lastPoint: last ? { x: last.x, y: last.y } : null,
+    }
+  }, [chartWidth, effectiveTarget, hasCandles, spotPrice, validCandles])
+
+  const targetY = useSharedValue(propTargetY)
+  const dragStartY = useSharedValue(propTargetY)
+  const isDragging = useSharedValue(0)
+  const spotYSv = useSharedValue(spotY)
+  const minBoundSv = useSharedValue(minBound)
+  const maxBoundSv = useSharedValue(maxBound)
+  const lastCommittedPriceSv = useSharedValue(effectiveTarget)
+
+  useEffect(() => {
+    spotYSv.set(spotY)
+    minBoundSv.set(minBound)
+    maxBoundSv.set(maxBound)
+    lastCommittedPriceSv.set(effectiveTarget)
+    if (isDragging.get() === 0) {
+      targetY.set(withSpring(propTargetY, TARGET_SPRING_CONFIG))
+    }
+  }, [
+    effectiveTarget,
+    isDragging,
+    lastCommittedPriceSv,
+    maxBound,
+    maxBoundSv,
+    minBound,
+    minBoundSv,
+    propTargetY,
+    spotY,
+    spotYSv,
+    targetY,
+  ])
+
+  const handleCommitTargetY = useCallback(
+    (nextPrice: number) => {
+      const rounded = roundTargetPrice(nextPrice)
+      if (rounded <= 0) {
+        return
+      }
+      setDragOverride({ baseProp: targetPriceUsd, value: rounded })
+      onTargetPriceChange(rounded)
+    },
+    [onTargetPriceChange, targetPriceUsd],
+  )
+
+  const handleDragCommitHaptic = useCallback(() => {
+    void triggerSelectionHaptic()
+  }, [])
+
+  const panGesture = useMemo(() => {
+    let gesture = Gesture.Pan()
+      .activeOffsetY([-4, 4])
+      .failOffsetX([-28, 28])
+      .onBegin(() => {
+        'worklet'
+        isDragging.set(1)
+        dragStartY.set(targetY.get())
+      })
+      .onUpdate((event) => {
+        'worklet'
+        const nextY = Math.max(
+          PLOT_TOP,
+          Math.min(PLOT_TOP + PLOT_HEIGHT, dragStartY.get() + event.translationY),
+        )
+        targetY.set(nextY)
+        const minB = minBoundSv.get()
+        const maxB = maxBoundSv.get()
+        const nextPrice = plotYToPrice(nextY, minB, maxB)
+        const minDelta = Math.max(1e-12, Math.abs(maxB - minB) * 0.004)
+        if (Math.abs(nextPrice - lastCommittedPriceSv.get()) >= minDelta) {
+          lastCommittedPriceSv.set(nextPrice)
+          scheduleOnRN(handleCommitTargetY, nextPrice)
+        }
+      })
+      .onEnd(() => {
+        'worklet'
+        const finalY = targetY.get()
+        const finalPrice = plotYToPrice(finalY, minBoundSv.get(), maxBoundSv.get())
+        isDragging.set(0)
+        if (finalPrice !== lastCommittedPriceSv.get()) {
+          lastCommittedPriceSv.set(finalPrice)
+          scheduleOnRN(handleCommitTargetY, finalPrice)
+        }
+        scheduleOnRN(handleDragCommitHaptic)
+      })
+      .onFinalize(() => {
+        'worklet'
+        isDragging.set(0)
+      })
+
+    if (outerPanRef) {
+      gesture = gesture.blocksExternalGesture(outerPanRef)
+    }
+
+    return gesture
+  }, [
+    dragStartY,
+    handleCommitTargetY,
+    handleDragCommitHaptic,
+    isDragging,
+    lastCommittedPriceSv,
+    maxBoundSv,
+    minBoundSv,
+    outerPanRef,
+    targetY,
+  ])
+
+  const shadedBandStyle = useAnimatedStyle(() => {
+    const currentTargetY = targetY.get()
+    const currentSpotY = spotYSv.get()
+    const topY = Math.min(currentTargetY, currentSpotY)
+    const bandHeight = Math.max(2, Math.abs(currentTargetY - currentSpotY))
+    const isTakeProfit = currentTargetY <= currentSpotY
+    return {
+      transform: [{ translateY: topY }],
+      height: bandHeight,
+      backgroundColor: isTakeProfit
+        ? 'rgba(22, 163, 74, 0.14)'
+        : 'rgba(14, 165, 233, 0.14)',
+    }
+  })
+
+  const railAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: targetY.get() - RAIL_HEIGHT / 2 }],
+  }))
+
+  const handleLayout = (event: LayoutChangeEvent) => {
+    const nextWidth = event.nativeEvent.layout.width
+    if (nextWidth > 0 && Math.abs(nextWidth - chartWidth) > 1) {
+      setChartWidth(nextWidth)
+    }
+  }
+
+  const handlePresetPress = (multiplier: number) => {
+    if (spotPrice <= 0) {
+      return
+    }
+    const nextPrice = roundTargetPrice(spotPrice * multiplier)
+    setDragOverride({ baseProp: targetPriceUsd, value: nextPrice })
+    onTargetPriceChange(nextPrice)
+    void triggerSelectionHaptic()
+  }
+
+  if (loading && !hasCandles) {
+    return (
+      <View testID={testID} style={styles.stateCard}>
+        <ActivityIndicator testID="target-chart-loading" size="small" color={SUNLIT_COLORS.accent} />
+        <Text style={styles.stateTitle}>Loading 24h chart...</Text>
+      </View>
+    )
+  }
+
+  if (errorMessage && !hasCandles) {
+    return (
+      <View testID={testID} style={styles.stateCard}>
+        <Text style={styles.errorText}>{errorMessage}</Text>
+        {onRetry ? (
+          <SpringPressable
+            testID="target-chart-retry-btn"
+            haptic={false}
+            accessibilityRole="button"
+            onPress={onRetry}
+            style={styles.retryPill}
+          >
+            <Ionicons name="refresh" size={14} color={SUNLIT_COLORS.accent} />
+            <Text style={styles.retryLabel}>Retry</Text>
+          </SpringPressable>
+        ) : null}
+      </View>
+    )
+  }
+
+  if (!hasCandles || spotPrice <= 0) {
+    return (
+      <View testID={testID} style={styles.stateCard}>
+        <Text testID="target-chart-empty" style={styles.stateTitle}>
+          {`24h price curve unavailable for ${formatTicker(symbol || 'TOKEN')}.`}
+        </Text>
+      </View>
+    )
+  }
+
+  const isAboveOrEqual = effectiveTarget >= spotPrice
+  const deltaPct = ((effectiveTarget - spotPrice) / spotPrice) * 100
+  const hasSlip = exit1kSlippagePct !== null && Number.isFinite(exit1kSlippagePct)
+  const absSlip = hasSlip ? Math.abs(exit1kSlippagePct) : null
+  const keepEst =
+    absSlip !== null ? (effectiveTarget / spotPrice) * 1000 * (1 - absSlip / 100) : null
+
+  const readoutText = isAboveOrEqual
+    ? keepEst !== null && absSlip !== null
+      ? `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · $1,000 → keep ~${formatUsd(keepEst)} (-${absSlip.toFixed(1)}% slip)`
+      : `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Set sell alarm`
+    : `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Alert if price dips here`
+
+  const railColor = isAboveOrEqual ? SUNLIT_COLORS.safe : SKY_BLUE
+  const railTextColor = isAboveOrEqual ? SUNLIT_COLORS.safeFg : SKY_BLUE_DARK
+  const curveColor =
+    validCandles[validCandles.length - 1].close >= validCandles[0].close
+      ? SUNLIT_COLORS.safe
+      : SUNLIT_COLORS.danger
+
+  return (
+    <View testID={testID} style={styles.root}>
+      <View
+        testID="draggable-target-readout"
+        style={[
+          styles.readoutPill,
+          isAboveOrEqual ? styles.readoutPillProfit : styles.readoutPillDip,
+        ]}
+      >
+        <Text
+          selectable
+          style={[styles.readoutText, { color: railTextColor }]}
+          numberOfLines={2}
+        >
+          {readoutText}
+        </Text>
+      </View>
+
+      <GestureDetector gesture={panGesture}>
+        <View
+          testID="draggable-target-canvas"
+          onLayout={handleLayout}
+          style={styles.chartCanvas}
+        >
+          <Animated.View pointerEvents="none" style={[styles.shadedBand, shadedBandStyle]} />
+
+          <Svg width="100%" height={CHART_HEIGHT} viewBox={`0 0 ${chartWidth} ${CHART_HEIGHT}`}>
+            <Defs>
+              <LinearGradient id="draggableTargetAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                <Stop offset="0" stopColor={curveColor} stopOpacity="0.18" />
+                <Stop offset="1" stopColor={curveColor} stopOpacity="0.01" />
+              </LinearGradient>
+            </Defs>
+
+            <Line
+              x1={PAD_HORIZONTAL}
+              y1={spotY}
+              x2={Math.max(PAD_HORIZONTAL + 1, chartWidth - PAD_HORIZONTAL)}
+              y2={spotY}
+              stroke="rgba(11, 18, 32, 0.22)"
+              strokeWidth={1}
+              strokeDasharray="4,4"
+            />
+
+            {areaPath ? <Path d={areaPath} fill="url(#draggableTargetAreaGrad)" /> : null}
+            {linePath ? (
+              <Path
+                d={linePath}
+                fill="none"
+                stroke={curveColor}
+                strokeWidth={2.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : null}
+
+            {lastPoint ? (
+              <Circle
+                cx={lastPoint.x}
+                cy={lastPoint.y}
+                r={4}
+                fill={curveColor}
+                stroke="#FFFFFF"
+                strokeWidth={1.5}
+              />
+            ) : null}
+          </Svg>
+
+          <Animated.View
+            testID="draggable-target-rail"
+            pointerEvents="none"
+            style={[styles.railOverlay, railAnimatedStyle]}
+          >
+            <View
+              style={[
+                styles.railBadge,
+                { borderColor: isAboveOrEqual ? 'rgba(22, 163, 74, 0.36)' : 'rgba(14, 165, 233, 0.36)' },
+              ]}
+            >
+              <Text style={[styles.railBadgeText, { color: railTextColor }]} numberOfLines={1}>
+                {isAboveOrEqual ? 'Sell Target' : 'Buy-Back'}
+              </Text>
+            </View>
+
+            <View style={[styles.railLine, { backgroundColor: railColor }]} />
+
+            <View
+              testID="draggable-target-handle"
+              style={[styles.dragHandle, { borderColor: railColor }]}
+            >
+              <View style={[styles.handleGripBar, { backgroundColor: railColor }]} />
+              <View style={[styles.handleGripBar, { backgroundColor: railColor }]} />
+            </View>
+          </Animated.View>
+        </View>
+      </GestureDetector>
+
+      <View style={styles.presetsRow}>
+        {PRESET_CHIPS.map((preset) => {
+          const presetPrice = roundTargetPrice(spotPrice * preset.multiplier)
+          const isSelected =
+            presetPrice > 0 && Math.abs(effectiveTarget - presetPrice) / presetPrice < 0.005
+          return (
+            <SpringPressable
+              key={preset.id}
+              testID={preset.testID}
+              haptic={false}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isSelected }}
+              onPress={() => handlePresetPress(preset.multiplier)}
+              style={[
+                styles.presetChip,
+                isSelected
+                  ? preset.isDip
+                    ? styles.presetChipDipActive
+                    : styles.presetChipProfitActive
+                  : undefined,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.presetLabel,
+                  isSelected
+                    ? { color: preset.isDip ? SKY_BLUE_DARK : SUNLIT_COLORS.safeFg }
+                    : undefined,
+                ]}
+              >
+                {preset.label}
+              </Text>
+            </SpringPressable>
+          )
+        })}
+      </View>
+    </View>
+  )
+}
+
+const styles = StyleSheet.create({
+  root: {
+    gap: 10,
+  },
+  readoutPill: {
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  readoutPillProfit: {
+    backgroundColor: 'rgba(220, 252, 231, 0.65)',
+    borderColor: 'rgba(22, 163, 74, 0.28)',
+  },
+  readoutPillDip: {
+    backgroundColor: 'rgba(224, 242, 254, 0.78)',
+    borderColor: 'rgba(14, 165, 233, 0.30)',
+  },
+  readoutText: {
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 17,
+    ...TABULAR_NUMS_STYLE,
+  },
+  chartCanvas: {
+    width: '100%',
+    height: CHART_HEIGHT,
+    position: 'relative',
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    backgroundColor: SUNLIT_COLORS.surface,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    overflow: 'hidden',
+  },
+  shadedBand: {
+    position: 'absolute',
+    top: 0,
+    left: PAD_HORIZONTAL,
+    right: PAD_HORIZONTAL,
+    borderRadius: 4,
+  },
+  railOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: PAD_HORIZONTAL,
+    right: PAD_HORIZONTAL,
+    height: RAIL_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  railBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    boxShadow: SUNLIT_SHADOWS.pill,
+  },
+  railBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  railLine: {
+    flex: 1,
+    height: 2,
+    opacity: 0.85,
+  },
+  dragHandle: {
+    width: RAIL_HEIGHT,
+    height: RAIL_HEIGHT,
+    borderRadius: RAIL_HEIGHT / 2,
+    borderWidth: 2,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    boxShadow: SUNLIT_SHADOWS.pill,
+  },
+  handleGripBar: {
+    width: 10,
+    height: 2,
+    borderRadius: 1,
+  },
+  presetsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  presetChip: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.86)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+    boxShadow: SUNLIT_SHADOWS.pill,
+  },
+  presetChipProfitActive: {
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    borderColor: 'rgba(22, 163, 74, 0.42)',
+  },
+  presetChipDipActive: {
+    backgroundColor: '#E0F2FE',
+    borderColor: 'rgba(14, 165, 233, 0.45)',
+  },
+  presetLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  stateCard: {
+    minHeight: 160,
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 20,
+    gap: 10,
+  },
+  stateTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    textAlign: 'center',
+  },
+  errorText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.dangerFg,
+    textAlign: 'center',
+  },
+  retryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 36,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(0, 122, 255, 0.28)',
+    backgroundColor: SUNLIT_COLORS.accentBg,
+  },
+  retryLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+  },
+})

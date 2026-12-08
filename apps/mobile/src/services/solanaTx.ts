@@ -1,0 +1,369 @@
+import { AppConfig } from '@/constants/app-config'
+import { getAddMemoInstruction } from '@solana-program/memo'
+import {
+  assertIsSignature,
+  createSolanaRpc,
+  getBase64Encoder,
+  type GetBlockHeightApi,
+  type GetLatestBlockhashApi,
+  type GetSignatureStatusesApi,
+  type Instruction,
+  type Rpc,
+} from '@solana/kit'
+import type { SolanaCluster, TradeGuardResponse, TradeSwapResponse } from '@tapcheck/shared'
+import { apiClient, createApiClient } from './apiClient'
+
+export type ConfirmationRpc = Rpc<GetBlockHeightApi & GetSignatureStatusesApi>
+export type SolanaTxRpc = Rpc<GetBlockHeightApi & GetSignatureStatusesApi & GetLatestBlockhashApi>
+
+export interface ConfirmSignatureParams {
+  signature: string
+  lastValidBlockHeight: bigint
+  rpc: ConfirmationRpc
+  pollIntervalMs?: number
+  maxPolls?: number
+}
+
+export async function confirmSignature({
+  signature,
+  lastValidBlockHeight,
+  rpc,
+  pollIntervalMs = 1000,
+  maxPolls = 60,
+}: ConfirmSignatureParams): Promise<string> {
+  assertIsSignature(signature)
+  let expired = false
+  let blockHeightSupported = true
+
+  for (let poll = 0; poll < maxPolls; poll += 1) {
+    const {
+      value: [status],
+    } = await rpc.getSignatureStatuses([signature]).send()
+
+    if (status?.err) {
+      throw new Error(`Transaction ${signature} failed on chain: ${JSON.stringify(status.err)}`)
+    }
+    if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') {
+      return signature
+    }
+    if (expired) {
+      throw new Error(`Transaction ${signature} was not confirmed before its blockhash expired.`)
+    }
+
+    if (blockHeightSupported) {
+      try {
+        const currentHeight = await rpc.getBlockHeight({ commitment: 'confirmed' }).send()
+        expired = currentHeight > lastValidBlockHeight
+      } catch {
+        // getBlockHeight is outside the proxy RPC 6-method allowlist (returns 403);
+        // latch false after the first failure so polling falls back to getSignatureStatuses up to maxPolls.
+        blockHeightSupported = false
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+  }
+
+  throw new Error(`Transaction ${signature} confirmation timed out.`)
+}
+
+export function buildRiskAttestationMemoText(
+  mint: string,
+  score: number,
+  timestampSec = Math.floor(Date.now() / 1000),
+): string {
+  return `TapCheck|mint:${mint}|score:${Math.round(score)}|ts:${timestampSec}`
+}
+
+export function buildHindsightMirrorMemoText(
+  walletLabel: string,
+  archetype: string,
+  totalMissedUsd: number,
+  sgtVerified: boolean,
+  timestampSec = Math.floor(Date.now() / 1000),
+): string {
+  return `Hindsight|mirror:${walletLabel}|archetype:${archetype}|missed:${Math.round(totalMissedUsd)}|sgt:${sgtVerified ? '1' : '0'}|ts:${timestampSec}`
+}
+
+export function buildHindsightStreakMemoText(
+  challengeNumber: number,
+  score: number,
+  total: number,
+  streakDays: number,
+  sgtVerified: boolean,
+  timestampSec = Math.floor(Date.now() / 1000),
+): string {
+  return `Hindsight|daily:#${challengeNumber}|score:${score}/${total}|streak:${streakDays}|sgt:${sgtVerified ? '1' : '0'}|ts:${timestampSec}`
+}
+
+export function buildHindsightEndlessMemoText(
+  bestStreak: number,
+  rankTier: string,
+  accuracyPct: number,
+  sgtVerified: boolean,
+  timestampSec = Math.floor(Date.now() / 1000),
+): string {
+  return `Hindsight|endless:best:${Math.round(bestStreak)}|rank:${rankTier}|acc:${Math.round(accuracyPct)}%|sgt:${sgtVerified ? '1' : '0'}|ts:${timestampSec}`
+}
+
+export interface SendDevnetHindsightMemoParams {
+  memo: string
+  sendInstructions: (
+    instructions: Instruction[],
+    options?: { targetCluster?: SolanaCluster },
+  ) => Promise<string>
+  rpc?: SolanaTxRpc
+  pollIntervalMs?: number
+}
+
+export async function sendDevnetHindsightMemo({
+  memo,
+  sendInstructions,
+  rpc = createSolanaRpc(AppConfig.getRpcUrl('devnet')),
+  pollIntervalMs,
+}: SendDevnetHindsightMemoParams): Promise<DevnetRiskMemoResult> {
+  const instruction = getAddMemoInstruction({ memo })
+  const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()
+  const signature = await sendInstructions([instruction], { targetCluster: 'devnet' })
+
+  await confirmSignature({
+    signature,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+    rpc,
+    pollIntervalMs,
+  })
+
+  return {
+    signature,
+    memo,
+    explorerUrl: getSolscanTxUrl(signature, 'devnet'),
+    cluster: 'devnet',
+  }
+}
+
+export const SOLANA_FAUCET_URL = 'https://faucet.solana.com'
+
+export class DevnetFaucetError extends Error {
+  public readonly rateLimited: boolean
+  public readonly unavailable: boolean
+
+  constructor(
+    message: string,
+    opts: { rateLimited?: boolean; unavailable?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'DevnetFaucetError'
+    this.rateLimited = Boolean(opts.rateLimited)
+    this.unavailable = Boolean(opts.unavailable)
+  }
+}
+
+export function isDevnetFaucetFallbackError(err: unknown): boolean {
+  if (err instanceof DevnetFaucetError) {
+    return err.rateLimited || err.unavailable
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return /rate.?limit|busy|429|unavailable|faucet|503/i.test(msg)
+}
+
+export async function requestDevnetAirdropSol(
+  address: string,
+  lamports = 1_000_000_000,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<{ signature: string; explorerUrl: string }> {
+  const res = await fetchFn(AppConfig.devnetRpcUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'requestAirdrop',
+      params: [address.trim(), lamports],
+    }),
+  })
+  const json = (await res.json().catch(() => null)) as {
+    result?: string
+    error?: { message?: string } | string
+    message?: string
+  } | null
+
+  if (!res.ok || !json?.result) {
+    if (res.status === 429 || json?.error === 'RATE_LIMITED') {
+      throw new DevnetFaucetError(
+        json?.message || 'Devnet faucet is temporarily busy. Wallet address copied — tap to open Solana Faucet.',
+        { rateLimited: true },
+      )
+    }
+    const errMsg =
+      typeof json?.error === 'string'
+        ? json.message || json.error
+        : json?.error?.message || `Devnet faucet unavailable (HTTP ${res.status}).`
+    if (res.status === 503 || json?.error === 'RPC_UNAVAILABLE' || /unavailable|busy|limit/i.test(errMsg)) {
+      throw new DevnetFaucetError(errMsg, { unavailable: true })
+    }
+    throw new DevnetFaucetError(errMsg, { unavailable: true })
+  }
+
+  return {
+    signature: json.result,
+    explorerUrl: getSolscanTxUrl(json.result, 'devnet'),
+  }
+}
+
+export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uint8Array {
+  return new Uint8Array(getBase64Encoder().encode(swapTransactionBase64))
+}
+
+export function getSolscanTxUrl(signature: string, cluster: SolanaCluster): string {
+  return cluster === 'devnet'
+    ? `https://solscan.io/tx/${signature}?cluster=devnet`
+    : `https://solscan.io/tx/${signature}`
+}
+
+export interface SendDevnetRiskMemoParams {
+  mint: string
+  score: number
+  timestampSec?: number
+  sendInstructions: (
+    instructions: Instruction[],
+    options?: { targetCluster?: SolanaCluster },
+  ) => Promise<string>
+  rpc?: SolanaTxRpc
+  pollIntervalMs?: number
+}
+
+export interface DevnetRiskMemoResult {
+  signature: string
+  memo: string
+  explorerUrl: string
+  cluster: 'devnet'
+}
+
+export async function sendDevnetRiskAttestationMemo({
+  mint,
+  score,
+  timestampSec,
+  sendInstructions,
+  rpc = createSolanaRpc(AppConfig.getRpcUrl('devnet')),
+  pollIntervalMs,
+}: SendDevnetRiskMemoParams): Promise<DevnetRiskMemoResult> {
+  const memo = buildRiskAttestationMemoText(mint, score, timestampSec)
+  const instruction = getAddMemoInstruction({ memo })
+
+  const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()
+
+  const signature = await sendInstructions([instruction], { targetCluster: 'devnet' })
+
+  await confirmSignature({
+    signature,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+    rpc,
+    pollIntervalMs,
+  })
+
+  return {
+    signature,
+    memo,
+    explorerUrl: getSolscanTxUrl(signature, 'devnet'),
+    cluster: 'devnet',
+  }
+}
+
+export interface ExecuteMainnetSafeSwapParams {
+  userPublicKey: string
+  inputMint: string
+  outputMint: string
+  amountAtomic: string
+  slippageBps?: number
+  overrideWarn?: boolean
+  targetCluster?: SolanaCluster
+  signAndSendTransactionBytes: (
+    txBytes: Uint8Array,
+    options?: { targetCluster?: SolanaCluster; minContextSlot?: bigint },
+  ) => Promise<string>
+  api?: ReturnType<typeof createApiClient>
+  rpc?: SolanaTxRpc
+  pollIntervalMs?: number
+}
+
+export interface MainnetSafeSwapResult {
+  signature: string
+  explorerUrl: string
+  guard: TradeGuardResponse
+  cluster: 'mainnet-beta'
+}
+
+export async function precheckTradeGuard(
+  params: {
+    inputMint: string
+    outputMint: string
+    amountAtomic: string
+    slippageBps?: number
+  },
+  api: ReturnType<typeof createApiClient> = apiClient,
+): Promise<TradeGuardResponse> {
+  return api.checkTradeGuard(params)
+}
+
+export async function executeMainnetSafeSwap({
+  userPublicKey,
+  inputMint,
+  outputMint,
+  amountAtomic,
+  slippageBps,
+  overrideWarn,
+  targetCluster = 'mainnet-beta',
+  signAndSendTransactionBytes,
+  api = apiClient,
+  rpc = createSolanaRpc(AppConfig.getRpcUrl(targetCluster)),
+  pollIntervalMs,
+}: ExecuteMainnetSafeSwapParams): Promise<MainnetSafeSwapResult> {
+  // Step 1: Explicit Pre-Trade Guard check against CoinGecko spot vs Jupiter quote
+  const guard = await api.checkTradeGuard({
+    inputMint,
+    outputMint,
+    amountAtomic,
+    slippageBps,
+  })
+
+  if (!guard.available || guard.severity === 'BLOCK' || !guard.allowed) {
+    throw new Error(guard.reasons[0] ?? 'Trade blocked by TapCheck Pre-Trade Price Guard.')
+  }
+
+  // Step 2: Request guarded Jupiter swap transaction (enforces 422 on BLOCK, 409 on WARN unless overrideWarn)
+  const swap: TradeSwapResponse = await api.buildTradeSwap({
+    userPublicKey,
+    inputMint,
+    outputMint,
+    amountAtomic,
+    slippageBps,
+    overrideWarn,
+  })
+
+  // Step 3: Decode serialized transaction and submit via active wallet adapter on target cluster
+  const txBytes = decodeBase64TransactionBytes(swap.swapTransactionBase64)
+  const signature = await signAndSendTransactionBytes(txBytes, {
+    targetCluster,
+  })
+
+  // Step 4: Confirm signature on Mainnet against Jupiter's lastValidBlockHeight (or latest blockhash fallback)
+  let lastValidBlockHeight = BigInt(swap.lastValidBlockHeight)
+  if (lastValidBlockHeight <= 0n) {
+    const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()
+    lastValidBlockHeight = latestBlockhash.lastValidBlockHeight
+  }
+
+  await confirmSignature({
+    signature,
+    lastValidBlockHeight,
+    rpc,
+    pollIntervalMs,
+  })
+
+  return {
+    signature,
+    explorerUrl: getSolscanTxUrl(signature, 'mainnet-beta'),
+    guard: swap.guard,
+    cluster: 'mainnet-beta',
+  }
+}
