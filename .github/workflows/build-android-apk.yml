@@ -59,6 +59,14 @@ jobs:
             set -o pipefail
           fi
 
+      - name: Configure 4GB swapfile (OOM protection)
+        run: |
+          sudo fallocate -l 4G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Cache native C++ ccache
         uses: actions/cache@v4
         with:
@@ -102,16 +110,18 @@ jobs:
           if (/^org\.gradle\.jvmargs=.*/m.test(props)) {
             props = props.replace(
               /^org\.gradle\.jvmargs=.*/m,
-              "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g"
+              "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m"
             );
           } else {
-            props += "\norg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g\n";
+            props += "\norg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m\n";
           }
           if (!/^org\.gradle\.caching=/m.test(props)) {
             props += "\norg.gradle.caching=true\n";
           }
-          if (!/^org\.gradle\.workers\.max=/m.test(props)) {
-            props += "org.gradle.workers.max=4\n";
+          if (/^org\.gradle\.workers\.max=.*/m.test(props)) {
+            props = props.replace(/^org\.gradle\.workers\.max=.*/m, "org.gradle.workers.max=2");
+          } else {
+            props += "org.gradle.workers.max=2\n";
           }
           const inputArchs = (process.env.INPUT_ARCHS || "").trim();
           if (inputArchs) {
@@ -169,13 +179,14 @@ jobs:
           NODE_ENV: production
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
           NDK_CCACHE: ccache
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --build-cache
+          ./gradlew assembleRelease --no-daemon --build-cache --max-workers=2
 
       - name: Verify APK contains zero leaked secrets
         run: node scripts/verify_no_leaked_keys.mjs --apk apps/mobile/android/app/build/outputs/apk/release/app-release.apk
