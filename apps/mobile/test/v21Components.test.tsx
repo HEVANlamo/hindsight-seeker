@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   getTokenAudit: vi.fn(),
   getSolanaRadar: vi.fn(),
   getWalletShield: vi.fn(),
+  getTrackRecord: vi.fn(),
   getHindsightMirror: vi.fn(),
   getHindsightDaily: vi.fn(),
   getHindsightEndless: vi.fn(),
@@ -50,6 +51,9 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       getTokenAudit: mocks.getTokenAudit,
       getSolanaRadar: mocks.getSolanaRadar,
       getWalletShield: mocks.getWalletShield,
+      getTrackRecord: mocks.getTrackRecord,
+      recordPrediction: vi.fn(),
+      registerPushToken: vi.fn(),
       getHindsightMirror: mocks.getHindsightMirror,
       getHindsightDaily: mocks.getHindsightDaily,
       getHindsightEndless: mocks.getHindsightEndless,
@@ -206,6 +210,18 @@ describe('TapCheck v2.1.0 Core Components', () => {
       tier: 'FREE',
       maxRules: 3,
       rules: [],
+    })
+    mocks.getTrackRecord.mockResolvedValue({
+      totalLocked: 0,
+      graded4hCount: 0,
+      graded24hCount: 0,
+      hits4h: 0,
+      hits24h: 0,
+      winRate4hPct: null,
+      winRate24hPct: null,
+      overallWinRatePct: null,
+      recentEntries: [],
+      updatedAt: '2026-12-07T00:00:00.000Z',
     })
     mocks.getHindsightMirror.mockResolvedValue({
       wallet: 'demo',
@@ -551,18 +567,18 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(pagerScroll.props.scrollEventThrottle).toBe(16)
       expect(nativeSpy).toHaveBeenCalled()
 
-      // All 3 Hindsight screens mounted side-by-side
-      expect(screen.getByTestId('mirror-screen')).toBeTruthy()
-      expect(screen.getByTestId('daily-screen')).toBeTruthy()
+      // All 3 Hindsight v5.0 screens mounted side-by-side
+      expect(screen.getByTestId('forecast-screen')).toBeTruthy()
+      expect(screen.getByTestId('track-record-screen')).toBeTruthy()
       expect(screen.getByTestId('watch-screen')).toBeTruthy()
 
       // FloatingTabBar renders bottom fade scrim, gliding capsule, and 3 single-line labels
       const dock = screen.getByTestId('floating-tab-bar')
       expect(dock).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
-      expect(screen.getByText('Sell Check').props.numberOfLines).toBe(1)
-      expect(screen.getByText('Train').props.numberOfLines).toBe(1)
-      expect(screen.getByText('Alarms').props.numberOfLines).toBe(1)
+      expect(within(dock).getByText('Forecast').props.numberOfLines).toBe(1)
+      expect(within(dock).getByText('Track Record').props.numberOfLines).toBe(1)
+      expect(within(dock).getByText('Alerts').props.numberOfLines).toBe(1)
 
       // Tapping Wallet tab updates selected tab state
       await fireEvent.press(screen.getByTestId('tab-bar-shield'))
@@ -637,12 +653,12 @@ describe('TapCheck v2.1.0 Core Components', () => {
         const screen = await wrapSafe(<MainPagerContainer />)
 
         await waitFor(() => {
-          expect(mocks.getHindsightMirror).toHaveBeenCalledWith('demo')
+          expect(mocks.getTrackRecord).toHaveBeenCalled()
           expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
           expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
         })
 
-        // Navigating to /xray with a mint param routes to tab 0 (Sell Check) and audits that mint
+        // Navigating to /xray with a mint param routes to tab 0 (Forecast) and audits that mint
         currentPathname = '/xray'
         currentParams = { mint: SAMPLE_MINTS.USDC, nonce: 'xray-1' }
         await screen.rerender(

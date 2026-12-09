@@ -1,3 +1,3 @@
-export default function XRayTabRoute() {
+export default function ForecastTabRoute() {
   return null
 }

@@ -1,51 +1,81 @@
 import {
+  BrainCircuit,
   Check,
   Copy,
   ExternalLink,
   FileCheck2,
   KeyRound,
-  Layers,
   RefreshCw,
   Server,
   Terminal,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { COINGECKO_API_URL } from '../lib/tokens';
 
 interface ProofItem {
   readonly title: string;
   readonly detail: string;
   readonly stack: string;
-  readonly icon: 'layers' | 'key' | 'server' | 'memo';
+  readonly icon: 'brain' | 'key' | 'server' | 'memo';
 }
 
 const PROOF_ITEMS: readonly ProofItem[] = [
   {
-    title: 'Official Solana Mobile Template',
+    title: '3-Model Quant Ensemble',
     detail:
-      'Built on the official Expo Solana Mobile Kit with Mobile Wallet Adapter and Seeker Genesis Token SIWS verification.',
-    stack: '@solana/kit v8 · @wallet-ui/react-native-kit · MWA · SGT SIWS',
-    icon: 'layers',
+      'PyTorch 1D-CNN + ResMLP, LightGBM (153–165 trees/head), and Top-50 Historical Analogs (1,600 states) fused via a calibrated meta-stacker.',
+    stack: 'drop4h AUC 0.7517 · upside24h AUC 0.7097 · 3/3 precision 64.67%',
+    icon: 'brain',
+  },
+  {
+    title: 'Multi-Source Edge Fusion',
+    detail:
+      'CoinGecko Pro Onchain OHLCV, Jupiter $1k/$5k/$25k quotes, RugCheck LP safety, and DexScreener 5m/1h flow run in < 15ms on Cloudflare Workers.',
+    stack: 'Cloudflare Workers · KV Stale Fallback · 5m Grading Cron',
+    icon: 'server',
   },
   {
     title: '0 Leaked Secrets in APK',
     detail:
-      'Automated bytecode, DEX pool, and resource scanner verifies zero CoinGecko keys or private RPC credentials ship in the binary.',
-    stack: 'scripts/verify_no_leaked_keys.mjs',
+      'Built on the official Solana Mobile Expo Kit with MWA + Seeker SGT SIWS; automated scanner verifies zero private keys or RPC secrets ship in the binary.',
+    stack: 'scripts/verify_no_leaked_keys.mjs · @solana/kit v8',
     icon: 'key',
   },
   {
-    title: 'Edge Proxy + KV Stale Fallback',
+    title: 'SHA-256 + Solana Memo Proof',
     detail:
-      'Cloudflare Workers edge proxy shields CoinGecko Pro & Helius RPC quotas with KV stale-while-revalidate protection.',
-    stack: 'Cloudflare Workers · Workers KV · Same-Origin /api/*',
-    icon: 'server',
+      'Every forecast locks a deterministic SHA-256 receipt with optional Solana Memo attestation and 300 bps Jupiter Mainnet Safe Sell spread protection.',
+    stack: '@solana-program/memo · Verifiable Solscan Receipts',
+    icon: 'memo',
+  },
+];
+
+interface BacktestHighlight {
+  readonly label: string;
+  readonly value: string;
+  readonly note: string;
+}
+
+const BACKTEST_HIGHLIGHTS: readonly BacktestHighlight[] = [
+  {
+    label: '4h Drop ROC-AUC',
+    value: '0.7517',
+    note: 'Untouched out-of-sample test split (24h purge gap)',
   },
   {
-    title: 'Solana Devnet On-Chain Proof',
-    detail:
-      'Daily 5 trainer scorecards anchor deterministic Memo attestations on Solana Devnet for instant Solscan verification.',
-    stack: '@solana-program/memo · Verifiable Solscan Proofs',
-    icon: 'memo',
+    label: '24h Upside ROC-AUC',
+    value: '0.7097',
+    note: 'Stacked ensemble across 93 real Solana pools (58,873 states)',
+  },
+  {
+    label: '3/3 High-Conviction Precision',
+    value: '64.67%',
+    note: '433 signals vs 18.41% base 24h drop rate (3.5x lift)',
+  },
+  {
+    label: 'After-Slippage 24h PnL',
+    value: '+1.37%',
+    note: '+1.3709% ensemble vs +1.2863% (+1.29%) Buy & Hold',
   },
 ];
 
@@ -67,27 +97,30 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     id: 'jup-audit',
     label: '/api/token/JUP.../audit',
     path: '/api/token/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/audit',
-    description: 'Live Jupiter (JUP) spot price, 24h OHLCV candles, pool liquidity, and $1,000 exit slippage.',
+    description:
+      'Live Jupiter (JUP) 3-model ensemble forecast, TP/SL zones, multi-size $1k/$5k/$25k exit reality, RugCheck, and DexScreener flow.',
   },
   {
-    id: 'daily',
-    label: '/api/hindsight/daily',
-    path: '/api/hindsight/daily',
-    description: 'Today’s 5 real CoinGecko blind candlestick challenges for Exit Timing Trainer.',
+    id: 'track-record',
+    label: '/api/predictions/track-record',
+    path: '/api/predictions/track-record',
+    description:
+      'Live public SHA-256 prediction ledger graded every 5 minutes against CoinGecko spot prices.',
   },
   {
-    id: 'endless',
-    label: '/api/hindsight/endless',
-    path: '/api/hindsight/endless',
-    description: 'Paginated endless Solana historical exit drills powered by live OHLCV telemetry.',
+    id: 'radar',
+    label: '/api/radar/solana',
+    path: '/api/radar/solana',
+    description:
+      'CoinGecko Pro Solana trending & new pool radar feeding live discovery.',
   },
 ];
 
 function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
   const cls = 'h-5 w-5 text-[#007AFF]';
   switch (kind) {
-    case 'layers':
-      return <Layers className={cls} aria-hidden="true" />;
+    case 'brain':
+      return <BrainCircuit className={cls} aria-hidden="true" />;
     case 'key':
       return <KeyRound className={cls} aria-hidden="true" />;
     case 'server':
@@ -189,18 +222,35 @@ export function ArchitectureProofStrip() {
   return (
     <section id="architecture" className="scroll-mt-16 border-t border-[#DCE5F2]/80 py-16 sm:py-24">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="max-w-[66ch]">
+        <div className="max-w-[68ch]">
           <h2 className="font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
-            Verifiable architecture, inspectable in one click.
+            3-Model Quant Ensemble & verifiable edge architecture.
           </h2>
           <p className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]">
-            No mock responses and no keys bundled inside the client. Probe the live Cloudflare
-            Workers proxy below to verify real CoinGecko Onchain and Solana telemetry.
+            Trained with strict 24-hour purged walk-forward splits on 93 real Solana pools and
+            58,873 hourly market states — zero lookahead, zero client keys, and inspectable live
+            below.
           </p>
         </div>
 
-        {/* 4 Judge-Ready Verification Cards */}
-        <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Out-of-Sample Backtest Strip (verbatim from eval/BACKTEST_REPORT.md) */}
+        <div
+          data-testid="backtest-metrics-strip"
+          className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {BACKTEST_HIGHLIGHTS.map((item) => (
+            <div key={item.label} className="sunlit-glass rounded-[22px] p-5">
+              <div className="text-xs font-semibold text-[#64748B]">{item.label}</div>
+              <div className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-2xl font-extrabold text-[#0B1220]">
+                {item.value}
+              </div>
+              <p className="mt-1 text-xs leading-[1.5] text-[#4B5565]">{item.note}</p>
+            </div>
+          ))}
+        </div>
+
+        {/* 4 Architecture & Safety Cards */}
+        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {PROOF_ITEMS.map((item) => (
             <div
               key={item.title}
@@ -220,6 +270,35 @@ export function ArchitectureProofStrip() {
               </div>
             </div>
           ))}
+        </div>
+
+        {/* CoinGecko Attribution Strip */}
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#DCE5F2] bg-white/85 px-5 py-3.5 text-xs">
+          <span className="font-medium text-[#4B5565]">
+            Multi-source market telemetry powered by CoinGecko Pro Onchain API, Jupiter Quote API,
+            RugCheck, and DexScreener.
+          </span>
+          <div className="flex items-center gap-3 font-semibold">
+            <a
+              href={COINGECKO_API_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[#0B1220] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
+            >
+              Data powered by CoinGecko
+            </a>
+            <span aria-hidden="true" className="text-[#CBD5E1]">
+              ·
+            </span>
+            <a
+              href="https://www.geckoterminal.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[#4B5565] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
+            >
+              GeckoTerminal
+            </a>
+          </div>
         </div>
 
         {/* Interactive Live Endpoint Inspector */}
@@ -272,7 +351,6 @@ export function ArchitectureProofStrip() {
             })}
           </div>
 
-          {/* Drawer / Preview Panel */}
           {selectedEndpoint ? (
             <div
               data-testid="endpoint-inspector-panel"

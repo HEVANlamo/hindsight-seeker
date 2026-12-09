@@ -3,9 +3,11 @@ import { ArchitectureProofStrip } from './components/ArchitectureProofStrip';
 import { DemoVideoTheater } from './components/DemoVideoTheater';
 import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
 import { LiveSellCheckHero } from './components/LiveSellCheckHero';
+import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
 import { ProductWalkthrough } from './components/ProductWalkthrough';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
+import { FEATURED_SOLANA_COINS } from './lib/tokens';
 
 function normalizeRoute(pathname: string): '/' | '/privacy' | '/terms' {
   const trimmed = pathname.replace(/\/+$/, '') || '/';
@@ -18,6 +20,7 @@ export function App() {
   const [route, setRoute] = useState<'/' | '/privacy' | '/terms'>(() =>
     normalizeRoute(typeof window !== 'undefined' ? window.location.pathname : '/'),
   );
+  const [selectedMint, setSelectedMint] = useState<string>(FEATURED_SOLANA_COINS[0].mint);
   const [navNonce, setNavNonce] = useState(0);
   const pendingHashRef = useRef<string | null>(
     typeof window !== 'undefined' && window.location.hash ? window.location.hash : null,
@@ -61,6 +64,14 @@ export function App() {
     setNavNonce((n) => n + 1);
   }, []);
 
+  const handleTrackRecordSelectMint = useCallback((mint: string) => {
+    setSelectedMint(mint);
+    const heroEl = document.querySelector('#live-sell-check');
+    if (heroEl && typeof heroEl.scrollIntoView === 'function') {
+      heroEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, []);
+
   return (
     <div className="flex min-h-screen flex-col bg-[#F5F7FB] text-[#0B1220]">
       <TopNav currentPath={route} onNavigate={navigate} />
@@ -72,7 +83,8 @@ export function App() {
           <TermsOfUsePage onBackHome={() => navigate('/')} />
         ) : (
           <main>
-            <LiveSellCheckHero />
+            <LiveSellCheckHero selectedMint={selectedMint} onSelectMint={setSelectedMint} />
+            <LiveTrackRecordSection onSelectMint={handleTrackRecordSelectMint} />
             <ProductWalkthrough />
             <DemoVideoTheater />
             <ArchitectureProofStrip />

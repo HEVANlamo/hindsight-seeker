@@ -41,6 +41,9 @@ const mocks = vi.hoisted(() => ({
   getTokenAudit: vi.fn(),
   getSolanaRadar: vi.fn(),
   getWalletShield: vi.fn(),
+  getTrackRecord: vi.fn(),
+  recordPrediction: vi.fn(),
+  registerPushToken: vi.fn(),
   checkTradeGuard: vi.fn(),
   buildTradeSwap: vi.fn(),
   requestSeekerNonce: vi.fn(),
@@ -133,6 +136,9 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       getTokenAudit: mocks.getTokenAudit,
       getSolanaRadar: mocks.getSolanaRadar,
       getWalletShield: mocks.getWalletShield,
+      getTrackRecord: mocks.getTrackRecord,
+      recordPrediction: mocks.recordPrediction,
+      registerPushToken: mocks.registerPushToken,
       checkTradeGuard: mocks.checkTradeGuard,
       buildTradeSwap: mocks.buildTradeSwap,
       requestSeekerNonce: mocks.requestSeekerNonce,
@@ -1474,6 +1480,7 @@ describe('Gate 4 UI & Contract Tests', () => {
 
       expect(within(screen.getByTestId('pretrade-guard-sheet')).queryByText(/^Close$/i)).toBeNull()
 
+      await fireEvent.press(screen.getByTestId('tab-devnet-memo'))
       await fireEvent.press(screen.getByTestId('sign-devnet-memo-button'))
       expect(await screen.findByTestId('devnet-memo-success')).toBeTruthy()
       expect(mocks.triggerSuccessHaptic).toHaveBeenCalledTimes(1)
@@ -1503,6 +1510,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         />,
       )
 
+      await fireEvent.press(screen.getByTestId('tab-devnet-memo'))
       await fireEvent.press(screen.getByTestId('sign-devnet-memo-button'))
       expect(await screen.findByTestId('wallet-cancelled-notice')).toBeTruthy()
     })
@@ -1612,6 +1620,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         />,
       )
 
+      await fireEvent.press(screen.getByTestId('tab-devnet-memo'))
       const airdropBtn = await screen.findByTestId('request-devnet-airdrop-button')
       expect(within(airdropBtn).getByText('Get Free Devnet SOL')).toBeTruthy()
       expect(screen.queryByText(/Fake Wallet/i)).toBeNull()
@@ -1657,6 +1666,7 @@ describe('Gate 4 UI & Contract Tests', () => {
             onClose={vi.fn()}
           />,
         )
+        await fireEvent.press(limitScreen.getByTestId('tab-devnet-memo'))
         const btn = await limitScreen.findByTestId('request-devnet-airdrop-button')
         await fireEvent.press(btn)
         const banner = await limitScreen.findByTestId('airdrop-notice-banner')
@@ -1687,6 +1697,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         />,
       )
 
+      await fireEvent.press(screen.getByTestId('tab-devnet-memo'))
       await fireEvent.press(screen.getByTestId('sign-devnet-memo-button'))
       const banner = await screen.findByTestId('pretrade-error-banner')
       expect(
@@ -1737,6 +1748,7 @@ describe('Gate 4 UI & Contract Tests', () => {
           />,
         )
 
+        await fireEvent.press(screen.getByTestId('tab-devnet-memo'))
         await fireEvent.press(screen.getByTestId('sign-devnet-memo-button'))
         const banner = await screen.findByTestId('pretrade-error-banner')
         expect(
@@ -1830,9 +1842,9 @@ describe('Gate 4 UI & Contract Tests', () => {
         { key: 'alerts-key', name: 'alerts' },
       ]
       const descriptors = {
-        'index-key': { options: { title: 'Sell Check', tabBarButtonTestID: 'tab-bar-index' } },
-        'shield-key': { options: { title: 'Train', tabBarButtonTestID: 'tab-bar-shield' } },
-        'alerts-key': { options: { title: 'Alarms', tabBarButtonTestID: 'tab-bar-alerts' } },
+        'index-key': { options: { title: 'Forecast', tabBarButtonTestID: 'tab-bar-index' } },
+        'shield-key': { options: { title: 'Track Record', tabBarButtonTestID: 'tab-bar-shield' } },
+        'alerts-key': { options: { title: 'Alerts', tabBarButtonTestID: 'tab-bar-alerts' } },
       }
 
       const screen = await wrapSafe(
@@ -1846,12 +1858,12 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(screen.getByTestId('floating-tab-bar')).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
       // All 3 equal-width slots render single-line labels simultaneously
-      const sellCheckLabel = screen.getByText('Sell Check')
-      const trainLabel = screen.getByText('Train')
-      const alarmsLabel = screen.getByText('Alarms')
-      expect(sellCheckLabel.props.numberOfLines).toBe(1)
-      expect(trainLabel.props.numberOfLines).toBe(1)
-      expect(alarmsLabel.props.numberOfLines).toBe(1)
+      const forecastLabel = screen.getByText('Forecast')
+      const trackRecordLabel = screen.getByText('Track Record')
+      const alertsLabel = screen.getByText('Alerts')
+      expect(forecastLabel.props.numberOfLines).toBe(1)
+      expect(trackRecordLabel.props.numberOfLines).toBe(1)
+      expect(alertsLabel.props.numberOfLines).toBe(1)
 
       // Verify animated SVG tab icons and zero Unicode glyphs in rendered tree
       expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
@@ -1865,7 +1877,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
       expect(navigateMock).toHaveBeenCalledWith('alerts', undefined)
 
-      // Rerender with index=1 -> Train active
+      // Rerender with index=1 -> Track Record active
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
           <FloatingTabBar
@@ -1875,9 +1887,9 @@ describe('Gate 4 UI & Contract Tests', () => {
           />
         </SafeAreaProvider>,
       )
-      expect(screen.getByText('Sell Check')).toBeTruthy()
-      expect(screen.getByText('Train')).toBeTruthy()
-      expect(screen.getByText('Alarms')).toBeTruthy()
+      expect(screen.getByText('Forecast')).toBeTruthy()
+      expect(screen.getByText('Track Record')).toBeTruthy()
+      expect(screen.getByText('Alerts')).toBeTruthy()
       const switchedJson = JSON.stringify(screen.toJSON())
       expect(switchedJson).not.toContain('#F59E0B')
       expect(switchedJson).toContain('#FFFFFF')

@@ -3,7 +3,7 @@ import Clipboard from '@react-native-clipboard/clipboard'
 import { type Address, createSolanaRpc } from '@solana/kit'
 import { SAMPLE_MINTS, type TradeGuardResponse } from '@tapcheck/shared'
 import * as WebBrowser from 'expo-web-browser'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Linking,
   ScrollView,
@@ -44,34 +44,84 @@ import {
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
 
-export type PreTradeMode = 'devnet_memo' | 'mainnet_swap'
+export type PreTradeMode = 'mainnet_swap' | 'devnet_memo'
+export type SellOutputChoice = 'USDC' | 'SOL'
 
 const PRETRADE_MODE_OPTIONS: readonly LiquidSegmentOption<PreTradeMode>[] = [
-  { value: 'devnet_memo', label: 'Devnet Memo (0 SOL)', testID: 'tab-devnet-memo' },
-  { value: 'mainnet_swap', label: 'Mainnet Safe Swap', testID: 'tab-mainnet-swap' },
+  { value: 'mainnet_swap', label: 'Mainnet Safe Sell', testID: 'tab-mainnet-swap' },
+  { value: 'devnet_memo', label: 'Devnet Proof Test (0 SOL)', testID: 'tab-devnet-memo' },
 ]
 
 const MIN_DEVNET_LAMPORTS = 1_000_000n
 const FALLBACK_AIRDROP_LAMPORTS = 500_000_000n
+
+const SELL_SIZE_PRESETS = [
+  { pct: 0.25, label: '25%', testID: 'sell-size-25' },
+  { pct: 0.5, label: '50%', testID: 'sell-size-50' },
+  { pct: 1, label: '100%', testID: 'sell-size-100' },
+] as const
 
 export interface PreTradeGuardSheetProps {
   visible: boolean
   mint: string
   symbol: string
   riskScore: number
+  decimals?: number | null
+  priceUsd?: number | null
   onClose: () => void
 }
 
-function parseSolToLamports(raw: string): string | null {
-  const num = Number(raw.trim())
-  if (!Number.isFinite(num) || num <= 0) {
+function resolveSellDecimals(mint: string, decimals?: number | null): number {
+  if (typeof decimals === 'number' && Number.isFinite(decimals) && decimals >= 0) {
+    return Math.min(18, Math.floor(decimals))
+  }
+  return mint === SAMPLE_MINTS.SOL ? 9 : 6
+}
+
+function formatTokenQuantityInput(value: number, tokenDecimals: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return '0'
+  }
+  const precision = Math.min(tokenDecimals, value >= 100 ? 2 : value >= 1 ? 4 : 6)
+  const fixed = value.toFixed(precision)
+  return fixed.replace(/\.?0+$/, '') || '0'
+}
+
+function computeDefaultSellAmountInput(
+  mint: string,
+  tokenDecimals: number,
+  priceUsd?: number | null,
+): string {
+  if (typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0) {
+    return formatTokenQuantityInput(100 / priceUsd, tokenDecimals)
+  }
+  return mint === SAMPLE_MINTS.SOL ? '0.5' : '100'
+}
+
+export function parseTokenAmountToAtomic(raw: string, tokenDecimals: number): string | null {
+  const cleaned = raw.trim().replace(/,/g, '')
+  if (!cleaned) {
     return null
   }
-  const lamports = Math.round(num * 1_000_000_000)
-  if (lamports <= 0) {
+  const match = cleaned.match(/^(\d*)(?:\.(\d*))?$/)
+  if (!match) {
     return null
   }
-  return String(lamports)
+  const wholePart = match[1] ?? ''
+  const fracPart = match[2] ?? ''
+  if (wholePart.length === 0 && fracPart.length === 0) {
+    return null
+  }
+  const safeDecimals = Math.max(0, Math.min(18, Math.floor(tokenDecimals)))
+  const paddedFrac = fracPart.slice(0, safeDecimals).padEnd(safeDecimals, '0')
+  const scale = 10n ** BigInt(safeDecimals)
+  const wholeBig = wholePart ? BigInt(wholePart) : 0n
+  const fracBig = paddedFrac ? BigInt(paddedFrac) : 0n
+  const atomic = wholeBig * scale + fracBig
+  if (atomic <= 0n) {
+    return null
+  }
+  return atomic.toString()
 }
 
 function stripSolanaDecoderHint(message: string): string {
@@ -146,6 +196,7 @@ function isInsufficientFundsError(raw: string): boolean {
 function formatSignError(
   error: unknown,
   targetMode: PreTradeMode,
+  symbol: string,
 ): { message: string; isInsufficientFunds: boolean } {
   if (isApiError(error)) {
     return {
@@ -161,7 +212,7 @@ function formatSignError(
       message:
         targetMode === 'devnet_memo'
           ? 'Your wallet has 0 Devnet SOL for transaction fees. Tap "Get Free Devnet SOL" above or use the Solana Faucet.'
-          : 'Insufficient SOL balance to cover this swap and network fees.',
+          : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
     }
   }
   const cleaned = stripSolanaDecoderHint(rawMessage)
@@ -176,11 +227,24 @@ export function PreTradeGuardSheet({
   mint,
   symbol,
   riskScore,
+  decimals,
+  priceUsd,
   onClose,
 }: PreTradeGuardSheetProps) {
   const wallet = useTapCheckWallet()
-  const [mode, setMode] = useState<PreTradeMode>('devnet_memo')
-  const [solAmountInput, setSolAmountInput] = useState('0.05')
+  const sellDecimals = resolveSellDecimals(mint, decimals)
+
+  const [mode, setMode] = useState<PreTradeMode>('mainnet_swap')
+  const [sellOutputChoice, setSellOutputChoice] = useState<SellOutputChoice>(
+    mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC',
+  )
+  const [amountInput, setAmountInput] = useState(() =>
+    computeDefaultSellAmountInput(mint, sellDecimals, priceUsd),
+  )
+  const [tokenBalance, setTokenBalance] = useState<number | null>(null)
+  const [tokenBalanceLoading, setTokenBalanceLoading] = useState(false)
+  const [quoteSizeNote, setQuoteSizeNote] = useState<string | null>(null)
+
   const [busy, setBusy] = useState(false)
   const [cancelledNotice, setCancelledNotice] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -200,16 +264,44 @@ export function PreTradeGuardSheet({
   const [overrideWarn, setOverrideWarn] = useState(false)
   const [swapResult, setSwapResult] = useState<MainnetSafeSwapResult | null>(null)
 
-  const devnetAddress = wallet.account?.address
-  const devnetAddressKey = devnetAddress ? String(devnetAddress) : null
-  const [prevAddressKey, setPrevAddressKey] = useState<string | null>(devnetAddressKey)
-  if (devnetAddressKey !== prevAddressKey) {
-    setPrevAddressKey(devnetAddressKey)
+  const balanceReqIdRef = useRef(0)
+
+  const walletAddress = wallet.account?.address
+  const walletAddressKey = walletAddress ? String(walletAddress) : null
+  const [prevAddressKey, setPrevAddressKey] = useState<string | null>(walletAddressKey)
+  if (walletAddressKey !== prevAddressKey) {
+    setPrevAddressKey(walletAddressKey)
     setDevnetBalanceLamports(null)
     setNeedsDevnetSol(false)
     setAirdropNotice(null)
     setFaucetCopiedAddress(null)
+    setTokenBalance(null)
   }
+
+  const [prevMintKey, setPrevMintKey] = useState<string>(mint)
+  if (mint !== prevMintKey) {
+    setPrevMintKey(mint)
+    setSellOutputChoice(mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC')
+    setAmountInput(computeDefaultSellAmountInput(mint, sellDecimals, priceUsd))
+    setTokenBalance(null)
+    setQuoteSizeNote(null)
+    setGuardResult(null)
+    setOverrideWarn(false)
+    setSwapResult(null)
+    setMemoResult(null)
+    setErrorMessage(null)
+    setCancelledNotice(null)
+  }
+
+  const isInputSol = mint === SAMPLE_MINTS.SOL
+  const isInputUsdc = mint === SAMPLE_MINTS.USDC
+  const outputLabel: SellOutputChoice = isInputSol
+    ? 'USDC'
+    : isInputUsdc
+      ? 'SOL'
+      : sellOutputChoice
+  const outputMint =
+    outputLabel === 'SOL' && !isInputSol ? SAMPLE_MINTS.SOL : SAMPLE_MINTS.USDC
 
   const refreshDevnetBalance = useCallback(async (addr: Address): Promise<bigint | null> => {
     setBalanceChecking(true)
@@ -237,7 +329,7 @@ export function PreTradeGuardSheet({
   }, [])
 
   useEffect(() => {
-    if (!visible || !wallet.connected || !devnetAddress || mode !== 'devnet_memo') {
+    if (!visible || !wallet.connected || !walletAddress || mode !== 'devnet_memo') {
       return
     }
     let cancelled = false
@@ -246,7 +338,7 @@ export function PreTradeGuardSheet({
       setBalanceChecking(true)
       try {
         const rpc = createSolanaRpc(AppConfig.getRpcUrl('devnet'))
-        const result = await rpc.getBalance(devnetAddress).send()
+        const result = await rpc.getBalance(walletAddress).send()
         if (cancelled) return
         const rawVal = (result as { value?: unknown } | null | undefined)?.value
         if (typeof rawVal === 'bigint') {
@@ -269,11 +361,52 @@ export function PreTradeGuardSheet({
     return () => {
       cancelled = true
     }
-  }, [devnetAddress, mode, visible, wallet.connected])
+  }, [walletAddress, mode, visible, wallet.connected])
 
-  const isTargetSol = mint === SAMPLE_MINTS.SOL
-  const inputMint = isTargetSol ? SAMPLE_MINTS.USDC : SAMPLE_MINTS.SOL
-  const inputLabel = isTargetSol ? 'USDC' : 'SOL'
+  useEffect(() => {
+    if (!visible || !wallet.connected || !walletAddressKey) {
+      return
+    }
+    const reqId = ++balanceReqIdRef.current
+    let cancelled = false
+
+    void Promise.resolve().then(async () => {
+      if (cancelled || reqId !== balanceReqIdRef.current) return
+      setTokenBalanceLoading(true)
+      try {
+        const shield = await apiClient.getWalletShield(walletAddressKey)
+        if (cancelled || reqId !== balanceReqIdRef.current) return
+
+        let matchedBalance: number | null = null
+        if (mint === SAMPLE_MINTS.SOL) {
+          matchedBalance =
+            typeof shield.solBalance === 'number' && Number.isFinite(shield.solBalance)
+              ? shield.solBalance
+              : null
+        } else if (shield.balances?.available && Array.isArray(shield.balances.items)) {
+          const item = shield.balances.items.find((entry) => entry.mint === mint)
+          if (item && typeof item.amount === 'number' && Number.isFinite(item.amount)) {
+            matchedBalance = item.amount
+          }
+        }
+        setTokenBalance(matchedBalance)
+      } catch {
+        if (!cancelled && reqId === balanceReqIdRef.current) {
+          setTokenBalance(null)
+        }
+      } finally {
+        if (!cancelled && reqId === balanceReqIdRef.current) {
+          setTokenBalanceLoading(false)
+        }
+      }
+    })
+
+    return () => {
+      cancelled = true
+      balanceReqIdRef.current += 1
+    }
+  }, [mint, visible, wallet.connected, walletAddressKey])
+
   const clusterLabel = wallet.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet'
 
   const previewMemo = useMemo(
@@ -289,6 +422,41 @@ export function PreTradeGuardSheet({
     setFaucetCopiedAddress(null)
   }
 
+  const handleSelectOutputChoice = (nextOutput: SellOutputChoice) => {
+    if (nextOutput === 'SOL' && isInputSol) return
+    if (nextOutput === 'USDC' && isInputUsdc) return
+    setSellOutputChoice(nextOutput)
+    setGuardResult(null)
+    setOverrideWarn(false)
+    setErrorMessage(null)
+  }
+
+  const handleApplySellPreset = (pct: number) => {
+    setErrorMessage(null)
+    setGuardResult(null)
+    setOverrideWarn(false)
+
+    if (tokenBalance !== null && tokenBalance > 0) {
+      const sized = pct >= 1 ? tokenBalance : tokenBalance * pct
+      setAmountInput(formatTokenQuantityInput(sized, sellDecimals))
+      setQuoteSizeNote(null)
+      return
+    }
+
+    const fallbackAmount =
+      typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0
+        ? (1000 * pct) / priceUsd
+        : isInputSol
+          ? pct
+          : 100 * pct
+    setAmountInput(formatTokenQuantityInput(fallbackAmount, sellDecimals))
+    setQuoteSizeNote(
+      wallet.connected
+        ? `No ${symbol} wallet balance detected — previewing quote size.`
+        : 'Connect wallet for live balance sizing, or preview quote below.',
+    )
+  }
+
   const subTabPanGesture = Gesture.Pan()
     .activeOffsetX([-24, 24])
     .failOffsetY([-12, 12])
@@ -298,10 +466,10 @@ export function PreTradeGuardSheet({
         const swipeLeft =
           event.translationX < 0 ||
           (Math.abs(event.translationX) < 8 && event.velocityX < 0)
-        if (swipeLeft && mode === 'devnet_memo') {
-          switchMode('mainnet_swap')
-        } else if (!swipeLeft && mode === 'mainnet_swap') {
+        if (swipeLeft && mode === 'mainnet_swap') {
           switchMode('devnet_memo')
+        } else if (!swipeLeft && mode === 'devnet_memo') {
+          switchMode('mainnet_swap')
         }
       }
     })
@@ -315,18 +483,14 @@ export function PreTradeGuardSheet({
     setSwapResult(null)
     setAirdropNotice(null)
     setFaucetCopiedAddress(null)
+    setQuoteSizeNote(null)
     onClose()
   }
 
-  const amountAtomic = useMemo(() => {
-    if (isTargetSol) {
-      const usdc = Number(solAmountInput.trim())
-      if (!Number.isFinite(usdc) || usdc <= 0) return null
-      const atomic = Math.round(usdc * 1_000_000)
-      return atomic > 0 ? String(atomic) : null
-    }
-    return parseSolToLamports(solAmountInput)
-  }, [isTargetSol, solAmountInput])
+  const amountAtomic = useMemo(
+    () => parseTokenAmountToAtomic(amountInput, sellDecimals),
+    [amountInput, sellDecimals],
+  )
 
   const handleConnect = async (preferred: 'seeker' | 'mwa') => {
     setBusy(true)
@@ -338,7 +502,7 @@ export function PreTradeGuardSheet({
       if (isWalletCancelledError(err)) {
         setCancelledNotice('Wallet connection cancelled. Tap to retry anytime.')
       } else {
-        setErrorMessage(formatSignError(err, mode).message)
+        setErrorMessage(formatSignError(err, mode, symbol).message)
       }
     } finally {
       setBusy(false)
@@ -347,13 +511,13 @@ export function PreTradeGuardSheet({
 
   const handleRequestDevnetAirdrop = async () => {
     if (!wallet.account?.address) return
-    const walletAddress = String(wallet.account.address)
+    const walletAddr = String(wallet.account.address)
     setAirdropBusy(true)
     setAirdropNotice(null)
     setFaucetCopiedAddress(null)
     setErrorMessage(null)
     try {
-      const res = await requestDevnetAirdropSol(walletAddress)
+      const res = await requestDevnetAirdropSol(walletAddr)
       const updatedBalance = await refreshDevnetBalance(wallet.account.address)
       if (updatedBalance === null || updatedBalance < MIN_DEVNET_LAMPORTS) {
         setDevnetBalanceLamports(FALLBACK_AIRDROP_LAMPORTS)
@@ -365,8 +529,8 @@ export function PreTradeGuardSheet({
       })
     } catch (err) {
       if (isDevnetFaucetFallbackError(err)) {
-        Clipboard.setString(walletAddress)
-        setFaucetCopiedAddress(walletAddress)
+        Clipboard.setString(walletAddr)
+        setFaucetCopiedAddress(walletAddr)
         setAirdropNotice({
           tone: 'warn',
           text: 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
@@ -415,7 +579,7 @@ export function PreTradeGuardSheet({
       if (isWalletCancelledError(err)) {
         setCancelledNotice('Signing cancelled in wallet. Tap "Sign Devnet Memo" to retry.')
       } else {
-        const formatted = formatSignError(err, 'devnet_memo')
+        const formatted = formatSignError(err, 'devnet_memo', symbol)
         if (formatted.isInsufficientFunds) {
           setNeedsDevnetSol(true)
         }
@@ -428,7 +592,7 @@ export function PreTradeGuardSheet({
 
   const handleRunGuardCheck = async () => {
     if (!amountAtomic) {
-      setErrorMessage(`Enter a valid ${inputLabel} amount greater than 0.`)
+      setErrorMessage(`Enter a valid ${symbol} amount greater than 0.`)
       return
     }
     setBusy(true)
@@ -438,8 +602,8 @@ export function PreTradeGuardSheet({
     try {
       const guard = await precheckTradeGuard(
         {
-          inputMint,
-          outputMint: mint,
+          inputMint: mint,
+          outputMint,
           amountAtomic,
           slippageBps: 100,
         },
@@ -447,7 +611,7 @@ export function PreTradeGuardSheet({
       )
       setGuardResult(guard)
     } catch (err) {
-      setErrorMessage(formatSignError(err, 'mainnet_swap').message)
+      setErrorMessage(formatSignError(err, 'mainnet_swap', symbol).message)
     } finally {
       setBusy(false)
     }
@@ -459,7 +623,7 @@ export function PreTradeGuardSheet({
       return
     }
     if (!amountAtomic) {
-      setErrorMessage(`Enter a valid ${inputLabel} amount greater than 0.`)
+      setErrorMessage(`Enter a valid ${symbol} amount greater than 0.`)
       return
     }
     setBusy(true)
@@ -472,8 +636,8 @@ export function PreTradeGuardSheet({
       }
       const res = await executeMainnetSafeSwap({
         userPublicKey: String(wallet.account.address),
-        inputMint,
-        outputMint: mint,
+        inputMint: mint,
+        outputMint,
         amountAtomic,
         slippageBps: 100,
         overrideWarn,
@@ -485,12 +649,12 @@ export function PreTradeGuardSheet({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setCancelledNotice('Swap cancelled in wallet. No funds moved — tap to retry.')
+        setCancelledNotice('Sell cancelled in wallet. No funds moved — tap to retry.')
       } else if (isApiError(err) && err.guard) {
         setGuardResult(err.guard)
         setErrorMessage(stripSolanaDecoderHint(err.message))
       } else {
-        setErrorMessage(formatSignError(err, 'mainnet_swap').message)
+        setErrorMessage(formatSignError(err, 'mainnet_swap', symbol).message)
       }
     } finally {
       setBusy(false)
@@ -532,8 +696,8 @@ export function PreTradeGuardSheet({
     <InteractiveLiquidSheet
       visible={visible}
       onClose={handleClose}
-      title="Pre-Trade Guard"
-      subtitle={`${symbol} (${shortenAddress(mint)}) • Risk ${riskScore}/100`}
+      title="Sell Guard (Jupiter)"
+      subtitle={`Sell ${symbol} -> ${outputLabel} • Mainnet Safe Sell`}
       testID="pretrade-guard-sheet"
       maxHeightRatio={0.9}
       contentStyle={styles.sheetBody}
@@ -621,7 +785,7 @@ export function PreTradeGuardSheet({
               </View>
 
               <Text style={styles.panelDesc} numberOfLines={2}>
-                0 SOL Mainnet risk — records TapCheck audit on Solana Devnet.
+                0 SOL Mainnet risk — records Hindsight audit on Solana Devnet.
               </Text>
 
               {showDevnetAirdropCta ? (
@@ -720,24 +884,98 @@ export function PreTradeGuardSheet({
           ) : (
             <GlassCard style={styles.panel}>
               <Text style={styles.panelTitle}>
-                Guarded Mainnet Swap ({inputLabel} → {symbol})
+                Sell {symbol} -&gt; {outputLabel} • Mainnet Safe Sell
               </Text>
               <Text style={styles.panelDesc} numberOfLines={2}>
-                Verifies Jupiter quote vs CoinGecko spot • Blocks &gt;300 bps or &gt;5% impact.
+                Verifies Jupiter exit quote vs CoinGecko spot • Blocks &gt;300 bps or &gt;5% impact.
               </Text>
 
+              <View style={styles.outputRow}>
+                <Text style={styles.inputLabel}>Receive</Text>
+                <View style={styles.outputPills}>
+                  <GlassPill
+                    testID="sell-output-usdc"
+                    tone={outputLabel === 'USDC' ? 'accent' : 'neutral'}
+                    active={outputLabel === 'USDC'}
+                    disabled={isInputUsdc || busy}
+                    onPress={() => handleSelectOutputChoice('USDC')}
+                    style={styles.compactTogglePill}
+                  >
+                    <Text
+                      style={
+                        outputLabel === 'USDC'
+                          ? styles.accentToggleText
+                          : styles.secondaryBtnText
+                      }
+                    >
+                      USDC
+                    </Text>
+                  </GlassPill>
+                  <GlassPill
+                    testID="sell-output-sol"
+                    tone={outputLabel === 'SOL' ? 'accent' : 'neutral'}
+                    active={outputLabel === 'SOL'}
+                    disabled={isInputSol || busy}
+                    onPress={() => handleSelectOutputChoice('SOL')}
+                    style={styles.compactTogglePill}
+                  >
+                    <Text
+                      style={
+                        outputLabel === 'SOL'
+                          ? styles.accentToggleText
+                          : styles.secondaryBtnText
+                      }
+                    >
+                      SOL
+                    </Text>
+                  </GlassPill>
+                </View>
+              </View>
+
+              <View style={styles.balanceRow}>
+                <Text style={styles.balanceHintText}>
+                  {wallet.connected
+                    ? tokenBalanceLoading
+                      ? `Checking ${symbol} balance...`
+                      : tokenBalance !== null
+                        ? `Wallet Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}`
+                        : `Wallet Balance: unavailable (${symbol})`
+                    : `Exit Sizing (${symbol})`}
+                </Text>
+              </View>
+
+              <View style={styles.sizePresetRow}>
+                {SELL_SIZE_PRESETS.map((preset) => (
+                  <GlassPill
+                    key={preset.testID}
+                    testID={preset.testID}
+                    tone="neutral"
+                    disabled={busy}
+                    onPress={() => handleApplySellPreset(preset.pct)}
+                    style={styles.sizePresetPill}
+                  >
+                    <Text style={styles.sizePresetText}>{preset.label}</Text>
+                  </GlassPill>
+                ))}
+              </View>
+
+              {quoteSizeNote ? (
+                <Text style={styles.quoteNoteText}>{quoteSizeNote}</Text>
+              ) : null}
+
               <View style={styles.inputRow}>
-                <Text style={styles.inputLabel}>Amount ({inputLabel})</Text>
+                <Text style={styles.inputLabel}>Sell ({symbol})</Text>
                 <TextInput
                   testID="swap-amount-input"
-                  value={solAmountInput}
+                  value={amountInput}
                   onChangeText={(val) => {
-                    setSolAmountInput(val)
+                    setAmountInput(val)
+                    setQuoteSizeNote(null)
                     setGuardResult(null)
                     setOverrideWarn(false)
                   }}
                   keyboardType="decimal-pad"
-                  placeholder="0.05"
+                  placeholder="100"
                   placeholderTextColor={SUNLIT_COLORS.textMuted}
                   style={styles.amountInput}
                 />
@@ -751,7 +989,7 @@ export function PreTradeGuardSheet({
                 style={styles.fullPill}
               >
                 <Text style={styles.secondaryBtnText}>
-                  {busy ? 'Checking Spread...' : 'Check Pre-Trade Price Guard'}
+                  {busy ? 'Checking Exit Spread...' : 'Check Pre-Trade Price Guard'}
                 </Text>
               </GlassPill>
 
@@ -812,7 +1050,7 @@ export function PreTradeGuardSheet({
                     {overrideWarn ? <Text style={styles.checkmark}>✓</Text> : null}
                   </View>
                   <Text style={styles.overrideText}>
-                    Override & Swap Anyway (acknowledge moderate spread warning)
+                    Override & Sell Anyway (acknowledge moderate spread warning)
                   </Text>
                 </SpringPressable>
               ) : null}
@@ -829,8 +1067,8 @@ export function PreTradeGuardSheet({
                   {isBlocked
                     ? 'Blocked by Price Guard (>300 bps)'
                     : busy
-                      ? 'Building & Signing...'
-                      : 'Sign & Swap on Mainnet'}
+                      ? 'Building & Signing Sell...'
+                      : `Sign & Sell ${symbol} -> ${outputLabel}`}
                 </Text>
               </GlassPill>
 
@@ -972,6 +1210,56 @@ const styles = StyleSheet.create({
   panelDesc: {
     fontSize: 12,
     lineHeight: 17,
+    color: SUNLIT_COLORS.textSecondary,
+  },
+  outputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  outputPills: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  compactTogglePill: {
+    minWidth: 74,
+    minHeight: 36,
+    paddingHorizontal: 14,
+  },
+  accentToggleText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.accent,
+  },
+  balanceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  balanceHintText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  sizePresetRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  sizePresetPill: {
+    flex: 1,
+    minHeight: 38,
+    paddingHorizontal: 10,
+  },
+  sizePresetText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  quoteNoteText: {
+    fontSize: 11,
     color: SUNLIT_COLORS.textSecondary,
   },
   codeBox: {

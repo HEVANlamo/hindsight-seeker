@@ -5,12 +5,16 @@ import type {
   DailyChallengeResponse,
   EndlessDeckResponse,
   HealthResponse,
+  PredictionLedgerEntry,
   RadarResponse,
+  RecordPredictionRequest,
+  RegisterPushTokenRequest,
   SeekerNonceResponse,
   SeekerVerifyRequest,
   SeekerVerifyResponse,
   TokenAuditResponse,
   TokenSearchResponse,
+  TrackRecordResponse,
   TradeGuardRequest,
   TradeGuardResponse,
   TradeSwapRequest,
@@ -236,7 +240,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
         code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
         message: isTimeout
           ? 'Request timed out. Check your internet connection and retry.'
-          : 'Unable to reach TapCheck server. Check your internet connection.',
+          : 'Unable to reach Hindsight server. Check your internet connection.',
         cause: err,
       })
     } finally {
@@ -336,6 +340,28 @@ export function createApiClient(options: ApiClientOptions = {}) {
       const query = walletAddress ? `?wallet=${encodeURIComponent(walletAddress.trim())}` : ''
       return request<DeleteAlertResponse>(`/api/alerts/${encodeURIComponent(id.trim())}${query}`, {
         method: 'DELETE',
+      })
+    },
+    getTrackRecord(): Promise<TrackRecordResponse> {
+      return request<TrackRecordResponse>('/api/predictions/track-record', { method: 'GET' })
+    },
+    recordPrediction(
+      payload: RecordPredictionRequest,
+    ): Promise<{ entry: PredictionLedgerEntry; trackRecord: TrackRecordResponse }> {
+      return request<{ entry: PredictionLedgerEntry; trackRecord: TrackRecordResponse }>(
+        '/api/predictions/record',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      )
+    },
+    registerPushToken(
+      payload: RegisterPushTokenRequest,
+    ): Promise<{ ok: true; walletAddress: string }> {
+      return request<{ ok: true; walletAddress: string }>('/api/alerts/push-token', {
+        method: 'POST',
+        body: JSON.stringify(payload),
       })
     },
   }

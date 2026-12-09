@@ -2,9 +2,12 @@ import React from 'react'
 import { afterEach, beforeAll, beforeEach, vi } from 'vitest'
 
 vi.mock('expo', () => ({
-  requireNativeView: vi.fn(() => ({ children, ...props }: Record<string, unknown>) =>
-    React.createElement('View', props, children as React.ReactNode),
-  ),
+  requireNativeView: vi.fn(() => {
+    const MockNativeView = ({ children, ...props }: Record<string, unknown>) =>
+      React.createElement('View', props, children as React.ReactNode)
+    MockNativeView.displayName = 'MockNativeView'
+    return MockNativeView
+  }),
   requireOptionalNativeModule: vi.fn(() => null),
   requireNativeModule: vi.fn(() => ({})),
   registerRootComponent: vi.fn(),
@@ -134,6 +137,18 @@ vi.mock('expo-camera', () => ({
   ],
 }))
 
+vi.mock('expo-constants', () => ({
+  default: {
+    expoConfig: {
+      extra: {
+        eas: {
+          projectId: '6e6c575d-360d-4575-aacd-b4f2da283380',
+        },
+      },
+    },
+  },
+}))
+
 vi.mock('expo-notifications', () => ({
   AndroidImportance: { HIGH: 6 },
   SchedulableTriggerInputTypes: { TIME_INTERVAL: 'timeInterval' },
@@ -142,6 +157,7 @@ vi.mock('expo-notifications', () => ({
   getPermissionsAsync: vi.fn(async () => ({ granted: true, canAskAgain: true })),
   requestPermissionsAsync: vi.fn(async () => ({ granted: true, canAskAgain: true })),
   scheduleNotificationAsync: vi.fn(async () => 'notif-id-1'),
+  getExpoPushTokenAsync: vi.fn(async () => ({ data: 'ExponentPushToken[mock-token]' })),
 }))
 
 vi.mock('expo-image-manipulator', () => ({

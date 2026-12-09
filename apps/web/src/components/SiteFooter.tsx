@@ -31,7 +31,16 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
               rel="noopener noreferrer"
               className="font-semibold text-[#0B1220] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF] hover:decoration-[#007AFF]"
             >
-              Data by CoinGecko
+              Data powered by CoinGecko
+            </a>{' '}
+            ·{' '}
+            <a
+              href="https://www.geckoterminal.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[#4B5565] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF]"
+            >
+              GeckoTerminal
             </a>
           </p>
         </div>

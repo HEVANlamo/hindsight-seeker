@@ -12,7 +12,13 @@ import Animated, {
 } from 'react-native-reanimated'
 import Svg, { Circle, Line, Path } from 'react-native-svg'
 
-export type AnimatedTabIconKind = 'mirror' | 'daily' | 'watch'
+export type AnimatedTabIconKind =
+  | 'forecast'
+  | 'track_record'
+  | 'alerts'
+  | 'mirror'
+  | 'daily'
+  | 'watch'
 
 export interface AnimatedTabIconProps {
   kind: AnimatedTabIconKind
@@ -66,7 +72,7 @@ export function AnimatedTabIcon({
       return
     }
 
-    if (kind === 'mirror') {
+    if (kind === 'forecast' || kind === 'mirror') {
       horizonScale.set(
         withSequence(
           withTiming(1.14, { duration: 220, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
@@ -82,6 +88,27 @@ export function AnimatedTabIcon({
         withSequence(
           withTiming(0.85, { duration: 90, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
           withTiming(0, { duration: 410, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        ),
+      )
+      return
+    }
+
+    if (kind === 'track_record') {
+      horizonScale.set(
+        withSequence(
+          withTiming(1.16, { duration: 200, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(1, { duration: 280, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        ),
+      )
+      pulseRingScale.set(0.85)
+      pulseRingOpacity.set(0)
+      pulseRingScale.set(
+        withTiming(1.6, { duration: 480, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+      )
+      pulseRingOpacity.set(
+        withSequence(
+          withTiming(0.8, { duration: 90, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(0, { duration: 390, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
         ),
       )
       return
@@ -236,7 +263,7 @@ export function AnimatedTabIcon({
     transform: [{ rotateZ: `${bellRotate.get().toFixed(1)}deg` }],
   }))
 
-  if (kind === 'mirror') {
+  if (kind === 'forecast' || kind === 'mirror') {
     return (
       <View testID={testID} style={[styles.box, { width: size, height: size }]}>
         <Animated.View style={[StyleSheet.absoluteFill, styles.center, horizonStyle]}>
@@ -274,6 +301,40 @@ export function AnimatedTabIcon({
         >
           <Svg width={size} height={size} viewBox="0 0 24 24">
             <Circle cx={18.2} cy={6.4} r={3.4} fill="none" stroke={color} strokeWidth={1.3} />
+          </Svg>
+        </Animated.View>
+      </View>
+    )
+  }
+
+  if (kind === 'track_record') {
+    return (
+      <View testID={testID} style={[styles.box, { width: size, height: size }]}>
+        <Animated.View style={[StyleSheet.absoluteFill, styles.center, horizonStyle]}>
+          <Svg width={size} height={size} viewBox="0 0 24 24">
+            <Path
+              d="M12 2.8 L19 5.6 V11.4 C19 15.8 16 19.4 12 21 C8 19.4 5 15.8 5 11.4 V5.6 L12 2.8 Z"
+              fill={focused ? color : 'none'}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinejoin="round"
+            />
+            <Path
+              d="M8.8 12.1 L11 14.3 L15.4 9.7"
+              fill="none"
+              stroke={focused ? '#FFFFFF' : color}
+              strokeWidth={1.9}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </Svg>
+        </Animated.View>
+        <Animated.View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFill, styles.center, pulseRingStyle]}
+        >
+          <Svg width={size} height={size} viewBox="0 0 24 24">
+            <Circle cx={12} cy={12} r={8.2} fill="none" stroke={color} strokeWidth={1.2} />
           </Svg>
         </Animated.View>
       </View>

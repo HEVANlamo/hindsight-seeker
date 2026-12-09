@@ -823,6 +823,7 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
         </TapCheckWalletProvider>,
       )
 
+      await fireEvent.press(await guardScreen.findByTestId('tab-devnet-memo'))
       await waitFor(() => {
         expect(guardScreen.getByTestId('sign-devnet-memo-button')).toBeTruthy()
       })

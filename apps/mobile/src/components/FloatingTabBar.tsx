@@ -25,16 +25,16 @@ const TAB_META: Record<
   { label: string; iconKind: AnimatedTabIconKind }
 > = {
   index: {
-    label: 'Sell Check',
-    iconKind: 'mirror',
+    label: 'Forecast',
+    iconKind: 'forecast',
   },
   shield: {
-    label: 'Train',
-    iconKind: 'daily',
+    label: 'Track Record',
+    iconKind: 'track_record',
   },
   alerts: {
-    label: 'Alarms',
-    iconKind: 'watch',
+    label: 'Alerts',
+    iconKind: 'alerts',
   },
 }
 
@@ -449,7 +449,7 @@ export function FloatingTabBar({
                 const options = descriptor?.options
                 const meta = TAB_META[route.name] ?? {
                   label: options?.title ?? route.name,
-                  iconKind: 'mirror' as AnimatedTabIconKind,
+                  iconKind: 'forecast' as AnimatedTabIconKind,
                 }
                 const badgeCount = badges?.[route.name] ?? badges?.[route.key] ?? 0
 

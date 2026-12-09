@@ -1,10 +1,24 @@
-import { AlertCircle, Download, GripHorizontal, RefreshCw, Terminal } from 'lucide-react';
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  Download,
+  GripHorizontal,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  TrendingUp,
+} from 'lucide-react';
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { mediaManifest } from '../config/mediaManifest';
 import {
   buildSmoothChartPaths,
   computeExitTimingSignal,
+  computePositionPlan,
+  type EnsembleAction,
   type ExitTimingVerdict,
+  formatEnsembleActionLabel,
   type TokenAuditResponse,
 } from '../lib/exitSignal';
 import {
@@ -17,6 +31,7 @@ import {
   roundTargetPrice,
 } from '../lib/tokens';
 
+const APP_VERSION_LABEL = 'v5.0.0';
 const VIEWBOX_WIDTH = 520;
 const VIEWBOX_HEIGHT = 224;
 const PLOT_TOP = 24;
@@ -37,6 +52,23 @@ const TARGET_PRESETS: readonly PresetOption[] = [
   { id: 'plus15', label: '+15%', multiplier: 1.15 },
   { id: 'plus30', label: '+30%', multiplier: 1.3 },
   { id: 'dip8', label: '-8% Dip', multiplier: 0.92, isDip: true },
+] as const;
+
+type PositionPresetId = 'neg20' | 'even' | 'plus50' | 'twox' | 'custom';
+
+interface PositionPreset {
+  readonly id: PositionPresetId;
+  readonly label: string;
+  /** Entry = spotPrice / divisor so unrealized PnL equals the preset label. */
+  readonly divisor: number;
+}
+
+const POSITION_PRESETS: readonly PositionPreset[] = [
+  { id: 'neg20', label: '-20%', divisor: 0.8 },
+  { id: 'even', label: 'Even', divisor: 1.0 },
+  { id: 'plus50', label: '+50%', divisor: 1.5 },
+  { id: 'twox', label: '2x', divisor: 2.0 },
+  { id: 'custom', label: 'Custom Entry', divisor: 1.0 },
 ] as const;
 
 function verdictStyle(verdict: ExitTimingVerdict): {
@@ -78,6 +110,58 @@ function verdictStyle(verdict: ExitTimingVerdict): {
   }
 }
 
+function ensembleActionStyle(action: EnsembleAction): {
+  bg: string;
+  text: string;
+  border: string;
+  dot: string;
+} {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return {
+        bg: 'bg-[#DCFCE7]',
+        text: 'text-[#15803D]',
+        border: 'border-[#16A34A]/30',
+        dot: 'bg-[#16A34A]',
+      };
+    case 'SCALE_OUT':
+      return {
+        bg: 'bg-[#FEF3C7]',
+        text: 'text-[#B45309]',
+        border: 'border-[#D97706]/30',
+        dot: 'bg-[#D97706]',
+      };
+    case 'STOP_LOSS_RISK':
+      return {
+        bg: 'bg-[#FFE4E6]',
+        text: 'text-[#B91C1C]',
+        border: 'border-[#DC2626]/30',
+        dot: 'bg-[#DC2626]',
+      };
+    case 'HOLD':
+      return {
+        bg: 'bg-[#E0F2FE]',
+        text: 'text-[#0369A1]',
+        border: 'border-[#0EA5E9]/30',
+        dot: 'bg-[#0EA5E9]',
+      };
+    case 'WAIT_NO_EDGE':
+    default:
+      return {
+        bg: 'bg-[#F1F5F9]',
+        text: 'text-[#475569]',
+        border: 'border-[#CBD5E1]',
+        dot: 'bg-[#64748B]',
+      };
+  }
+}
+
+function formatModelAgreementBadge(agreementCount: number): string {
+  if (agreementCount >= 3) return '3/3 Models Agree';
+  if (agreementCount === 2) return '2/3 Models Agree';
+  return 'Mixed';
+}
+
 function priceToPlotY(price: number, minBound: number, maxBound: number): number {
   const span = Math.max(1e-12, maxBound - minBound);
   const ratio = Math.min(1, Math.max(0, (price - minBound) / span));
@@ -90,8 +174,28 @@ function plotYToPrice(y: number, minBound: number, maxBound: number): number {
   return minBound + ratio * (maxBound - minBound);
 }
 
-export function LiveSellCheckHero() {
-  const [selectedMint, setSelectedMint] = useState<string>(FEATURED_SOLANA_COINS[0].mint);
+export interface LiveSellCheckHeroProps {
+  selectedMint?: string;
+  onSelectMint?: (mint: string) => void;
+}
+
+export function LiveSellCheckHero({
+  selectedMint: controlledMint,
+  onSelectMint,
+}: LiveSellCheckHeroProps = {}) {
+  const [internalMint, setInternalMint] = useState<string>(FEATURED_SOLANA_COINS[0].mint);
+  const selectedMint = controlledMint ?? internalMint;
+  const selectMint = useCallback(
+    (mint: string) => {
+      if (onSelectMint) {
+        onSelectMint(mint);
+      } else {
+        setInternalMint(mint);
+      }
+    },
+    [onSelectMint],
+  );
+
   const [audit, setAudit] = useState<TokenAuditResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -100,11 +204,33 @@ export function LiveSellCheckHero() {
   const [activePresetId, setActivePresetId] = useState<string | null>('plus15');
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
+  const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
+  const [customEntryInput, setCustomEntryInput] = useState<string>('');
+
   const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingRef = useRef<boolean>(false);
 
-  const selectedCoin = useMemo(
-    () => FEATURED_SOLANA_COINS.find((c) => c.mint === selectedMint) ?? FEATURED_SOLANA_COINS[0],
+  const selectedCoin = useMemo(() => {
+    const featured = FEATURED_SOLANA_COINS.find((c) => c.mint === selectedMint);
+    if (featured) return featured;
+    const loadedSymbol =
+      audit && audit.mint === selectedMint && audit.token?.symbol
+        ? audit.token.symbol
+        : selectedMint.slice(0, 6);
+    const loadedName =
+      audit && audit.mint === selectedMint && audit.token?.name
+        ? audit.token.name
+        : 'Tracked Solana Token';
+    return {
+      symbol: loadedSymbol,
+      name: loadedName,
+      mint: selectedMint,
+      category: 'Tracked Token',
+    };
+  }, [selectedMint, audit]);
+
+  const isCustomSelectedMint = useMemo(
+    () => !FEATURED_SOLANA_COINS.some((c) => c.mint === selectedMint),
     [selectedMint],
   );
 
@@ -132,8 +258,15 @@ export function LiveSellCheckHero() {
           null;
         if (liveSpot && Number.isFinite(liveSpot) && liveSpot > 0) {
           setAudit(payload);
-          setTargetPriceUsd(roundTargetPrice(liveSpot * 1.15));
-          setActivePresetId('plus15');
+          const defaultTp = payload.ensembleForecast?.takeProfitZone?.tp1Usd;
+          if (defaultTp && Number.isFinite(defaultTp) && defaultTp > 0) {
+            setTargetPriceUsd(roundTargetPrice(defaultTp));
+            setActivePresetId(null);
+          } else {
+            setTargetPriceUsd(roundTargetPrice(liveSpot * 1.15));
+            setActivePresetId('plus15');
+          }
+          setCustomEntryInput(String(roundTargetPrice(liveSpot)));
         } else {
           setAudit(null);
           setTargetPriceUsd(null);
@@ -184,8 +317,9 @@ export function LiveSellCheckHero() {
 
   const liquidityUsd = audit?.primaryPool?.reserveUsd ?? null;
   const exitSlippagePct =
-    audit?.exitReality?.available && typeof audit.exitReality.exitSlippagePct === 'number'
-      ? audit.exitReality.exitSlippagePct
+    audit?.exitReality?.available &&
+    typeof (audit.exitReality.exit1kSlippagePct ?? audit.exitReality.exitSlippagePct) === 'number'
+      ? (audit.exitReality.exit1kSlippagePct ?? audit.exitReality.exitSlippagePct ?? null)
       : null;
 
   const signal = useMemo(
@@ -199,7 +333,11 @@ export function LiveSellCheckHero() {
     [spotPrice, validCandles, liquidityUsd, exitSlippagePct],
   );
 
-  // Fixed Y-domain per loaded coin so dragging the target rail never causes the curve to rescale.
+  const forecast = audit?.ensembleForecast?.available ? audit.ensembleForecast : null;
+  const tpZone = forecast?.takeProfitZone ?? null;
+  const slZone = forecast?.stopLossZone ?? null;
+
+  // Fixed Y-domain per loaded coin (including TP/SL bands) so dragging the target rail never causes the curve to rescale.
   const { minBound, maxBound, linePath, areaPath, spotY, lastPoint } = useMemo(() => {
     if (!spotPrice) {
       return {
@@ -214,8 +352,10 @@ export function LiveSellCheckHero() {
 
     const low = signal.low24hUsd ?? spotPrice;
     const high = signal.high24hUsd ?? spotPrice;
-    const computedMin = Math.min(low * 0.985, spotPrice * 0.86);
-    const computedMax = Math.max(high * 1.015, spotPrice * 1.35);
+    const slFloor = slZone ? Math.max(spotPrice * 0.65, slZone.slUsd * 0.97) : spotPrice * 0.86;
+    const tpCeil = tpZone ? Math.min(spotPrice * 1.65, tpZone.tp2Usd * 1.04) : spotPrice * 1.35;
+    const computedMin = Math.min(low * 0.985, spotPrice * 0.86, slFloor);
+    const computedMax = Math.max(high * 1.015, spotPrice * 1.35, tpCeil);
 
     if (validCandles.length === 0) {
       const y = priceToPlotY(spotPrice, computedMin, computedMax);
@@ -252,14 +392,17 @@ export function LiveSellCheckHero() {
       spotY: priceToPlotY(spotPrice, computedMin, computedMax),
       lastPoint: points[points.length - 1],
     };
-  }, [spotPrice, validCandles, signal.low24hUsd, signal.high24hUsd]);
+  }, [spotPrice, validCandles, signal.low24hUsd, signal.high24hUsd, tpZone, slZone]);
 
   const effectiveTarget = useMemo(() => {
     if (targetPriceUsd !== null && Number.isFinite(targetPriceUsd) && targetPriceUsd > 0) {
       return targetPriceUsd;
     }
+    if (tpZone?.tp1Usd && Number.isFinite(tpZone.tp1Usd) && tpZone.tp1Usd > 0) {
+      return roundTargetPrice(tpZone.tp1Usd);
+    }
     return spotPrice ? roundTargetPrice(spotPrice * 1.15) : null;
-  }, [targetPriceUsd, spotPrice]);
+  }, [targetPriceUsd, spotPrice, tpZone]);
 
   const targetY = useMemo(() => {
     if (!effectiveTarget || !spotPrice) {
@@ -346,33 +489,44 @@ export function LiveSellCheckHero() {
     setActivePresetId(preset.id);
   };
 
-  const projectedPositionAtTarget = useMemo(() => {
-    if (deltaPct === null) return null;
-    return 1000 * (1 + deltaPct / 100);
-  }, [deltaPct]);
-
-  const keep1kAfterSlippage = useMemo(() => {
-    if (
-      audit?.exitReality?.available &&
-      typeof audit.exitReality.exit1kUsd === 'number' &&
-      Number.isFinite(audit.exitReality.exit1kUsd)
-    ) {
-      return audit.exitReality.exit1kUsd;
+  // Position Plan derivation
+  const currentPositionPlan = useMemo(() => {
+    if (!spotPrice) return null;
+    const preset = POSITION_PRESETS.find((p) => p.id === positionPresetId) ?? POSITION_PRESETS[1];
+    let entryPrice = spotPrice / preset.divisor;
+    if (positionPresetId === 'custom') {
+      const parsed = Number(customEntryInput);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        entryPrice = parsed;
+      }
     }
-    return signal.estimatedKeep1kUsd;
-  }, [audit, signal.estimatedKeep1kUsd]);
-
-  const netKeepAtTarget = useMemo(() => {
-    if (projectedPositionAtTarget === null) return null;
-    if (exitSlippagePct === null) return projectedPositionAtTarget;
-    return Math.max(0, projectedPositionAtTarget * (1 - Math.abs(exitSlippagePct) / 100));
-  }, [projectedPositionAtTarget, exitSlippagePct]);
+    return computePositionPlan(audit?.ensembleForecast, spotPrice, entryPrice, preset.label);
+  }, [spotPrice, positionPresetId, customEntryInput, audit?.ensembleForecast]);
 
   const change24h = audit?.token?.priceChange24hPct ?? audit?.primaryPool?.priceChange24hPct ?? null;
   const vStyle = verdictStyle(signal.verdict);
+  const eStyle = ensembleActionStyle(forecast?.action ?? 'WAIT_NO_EDGE');
 
   const shadedTopY = Math.min(spotY, targetY);
   const shadedHeight = Math.abs(targetY - spotY);
+
+  // TP1-TP2 green zone and SL red zone coordinates
+  const tpBandCoords = useMemo(() => {
+    if (!tpZone || !spotPrice) return null;
+    const yTp2 = priceToPlotY(tpZone.tp2Usd, minBound, maxBound);
+    const yTp1 = priceToPlotY(tpZone.tp1Usd, minBound, maxBound);
+    const top = Math.min(yTp1, yTp2);
+    const height = Math.max(8, Math.abs(yTp1 - yTp2));
+    return { top, height, yTp1, yTp2 };
+  }, [tpZone, spotPrice, minBound, maxBound]);
+
+  const slBandCoords = useMemo(() => {
+    if (!slZone || !spotPrice) return null;
+    const ySl = priceToPlotY(slZone.slUsd, minBound, maxBound);
+    const top = Math.min(ySl, PLOT_BOTTOM);
+    const height = Math.max(8, PLOT_BOTTOM - top);
+    return { top, height, ySl };
+  }, [slZone, spotPrice, minBound, maxBound]);
 
   const liveRangePct = Math.min(100, Math.max(0, signal.rangePositionPct));
   const liveRangeColor =
@@ -396,7 +550,6 @@ export function LiveSellCheckHero() {
   }, [effectiveTarget, signal.low24hUsd, signal.high24hUsd]);
 
   const targetPillLabel = `${isDipTarget ? 'Dip ' : 'Target '}${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`;
-  // Dynamically size pill width to fit long sub-cent prices (e.g., BONK) and high prices (cbBTC) cleanly inside PLOT_RIGHT.
   const targetPillWidth = Math.min(
     PLOT_RIGHT - PLOT_LEFT - 68,
     Math.max(176, Math.ceil(targetPillLabel.length * 7.2 + 28)),
@@ -407,17 +560,32 @@ export function LiveSellCheckHero() {
       ? (audit.token?.symbol ?? selectedCoin.symbol)
       : (audit?.token?.symbol ?? selectedCoin.symbol);
 
+  // Proof Tile metrics
+  const analogSampleCount = forecast?.analogSummary?.sampleCount ?? 50;
+  const analogDropCount =
+    forecast?.analogSummary != null
+      ? Math.round((forecast.analogSummary.dropRatePct / 100) * analogSampleCount)
+      : null;
+
+  const slip1k = audit?.exitReality?.exit1kSlippagePct ?? audit?.exitReality?.exitSlippagePct ?? null;
+  const slip5k = audit?.exitReality?.exit5kSlippagePct ?? null;
+  const slip25k = audit?.exitReality?.exit25kSlippagePct ?? null;
+
+  const rugCheck = audit?.rugCheck;
+  const top10Pct = audit?.topHolders?.available ? audit.topHolders.top10Pct : null;
+  const dexFlow = audit?.dexFlow;
+
   return (
     <section
       id="live-sell-check"
       className="sunlit-ambient-hero scroll-mt-16 border-b border-[#DCE5F2]/80 pb-16 pt-10 sm:pb-24 sm:pt-14"
     >
-      <div className="mx-auto grid max-w-6xl items-center gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-10 lg:px-8">
+      <div className="mx-auto grid max-w-6xl items-start gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-10 lg:px-8">
         {/* Left editorial column */}
-        <div className="lg:col-span-5">
+        <div className="lg:col-span-5 lg:pt-4">
           <div className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#4B5565] shadow-2xs">
             <span className="h-2 w-2 rounded-full bg-[#16A34A]" aria-hidden="true" />
-            <span>Solana Seeker · Android {mediaManifest.appVersion}</span>
+            <span>Solana Seeker · Android {APP_VERSION_LABEL}</span>
           </div>
 
           <h1 className="mt-5 font-[family-name:var(--font-display)] text-[36px] font-extrabold leading-[1.08] tracking-[-0.03em] text-[#0B1220] sm:text-[44px] lg:text-[48px]">
@@ -425,9 +593,9 @@ export function LiveSellCheckHero() {
           </h1>
 
           <p className="mt-5 max-w-[54ch] text-[16px] leading-[1.65] text-[#4B5565] sm:text-[17px]">
-            Hindsight pairs live CoinGecko Onchain exit signals with Jupiter $1,000 slippage reality
-            before you swap. Audit your real 30-day wallet exits, sharpen timing on blind
-            candlestick drills, and pin targets straight to your Seeker home widget.
+            Hindsight pairs a 3-model neural exit forecast (1D-CNN, LightGBM, and Top-50 Analogs)
+            with live Jupiter $1k/$5k/$25k slippage reality, RugCheck safety, and an on-chain
+            SHA-256 track record before you sell.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center gap-3">
@@ -438,19 +606,22 @@ export function LiveSellCheckHero() {
               className="inline-flex items-center justify-center gap-2 rounded-full bg-[#007AFF] px-5 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#0062CC]"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Download Android APK ({mediaManifest.appVersion})</span>
+              <span>Download Android APK ({APP_VERSION_LABEL})</span>
             </a>
 
             <a
-              href="#architecture"
+              href="#track-record"
               onClick={(e) => {
                 e.preventDefault();
-                document.querySelector('#architecture')?.scrollIntoView({ behavior: 'smooth' });
+                const el = document.querySelector('#track-record');
+                if (el && typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ behavior: 'smooth' });
+                }
               }}
               className="inline-flex items-center justify-center gap-2 rounded-full border border-[#DCE5F2] bg-white/90 px-5 py-3 text-sm font-semibold text-[#0B1220] shadow-2xs transition-colors hover:bg-white"
             >
               <Terminal className="h-4 w-4 text-[#4B5565]" aria-hidden="true" />
-              <span>Inspect Live API</span>
+              <span>Live Track Record</span>
             </a>
           </div>
 
@@ -465,16 +636,16 @@ export function LiveSellCheckHero() {
               rel="noopener noreferrer"
               className="font-semibold text-[#0B1220] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF] hover:decoration-[#007AFF]"
             >
-              Data by CoinGecko
+              Data powered by CoinGecko
             </a>
           </p>
         </div>
 
-        {/* Right column: Live Browser Draggable Sell-Check Instrument */}
+        {/* Right column: Live 3-Model Neural Exit Instrument */}
         <div className="lg:col-span-7">
           <div
             className="sunlit-glass-instrument rounded-[26px] p-4 sm:p-6"
-            aria-label="Live browser Sell-Check instrument"
+            aria-label="Live 3-Model Neural Exit Forecast instrument"
           >
             {/* Coin selector pills */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DCE5F2]/80 pb-3.5">
@@ -487,7 +658,7 @@ export function LiveSellCheckHero() {
                       type="button"
                       role="tab"
                       aria-selected={active}
-                      onClick={() => setSelectedMint(coin.mint)}
+                      onClick={() => selectMint(coin.mint)}
                       className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
                         active
                           ? 'bg-[#0B1220] text-white shadow-2xs'
@@ -498,6 +669,17 @@ export function LiveSellCheckHero() {
                     </button>
                   );
                 })}
+                {isCustomSelectedMint && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={true}
+                    onClick={() => selectMint(selectedMint)}
+                    className="rounded-full bg-[#007AFF] px-3 py-1.5 text-xs font-semibold text-white shadow-2xs"
+                  >
+                    {displayedSymbol}
+                  </button>
+                )}
               </div>
 
               <button
@@ -524,10 +706,11 @@ export function LiveSellCheckHero() {
                     <div className="h-4 w-28 animate-pulse rounded-md bg-[#E7EDF6]" />
                     <div className="h-9 w-40 animate-pulse rounded-lg bg-[#E7EDF6]" />
                   </div>
-                  <div className="h-7 w-24 animate-pulse rounded-full bg-[#E7EDF6]" />
+                  <div className="h-7 w-28 animate-pulse rounded-full bg-[#E7EDF6]" />
                 </div>
                 <div className="mt-5 h-[224px] w-full animate-pulse rounded-2xl bg-[#E7EDF6]/75" />
-                <div className="mt-4 grid grid-cols-3 gap-3">
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="h-16 animate-pulse rounded-xl bg-[#E7EDF6]/75" />
                   <div className="h-16 animate-pulse rounded-xl bg-[#E7EDF6]/75" />
                   <div className="h-16 animate-pulse rounded-xl bg-[#E7EDF6]/75" />
                   <div className="h-16 animate-pulse rounded-xl bg-[#E7EDF6]/75" />
@@ -566,7 +749,7 @@ export function LiveSellCheckHero() {
             {/* Live data instrument */}
             {audit && spotPrice !== null && (
               <div className={`pt-4 transition-opacity ${loading ? 'opacity-65' : 'opacity-100'}`}>
-                {/* Spot price + exit verdict header */}
+                {/* Spot price + Neural Ensemble Action Pill + Model Agreement */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
@@ -576,6 +759,11 @@ export function LiveSellCheckHero() {
                       <span className="text-xs font-medium text-[#64748B]">
                         {audit.token?.name ?? selectedCoin.name}
                       </span>
+                      {audit.marketRegime && (
+                        <span className="rounded-full border border-[#DCE5F2] bg-white/80 px-2 py-0.5 text-[10px] font-semibold text-[#4B5565]">
+                          {audit.marketRegime.regimeLabel.replace('_', '-')}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 flex items-baseline gap-2.5">
                       <span
@@ -598,27 +786,151 @@ export function LiveSellCheckHero() {
                     </div>
                   </div>
 
-                  <div className="flex flex-col items-end gap-1">
-                    <span
-                      data-testid="exit-verdict-badge"
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${vStyle.bg} ${vStyle.text} ${vStyle.border}`}
-                    >
-                      <span className={`h-1.5 w-1.5 rounded-full ${vStyle.dot}`} aria-hidden="true" />
-                      {signal.shortBadge}
-                    </span>
-                    <span className="tabular-nums text-[11px] font-medium text-[#64748B]">
-                      {signal.rangePositionPct}% of 24h range
-                    </span>
+                  <div className="flex flex-col items-end gap-1.5">
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                      {forecast ? (
+                        <span
+                          data-testid="ensemble-action-pill"
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${eStyle.bg} ${eStyle.text} ${eStyle.border}`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${eStyle.dot}`} aria-hidden="true" />
+                          {formatEnsembleActionLabel(forecast.action)}
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="exit-verdict-badge"
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${vStyle.bg} ${vStyle.text} ${vStyle.border}`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${vStyle.dot}`} aria-hidden="true" />
+                          {signal.shortBadge}
+                        </span>
+                      )}
+
+                      {forecast?.modelBreakdown && (
+                        <span
+                          data-testid="model-agreement-badge"
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                            forecast.modelBreakdown.agreementCount === 3
+                              ? 'border-[#007AFF]/25 bg-[#007AFF]/10 text-[#0062CC]'
+                              : 'border-[#DCE5F2] bg-white text-[#4B5565]'
+                          }`}
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          {formatModelAgreementBadge(forecast.modelBreakdown.agreementCount)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[11px] font-medium text-[#64748B]">
+                      {forecast && (
+                        <span
+                          data-testid="exit-verdict-badge"
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${vStyle.bg} ${vStyle.text}`}
+                        >
+                          {signal.shortBadge}
+                        </span>
+                      )}
+                      <span className="tabular-nums">{signal.rangePositionPct}% of 24h range</span>
+                    </div>
                   </div>
                 </div>
 
-                {/* Draggable 24h SVG Chart */}
-                <div className="relative mt-4 overflow-hidden rounded-2xl border border-[#DCE5F2] bg-[#FAFBFD] p-2">
-                  <div className="flex items-center justify-between px-2 pb-1 text-[11px] font-medium text-[#64748B]">
+                {/* 3-Model Neural Forecast Summary + Horizons + Breakdown */}
+                {forecast && (
+                  <div
+                    data-testid="neural-forecast-panel"
+                    className="mt-3.5 rounded-2xl border border-[#DCE5F2] bg-white/90 p-3.5"
+                  >
+                    {forecast.safetyCapApplied && forecast.safetyCapReason && (
+                      <div
+                        data-testid="safety-cap-banner"
+                        className="mb-2.5 flex items-center gap-2 rounded-xl border border-[#DC2626]/25 bg-[#FFE4E6]/70 px-3 py-1.5 text-xs font-semibold text-[#B91C1C]"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Safety Cap Active: {forecast.safetyCapReason}</span>
+                      </div>
+                    )}
+
+                    <p
+                      data-testid="ensemble-plain-summary"
+                      className="text-xs leading-[1.55] font-medium text-[#0B1220] sm:text-[13px]"
+                    >
+                      {forecast.plainSummary}
+                    </p>
+
+                    {/* 4h / 12h / 24h Drop Risk & 24h Upside */}
+                    <div
+                      data-testid="horizon-probabilities"
+                      className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"
+                    >
+                      <div className="rounded-xl bg-[#F5F7FB] px-2.5 py-2">
+                        <div className="text-[10px] font-medium text-[#64748B]">4h Drop Risk</div>
+                        <div className="tabular-nums mt-0.5 text-sm font-bold text-[#0B1220]">
+                          {forecast.dropProb4hPct !== null ? `${forecast.dropProb4hPct.toFixed(1)}%` : '--'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#F5F7FB] px-2.5 py-2">
+                        <div className="text-[10px] font-medium text-[#64748B]">12h Drop Risk</div>
+                        <div className="tabular-nums mt-0.5 text-sm font-bold text-[#0B1220]">
+                          {forecast.dropProb12hPct !== null ? `${forecast.dropProb12hPct.toFixed(1)}%` : '--'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#F5F7FB] px-2.5 py-2">
+                        <div className="text-[10px] font-medium text-[#64748B]">24h Drop Risk</div>
+                        <div className="tabular-nums mt-0.5 text-sm font-bold text-[#B91C1C]">
+                          {forecast.dropProb24hPct !== null ? `${forecast.dropProb24hPct.toFixed(1)}%` : '--'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#F5F7FB] px-2.5 py-2">
+                        <div className="text-[10px] font-medium text-[#64748B]">24h Upside Odds</div>
+                        <div className="tabular-nums mt-0.5 text-sm font-bold text-[#15803D]">
+                          {forecast.upsideProb24hPct !== null ? `${forecast.upsideProb24hPct.toFixed(1)}%` : '--'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3-Model Breakdown */}
+                    {forecast.modelBreakdown && (
+                      <div
+                        data-testid="model-breakdown"
+                        className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#E7EDF6] pt-2.5 text-[11px]"
+                      >
+                        <span className="font-semibold text-[#64748B]">3-Model 24h Drop Votes:</span>
+                        <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                          <span className="rounded-full bg-[#F5F7FB] px-2.5 py-0.5 font-semibold text-[#0B1220]">
+                            1D-CNN {forecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
+                          </span>
+                          <span className="rounded-full bg-[#F5F7FB] px-2.5 py-0.5 font-semibold text-[#0B1220]">
+                            LightGBM {forecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
+                          </span>
+                          <span className="rounded-full bg-[#F5F7FB] px-2.5 py-0.5 font-semibold text-[#0B1220]">
+                            Top-50 Analogs {forecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Draggable 24h SVG Chart with TP1-TP2 Green Zone & SL Red Zone */}
+                <div className="relative mt-3.5 overflow-hidden rounded-2xl border border-[#DCE5F2] bg-[#FAFBFD] p-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2 pb-1 text-[11px] font-medium text-[#64748B]">
                     <span>Drag target rail on 24h curve</span>
-                    <span className="tabular-nums">
-                      24h {formatUsd(signal.low24hUsd)} – {formatUsd(signal.high24hUsd)}
-                    </span>
+                    <div className="flex items-center gap-2.5 tabular-nums">
+                      {tpZone && (
+                        <span className="text-[#15803D] font-semibold">
+                          TP {formatUsd(tpZone.tp1Usd)}–{formatUsd(tpZone.tp2Usd)}
+                        </span>
+                      )}
+                      {slZone && (
+                        <span className="text-[#B91C1C] font-semibold">
+                          SL {formatUsd(slZone.slUsd)}
+                        </span>
+                      )}
+                      <span>
+                        24h {formatUsd(signal.low24hUsd)}–{formatUsd(signal.high24hUsd)}
+                      </span>
+                    </div>
                   </div>
 
                   <svg
@@ -639,12 +951,20 @@ export function LiveSellCheckHero() {
                         <stop offset="100%" stopColor="#007AFF" stopOpacity="0.01" />
                       </linearGradient>
                       <linearGradient id="hindsightProfitZone" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#16A34A" stopOpacity="0.18" />
+                        <stop offset="0%" stopColor="#16A34A" stopOpacity="0.16" />
                         <stop offset="100%" stopColor="#16A34A" stopOpacity="0.05" />
                       </linearGradient>
                       <linearGradient id="hindsightDipZone" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor="#0EA5E9" stopOpacity="0.06" />
                         <stop offset="100%" stopColor="#0EA5E9" stopOpacity="0.2" />
+                      </linearGradient>
+                      <linearGradient id="hindsightTpBand" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#16A34A" stopOpacity="0.22" />
+                        <stop offset="100%" stopColor="#16A34A" stopOpacity="0.1" />
+                      </linearGradient>
+                      <linearGradient id="hindsightSlBand" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#DC2626" stopOpacity="0.12" />
+                        <stop offset="100%" stopColor="#DC2626" stopOpacity="0.22" />
                       </linearGradient>
                     </defs>
 
@@ -664,7 +984,55 @@ export function LiveSellCheckHero() {
                       );
                     })}
 
-                    {/* Shaded Profit / Dip zone between Spot and Target */}
+                    {/* Neural Take-Profit Zone (TP1 - TP2) */}
+                    {tpBandCoords && (
+                      <g data-testid="tp-zone-group">
+                        <rect
+                          data-testid="tp-zone-rect"
+                          x={PLOT_LEFT}
+                          y={tpBandCoords.top}
+                          width={PLOT_RIGHT - PLOT_LEFT}
+                          height={tpBandCoords.height}
+                          rx={4}
+                          fill="url(#hindsightTpBand)"
+                        />
+                        <text
+                          x={PLOT_LEFT + 6}
+                          y={Math.max(PLOT_TOP + 10, tpBandCoords.top + 11)}
+                          fontSize={9}
+                          fontWeight={700}
+                          fill="#15803D"
+                        >
+                          TP1–TP2
+                        </text>
+                      </g>
+                    )}
+
+                    {/* Neural Stop-Loss Zone (SL) */}
+                    {slBandCoords && (
+                      <g data-testid="sl-zone-group">
+                        <rect
+                          data-testid="sl-zone-rect"
+                          x={PLOT_LEFT}
+                          y={slBandCoords.top}
+                          width={PLOT_RIGHT - PLOT_LEFT}
+                          height={slBandCoords.height}
+                          rx={4}
+                          fill="url(#hindsightSlBand)"
+                        />
+                        <text
+                          x={PLOT_LEFT + 6}
+                          y={Math.min(PLOT_BOTTOM - 4, slBandCoords.top + 11)}
+                          fontSize={9}
+                          fontWeight={700}
+                          fill="#B91C1C"
+                        >
+                          SL Zone
+                        </text>
+                      </g>
+                    )}
+
+                    {/* Shaded Profit / Dip zone between Spot and Dragged Target */}
                     {shadedHeight > 1 && (
                       <rect
                         x={PLOT_LEFT}
@@ -711,14 +1079,14 @@ export function LiveSellCheckHero() {
                       strokeDasharray="4 4"
                       opacity={0.75}
                     />
-                    <circle cx={lastPoint.x} cy={lastPoint.y} r={4.5} fill="#007AFF" />
                     <circle
                       cx={lastPoint.x}
                       cy={lastPoint.y}
-                      r={8.5}
+                      r={9}
                       fill="#007AFF"
                       opacity={0.18}
                     />
+                    <circle cx={lastPoint.x} cy={lastPoint.y} r={4.5} fill="#007AFF" />
 
                     {/* Spot label tag */}
                     <g transform={`translate(${PLOT_LEFT + 4}, ${Math.min(PLOT_BOTTOM - 14, Math.max(PLOT_TOP + 12, spotY - 8))})`}>
@@ -755,7 +1123,6 @@ export function LiveSellCheckHero() {
                         strokeWidth={2.25}
                       />
 
-                      {/* Right-aligned dynamically sized draggable target pill */}
                       <g
                         transform={`translate(${targetPillX}, ${Math.min(
                           PLOT_BOTTOM - 16,
@@ -804,7 +1171,7 @@ export function LiveSellCheckHero() {
                           className="h-2.5 w-2.5 rounded-full border-2 border-[#0B1220] bg-white shadow-2xs"
                           aria-hidden="true"
                         />
-                        <span>Drag target</span>
+                        <span>Drag Target</span>
                       </span>
                     </div>
 
@@ -877,67 +1244,235 @@ export function LiveSellCheckHero() {
 
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B]">
                     <GripHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Drag rail or tap presets</span>
+                    <span data-testid="target-readout-price" className="tabular-nums font-bold text-[#0B1220]">
+                      {formatUsd(effectiveTarget)}
+                    </span>
+                    <span data-testid="target-readout-delta" className="tabular-nums">
+                      ({formatPct(deltaPct)} vs spot)
+                    </span>
                   </span>
                 </div>
 
-                {/* Live Exit Telemetry Readout */}
-                <div className="mt-4 grid gap-2.5 sm:grid-cols-3">
-                  <div className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3">
-                    <div className="text-[11px] font-medium text-[#64748B]">
-                      {isDipTarget ? 'Dip buy-back target' : 'Sell target'}
-                    </div>
-                    <div
-                      data-testid="target-readout-price"
-                      className="tabular-nums mt-1 text-base font-bold text-[#0B1220]"
-                    >
-                      {formatUsd(effectiveTarget)}
-                    </div>
-                    <div
-                      data-testid="target-readout-delta"
-                      className={`tabular-nums text-xs font-semibold ${
-                        isDipTarget ? 'text-[#0369A1]' : 'text-[#15803D]'
-                      }`}
-                    >
-                      {formatPct(deltaPct)} vs spot
+                {/* 1-Tap Position Plan */}
+                <div
+                  data-testid="position-plan-card"
+                  className="mt-3.5 rounded-2xl border border-[#DCE5F2] bg-white/90 p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#0B1220]">
+                      1-Tap Position Plan
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Position entry preset">
+                      {POSITION_PRESETS.map((preset) => {
+                        const active = positionPresetId === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => setPositionPresetId(preset.id)}
+                            className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#007AFF] text-white'
+                                : 'border border-[#DCE5F2] bg-[#FAFBFD] text-[#4B5565] hover:border-[#007AFF]/40 hover:text-[#0B1220]'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
-                  <div className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3">
-                    <div className="text-[11px] font-medium text-[#64748B]">
-                      $1,000 exit reality
+                  {positionPresetId === 'custom' && (
+                    <div className="mt-2.5 flex items-center gap-2">
+                      <label htmlFor="custom-entry-usd" className="text-[11px] font-semibold text-[#4B5565]">
+                        Your Entry (USD):
+                      </label>
+                      <input
+                        id="custom-entry-usd"
+                        data-testid="custom-entry-input"
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={customEntryInput}
+                        onChange={(e) => setCustomEntryInput(e.target.value)}
+                        placeholder={String(spotPrice)}
+                        className="tabular-nums w-36 rounded-xl border border-[#DCE5F2] bg-[#FAFBFD] px-2.5 py-1 text-xs font-semibold text-[#0B1220] focus:border-[#007AFF] focus:outline-none"
+                      />
+                    </div>
+                  )}
+
+                  {currentPositionPlan && (
+                    <div className="mt-2.5 flex flex-col gap-1.5 border-t border-[#E7EDF6] pt-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span
+                          data-testid="position-plan-pnl"
+                          className={`tabular-nums font-bold ${
+                            currentPositionPlan.unrealizedPnlPct >= 0
+                              ? 'text-[#15803D]'
+                              : 'text-[#B91C1C]'
+                          }`}
+                        >
+                          {formatPct(currentPositionPlan.unrealizedPnlPct)} ({currentPositionPlan.presetLabel})
+                        </span>
+                        <span className="tabular-nums text-[11px] font-medium text-[#4B5565]">
+                          {currentPositionPlan.tp1Usd !== null && currentPositionPlan.slUsd !== null
+                            ? `TP1 ${formatUsd(currentPositionPlan.tp1Usd)} · SL ${formatUsd(currentPositionPlan.slUsd)}`
+                            : 'Awaiting 48h history'}
+                        </span>
+                      </div>
+                      <p
+                        data-testid="position-plan-summary"
+                        className="text-xs leading-[1.55] text-[#4B5565]"
+                      >
+                        {currentPositionPlan.plainSummary}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* 4 Proof Tiles */}
+                <div
+                  data-testid="proof-tiles-grid"
+                  className="mt-3.5 grid gap-2.5 sm:grid-cols-2"
+                >
+                  {/* Tile 1: Historical Analogs & Hit Rate */}
+                  <div
+                    data-testid="proof-tile-analogs"
+                    className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-[#64748B]">
+                      <span className="inline-flex items-center gap-1">
+                        <TrendingUp className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
+                        Historical Analogs
+                      </span>
+                      <span className="tabular-nums text-[#0B1220]">
+                        {audit.historicalProof?.available && audit.historicalProof.hitRatePct !== null
+                          ? `${audit.historicalProof.hitRatePct.toFixed(1)}% hit rate`
+                          : 'Analogs live'}
+                      </span>
+                    </div>
+                    <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
+                      {audit.historicalProof?.available && audit.historicalProof.hitRatePct !== null
+                        ? `${audit.historicalProof.hitRatePct.toFixed(0)}% hit rate · ${analogDropCount ?? '--'}/${analogSampleCount} similar setups`
+                        : analogDropCount !== null
+                          ? `${analogDropCount}/${analogSampleCount} similar setups dropped`
+                          : 'Top-50 analog history pending'}
+                    </div>
+                    <div className="tabular-nums mt-0.5 text-[11px] text-[#4B5565]">
+                      {forecast?.analogSummary
+                        ? `Median 24h ${formatPct(forecast.analogSummary.medianReturn24hPct)} · ${audit.historicalProof?.correctSignals ?? 0}/${audit.historicalProof?.evaluatedSignals ?? 0} coin checks`
+                        : 'Requires 72h+ hourly candles'}
+                    </div>
+                  </div>
+
+                  {/* Tile 2: Jupiter $1k / $5k / $25k Exit Reality */}
+                  <div
+                    data-testid="proof-tile-jupiter"
+                    className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-[#64748B]">
+                      <span>Jupiter Exit Reality</span>
+                      <span className="tabular-nums text-[#0B1220]">
+                        Pool {formatCompactUsd(liquidityUsd)}
+                      </span>
                     </div>
                     <div
                       data-testid="exit-reality-readout"
-                      className="tabular-nums mt-1 text-base font-bold text-[#0B1220]"
+                      className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]"
                     >
-                      {keep1kAfterSlippage !== null
-                        ? `Keep ~${formatUsd(keep1kAfterSlippage)}`
+                      {audit.exitReality?.available && audit.exitReality.exit1kUsd !== null
+                        ? `$1k → ${formatUsd(audit.exitReality.exit1kUsd)}`
                         : 'Quote pending'}
                     </div>
-                    <div className="tabular-nums text-xs font-medium text-[#4B5565]">
-                      {exitSlippagePct !== null
-                        ? `$1,000 → -${Math.abs(exitSlippagePct).toFixed(2)}% slip`
+                    <div className="tabular-nums mt-0.5 text-[11px] text-[#4B5565]">
+                      {audit.exitReality?.available
+                        ? `$1k ${slip1k !== null ? `${Math.abs(slip1k).toFixed(2)}%` : '--'} · $5k ${slip5k !== null ? `${Math.abs(slip5k).toFixed(2)}%` : '--'} · $25k ${slip25k !== null ? `${Math.abs(slip25k).toFixed(2)}%` : '--'} slip`
                         : 'Jupiter route unavailable'}
                     </div>
                   </div>
 
-                  <div className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3">
-                    <div className="text-[11px] font-medium text-[#64748B]">
-                      {netKeepAtTarget !== null ? 'At target ($1,000 net)' : 'Top pool depth'}
+                  {/* Tile 3: RugCheck LP Safety & CoinGecko Pro Top-10 % */}
+                  <div
+                    data-testid="proof-tile-safety"
+                    className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-[#64748B]">
+                      <span className="inline-flex items-center gap-1">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
+                        LP Safety & Top-10
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                          rugCheck?.criticalRiskFlag
+                            ? 'bg-[#FFE4E6] text-[#B91C1C]'
+                            : rugCheck?.insiderRiskFlag
+                              ? 'bg-[#FEF3C7] text-[#B45309]'
+                              : 'bg-[#DCFCE7] text-[#15803D]'
+                        }`}
+                      >
+                        {rugCheck?.available
+                          ? rugCheck.criticalRiskFlag
+                            ? 'Critical Risk'
+                            : rugCheck.insiderRiskFlag
+                              ? 'Insider Warn'
+                              : 'RugCheck OK'
+                          : 'Checking'}
+                      </span>
                     </div>
-                    <div
-                      data-testid="projected-net-readout"
-                      className="tabular-nums mt-1 text-base font-bold text-[#0B1220]"
-                    >
-                      {netKeepAtTarget !== null
-                        ? `Keep ~${formatUsd(netKeepAtTarget)}`
-                        : formatCompactUsd(liquidityUsd)}
+                    <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
+                      {top10Pct !== null ? `Top-10: ${top10Pct.toFixed(1)}%` : 'Top-10: --'}
+                      {rugCheck?.available && rugCheck.lpLockedPct !== null
+                        ? ` · LP ${rugCheck.lpBurned ? 'Burned' : `${rugCheck.lpLockedPct.toFixed(0)}% Locked`}`
+                        : ''}
                     </div>
-                    <div className="tabular-nums text-xs font-medium text-[#4B5565]">
-                      {exitSlippagePct !== null
-                        ? `-${Math.abs(exitSlippagePct).toFixed(2)}% slip · Pool ${formatCompactUsd(liquidityUsd)}`
-                        : `Pool ${formatCompactUsd(liquidityUsd)}`}
+                    <div className="mt-0.5 text-[11px] text-[#4B5565]">
+                      {rugCheck?.available
+                        ? rugCheck.topRiskFlags.length > 0
+                          ? rugCheck.topRiskFlags.slice(0, 2).join(' · ')
+                          : `Mint ${rugCheck.mintAuthorityActive ? 'Active' : 'Renounced'} · Freeze ${rugCheck.freezeAuthorityActive ? 'Active' : 'Off'}`
+                        : 'CoinGecko Pro + RugCheck telemetry'}
+                    </div>
+                  </div>
+
+                  {/* Tile 4: DexScreener 5m vs 1h Flow + Paid Boost badge */}
+                  <div
+                    data-testid="proof-tile-flow"
+                    className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-[#64748B]">
+                      <span className="inline-flex items-center gap-1">
+                        <Activity className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
+                        5m vs 1h Flow
+                      </span>
+                      {dexFlow?.available && dexFlow.paidPromotionFlag ? (
+                        <span
+                          data-testid="paid-boost-badge"
+                          className="rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-bold text-[#B45309]"
+                        >
+                          Paid Boost ({dexFlow.paidBoostCount})
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-semibold text-[#64748B]">
+                          DexScreener
+                        </span>
+                      )}
+                    </div>
+                    <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
+                      {dexFlow?.available && dexFlow.buys5m !== null && dexFlow.sells5m !== null
+                        ? `5m: ${dexFlow.buys5m}B / ${dexFlow.sells5m}S`
+                        : '5m flow pending'}
+                    </div>
+                    <div className="tabular-nums mt-0.5 text-[11px] text-[#4B5565]">
+                      {dexFlow?.available && dexFlow.buys1h !== null && dexFlow.sells1h !== null
+                        ? `1h: ${dexFlow.buys1h}B / ${dexFlow.sells1h}S${
+                            dexFlow.buySellRatio1h !== null
+                              ? ` · ${(dexFlow.buySellRatio1h * 100).toFixed(0)}% buys`
+                              : ''
+                          }`
+                        : dexFlow?.unavailableReason === 'RATE_LIMITED'
+                          ? 'Live orderflow rate-limited — retrying'
+                          : 'Orderflow snapshot pending'}
                     </div>
                   </div>
                 </div>

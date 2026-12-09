@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Hindsight',
   slug: 'tapcheck',
-  version: '4.2.0',
+  version: '5.0.0',
   orientation: 'portrait',
   icon: './assets/images/icon.png',
   scheme: 'tapcheck',
@@ -21,7 +21,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   android: {
     package: 'com.tapcheck.app',
-    versionCode: 12,
+    versionCode: 13,
     backgroundColor: '#F5F7FB',
     userInterfaceStyle: 'light',
     adaptiveIcon: {
@@ -69,14 +69,14 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     [
       'expo-camera',
       {
-        cameraPermission: 'Allow TapCheck to use your camera to scan Solana token QR codes.',
+        cameraPermission: 'Allow Hindsight to use your camera to scan Solana token QR codes.',
         recordAudioAndroid: false,
       },
     ],
     [
       'expo-image-picker',
       {
-        photosPermission: 'Allow TapCheck to select QR code images from your gallery.',
+        photosPermission: 'Allow Hindsight to select QR code images from your gallery.',
         microphonePermission: false,
       },
     ],
@@ -93,12 +93,13 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
         widgets: [
           {
             name: 'TapCheckWidget',
-            label: 'TapCheck Risk X-Ray',
+            label: 'Hindsight Exit Radar',
             minWidth: '250dp',
             minHeight: '110dp',
             targetCellWidth: 4,
             targetCellHeight: 2,
-            description: 'Live Solana token risk score powered by CoinGecko',
+            description: 'Live Neural TP/SL exit signals powered by CoinGecko',
+            updatePeriodMillis: 1800000,
           },
         ],
       },

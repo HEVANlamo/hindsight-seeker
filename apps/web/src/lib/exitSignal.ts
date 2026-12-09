@@ -1,3 +1,5 @@
+import { formatUsd } from './tokens';
+
 export interface OhlcvCandle {
   timestamp: number;
   open: number;
@@ -23,7 +25,197 @@ export interface ExitReality {
   exitSlippagePct: number | null;
   exitLossUsd: number | null;
   priceImpactPct: number | null;
+  exit1kSlippagePct?: number | null;
+  exit5kUsd?: number | null;
+  exit5kSlippagePct?: number | null;
+  exit25kUsd?: number | null;
+  exit25kSlippagePct?: number | null;
+  liquidityCliffRatio?: number | null;
   unavailableReason?: string;
+}
+
+export type MarketRegimeLabel = 'RISK_ON' | 'NEUTRAL' | 'RISK_OFF';
+
+export interface MarketRegimeSummary {
+  solPriceUsd: number | null;
+  solReturn4hPct: number | null;
+  solReturn24hPct: number | null;
+  solVolatility24hPct: number | null;
+  btcPriceUsd: number | null;
+  btcReturn24hPct: number | null;
+  btcVolatility24hPct: number | null;
+  regimeLabel: MarketRegimeLabel;
+  updatedAt: string;
+}
+
+export interface RugCheckSummary {
+  available: boolean;
+  mint: string;
+  rugScore: number | null;
+  rugScoreNormalized: number | null;
+  lpLockedPct: number | null;
+  lpBurned: boolean | null;
+  mintAuthorityActive: boolean | null;
+  freezeAuthorityActive: boolean | null;
+  insiderRiskFlag: boolean;
+  criticalRiskFlag: boolean;
+  topRiskFlags: string[];
+  unavailableReason?: string;
+}
+
+export interface DexFlowSummary {
+  available: boolean;
+  crossPoolLiquidityUsd: number | null;
+  buys5m: number | null;
+  sells5m: number | null;
+  buys1h: number | null;
+  sells1h: number | null;
+  buys6h: number | null;
+  sells6h: number | null;
+  buys24h: number | null;
+  sells24h: number | null;
+  buySellRatio5m: number | null;
+  buySellRatio1h: number | null;
+  buySellRatio6h: number | null;
+  buySellRatio24h: number | null;
+  sellAccel5mVs1h: number | null;
+  paidBoostCount: number;
+  paidPromotionFlag: boolean;
+  primaryPairAddress?: string | null;
+  unavailableReason?: string;
+}
+
+export type EnsembleAction =
+  | 'TAKE_PROFIT'
+  | 'SCALE_OUT'
+  | 'HOLD'
+  | 'STOP_LOSS_RISK'
+  | 'WAIT_NO_EDGE';
+
+export type ConvictionTier = 'HIGH' | 'MEDIUM' | 'LOW_NO_EDGE';
+
+export interface EnsembleModelBreakdown {
+  cnnDrop24hPct: number;
+  lgbmDrop24hPct: number;
+  analogDrop24hPct: number;
+  agreementCount: number;
+  agreementLabel: string;
+  convictionTier: ConvictionTier;
+}
+
+export interface EnsembleAnalogSummary {
+  sampleCount: number;
+  medianReturn24hPct: number;
+  p25Return24hPct: number;
+  p75Return24hPct: number;
+  dropRatePct: number;
+  medianReturn4hPct: number;
+}
+
+export interface EnsembleTakeProfitZone {
+  tp1Usd: number;
+  tp2Usd: number;
+  tp1Pct: number;
+  tp2Pct: number;
+}
+
+export interface EnsembleStopLossZone {
+  slUsd: number;
+  slPct: number;
+}
+
+export interface EnsembleExitForecast {
+  available: boolean;
+  mint: string;
+  evaluatedAt: string;
+  currentPriceUsd: number | null;
+  dropProb4hPct: number | null;
+  dropProb12hPct: number | null;
+  dropProb24hPct: number | null;
+  upsideProb24hPct: number | null;
+  modelBreakdown: EnsembleModelBreakdown | null;
+  analogSummary: EnsembleAnalogSummary | null;
+  action: EnsembleAction;
+  takeProfitZone: EnsembleTakeProfitZone | null;
+  stopLossZone: EnsembleStopLossZone | null;
+  plainSummary: string;
+  safetyCapApplied: boolean;
+  safetyCapReason?: string;
+  receiptSha256: string;
+  unavailableReason?: string;
+}
+
+export interface TokenCausalSignal {
+  timestamp: number;
+  action: EnsembleAction;
+  entryPriceUsd: number;
+  outcome24hPct: number;
+  hit: boolean;
+}
+
+export interface TokenCausalProof {
+  available: boolean;
+  evaluatedSignals: number;
+  correctSignals: number;
+  hitRatePct: number | null;
+  recentSignals: TokenCausalSignal[];
+  unavailableReason?: string;
+}
+
+export interface PositionPlan {
+  entryPriceUsd: number;
+  currentPriceUsd: number;
+  unrealizedPnlPct: number;
+  presetLabel: string;
+  recommendation: EnsembleAction;
+  tp1Usd: number | null;
+  tp2Usd: number | null;
+  slUsd: number | null;
+  plainSummary: string;
+}
+
+export type PredictionGradeStatus = 'LOCKED' | 'PARTIAL' | 'GRADED';
+
+export interface PredictionHorizonGrade {
+  grade: 'HIT' | 'MISS' | 'NEUTRAL';
+  realizedPct: number;
+  resolvedPriceUsd: number;
+  gradedAt: string;
+}
+
+export interface PredictionLedgerEntry {
+  id: string;
+  mint: string;
+  symbol: string;
+  lockedAt: string;
+  entryPriceUsd: number;
+  action: EnsembleAction;
+  dropProb4hPct: number;
+  dropProb24hPct: number;
+  upsideProb24hPct: number;
+  agreementCount: number;
+  convictionTier: ConvictionTier;
+  tp1Usd: number | null;
+  slUsd: number | null;
+  receiptSha256: string;
+  memoTxSignature?: string | null;
+  walletAddress?: string | null;
+  status: PredictionGradeStatus;
+  grade4h: PredictionHorizonGrade | null;
+  grade24h: PredictionHorizonGrade | null;
+}
+
+export interface TrackRecordResponse {
+  totalLocked: number;
+  graded4hCount: number;
+  graded24hCount: number;
+  hits4h: number;
+  hits24h: number;
+  winRate4hPct: number | null;
+  winRate24hPct: number | null;
+  overallWinRatePct: number | null;
+  recentEntries: PredictionLedgerEntry[];
+  updatedAt: string;
 }
 
 export interface TokenAuditResponse {
@@ -59,7 +251,34 @@ export interface TokenAuditResponse {
     available: boolean;
     trades: TradeItem[];
   };
+  topHolders?: {
+    available: boolean;
+    top10Pct: number | null;
+    holders?: Array<{
+      rank: number;
+      address: string;
+      percentage: number;
+      balance: number | null;
+      label?: string | null;
+    }> | null;
+    unavailableReason?: string;
+  };
+  security?: {
+    mintAuthorityActive: boolean | null;
+    freezeAuthorityActive: boolean | null;
+    gtScore: number | null;
+  };
+  jupiterSpread?: {
+    available: boolean;
+    deviationBps: number | null;
+    jupiterImpliedPriceUsd: number | null;
+  };
   exitReality: ExitReality;
+  marketRegime?: MarketRegimeSummary;
+  rugCheck?: RugCheckSummary;
+  dexFlow?: DexFlowSummary;
+  ensembleForecast?: EnsembleExitForecast;
+  historicalProof?: TokenCausalProof;
   dataSource: 'coingecko_pro' | 'coingecko_demo' | 'geckoterminal_public';
   cached: boolean;
   fetchedAt: string;
@@ -103,6 +322,127 @@ const HIGH_SLIPPAGE_PCT_THRESHOLD = 5;
 
 function isPositiveFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function formatEnsembleActionLabel(action: EnsembleAction): string {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return 'TAKE PROFIT';
+    case 'SCALE_OUT':
+      return 'SCALE OUT';
+    case 'HOLD':
+      return 'HOLD';
+    case 'STOP_LOSS_RISK':
+      return 'STOP-LOSS RISK';
+    case 'WAIT_NO_EDGE':
+    default:
+      return 'WAIT — NO EDGE';
+  }
+}
+
+/**
+ * Lightweight browser helper matching @tapcheck/shared `positionPlan()`
+ * for 1-tap entry presets (-20%, Even, +50%, 2x, Custom Entry).
+ */
+export function computePositionPlan(
+  forecast: EnsembleExitForecast | null | undefined,
+  currentPriceUsd: number,
+  entryPriceUsd: number,
+  presetLabel?: string,
+): PositionPlan {
+  const safeCurrent = isPositiveFinite(currentPriceUsd) ? currentPriceUsd : 1;
+  const safeEntry = isPositiveFinite(entryPriceUsd) ? entryPriceUsd : safeCurrent;
+  const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
+
+  let derivedLabel = presetLabel?.trim();
+  if (!derivedLabel) {
+    if (Math.abs(unrealizedPnlPct) < 0.5) derivedLabel = 'Even';
+    else if (Math.abs(unrealizedPnlPct - 100) < 1) derivedLabel = '2x';
+    else if (Math.abs(unrealizedPnlPct - 50) < 1) derivedLabel = '+50%';
+    else if (Math.abs(unrealizedPnlPct + 20) < 1) derivedLabel = '-20%';
+    else derivedLabel = 'Custom Entry';
+  }
+
+  if (!forecast || !forecast.available || !forecast.takeProfitZone || !forecast.stopLossZone) {
+    return {
+      entryPriceUsd: safeEntry,
+      currentPriceUsd: safeCurrent,
+      unrealizedPnlPct,
+      presetLabel: derivedLabel,
+      recommendation: 'WAIT_NO_EDGE',
+      tp1Usd: null,
+      tp2Usd: null,
+      slUsd: null,
+      plainSummary: `Your position is ${
+        unrealizedPnlPct >= 0 ? `up +${unrealizedPnlPct}%` : `down ${unrealizedPnlPct}%`
+      }. Live exit targets need at least 48h of hourly chart data.`,
+    };
+  }
+
+  const tp1Usd = safeCurrent * (1 + forecast.takeProfitZone.tp1Pct / 100);
+  const tp2Usd = safeCurrent * (1 + forecast.takeProfitZone.tp2Pct / 100);
+  let slUsd = safeCurrent * (1 - forecast.stopLossZone.slPct / 100);
+
+  let recommendation: EnsembleAction = forecast.action;
+  const drop24 = forecast.dropProb24hPct ?? 50;
+
+  if (!forecast.safetyCapApplied) {
+    if (unrealizedPnlPct >= 50) {
+      const profitFloor = safeEntry * 1.15;
+      if (profitFloor < safeCurrent) {
+        slUsd = Math.max(slUsd, profitFloor);
+      }
+      if (drop24 >= 48 || forecast.action === 'SCALE_OUT') {
+        recommendation = 'TAKE_PROFIT';
+      } else if (forecast.action === 'WAIT_NO_EDGE') {
+        recommendation = 'SCALE_OUT';
+      }
+    } else if (unrealizedPnlPct <= -15 && drop24 >= 55) {
+      recommendation = 'STOP_LOSS_RISK';
+    }
+  }
+
+  const pnlPhrase =
+    unrealizedPnlPct > 0.5
+      ? `up +${unrealizedPnlPct}% from entry`
+      : unrealizedPnlPct < -0.5
+        ? `down ${unrealizedPnlPct}% from entry`
+        : 'near breakeven';
+
+  const tp1Str = formatUsd(tp1Usd);
+  const tp2Str = formatUsd(tp2Usd);
+  const slStr = formatUsd(slUsd);
+
+  let plainSummary: string;
+  if (forecast.safetyCapApplied) {
+    plainSummary = `You're ${pnlPhrase}, and token safety flags are active. Protect yourself near ${slStr} or exit now rather than holding into risk.`;
+  } else if (recommendation === 'TAKE_PROFIT') {
+    plainSummary = `You're ${pnlPhrase} with ${drop24}% 24h pullback risk. Lock in gains around ${tp1Str} (${tp2Str} stretch) and trail your stop at ${slStr}.`;
+  } else if (recommendation === 'SCALE_OUT') {
+    plainSummary = `You're ${pnlPhrase}. Trim a slice toward ${tp1Str} to de-risk while keeping a stop near ${slStr}.`;
+  } else if (recommendation === 'STOP_LOSS_RISK') {
+    plainSummary = `You're ${pnlPhrase} with elevated drop pressure (${drop24}%). Respect a hard stop at ${slStr} to cap further loss.`;
+  } else if (recommendation === 'HOLD') {
+    plainSummary = `You're ${pnlPhrase} with steady support. Target ${tp1Str} (${tp2Str} stretch) and protect below ${slStr}.`;
+  } else {
+    plainSummary = `You're ${pnlPhrase}, and short-term direction is coin-flip. Watch ${tp1Str} upside vs ${slStr} support before acting.`;
+  }
+
+  return {
+    entryPriceUsd: safeEntry,
+    currentPriceUsd: safeCurrent,
+    unrealizedPnlPct,
+    presetLabel: derivedLabel,
+    recommendation,
+    tp1Usd,
+    tp2Usd,
+    slUsd,
+    plainSummary,
+  };
 }
 
 /**

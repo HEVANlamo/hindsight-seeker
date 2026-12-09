@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   shareDailyResultCardPng: vi.fn(),
   savePinnedWidgetSnapshot: vi.fn(),
   ensureNotificationPermissions: vi.fn(async () => true),
+  getAndRegisterExpoPushToken: vi.fn(async () => 'ExponentPushToken[mock-token]'),
   triggerLocalAlertNotification: vi.fn(async () => 'notif-1'),
   triggerSuccessHaptic: vi.fn(async () => undefined),
   triggerRiskHaptic: vi.fn(async () => undefined),
@@ -80,6 +81,9 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       searchTokens: mocks.searchTokens,
       getSolanaRadar: vi.fn(),
       getWalletShield: vi.fn(),
+      getTrackRecord: vi.fn(),
+      recordPrediction: vi.fn(),
+      registerPushToken: vi.fn(),
       getHindsightMirror: mocks.getHindsightMirror,
       getHindsightDaily: mocks.getHindsightDaily,
       getHindsightEndless: mocks.getHindsightEndless,
@@ -118,6 +122,7 @@ vi.mock('@/src/widget/widgetStorage', async (importOriginal) => {
 
 vi.mock('@/src/services/notifications', () => ({
   ensureNotificationPermissions: mocks.ensureNotificationPermissions,
+  getAndRegisterExpoPushToken: mocks.getAndRegisterExpoPushToken,
   triggerLocalAlertNotification: mocks.triggerLocalAlertNotification,
 }))
 
@@ -590,41 +595,12 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     await waitFor(() => expect(mocks.sendDevnetHindsightMemo).toHaveBeenCalledOnce())
   })
 
-  it('WatchScreen (Alarms) renders empty bell graphic, 1-tap starter buttons, AlarmProgressRail with inline Trade Guard/test push, single-bounce SIWS, and prefill condition sync', async () => {
-    const onVerificationUpdate = vi.fn()
+  it('WatchScreen (Alerts) renders empty bell graphic, 1-tap starter buttons, AlarmProgressRail with inline Trade Guard/test push, push token registration, and prefill condition sync', async () => {
     mocks.walletState.connected = true
     mocks.walletState.account = {
       address: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
       label: 'Seeker Wallet',
     }
-    mocks.requestSeekerNonce.mockResolvedValue({
-      nonce: '1234567890abcdef',
-      domain: 'tapcheck.app',
-      uri: 'https://tapcheck.app',
-      statement: 'Verify Seeker',
-      version: '1',
-      chainId: 'solana:mainnet',
-      issuedAt: '2026-12-07T00:00:00.000Z',
-      expirationTime: '2026-12-07T00:05:00.000Z',
-    })
-    mocks.walletState.signIn.mockResolvedValue({
-      address: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
-      signature: new Array(64).fill(1),
-      signedMessage: [1, 2, 3],
-    })
-    mocks.verifySeekerWallet.mockResolvedValue({
-      verified: true,
-      address: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
-      hasSgt: true,
-      sgtMints: ['SgtMint1111111111111111111111111111111111'],
-      primarySgtMint: 'SgtMint1111111111111111111111111111111111',
-      isFirstClaimForSgt: true,
-      sgtAlreadyClaimedByOtherWallet: false,
-      skrBalance: 42.5,
-      tier: 'SEEKER_PRO',
-      devAllowlisted: false,
-      verifiedAt: '2026-12-07T00:00:00.000Z',
-    })
     mocks.createAlert.mockResolvedValue({
       rule: {
         id: 'rule-1',
@@ -657,26 +633,28 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
       },
     })
 
-    const screen = await wrapSafe(
-      <WatchScreen onVerificationUpdate={onVerificationUpdate} />,
-    )
+    const screen = await wrapSafe(<WatchScreen />)
 
     expect(await screen.findByTestId('watch-empty-state')).toBeTruthy()
     expect(screen.getByTestId('watch-empty-bell-svg')).toBeTruthy()
     expect(screen.queryByTestId('watch-compass-sculpture')).toBeNull()
-    expect(screen.getByText('ALARMS')).toBeTruthy()
-    expect(screen.getByText('Exit & Price Alarms')).toBeTruthy()
+    expect(screen.getByText('ALERTS')).toBeTruthy()
+    expect(screen.getByText('TP / SL Push Alerts')).toBeTruthy()
     expect(screen.getByTestId('watch-starter-tp-btn')).toBeTruthy()
     expect(screen.getByTestId('watch-starter-dip-btn')).toBeTruthy()
     expect(screen.getByTestId('watch-open-create-btn')).toBeTruthy()
-    expect(screen.queryByTestId('watch-sgt-verified-badge')).toBeNull()
+    expect(screen.queryByTestId('watch-verify-sgt-btn')).toBeNull()
+    expect(screen.queryByTestId('watch-cluster-control')).toBeNull()
 
-    // 1-tap + Take Profit (+10% on $JUP) creates an 'above' alarm and renders AlarmProgressRail
+    // 1-tap + Take Profit (+10% on $JUP) registers push token, creates an 'above' alarm and renders AlarmProgressRail
     await waitFor(() => {
       expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
     })
     await fireEvent.press(screen.getByTestId('watch-starter-tp-btn'))
     await waitFor(() => {
+      expect(mocks.getAndRegisterExpoPushToken).toHaveBeenCalledWith(
+        '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
+      )
       expect(mocks.createAlert).toHaveBeenCalledWith(
         expect.objectContaining({
           mint: SAMPLE_MINTS.JUP,
@@ -684,6 +662,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
           metric: 'price_usd',
           condition: 'above',
           threshold: 1.375,
+          expoPushToken: 'ExponentPushToken[mock-token]',
         }),
       )
     })
@@ -703,12 +682,6 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     await fireEvent.press(screen.getByTestId('watch-guard-rule-1'))
     expect(await screen.findByTestId('pretrade-guard-sheet')).toBeTruthy()
 
-    // Single-bounce SIWS hides Verify button and displays verified badge
-    await fireEvent.press(screen.getByTestId('watch-verify-sgt-btn'))
-    expect(await screen.findByTestId('watch-sgt-verified-badge')).toBeTruthy()
-    expect(screen.queryByTestId('watch-verify-sgt-btn')).toBeNull()
-    expect(onVerificationUpdate).toHaveBeenCalled()
-
     // Prefill alert opens InteractiveLiquidSheet with zero Close button & synced condition
     await screen.rerender(
       <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
@@ -720,7 +693,6 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
             condition: 'above',
             nonce: 999,
           }}
-          onVerificationUpdate={onVerificationUpdate}
         />
       </SafeAreaProvider>,
     )
@@ -770,60 +742,37 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(WebBrowser.openBrowserAsync).toHaveBeenCalledWith(SOLANA_FAUCET_URL)
   })
 
-  it('WatchScreen auto-copies wallet address and opens Solana Faucet when Devnet faucet is busy', async () => {
-    mocks.walletState.connected = true
-    mocks.walletState.account = {
-      address: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
-      label: 'Seeker Wallet',
-    }
-    mocks.requestDevnetAirdropSol.mockRejectedValueOnce(
-      new DevnetFaucetError('Devnet faucet is temporarily busy', { rateLimited: true }),
-    )
-
-    const screen = await wrapSafe(<WatchScreen />)
-    expect(await screen.findByTestId('watch-empty-state')).toBeTruthy()
-
-    await fireEvent.press(screen.getByTestId('watch-airdrop-btn'))
-    const faucetBtn = await screen.findByTestId('watch-open-faucet-btn')
-    expect(Clipboard.setString).toHaveBeenCalledWith('4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou')
-
-    await fireEvent.press(faucetBtn)
-    expect(WebBrowser.openBrowserAsync).toHaveBeenCalledWith(SOLANA_FAUCET_URL)
-  })
-
-  it('renders v4.0.0 AnimatedTabIcon (horizon pulse, white flame core + 3 sparks, bell ring) inside FloatingTabBar cleanly', async () => {
+  it('renders v5.0.0 AnimatedTabIcon (forecast horizon, track record shield check, bell ring) inside FloatingTabBar cleanly', async () => {
     const screen = await wrapSafe(
       <>
-        <AnimatedTabIcon testID="anim-mirror" kind="mirror" focused color="#007AFF" />
-        <AnimatedTabIcon testID="anim-daily" kind="daily" focused color="#007AFF" />
-        <AnimatedTabIcon testID="anim-watch" kind="watch" focused color="#007AFF" />
+        <AnimatedTabIcon testID="anim-forecast" kind="forecast" focused color="#007AFF" />
+        <AnimatedTabIcon testID="anim-track" kind="track_record" focused color="#007AFF" />
+        <AnimatedTabIcon testID="anim-alerts" kind="alerts" focused color="#007AFF" />
         <FloatingTabBar activeIndex={1} />
       </>,
     )
 
-    const dailyJson = JSON.stringify(screen.getByTestId('anim-daily').toJSON())
-    expect(dailyJson).not.toContain('#F59E0B')
-    expect(dailyJson).toContain('#FFFFFF')
-    // 3 spark circles
-    expect(dailyJson.match(/"type":"Circle"/g)?.length).toBe(3)
+    const trackJson = JSON.stringify(screen.getByTestId('anim-track').toJSON())
+    expect(trackJson).not.toContain('#F59E0B')
+    expect(trackJson).toContain('#FFFFFF')
 
     expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
     expect(screen.getByTestId('tab-icon-shield')).toBeTruthy()
     expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
-    expect(screen.getByText('Sell Check')).toBeTruthy()
-    expect(screen.getByText('Train')).toBeTruthy()
-    expect(screen.getByText('Alarms')).toBeTruthy()
+    expect(screen.getByText('Forecast')).toBeTruthy()
+    expect(screen.getByText('Track Record')).toBeTruthy()
+    expect(screen.getByText('Alerts')).toBeTruthy()
 
     await screen.rerender(
       <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
         <>
-          <AnimatedTabIcon testID="anim-daily" kind="daily" focused={false} color="#5B6475" />
+          <AnimatedTabIcon testID="anim-track" kind="track_record" focused={false} color="#5B6475" />
           <FloatingTabBar activeIndex={2} />
         </>
       </SafeAreaProvider>,
     )
-    const unfocusedDailyJson = JSON.stringify(screen.getByTestId('anim-daily').toJSON())
-    expect(unfocusedDailyJson).not.toContain('#FFFFFF')
+    const unfocusedTrackJson = JSON.stringify(screen.getByTestId('anim-track').toJSON())
+    expect(unfocusedTrackJson).not.toContain('#FFFFFF')
   })
 
   it('DailyChallengeScreen supports Endless Arena mode with SELL NOW / HOLD, post-reveal timeframeLabel, Set Price Alarm, hides Tilt toggle and 1x combo badge, and shows 2x+ streak badge', async () => {

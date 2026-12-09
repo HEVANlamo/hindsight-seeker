@@ -1,5 +1,4 @@
 import { Ionicons } from '@expo/vector-icons'
-import Clipboard from '@react-native-clipboard/clipboard'
 import {
   extractSolanaMintFromInput,
   formatTicker,
@@ -9,12 +8,9 @@ import {
   type AlertMetric,
   type AlertRule,
   type AlertsListResponse,
-  type SeekerVerifyResponse,
-  type SolanaCluster,
   type TokenAuditResponse,
   type TokenSearchItem,
 } from '@tapcheck/shared'
-import * as WebBrowser from 'expo-web-browser'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
@@ -43,14 +39,10 @@ import { getCachedTokenAudit, saveCachedTokenAudit } from '@/src/services/auditC
 import { triggerSuccessHaptic } from '@/src/services/haptics'
 import {
   ensureNotificationPermissions,
+  getAndRegisterExpoPushToken,
   triggerLocalAlertNotification,
 } from '@/src/services/notifications'
-import {
-  isDevnetFaucetFallbackError,
-  requestDevnetAirdropSol,
-  SOLANA_FAUCET_URL,
-} from '@/src/services/solanaTx'
-import { isWalletCancelledError, useTapCheckWallet } from '@/src/services/walletAdapter'
+import { useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
   formatUsd,
   GLASS_RADII,
@@ -59,11 +51,6 @@ import {
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
 import { syncAlarmsToWidget } from '@/src/widget/widgetStorage'
-
-const CLUSTER_OPTIONS: readonly LiquidSegmentOption<SolanaCluster>[] = [
-  { value: 'devnet', label: 'Devnet', testID: 'watch-cluster-devnet' },
-  { value: 'mainnet-beta', label: 'Mainnet', testID: 'watch-cluster-mainnet' },
-]
 
 const CONDITION_OPTIONS: readonly LiquidSegmentOption<AlertCondition>[] = [
   { value: 'below', label: 'Drops Below', testID: 'watch-cond-below' },
@@ -81,7 +68,6 @@ export interface WatchPrefillAlert {
 export interface WatchScreenProps {
   prefillAlert?: WatchPrefillAlert | null
   onAlertsCountChange?: (count: number) => void
-  onVerificationUpdate?: (verification: SeekerVerifyResponse | null) => void
 }
 
 function extractSpotPrice(audit: TokenAuditResponse | null | undefined): number | null {
@@ -146,7 +132,6 @@ function EmptyAlarmHorizonGraphic() {
 export function WatchScreen({
   prefillAlert,
   onAlertsCountChange,
-  onVerificationUpdate,
 }: WatchScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
@@ -159,6 +144,7 @@ export function WatchScreen({
 
   const [priceByMint, setPriceByMint] = useState<Record<string, number>>({})
   const [riskByMint, setRiskByMint] = useState<Record<string, number>>({})
+  const [decimalsByMint, setDecimalsByMint] = useState<Record<string, number | null>>({})
   const priceByMintRef = useRef<Record<string, number>>({})
   const hydratedMintsRef = useRef<Set<string>>(new Set())
   const triggeredAlertKeysRef = useRef<Set<string>>(new Set())
@@ -186,13 +172,6 @@ export function WatchScreen({
   })
 
   const [pushNotice, setPushNotice] = useState<string | null>(null)
-  const [connectError, setConnectError] = useState<string | null>(null)
-  const [verifyBusy, setVerifyBusy] = useState(false)
-  const [verification, setVerification] = useState<SeekerVerifyResponse | null>(null)
-  const [verifyError, setVerifyError] = useState<string | null>(null)
-  const [airdropBusy, setAirdropBusy] = useState(false)
-  const [airdropNotice, setAirdropNotice] = useState<string | null>(null)
-  const [faucetCopiedAddress, setFaucetCopiedAddress] = useState<string | null>(null)
 
   const [prevPrefillNonce, setPrevPrefillNonce] = useState<string | number | null>(null)
   if (prefillAlert && prefillAlert.nonce !== prevPrefillNonce) {
@@ -224,6 +203,7 @@ export function WatchScreen({
       priceByMintRef.current = { ...priceByMintRef.current, [mint]: cachedPrice }
       setPriceByMint((prev) => ({ ...prev, [mint]: cachedPrice }))
       setRiskByMint((prev) => ({ ...prev, [mint]: cached.audit.riskScore.totalScore }))
+      setDecimalsByMint((prev) => ({ ...prev, [mint]: cached.audit.token?.decimals ?? null }))
     }
 
     try {
@@ -234,6 +214,7 @@ export function WatchScreen({
         setPriceByMint((prev) => ({ ...prev, [mint]: freshPrice }))
       }
       setRiskByMint((prev) => ({ ...prev, [mint]: fresh.riskScore.totalScore }))
+      setDecimalsByMint((prev) => ({ ...prev, [mint]: fresh.token?.decimals ?? null }))
       void saveCachedTokenAudit(fresh)
       return freshPrice ?? cachedPrice
     } catch {
@@ -437,6 +418,7 @@ export function WatchScreen({
       const condition: AlertCondition = kind === 'tp' ? 'above' : 'below'
       const threshold = Number((jupPrice * multiplier).toPrecision(5))
 
+      const expoPushToken = await getAndRegisterExpoPushToken(activeWallet).catch(() => null)
       const created = await apiClient.createAlert({
         walletAddress: activeWallet,
         mint: SAMPLE_MINTS.JUP,
@@ -444,6 +426,7 @@ export function WatchScreen({
         metric: 'price_usd',
         condition,
         threshold,
+        ...(expoPushToken ? { expoPushToken } : {}),
       })
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
@@ -481,6 +464,7 @@ export function WatchScreen({
     setCreateBusy(true)
     setFormError(null)
     try {
+      const expoPushToken = await getAndRegisterExpoPushToken(activeWallet).catch(() => null)
       const created = await apiClient.createAlert({
         walletAddress: activeWallet,
         mint: extracted,
@@ -488,6 +472,7 @@ export function WatchScreen({
         metric: formMetric,
         condition: formCondition,
         threshold,
+        ...(expoPushToken ? { expoPushToken } : {}),
       })
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
@@ -657,85 +642,6 @@ export function WatchScreen({
     return Array.from(byMint.values()).slice(0, 16)
   }, [coinSearchQuery, priceByMint, remoteSearchItems])
 
-  const handleConnectWallet = async () => {
-    setConnectError(null)
-    try {
-      await wallet.connect()
-    } catch (err) {
-      if (!isWalletCancelledError(err)) {
-        setConnectError(err instanceof Error ? err.message : 'Unable to connect wallet.')
-      }
-    }
-  }
-
-  const handleVerifySeekerSgt = async () => {
-    if (verifyBusy) return
-    setVerifyBusy(true)
-    setVerifyError(null)
-    try {
-      if (!wallet.connected) {
-        await wallet.connect()
-      }
-      const noncePayload = await apiClient.requestSeekerNonce()
-      const siwsOut = await wallet.signIn({
-        ...noncePayload,
-        ...(wallet.account?.address ? { address: String(wallet.account.address) } : {}),
-      })
-      const verified = await apiClient.verifySeekerWallet({
-        address: siwsOut.address,
-        nonce: noncePayload.nonce,
-        signature: siwsOut.signature,
-        signedMessage: siwsOut.signedMessage,
-      })
-      setVerification(verified)
-      onVerificationUpdate?.(verified)
-      if (verified.verified) {
-        void triggerSuccessHaptic()
-      }
-    } catch (err) {
-      if (!isWalletCancelledError(err)) {
-        setVerifyError(err instanceof Error ? err.message : 'Seeker SGT verification failed.')
-      }
-    } finally {
-      setVerifyBusy(false)
-    }
-  }
-
-  const handleAirdrop = async () => {
-    if (airdropBusy) return
-    setAirdropBusy(true)
-    setAirdropNotice(null)
-    setFaucetCopiedAddress(null)
-    let walletAddr = wallet.account ? String(wallet.account.address) : ''
-    try {
-      const acc = wallet.account ?? (await wallet.connect())
-      walletAddr = String(acc.address)
-      const res = await requestDevnetAirdropSol(walletAddr)
-      setAirdropNotice(`1 Devnet SOL funded (${res.signature.slice(0, 8)}...)`)
-    } catch (err) {
-      if (!isWalletCancelledError(err)) {
-        const msg = err instanceof Error ? err.message : 'Devnet faucet temporarily busy.'
-        if (walletAddr && isDevnetFaucetFallbackError(err)) {
-          Clipboard.setString(walletAddr)
-          setFaucetCopiedAddress(walletAddr)
-          setAirdropNotice('Devnet faucet is temporarily busy — wallet address copied.')
-        } else {
-          setAirdropNotice(msg)
-        }
-      }
-    } finally {
-      setAirdropBusy(false)
-    }
-  }
-
-  const handleOpenWebFaucet = async () => {
-    if (faucetCopiedAddress) {
-      Clipboard.setString(faucetCopiedAddress)
-    }
-    await WebBrowser.openBrowserAsync(SOLANA_FAUCET_URL)
-  }
-
-  const isSgtVerified = Boolean(verification?.verified)
   const jupLivePrice = priceByMint[SAMPLE_MINTS.JUP] ?? null
 
   return (
@@ -750,10 +656,10 @@ export function WatchScreen({
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerBlock}>
-            <Text style={styles.overline}>ALARMS</Text>
-            <Text style={styles.titleText}>Exit &amp; Price Alarms</Text>
+            <Text style={styles.overline}>ALERTS</Text>
+            <Text style={styles.titleText}>TP / SL Push Alerts</Text>
             <Text style={styles.headerSubtitle}>
-              Get notified the moment your sell or buy-back target hits.
+              Get notified the moment your take-profit or stop-loss target hits.
             </Text>
           </View>
 
@@ -897,121 +803,6 @@ export function WatchScreen({
                 })}
               </View>
             )}
-          </GlassCard>
-
-          {/* Seeker Identity & Cluster Controls */}
-          <GlassCard style={styles.sectionCard}>
-            <Text style={styles.sectionTitle}>Seeker Wallet &amp; Network</Text>
-
-            <LiquidSegmentedControl
-              testID="watch-cluster-control"
-              options={CLUSTER_OPTIONS}
-              value={wallet.cluster}
-              onChange={(nextCluster) => wallet.setCluster(nextCluster)}
-            />
-
-            <View style={styles.walletActions}>
-              {wallet.connected && wallet.account ? (
-                <View style={styles.connectedRow}>
-                  <View style={styles.connectedInfo}>
-                    <Text style={styles.connectedLabel}>Connected</Text>
-                    <Text selectable style={styles.connectedAddress}>
-                      {shortenAddress(String(wallet.account.address), 6)}
-                    </Text>
-                  </View>
-                  <GlassPill
-                    testID="watch-disconnect-btn"
-                    onPress={() => void wallet.disconnect()}
-                    style={styles.smallPill}
-                  >
-                    <Text style={styles.smallPillText}>Disconnect</Text>
-                  </GlassPill>
-                </View>
-              ) : (
-                <SpringPressable
-                  testID="watch-connect-wallet-btn"
-                  disabled={wallet.isConnecting}
-                  onPress={handleConnectWallet}
-                  style={styles.connectBtn}
-                >
-                  <Ionicons name="wallet-outline" size={16} color="#FFFFFF" />
-                  <Text style={styles.connectBtnText}>
-                    {wallet.isConnecting ? 'Connecting...' : 'Connect Seeker / MWA Wallet'}
-                  </Text>
-                </SpringPressable>
-              )}
-
-              {isSgtVerified && verification ? (
-                <GlassPill
-                  testID="watch-sgt-verified-badge"
-                  tone="safe"
-                  active
-                  style={styles.verifiedBadge}
-                >
-                  <Ionicons name="shield-checkmark" size={16} color={SUNLIT_COLORS.safeFg} />
-                  <Text style={styles.verifiedBadgeText}>
-                    Seeker SGT Verified · {verification.tier} ({verification.skrBalance.toFixed(1)} SKR)
-                  </Text>
-                </GlassPill>
-              ) : (
-                <SpringPressable
-                  testID="watch-verify-sgt-btn"
-                  disabled={verifyBusy}
-                  onPress={handleVerifySeekerSgt}
-                  style={[styles.verifyBtn, verifyBusy ? styles.disabled : undefined]}
-                >
-                  {verifyBusy ? (
-                    <ActivityIndicator size="small" color="#FFFFFF" />
-                  ) : (
-                    <Ionicons name="shield-checkmark-outline" size={16} color="#FFFFFF" />
-                  )}
-                  <Text style={styles.connectBtnText}>Verify Seeker SGT (Single SIWS)</Text>
-                </SpringPressable>
-              )}
-
-              <GlassPill
-                testID="watch-airdrop-btn"
-                disabled={airdropBusy}
-                onPress={handleAirdrop}
-                style={styles.airdropPill}
-              >
-                <Ionicons name="water-outline" size={15} color={SUNLIT_COLORS.accent} />
-                <Text style={[styles.smallPillText, { color: SUNLIT_COLORS.accent }]}>
-                  {airdropBusy ? 'Requesting Devnet SOL...' : 'Get Free Devnet SOL'}
-                </Text>
-              </GlassPill>
-            </View>
-
-            {connectError ? (
-              <Text selectable style={styles.errorText}>
-                {connectError}
-              </Text>
-            ) : null}
-            {verifyError ? (
-              <Text selectable style={styles.errorText}>
-                {verifyError}
-              </Text>
-            ) : null}
-            {airdropNotice ? (
-              <Text selectable style={styles.noticeText}>
-                {airdropNotice}
-              </Text>
-            ) : null}
-            {faucetCopiedAddress ? (
-              <GlassPill
-                testID="watch-open-faucet-btn"
-                tone="accent"
-                active
-                frosted
-                onPress={handleOpenWebFaucet}
-                style={styles.airdropPill}
-              >
-                <Ionicons name="open-outline" size={14} color={SUNLIT_COLORS.accent} />
-                <Text style={[styles.smallPillText, { color: SUNLIT_COLORS.accent }]}>
-                  Open Solana Faucet (Address Copied)
-                </Text>
-              </GlassPill>
-            ) : null}
           </GlassCard>
 
           <CoinGeckoAttribution />
@@ -1232,6 +1023,8 @@ export function WatchScreen({
           mint={guardTarget.mint}
           symbol={guardTarget.symbol}
           riskScore={riskByMint[guardTarget.mint] ?? 75}
+          decimals={decimalsByMint[guardTarget.mint] ?? null}
+          priceUsd={priceByMint[guardTarget.mint] ?? null}
           onClose={() => setGuardSheetOpen(false)}
         />
       </SafeAreaView>

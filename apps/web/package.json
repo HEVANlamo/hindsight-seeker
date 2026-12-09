@@ -1,9 +1,9 @@
 {
   "name": "@tapcheck/web",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
-  "description": "Hindsight web showcase, interactive browser Sell-Check instrument, and same-origin API proxy.",
+  "description": "Hindsight v5.0.0 web showcase, live 3-model neural exit forecast instrument, verified track record, and same-origin API proxy.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build",

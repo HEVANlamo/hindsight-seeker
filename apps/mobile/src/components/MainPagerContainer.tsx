@@ -1,4 +1,4 @@
-import type { AlertCondition, InstinctRankTier, SeekerVerifyResponse } from '@tapcheck/shared'
+import type { AlertCondition, SeekerVerifyResponse } from '@tapcheck/shared'
 import { useGlobalSearchParams, usePathname } from 'expo-router'
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -22,8 +22,8 @@ import Animated, {
 import { scheduleOnRN } from 'react-native-worklets'
 import { FloatingTabBar } from '@/src/components/FloatingTabBar'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
-import { DailyChallengeScreen } from '@/src/screens/DailyChallengeScreen'
-import { MirrorScreen } from '@/src/screens/MirrorScreen'
+import { ForecastScreen } from '@/src/screens/ForecastScreen'
+import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
 import { WatchScreen, type WatchPrefillAlert } from '@/src/screens/WatchScreen'
 import { SUNLIT_COLORS } from '@/src/theme/tokens'
 
@@ -92,11 +92,7 @@ export function MainPagerContainer() {
   const [xrayMint, setXrayMint] = useState<string | null>(initialXrayMint)
   const [xrayNonce, setXrayNonce] = useState<string | number | null>(initialXrayNonce)
   const [watchPrefill, setWatchPrefill] = useState<WatchPrefillAlert | null>(initialWatchPrefill)
-  const [seekerVerified, setSeekerVerified] = useState(false)
-  const [dailyStreakDays, setDailyStreakDays] = useState(0)
-  const [dailyRemaining, setDailyRemaining] = useState(0)
-  const [endlessBestStreak, setEndlessBestStreak] = useState(0)
-  const [rankTier, setRankTier] = useState<InstinctRankTier>('ROOKIE')
+  const [verification, setVerification] = useState<SeekerVerifyResponse | null>(null)
   const [watchAlertsCount, setWatchAlertsCount] = useState(0)
   const [prevDeepLinkKey, setPrevDeepLinkKey] = useState<string>(deepLinkKey)
 
@@ -234,22 +230,14 @@ export function MainPagerContainer() {
     [scrollToPage],
   )
 
-  const handleStreakChange = useCallback((streak: number, remaining: number) => {
-    setDailyStreakDays(streak)
-    setDailyRemaining(remaining)
-  }, [])
-
-  const handleEndlessStatsChange = useCallback(
-    (bestStreak: number, nextRankTier: InstinctRankTier) => {
-      setEndlessBestStreak(bestStreak)
-      setRankTier(nextRankTier)
+  const handleSelectMintFromTrackRecord = useCallback(
+    (mint: string) => {
+      setXrayMint(mint)
+      setXrayNonce(Date.now())
+      scrollToPage(0)
     },
-    [],
+    [scrollToPage],
   )
-
-  const handleVerificationUpdate = useCallback((v: SeekerVerifyResponse | null) => {
-    setSeekerVerified(Boolean(v?.verified))
-  }, [])
 
   return (
     <View testID="main-pager-container" style={styles.root}>
@@ -271,36 +259,28 @@ export function MainPagerContainer() {
             style={styles.pager}
           >
             <View style={[styles.page, { width: pageWidth }]}>
-              <ScreenErrorBoundary screenName="Sell Check">
-                <MirrorScreen
-                  seekerVerified={seekerVerified}
-                  dailyStreakDays={dailyStreakDays}
-                  endlessBestStreak={endlessBestStreak}
-                  rankTier={rankTier}
+              <ScreenErrorBoundary screenName="Forecast">
+                <ForecastScreen
                   externalSelectedMint={xrayMint}
                   externalMintNonce={xrayNonce}
-                  onSetBuyBackAlert={handleNavigateToWatch}
+                  verification={verification}
+                  onVerificationChange={setVerification}
+                  onSetTpSlAlert={handleNavigateToWatch}
                 />
               </ScreenErrorBoundary>
             </View>
 
             <View style={[styles.page, { width: pageWidth }]}>
-              <ScreenErrorBoundary screenName="Train">
-                <DailyChallengeScreen
-                  seekerVerified={seekerVerified}
-                  onStreakChange={handleStreakChange}
-                  onEndlessStatsChange={handleEndlessStatsChange}
-                  onWatchToken={handleNavigateToWatch}
-                />
+              <ScreenErrorBoundary screenName="Track Record">
+                <TrackRecordScreen onSelectMint={handleSelectMintFromTrackRecord} />
               </ScreenErrorBoundary>
             </View>
 
             <View style={[styles.page, { width: pageWidth }]}>
-              <ScreenErrorBoundary screenName="Alarms">
+              <ScreenErrorBoundary screenName="Alerts">
                 <WatchScreen
                   prefillAlert={watchPrefill}
                   onAlertsCountChange={setWatchAlertsCount}
-                  onVerificationUpdate={handleVerificationUpdate}
                 />
               </ScreenErrorBoundary>
             </View>
@@ -313,7 +293,6 @@ export function MainPagerContainer() {
         pagerProgress={pagerProgress}
         onSelectTab={scrollToPage}
         badges={{
-          shield: dailyRemaining,
           alerts: watchAlertsCount,
         }}
       />

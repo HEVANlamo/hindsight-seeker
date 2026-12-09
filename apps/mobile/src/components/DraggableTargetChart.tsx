@@ -10,10 +10,14 @@ import {
 } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
+  Easing,
   ReduceMotion,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
+  withRepeat,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated'
 import Svg, {
   Circle,
@@ -21,6 +25,7 @@ import Svg, {
   Line,
   LinearGradient,
   Path,
+  Rect,
   Stop,
 } from 'react-native-svg'
 import { scheduleOnRN } from 'react-native-worklets'
@@ -44,6 +49,9 @@ export interface DraggableTargetChartProps {
   targetPriceUsd: number | null
   exit1kSlippagePct: number | null
   onTargetPriceChange: (priceUsd: number) => void
+  tp1Usd?: number | null
+  tp2Usd?: number | null
+  slUsd?: number | null
   loading?: boolean
   errorMessage?: string | null
   onRetry?: () => void
@@ -115,12 +123,16 @@ export function DraggableTargetChart({
   targetPriceUsd,
   exit1kSlippagePct,
   onTargetPriceChange,
+  tp1Usd = null,
+  tp2Usd = null,
+  slUsd = null,
   loading = false,
   errorMessage = null,
   onRetry,
   testID = 'draggable-target-chart',
 }: DraggableTargetChartProps) {
   const outerPanRef = useOuterSwipeRef()
+  const reducedMotion = useReducedMotion()
   const [chartWidth, setChartWidth] = useState(320)
   const [dragOverride, setDragOverride] = useState<{
     baseProp: number | null
@@ -156,7 +168,18 @@ export function DraggableTargetChart({
     return spotPrice > 0 ? roundTargetPrice(spotPrice * 1.08) : 0
   }, [dragOverride, spotPrice, targetPriceUsd])
 
-  const { minBound, maxBound, spotY, propTargetY, linePath, areaPath, lastPoint } = useMemo(() => {
+  const {
+    minBound,
+    maxBound,
+    spotY,
+    propTargetY,
+    linePath,
+    areaPath,
+    lastPoint,
+    tpZoneRect,
+    slZoneRect,
+    usableWidth,
+  } = useMemo(() => {
     if (!hasCandles || spotPrice <= 0) {
       return {
         minBound: 0,
@@ -166,21 +189,41 @@ export function DraggableTargetChart({
         linePath: '',
         areaPath: '',
         lastPoint: null as { x: number; y: number } | null,
+        tpZoneRect: null as { y: number; height: number } | null,
+        slZoneRect: null as { y: number; height: number } | null,
+        usableWidth: Math.max(40, chartWidth - PAD_HORIZONTAL * 2),
       }
     }
 
+    const validTp1 =
+      typeof tp1Usd === 'number' && Number.isFinite(tp1Usd) && tp1Usd > 0 ? tp1Usd : null
+    const validTp2 =
+      typeof tp2Usd === 'number' && Number.isFinite(tp2Usd) && tp2Usd > 0 ? tp2Usd : null
+    const validSl =
+      typeof slUsd === 'number' && Number.isFinite(slUsd) && slUsd > 0 ? slUsd : null
+
+    const clampZone = (p: number) => Math.max(spotPrice * 0.55, Math.min(spotPrice * 1.75, p))
     const closes = validCandles.map((c) => c.close)
-    const rawMin = Math.min(...closes, spotPrice)
-    const rawMax = Math.max(...closes, spotPrice)
+    const rawMin = Math.min(
+      ...closes,
+      spotPrice,
+      ...(validSl !== null ? [clampZone(validSl)] : []),
+    )
+    const rawMax = Math.max(
+      ...closes,
+      spotPrice,
+      ...(validTp1 !== null ? [clampZone(validTp1)] : []),
+      ...(validTp2 !== null ? [clampZone(validTp2)] : []),
+    )
     const computedMin = rawMin * 0.85
     const computedMax = rawMax * 1.15
-    const usableWidth = Math.max(40, chartWidth - PAD_HORIZONTAL * 2)
+    const widthAvail = Math.max(40, chartWidth - PAD_HORIZONTAL * 2)
 
     const points = validCandles.map((candle, idx) => {
       const x =
         validCandles.length === 1
-          ? PAD_HORIZONTAL + usableWidth / 2
-          : PAD_HORIZONTAL + (idx / (validCandles.length - 1)) * usableWidth
+          ? PAD_HORIZONTAL + widthAvail / 2
+          : PAD_HORIZONTAL + (idx / (validCandles.length - 1)) * widthAvail
       const y = priceToPlotY(candle.close, computedMin, computedMax)
       return { x, y, candle }
     })
@@ -194,6 +237,25 @@ export function DraggableTargetChart({
     )
     const last = points[points.length - 1]
 
+    let nextTpZoneRect: { y: number; height: number } | null = null
+    if (validTp1 !== null) {
+      const tpHighPrice = Math.max(validTp1, validTp2 ?? validTp1 * 1.04)
+      const tp1Y = priceToPlotY(validTp1, computedMin, computedMax)
+      const tp2Y = priceToPlotY(tpHighPrice, computedMin, computedMax)
+      const topY = Math.min(tp1Y, tp2Y)
+      const height = Math.max(14, Math.abs(tp1Y - tp2Y))
+      nextTpZoneRect = { y: topY, height }
+    }
+
+    let nextSlZoneRect: { y: number; height: number } | null = null
+    if (validSl !== null) {
+      const slY = priceToPlotY(validSl, computedMin, computedMax)
+      const bottomY = PLOT_TOP + PLOT_HEIGHT
+      const rectY = Math.min(slY, bottomY - 14)
+      const height = Math.max(14, bottomY - rectY)
+      nextSlZoneRect = { y: rectY, height }
+    }
+
     return {
       minBound: computedMin,
       maxBound: computedMax,
@@ -202,8 +264,11 @@ export function DraggableTargetChart({
       linePath: lp,
       areaPath: ap,
       lastPoint: last ? { x: last.x, y: last.y } : null,
+      tpZoneRect: nextTpZoneRect,
+      slZoneRect: nextSlZoneRect,
+      usableWidth: widthAvail,
     }
-  }, [chartWidth, effectiveTarget, hasCandles, spotPrice, validCandles])
+  }, [chartWidth, effectiveTarget, hasCandles, slUsd, spotPrice, tp1Usd, tp2Usd, validCandles])
 
   const targetY = useSharedValue(propTargetY)
   const dragStartY = useSharedValue(propTargetY)
@@ -212,6 +277,26 @@ export function DraggableTargetChart({
   const minBoundSv = useSharedValue(minBound)
   const maxBoundSv = useSharedValue(maxBound)
   const lastCommittedPriceSv = useSharedValue(effectiveTarget)
+  const livePulseSv = useSharedValue(0)
+
+  useEffect(() => {
+    if (reducedMotion) {
+      livePulseSv.set(0)
+      return
+    }
+    livePulseSv.set(0)
+    livePulseSv.set(
+      withRepeat(
+        withTiming(1, {
+          duration: 1600,
+          easing: Easing.bezier(0.23, 1, 0.32, 1),
+          reduceMotion: ReduceMotion.System,
+        }),
+        -1,
+        false,
+      ),
+    )
+  }, [livePulseSv, reducedMotion])
 
   useEffect(() => {
     spotYSv.set(spotY)
@@ -328,6 +413,14 @@ export function DraggableTargetChart({
     transform: [{ translateY: targetY.get() - RAIL_HEIGHT / 2 }],
   }))
 
+  const livePulseAnimatedStyle = useAnimatedStyle(() => {
+    const p = livePulseSv.get()
+    return {
+      opacity: reducedMotion ? 0.45 : 0.65 * (1 - p),
+      transform: [{ scale: reducedMotion ? 1 : 0.8 + p * 1.35 }],
+    }
+  })
+
   const handleLayout = (event: LayoutChangeEvent) => {
     const nextWidth = event.nativeEvent.layout.width
     if (nextWidth > 0 && Math.abs(nextWidth - chartWidth) > 1) {
@@ -438,6 +531,36 @@ export function DraggableTargetChart({
               </LinearGradient>
             </Defs>
 
+            {tpZoneRect ? (
+              <Rect
+                testID="chart-tp-zone"
+                x={PAD_HORIZONTAL}
+                y={tpZoneRect.y}
+                width={usableWidth}
+                height={tpZoneRect.height}
+                rx={4}
+                fill="rgba(22, 163, 74, 0.13)"
+                stroke="rgba(22, 163, 74, 0.28)"
+                strokeWidth={1}
+                strokeDasharray="3,3"
+              />
+            ) : null}
+
+            {slZoneRect ? (
+              <Rect
+                testID="chart-sl-zone"
+                x={PAD_HORIZONTAL}
+                y={slZoneRect.y}
+                width={usableWidth}
+                height={slZoneRect.height}
+                rx={4}
+                fill="rgba(220, 38, 38, 0.12)"
+                stroke="rgba(220, 38, 38, 0.26)"
+                strokeWidth={1}
+                strokeDasharray="3,3"
+              />
+            ) : null}
+
             <Line
               x1={PAD_HORIZONTAL}
               y1={spotY}
@@ -462,15 +585,52 @@ export function DraggableTargetChart({
 
             {lastPoint ? (
               <Circle
+                testID="chart-live-price-dot"
                 cx={lastPoint.x}
                 cy={lastPoint.y}
-                r={4}
+                r={4.5}
                 fill={curveColor}
                 stroke="#FFFFFF"
-                strokeWidth={1.5}
+                strokeWidth={1.8}
               />
             ) : null}
           </Svg>
+
+          {tpZoneRect ? (
+            <View
+              pointerEvents="none"
+              testID="chart-tp-label"
+              style={[styles.zoneBadge, styles.zoneBadgeTp, { top: tpZoneRect.y + 3 }]}
+            >
+              <Text style={styles.zoneTextTp}>TP</Text>
+            </View>
+          ) : null}
+
+          {slZoneRect ? (
+            <View
+              pointerEvents="none"
+              testID="chart-sl-label"
+              style={[styles.zoneBadge, styles.zoneBadgeSl, { top: slZoneRect.y + 3 }]}
+            >
+              <Text style={styles.zoneTextSl}>SL</Text>
+            </View>
+          ) : null}
+
+          {lastPoint ? (
+            <Animated.View
+              pointerEvents="none"
+              testID="chart-live-pulse-ring"
+              style={[
+                styles.livePulseRing,
+                {
+                  left: lastPoint.x - 10,
+                  top: lastPoint.y - 10,
+                  borderColor: curveColor,
+                },
+                livePulseAnimatedStyle,
+              ]}
+            />
+          ) : null}
 
           <Animated.View
             testID="draggable-target-rail"
@@ -500,6 +660,10 @@ export function DraggableTargetChart({
           </Animated.View>
         </View>
       </GestureDetector>
+
+      <View testID="draggable-target-legend" style={styles.legendRow}>
+        <Text style={styles.legendText}>● Live Price · ○ Drag Target</Text>
+      </View>
 
       <View style={styles.presetsRow}>
         {PRESET_CHIPS.map((preset) => {
@@ -583,6 +747,48 @@ const styles = StyleSheet.create({
     left: PAD_HORIZONTAL,
     right: PAD_HORIZONTAL,
     borderRadius: 4,
+  },
+  zoneBadge: {
+    position: 'absolute',
+    right: PAD_HORIZONTAL + 6,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  zoneBadgeTp: {
+    backgroundColor: 'rgba(220, 252, 231, 0.9)',
+    borderColor: 'rgba(22, 163, 74, 0.35)',
+  },
+  zoneBadgeSl: {
+    backgroundColor: 'rgba(255, 228, 230, 0.9)',
+    borderColor: 'rgba(220, 38, 38, 0.35)',
+  },
+  zoneTextTp: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.safeFg,
+  },
+  zoneTextSl: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.dangerFg,
+  },
+  livePulseRing: {
+    position: 'absolute',
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+  },
+  legendRow: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  legendText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textMuted,
   },
   railOverlay: {
     position: 'absolute',

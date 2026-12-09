@@ -1,6 +1,8 @@
 import { isValidSolanaAddress } from '@tapcheck/shared'
+import Constants from 'expo-constants'
 import {
   AndroidImportance,
+  getExpoPushTokenAsync,
   getPermissionsAsync,
   type NotificationResponse,
   type NotificationTriggerInput,
@@ -11,8 +13,11 @@ import {
   setNotificationHandler,
 } from 'expo-notifications'
 import { Platform } from 'react-native'
+import { apiClient } from './apiClient'
 
 export const TAPCHECK_ALERTS_CHANNEL_ID = 'tapcheck-alerts'
+export const HINDSIGHT_ALERTS_CHANNEL_ID = TAPCHECK_ALERTS_CHANNEL_ID
+const FALLBACK_EAS_PROJECT_ID = '6e6c575d-360d-4575-aacd-b4f2da283380'
 
 let handlerConfigured = false
 
@@ -40,7 +45,7 @@ export async function ensureNotificationPermissions(): Promise<boolean> {
 
   if (Platform.OS === 'android') {
     await setNotificationChannelAsync(TAPCHECK_ALERTS_CHANNEL_ID, {
-      name: 'TapCheck Price & Risk Alerts',
+      name: 'Hindsight Price & Exit Alerts',
       importance: AndroidImportance.HIGH,
       vibrationPattern: [0, 250, 250, 250],
       lightColor: '#30D158',
@@ -71,7 +76,7 @@ export async function triggerLocalAlertNotification(
 ): Promise<string> {
   configureForegroundNotificationHandler()
   const label = input.symbol?.trim() || `${input.mint.slice(0, 4)}...${input.mint.slice(-4)}`
-  const title = input.title?.trim() || `TapCheck Alert: ${label}`
+  const title = input.title?.trim() || `Hindsight Alert: ${label}`
   const route = `/xray?mint=${encodeURIComponent(input.mint)}`
 
   const trigger: NotificationTriggerInput =
@@ -136,4 +141,49 @@ export function extractDeepLinkRouteFromNotificationResponse(
 ): string | null {
   const data = response?.notification?.request?.content?.data
   return extractDeepLinkRouteFromData(data)
+}
+
+/**
+ * Requests notification permissions, resolves the Expo Push Token (failing gracefully
+ * on emulators/non-FCM devices), and registers it with the Hindsight backend for walletAddress.
+ */
+export async function getAndRegisterExpoPushToken(
+  walletAddress: string,
+  api: Pick<typeof apiClient, 'registerPushToken'> = apiClient,
+): Promise<string | null> {
+  const trimmedWallet = walletAddress.trim()
+  if (!trimmedWallet || !isValidSolanaAddress(trimmedWallet)) {
+    return null
+  }
+
+  try {
+    const granted = await ensureNotificationPermissions()
+    if (!granted) {
+      return null
+    }
+
+    const easExtra = (
+      Constants.expoConfig?.extra as { eas?: { projectId?: unknown } } | undefined
+    )?.eas
+    const projectId =
+      typeof easExtra?.projectId === 'string' && easExtra.projectId.trim().length > 0
+        ? easExtra.projectId.trim()
+        : FALLBACK_EAS_PROJECT_ID
+
+    const tokenResponse = await getExpoPushTokenAsync({ projectId })
+    const expoPushToken =
+      typeof tokenResponse?.data === 'string' ? tokenResponse.data.trim() : ''
+    if (!expoPushToken) {
+      return null
+    }
+
+    await api.registerPushToken({
+      walletAddress: trimmedWallet,
+      expoPushToken,
+    })
+
+    return expoPushToken
+  } catch {
+    return null
+  }
 }

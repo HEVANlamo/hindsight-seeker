@@ -7,9 +7,12 @@ export interface TopNavProps {
   onNavigate: (path: string, hash?: string) => void;
 }
 
+const APP_VERSION_LABEL = 'v5.0.0';
+
 const NAV_LINKS = [
-  { label: 'Live Sell Check', hash: '#live-sell-check' },
-  { label: 'Inside the App', hash: '#inside' },
+  { label: 'Live Forecast', hash: '#live-sell-check' },
+  { label: 'Track Record', hash: '#track-record' },
+  { label: '3-Tab App', hash: '#inside' },
   { label: 'Demo', hash: '#demo' },
   { label: 'Architecture', hash: '#architecture' },
 ] as const;
@@ -106,7 +109,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
             <Download className="h-4 w-4" aria-hidden="true" />
             <span>Download APK</span>
             <span className="tabular-nums rounded-full bg-white/20 px-1.5 py-0.5 text-[11px] font-semibold">
-              {mediaManifest.appVersion}
+              {APP_VERSION_LABEL}
             </span>
           </a>
         </div>
@@ -148,7 +151,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
               className="inline-flex items-center justify-center gap-2 rounded-full bg-[#007AFF] px-4 py-2.5 text-sm font-semibold text-white"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Download APK ({mediaManifest.appVersion})</span>
+              <span>Download APK ({APP_VERSION_LABEL})</span>
             </a>
             <a
               href={mediaManifest.githubRepoUrl}

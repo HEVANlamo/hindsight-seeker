@@ -31,7 +31,7 @@
       },
       "env": {
         "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
-        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "mainnet-beta"
       }
     },
     "production": {
@@ -40,7 +40,7 @@
       },
       "env": {
         "EXPO_PUBLIC_PROXY_URL": "https://tapcheck-proxy.tapcheck-proxy.workers.dev",
-        "EXPO_PUBLIC_SOLANA_CLUSTER": "devnet"
+        "EXPO_PUBLIC_SOLANA_CLUSTER": "mainnet-beta"
       }
     }
   }

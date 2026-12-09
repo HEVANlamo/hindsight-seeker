@@ -296,6 +296,31 @@ describe('DraggableTargetChart', () => {
     expect(JSON.stringify(screen.toJSON())).not.toContain('NaN')
     panSpy.mockRestore()
   })
+
+  it('renders TP1-TP2 green zone, SL red zone, pulsing Live Price dot, and legend when tp1Usd/tp2Usd/slUsd are provided', async () => {
+    const screen = await wrapSafe(
+      <DraggableTargetChart
+        symbol="JUP"
+        candles={SAMPLE_CANDLES}
+        currentPriceUsd={1.2}
+        targetPriceUsd={1.32}
+        tp1Usd={1.3}
+        tp2Usd={1.45}
+        slUsd={1.08}
+        exit1kSlippagePct={-0.3}
+        onTargetPriceChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('chart-tp-zone')).toBeTruthy()
+    expect(screen.getByTestId('chart-sl-zone')).toBeTruthy()
+    expect(screen.getByTestId('chart-tp-label')).toBeTruthy()
+    expect(screen.getByTestId('chart-sl-label')).toBeTruthy()
+    expect(screen.getByTestId('chart-live-price-dot')).toBeTruthy()
+    expect(screen.getByTestId('chart-live-pulse-ring')).toBeTruthy()
+    expect(screen.getByTestId('draggable-target-legend')).toBeTruthy()
+    expect(screen.getByText('● Live Price · ○ Drag Target')).toBeTruthy()
+  })
 })
 
 describe('AlarmProgressRail', () => {

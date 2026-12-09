@@ -11,18 +11,21 @@ interface WalkthroughChapter {
 const CHAPTERS: readonly WalkthroughChapter[] = [
   {
     time: '0:00',
-    title: 'Drag Sell Target live',
-    summary: 'Search a Solana mint, inspect $1,000 Jupiter slippage, and drag the target rail on the 24h curve.',
+    title: '1. Forecast & Position Plan',
+    summary:
+      'Share any Solana link or mint into Tab 1, inspect the 3-model TP/SL forecast, 1-tap Position Plan, and 4 live proof tiles.',
   },
   {
-    time: '0:50',
-    title: 'Past Exits & Blind Tilt Trainer',
-    summary: 'Audit 30-day wallet sells via MWA or .skr domain, then run a blind candlestick drill with Seeker tilt controls.',
+    time: '1:00',
+    title: '2. Mainnet Safe Sell & SHA-256 Proof',
+    summary:
+      'Run Jupiter Token -> USDC/SOL swaps with 25%/50%/100% sizing and 300 bps spread guard, then lock a Solana Memo receipt.',
   },
   {
-    time: '1:45',
-    title: 'Synced Alarms & Home Widget',
-    summary: 'Save a price alert and watch the Android Seeker home-screen widget update its sparkline and target line.',
+    time: '2:00',
+    title: '3. Track Record, Push Alerts & Widget',
+    summary:
+      'Verify live 4h/24h HIT & MISS grades, arm 5-minute Cron push alerts, and sync dashed target rails to your Seeker widget.',
   },
 ];
 
@@ -96,8 +99,8 @@ export function DemoVideoTheater() {
             3-minute Seeker walkthrough
           </h2>
           <p className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]">
-            Watch Hindsight run end-to-end on Android: live CoinGecko exit telemetry, real wallet
-            audits, tilt-driven candlestick drills, and home-screen widget sync.
+            Watch Hindsight v5.0 run end-to-end on Android: 3-model neural exit forecasts, TRUE SELL
+            Jupiter guard swaps, live SHA-256 track record grading, and home-screen widget sync.
           </p>
         </div>
 

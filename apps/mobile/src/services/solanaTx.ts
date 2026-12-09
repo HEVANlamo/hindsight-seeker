@@ -72,7 +72,20 @@ export function buildRiskAttestationMemoText(
   score: number,
   timestampSec = Math.floor(Date.now() / 1000),
 ): string {
-  return `TapCheck|mint:${mint}|score:${Math.round(score)}|ts:${timestampSec}`
+  return `Hindsight|mint:${mint}|score:${Math.round(score)}|ts:${timestampSec}`
+}
+
+/**
+ * Formats a compact v5.0 prediction lock memo string containing the receipt SHA-256 prefix.
+ */
+export function buildPredictionLockMemoText(
+  mint: string,
+  action: string,
+  dropProb24hPct: number,
+  receiptSha256: string,
+  timestampSec = Math.floor(Date.now() / 1000),
+): string {
+  return `Hindsight|v5|mint:${mint}|act:${action}|drop24:${Math.round(dropProb24hPct)}|sha:${receiptSha256.slice(0, 16)}|ts:${timestampSec}`
 }
 
 export function buildHindsightMirrorMemoText(
@@ -397,7 +410,7 @@ export async function executeMainnetSafeSwap({
   })
 
   if (!guard.available || guard.severity === 'BLOCK' || !guard.allowed) {
-    throw new Error(guard.reasons[0] ?? 'Trade blocked by TapCheck Pre-Trade Price Guard.')
+    throw new Error(guard.reasons[0] ?? 'Trade blocked by Hindsight Pre-Trade Price Guard.')
   }
 
   // Step 2: Request guarded Jupiter swap transaction (enforces 422 on BLOCK, 409 on WARN unless overrideWarn)

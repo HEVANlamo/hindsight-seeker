@@ -43,6 +43,7 @@ import { triggerRiskHaptic } from './haptics'
 import {
   extractDeepLinkRouteFromData,
   extractDeepLinkRouteFromNotificationResponse,
+  getAndRegisterExpoPushToken,
 } from './notifications'
 import { decodeQrFromImageBytes, decodeQrFromImageUri, QR_MAX_DIMENSION_PX } from './qrDecoder'
 import {
@@ -52,6 +53,7 @@ import {
 } from './riskCardShare'
 import { extractMintFromShareIntent } from './shareIntent'
 import {
+  buildPredictionLockMemoText,
   buildRiskAttestationMemoText,
   confirmSignature,
   executeMainnetSafeSwap,
@@ -157,6 +159,7 @@ vi.mock('expo-notifications', () => ({
   getPermissionsAsync: vi.fn(async () => ({ granted: true, canAskAgain: true })),
   requestPermissionsAsync: vi.fn(async () => ({ granted: true, canAskAgain: true })),
   scheduleNotificationAsync: vi.fn(async () => 'notif-id-1'),
+  getExpoPushTokenAsync: vi.fn(async () => ({ data: 'ExponentPushToken[mock-token]' })),
 }))
 
 vi.mock('expo-image-manipulator', () => ({
@@ -1147,8 +1150,19 @@ describe('solanaTx', () => {
       pollIntervalMs: 1,
     })
 
-    expect(res.memo).toBe(`TapCheck|mint:${SAMPLE_MINTS.JUP}|score:86|ts:1700000000`)
+    expect(res.memo).toBe(`Hindsight|mint:${SAMPLE_MINTS.JUP}|score:86|ts:1700000000`)
     expect(buildRiskAttestationMemoText(SAMPLE_MINTS.JUP, 86.4, 1700000000)).toBe(res.memo)
+    expect(
+      buildPredictionLockMemoText(
+        SAMPLE_MINTS.JUP,
+        'TAKE_PROFIT',
+        64.6,
+        'abcdef0123456789fedcba9876543210',
+        1700000000,
+      ),
+    ).toBe(
+      `Hindsight|v5|mint:${SAMPLE_MINTS.JUP}|act:TAKE_PROFIT|drop24:65|sha:abcdef0123456789|ts:1700000000`,
+    )
     expect(sendInstructions).toHaveBeenCalledOnce()
     const [ixs, opts] = sendInstructions.mock.calls[0] as unknown as [
       { programAddress: string; data: Uint8Array }[],
@@ -1235,6 +1249,19 @@ describe('notifications and haptics', () => {
       } as never),
     ).toBe(`/xray?mint=${SAMPLE_MINTS.LONG_TAIL_SAMPLE}`)
     expect(extractDeepLinkRouteFromData({ mint: 'invalid-mint' })).toBeNull()
+  })
+
+  it('retrieves and registers Expo push token and handles invalid wallet gracefully', async () => {
+    const registerPushToken = vi.fn(async () => ({ ok: true as const, walletAddress: SAMPLE_MINTS.SOL }))
+    const token = await getAndRegisterExpoPushToken(SAMPLE_MINTS.SOL, { registerPushToken })
+    expect(token).toBe('ExponentPushToken[mock-token]')
+    expect(registerPushToken).toHaveBeenCalledWith({
+      walletAddress: SAMPLE_MINTS.SOL,
+      expoPushToken: 'ExponentPushToken[mock-token]',
+    })
+
+    const invalid = await getAndRegisterExpoPushToken('not-a-wallet', { registerPushToken })
+    expect(invalid).toBeNull()
   })
 
   it('triggers tiered haptics for SAFE, WARN, and DANGER', async () => {

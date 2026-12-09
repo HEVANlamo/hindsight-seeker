@@ -1,78 +1,200 @@
-# Hindsight (`v4.0.0` — "Know When to Sell")
+# Hindsight `v5.0.0` — Profit-First Solana Exit Intelligence for Seeker
 
-> **Built for `Long Tail: Seeker Mobile Apps with CoinGecko Data` (`v4.0.0`, `versionCode: 10`): `Sell Check` (`computeExitTimingSignal` plain-English exit verdict, `ExitHorizonGauge` 24h dip-to-peak bar, 60fps UI-thread `DraggableTargetChart` with live target scrubbing, `Set Exit Alarm` handoff, `Sell Now (Trade Guard)`, & `"Your Past Exits"` Wallet Wrapped + `.skr` AllDomains resolution + `Seal On-Chain`) • `Train` (`SELL NOW` vs. `HOLD` instinct training on blind CoinGecko/GeckoTerminal OHLCV windows, seamless deadzoned Accelerometer Tilt-to-Predict, `Candles | Line` SVG curtain reveal, Vector Exit-Accuracy Ring `X/5`, & Endless Arena) • `Alarms` (`Exit & Price Alarms` with `AlarmProgressRail`, 1-tap `+ Take Profit (+10% on $JUP)` & `+ Buy-Back Dip (-8% on $JUP)` starter targets, per-row push testing, & Single-Bounce Seeker SGT SIWS) • `TapCheckWidget` with live Exit Timing badge — inside a Telegram iOS 26 Draggable Liquid Glass Dock.**
+> **Built for Seeker & CoinGecko Long Tail (`v5.0.0`, `versionCode: 13`): a 3-tab mobile exit engine (`Forecast`, `Track Record`, `Alerts`), live Web Showcase (`https://hindsight.tapcheck-proxy.workers.dev`), Cloudflare Workers API (`https://tapcheck-proxy.tapcheck-proxy.workers.dev`), and 5-minute automated ledger/alert cron — powered by CoinGecko Pro & Onchain data and a 3-Model Quant Ensemble running in `< 15ms` on Cloudflare Workers.**
 
 ---
 
-## Live Links & Release Status
+## Live Deployment & Verification Links
 
-| Resource | Link / Status |
+| Surface | URL / Reference |
 | :--- | :--- |
-| **Live Cloudflare Workers Proxy (HTTPS)** | `https://tapcheck-proxy.tapcheck-proxy.workers.dev` (`pro_analyst`, `mainnetRpcConfigured=true`, `kvBound=true`, Worker Version ID: `03fd73f1-9c98-4e8a-a110-1d0b577db69e`, `18/18` `smoke_live.mjs` PASS — `JUP` `ohlcv=24`, all 3 presets `Active Trader` / `Meme Trader` / `SOL Holder`) |
-| **HINDSIGHT Endpoints** | [`/api/hindsight/mirror/demo`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/mirror/demo) • [`/api/hindsight/mirror/degen`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/mirror/degen) • [`/api/hindsight/mirror/diamond`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/mirror/diamond) • [`/api/hindsight/daily`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/daily) • [`/api/hindsight/endless`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/endless?cursor=0&limit=10) |
-| **Final Hindsight v4.0.0 Release APK (EAS `dapp-store`)** | [PENDING_V400_APK] |
-| **Previous v3.3.0 Release APK (EAS `dapp-store`)** | [Download Hindsight v3.3.0 APK](https://expo.dev/artifacts/eas/ZKLeioYsBdeXzo2frS3Tcl0TSuEalvu0Ui5-bK-_SMA.apk) (`3.3.0` • `versionCode: 9` • Build ID: [`6b1579be-1193-4bd7-b62a-259bc78250ea`](https://expo.dev/accounts/hevanlamo/projects/tapcheck/builds/6b1579be-1193-4bd7-b62a-259bc78250ea)) |
-| **GitHub Releases Mirror** | `[PLACEHOLDER — Upload Final Release APK to GitHub Releases and paste URL here]` |
-| **Demo Video (<= 3 min)** | `[PLACEHOLDER — Paste YouTube / Loom / X demo video URL here]` |
+| **Live Web Showcase (Cloudflare Workers)** | [`https://hindsight.tapcheck-proxy.workers.dev`](https://hindsight.tapcheck-proxy.workers.dev) |
+| **Live API Proxy (Cloudflare Workers)** | [`https://tapcheck-proxy.tapcheck-proxy.workers.dev`](https://tapcheck-proxy.tapcheck-proxy.workers.dev) ([`/health`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/health)) |
+| **Live Track Record Ledger** | [`/api/predictions/track-record`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/predictions/track-record) |
+| **Android Release APK (GitHub Actions)** | Download **`hindsight-v5.0.0-apk`** artifact from [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml) |
+| **Judge 3-Minute Checklist** | [`JUDGES.md`](./JUDGES.md) |
+| **Model Backtest & Card** | [`eval/BACKTEST_REPORT.md`](./eval/BACKTEST_REPORT.md) • [`eval/MODEL_CARD.md`](./eval/MODEL_CARD.md) |
 | **dApp Store Config & Privacy Policy** | [`dapp-store/config.yaml`](./dapp-store/config.yaml) • [`dapp-store/PRIVACY.md`](./dapp-store/PRIVACY.md) |
 
----
+### Media & Demo Slots
 
-## What's Inside Hindsight (`4.0.0` / `versionCode: 10`)
-
-1. **Tab 1 — `Sell Check` (`MirrorScreen.tsx`):**
-   - **Above the fold ("Know When to Sell" in 2 seconds):** 1-tap token pills (**`SOL` · `JUP` · `WIF` · `BONK`**) + **`+ Any Coin`** sheet (`InteractiveLiquidSheet` without Close buttons) hydrate live CoinGecko audit & 24h OHLCV data.
-   - **Hero Exit Verdict (`computeExitTimingSignal`):** Plain-English verdict (`Good Zone to Take Profit` / `Hold — Near Today's Low` / `Thin Pool — Split Your Sell` / `Balanced — Set Your Sell Target`) with short badge (`SELL ZONE` / `HOLD DIP` / `SPLIT SELL` / `SET TARGET`), live `tabular-nums` Price & 24h `%`, **`ExitHorizonGauge`** (24h dip-to-peak bar synced 1:1 with your target price), and `$1,000` real exit retention + buy/sell pressure.
-   - **60fps UI-Thread `DraggableTargetChart`:** Drag your `Sell Target` directly across the 24h CoinGecko price curve (or tap `+5%`, `+15%`, `+30%`, `-8% Dip`), then tap **`Set Exit Alarm`** (navigates to `Alarms` prefilled with `{ mint, symbol, targetPriceUsd, condition }`), **`Sell Now (Trade Guard)`** (`PreTradeGuardSheet`), or **`Pin Widget`**.
-   - **Below the fold — `"Your Past Exits"`:** Inspect real past wallet exits via `Connect Seeker Wallet` / `.skr` AllDomains resolution or switch presets (`Active Trader`, `Meme Trader`, `SOL Holder`): `Sold Too Early` (with expandable `YouSoldHereChart` & `Notify Me` handoff), `Smartest Exit`, `Hold vs. Trade`, `Seal On-Chain` (Devnet Memo + Solscan), and `Share Wrapped` (`1080×1350` PNG).
-2. **Tab 2 — `Train` (`DailyChallengeScreen.tsx`):**
-   - **Exit Timing Instinct Training (`Daily 5` + `Endless`):** Every round poses `"You hold $1,000 right now · SELL NOW or HOLD for 6h?"` over blind CoinGecko / GeckoTerminal OHLCV windows (`Candles | Line` SVG toggle + `0.65s` curtain reveal).
-   - **Seamless Tilt & Swipe:** Always-on proportional Accelerometer Tilt-to-Predict (`0.14` deadzone, `280ms` hold commit, `SELL NOW` / `HOLD` corner stamps) + button/swipe choices, with exit-focused outcome headlines (`Smart Exit!`, `Sold Too Early!`, `Great Hold!`, `Held Too Long!`).
-   - **Vector Exit-Accuracy Ring (`X/5`):** Crisp `react-native-svg` circular progress ring (`daily-accuracy-ring`) + 5 tappable token outcome tiles, `$1,000` Practice Bankroll, `2×–5×` Fever badge (for combos `>= 2`), Instinct Rank tiers (`ROOKIE` → `SOVEREIGN`), Wordle share grid, and Devnet record sealing.
-3. **Tab 3 — `Alarms` (`WatchScreen.tsx`):**
-   - **`Exit & Price Alarms`:** Live spot price hydration (`priceByMint`) and **`AlarmProgressRail`** cards showing real-time progress toward each target with inline `Trade Guard`, per-row push test bells (`expo-notifications`), and delete.
-   - **1-Tap Starter Targets & Custom Targets:** Minimal vector bell-horizon empty state with **`+ Take Profit (+10% on $JUP)`**, **`+ Buy-Back Dip (-8% on $JUP)`**, and **`Custom Target`** sheet (`InteractiveLiquidSheet` without Close buttons), plus `Devnet | Mainnet` switch (`overshootClamping: true`), single-bounce Seeker SGT Ed25519 SIWS, and `Get Free Devnet SOL`.
-4. **Telegram iOS 26 Draggable Liquid Glass Dock (`FloatingTabBar.tsx`) & Sunlit Porcelain Widget (`TapCheckWidget.tsx`):**
-   - Creamy `BlurView` (`intensity={80}`, `dimezisBlurView`) + UI-thread `Gesture.Pan` liquid lens pill across **`Sell Check`**, **`Train`**, and **`Alarms`**, paired with refined `AnimatedTabIcon.tsx` SVGs (horizon/balance pulse, white-core flame + 3 rising embers, single-ring notification bell).
-   - Bright `#FAFBFD` Android Home Widget (`'use no memo';` on line 1) displaying live **Exit Timing Badge** (`SELL ZONE` / `HOLD DIP` / `SPLIT SELL` / `SET TARGET`), live Price, 24h `%`, 24h `SvgWidget` sparkline, `$1k` exit retention, streak/rank badges, and clickable `Data powered by CoinGecko` / `GeckoTerminal` attribution (`>= 10sp`).
+| Asset | Status / Location |
+| :--- | :--- |
+| **Demo Video (<= 3 min)** | `[Demo Video URL — add YouTube / Loom / X walkthrough link]` |
+| **dApp Store Banner & Icon** | [`dapp-store/assets/banner-1200x600.png`](./dapp-store/assets/banner-1200x600.png) • [`dapp-store/assets/icon-512x512.png`](./dapp-store/assets/icon-512x512.png) |
+| **App Screenshots** | [`dapp-store/assets/screenshots/`](./dapp-store/assets/screenshots/) |
 
 ---
 
-## Monorepo Architecture
+## Product Overview
 
-```text
-tapcheck-seeker/
-├── packages/shared/       # @tapcheck/shared: computeExitTimingSignal, HINDSIGHT calculators, Zod schemas, riskScore, radar
-├── apps/proxy/            # Cloudflare Workers + Hono HTTPS proxy (CoinGecko Pro, SWR :stale KV, 60 req/min/IP RL, Helius RPC, SIWS/SGT, Alerts)
-├── apps/mobile/           # Native Android Expo/RN app (Sell Check, Train, Alarms, DraggableTargetChart, ExitHorizonGauge, AlarmProgressRail, Liquid Glass Dock, Home Widget)
-├── dapp-store/            # Solana dApp Store config.yaml, PRIVACY.md, icon, banner & screenshot assets
-└── scripts/
-    └── verify_no_leaked_keys.mjs   # Scans repo + unpacked APK (Hermes .hbc, DEX, res, AndroidManifest.xml)
-```
+Hindsight answers one question cleanly before you click sell or hold: **what are the calibrated odds this token drops or runs over the next 4h / 12h / 24h, where are the Take-Profit and Stop-Loss zones, and what happens if you exit right now?**
+
+### 1. 3-Tab Seeker Mobile App (`apps/mobile`)
+
+1. **Tab 1 — `Forecast` (`ForecastScreen.tsx`)**
+   - **Header & Wallet/Seeker Sheet:** Clean `Hindsight` header with a top-right Wallet & Seeker pill (`WalletSeekerSheet.tsx`) for Mobile Wallet Adapter (MWA), Seeker Connect, Ed25519 SIWS + Seeker Genesis Token (`SGT`) verification, `.skr` domain resolution, `Mainnet / Devnet` cluster switching, and wallet holdings preview.
+   - **Quick Token Strip & Persisted Custom Coins:** Tap `SOL`, `JUP`, `WIF`, `BONK`, or add any token via `+ Any Coin` (live CoinGecko pool search + Camera/Gallery QR scanner) persisted in `AsyncStorage` (`customCoinsStorage.ts`), or browse `Radar` (`GET /api/radar/solana`).
+   - **Android Share Intent:** Share any Solana token mint, Solana Pay URI, or DEX/Explorer URL (Pump.fun, DexScreener, Birdeye, Jupiter, Solscan) straight to Hindsight to open `Forecast` for that token immediately.
+   - **Neural Ensemble Exit Card:** Action Pill (`TAKE PROFIT`, `SCALE OUT`, `HOLD`, `STOP-LOSS RISK`, `WAIT — NO EDGE`), Model Agreement badge (`3/3` / `2/3` / `Mixed`), `4h / 12h / 24h` drop risk & `24h` upside probabilities, and plain-English guidance.
+   - **Interactive TP/SL Chart (`DraggableTargetChart.tsx`):** Shaded green **Take-Profit Zone (`TP1 – TP2`)**, shaded red **Stop-Loss Zone (`SL`)**, pulsing **Live Price** radar dot (`● Live Price · ○ Drag Target`), and 2-way draggable target rail.
+   - **1-Tap Position Plan:** Instant presets (`-20%`, `Even`, `+50%`, `2x`, `Custom Entry`) powered by `positionPlan()` in `@tapcheck/shared`.
+   - **4 Proof Tiles:**
+     1. **Historical Analogs & Per-Token Hit Rate:** Top-50 similar setups + zero-lookahead 4h-step causal hit rate (`runTokenCausalProof`).
+     2. **Exit Reality (Jupiter):** Multi-size quote slippage across `$1,000`, `$5,000`, and `$25,000` exits (`liquidityCliffRatio`).
+     3. **Safety & Whales (CoinGecko Pro + RugCheck):** Top-10 holder concentration, LP lock/burn status, RugCheck risk flags, and Mint/Freeze authority checks.
+     4. **Live Flow (DexScreener + CoinGecko):** `5m` vs. `1h` buy/sell pressure and Paid Boost detection.
+   - **Execution:** **`Sell Now (Jupiter Guard)`** (`PreTradeGuardSheet.tsx`) for True Mainnet Safe Sells (`Token -> USDC` or `Token -> SOL` with `25% / 50% / 100%` wallet sizing) or `Devnet Proof Test (0 SOL)`, plus **`Set TP/SL Push Alert`**.
+
+2. **Tab 2 — `Track Record` (`TrackRecordScreen.tsx`)**
+   - Displays live verified win rate, graded count, active tracked count, and total checks from `GET /api/predictions/track-record`.
+   - Filter between `All`, `Graded`, and `Pending` predictions with SHA-256 forecast receipt hashes, entry spot price, TP/SL targets, realized price, and `HIT` / `MISS` outcomes.
+   - **Lock On-Chain (Solana Memo):** Sign and broadcast a compact SHA-256 receipt via `@solana-program/memo` (`POST /api/predictions/record`) with a direct Solscan link, or tap any row to inspect its live `Forecast`.
+
+3. **Tab 3 — `Alerts` (`WatchScreen.tsx`)**
+   - Manage TP/SL price, liquidity, and risk alerts with `AlarmProgressRail`, Expo Push token registration (`POST /api/alerts/push-token`), and automatic 2-way sync to the Seeker Home Screen Widget.
+
+### 2. Live Web Showcase (`apps/web`)
+
+- Hosted at [`https://hindsight.tapcheck-proxy.workers.dev`](https://hindsight.tapcheck-proxy.workers.dev) with a Cloudflare Workers Service Binding (`UPSTREAM_API -> tapcheck-proxy`) proxying `/api/*` and `/health` same-origin.
+- Features an interactive **Live Sell Check Hero** (live 3-model ensemble forecast, shaded TP1–TP2 / SL SVG chart, 1-tap Position Plan, and 4 Proof Tiles) plus a **Live Track Record** ledger fed by `/api/predictions/track-record`.
+
+### 3. Cloudflare Workers API & 5-Minute Cron (`apps/proxy`)
+
+- Hono API router (`apps/proxy/src/routes/api.ts`) backed by Cloudflare KV (`TAPCHECK_KV`) with stale-while-revalidate caching and per-IP rate limiting (`60 req/min/IP`).
+- Scheduled cron (`crons = ["*/5 * * * *"]` in `apps/proxy/wrangler.toml`) executes `runScheduledMaintenance()` every 5 minutes to:
+  1. Evaluate active alert rules and dispatch Expo Push notifications (`evaluateActiveAlertsAndPush`).
+  2. Grade pending 4h/24h predictions against live spot prices (`gradePendingPredictions`).
+  3. Lock scheduled benchmark predictions with deterministic SHA-256 receipts (`lockScheduledPredictions`).
 
 ---
 
 ## How CoinGecko API is Used
 
-Hindsight's Cloudflare Workers proxy (`apps/proxy/src/services/hindsight.ts` + `coingecko.ts`) keeps all CoinGecko Pro API keys strictly off-device (`0` leaked keys in APK) and applies KV `stale-while-revalidate` (`60s` mirror / `300s` daily / `3600s` `:stale`) + `60 req/min/IP` rate limiting:
+All CoinGecko Pro and Onchain calls execute strictly server-side inside the Cloudflare Workers proxy (`apps/proxy/src/services/coingecko.ts`) with exponential backoff + KV caching. **Zero CoinGecko API keys or headers are ever bundled into the Android APK or web client.**
 
-1. `GET /onchain/networks/solana/wallets/{address}/trades` — Real Solana wallet DEX exit history compared against live spot prices (`GET /api/hindsight/mirror/:wallet`).
-2. `GET /onchain/networks/solana/tokens/multi/{addresses}?include=top_pools` — Batched live USD spot prices and primary pools for mirror holdings/exits and demo baseline.
-3. `GET /onchain/networks/solana/pools/{pool_address}/ohlcv/day` — 30-day SOL benchmark OHLCV (`ifHeldSolUsd`) and demo baseline historical exit pricing.
-4. `GET /onchain/networks/solana/trending_pools` & `/new_pools` (`?include=base_token`, GeckoTerminal fallback) — Powers UTC-seeded 5-card `GET /api/hindsight/daily`.
-5. `GET /onchain/networks/solana/pools/{pool_address}/ohlcv/hour` — 24h hourly candles (multi-pool `&token=quote` + GeckoTerminal fallback + `/coins/{id}/market_chart?vs_currency=usd&days=1` hourly bucketing fallback, ensuring `JUP` and long-tail tokens return full `24`-candle series) split 70%/30% for the Daily Challenge and scrubbed live in `InteractivePriceChart` (`What-If $100`).
-6. `GET /onchain/networks/solana/tokens/{address}` + `/info` + `/top_holders` + `/holders_chart` + `/trades` — Powers Token Audit, Pre-Trade Guard, and Watch charts.
+| Endpoint | Purpose in Hindsight |
+| :--- | :--- |
+| `GET /onchain/networks/solana/tokens/{mint}?include=top_pools` (fallback: `/tokens/{mint}/pools?page=1` & `/tokens/{mint}`) | Token metadata, live USD price, decimals, and top liquidity pools sorted by reserve USD. |
+| `GET /onchain/networks/solana/tokens/{mint}/info` | Extended metadata, `gt_score`, and fallback mint/freeze authority flags. |
+| `GET /onchain/networks/solana/pools/{pool}/ohlcv/hour?limit=168` | 7-day (`168h`) hourly OHLCV series feeding the 3-Model Quant Ensemble, causal proof, and interactive chart (with GeckoTerminal & `/coins/{id}/market_chart?vs_currency=usd&days=1` fallbacks). |
+| `GET /onchain/networks/solana/pools/{pool}/ohlcv/day?limit=90` | 90-day daily OHLCV candles for closed-candle 30-day range positioning (`rangePos30d`). |
+| `GET /onchain/networks/solana/tokens/{mint}/top_holders?holders=10` | Top-10 holder concentration (`top10Pct`) and per-holder breakdown (CoinGecko Pro). |
+| `GET /onchain/networks/solana/tokens/{mint}/holders_chart?days=7` | 7-day holder count trajectory (CoinGecko Pro). |
+| `GET /onchain/networks/solana/pools/{pool}/trades` | Recent DEX buy/sell trade stream for pool orderflow context. |
+| `GET /onchain/networks/solana/trending_pools?include=base_token&duration=24h` & `/new_pools?include=base_token` | Live Solana Radar (`GET /api/radar/solana`) surfacing trending & newly pooled Solana tokens. |
+| `GET /onchain/search/pools?query={query}&network=solana` | Live token/pool search (`GET /api/tokens/search`) powering `+ Any Coin`. |
+| `GET /simple/token_price/solana?contract_addresses={mint}&vs_currencies=usd` | Fallback USD spot pricing when pool attributes omit token price. |
+| **SOL & BTC Market Regime** (`getMarketRegime`) | `/onchain/networks/solana/tokens/{SOL}/pools?page=1`, `/pools/{solPool}/ohlcv/hour?limit=48`, `/coins/solana/market_chart?vs_currency=usd&days=2`, and `/coins/bitcoin/market_chart?vs_currency=usd&days=2` classify `RISK_ON` / `NEUTRAL` / `RISK_OFF` and provide SOL relative return features. |
+| **Wallet Shield Endpoints** (`getWalletShield`) | `/onchain/wallets/{wallet}/balances?networks=solana`, `/onchain/wallets/{wallet}/pnl?networks=solana`, and `/onchain/networks/solana/wallets/{wallet}/trades` power wallet holdings inspection and token balance loading for `25% / 50% / 100%` sell sizing. |
+
+- **Strict Attribution:** Every mobile screen (`<CoinGeckoAttribution />` in `apps/mobile/src/components/CoinGeckoAttribution.tsx`), the web showcase, and the Android Home Screen Widget (`TapCheckWidget.tsx`) display clickable **`Data powered by CoinGecko`** and **`GeckoTerminal`** links.
 
 ---
 
-## Verification & Setup
+## How Solana is Used
+
+1. **Mobile Wallet Adapter (MWA) & Seeker Connect:** Built on `@solana/kit`, `@wallet-ui/react-native-kit`, and `@solana-mobile/seeker-connect-react-native` inside `apps/mobile/src/services/walletAdapter.ts`, supporting Seeker's built-in wallet / Seed Vault and MWA-compatible wallets across `mainnet-beta` and `devnet`.
+2. **Ed25519 SIWS + Seeker Genesis Token (`SGT`) Verification:** `POST /api/seeker/nonce` issues single-use `300s` KV nonces; `POST /api/seeker/verify` verifies the Ed25519 Sign-In-With-Solana signature (`@solana/wallet-standard-util`), checks Mainnet SGT ownership (`@solana-mobile/skr-genesis-token`), binds `sgt_claim:<sgtMint>` in KV against Sybil reuse, and reads `SKR` balance.
+3. **`.skr` Domain Resolution:** `@solana-mobile/skr-domain` (`apps/proxy/src/services/skrDomain.ts`) resolves `.skr` names live against Solana Mainnet RPC.
+4. **Jupiter Mainnet Safe Sell (`Token -> USDC / SOL`):** `PreTradeGuardSheet.tsx` + `apps/proxy/src/services/jupiter.ts` inspect `Mint -> USDC` or `Mint -> SOL` quotes (`25%`, `50%`, `100%`, or custom amount), verify pre-trade price spread against CoinGecko spot (`deviationBps`) and price impact (`> 5%` guard), and build the Mainnet swap transaction (`POST /api/trade/swap`) for wallet signing — plus a `Devnet Proof Test (0 SOL)` attestation option.
+5. **Solana Memo SHA-256 On-Chain Prediction Receipts:** Tab 2 (`Track Record`) formats `buildPredictionLockMemoText` (`Hindsight|v5|mint:<mint>|act:<action>|drop24:<pct>|sha:<16hex>|ts:<sec>`) via `@solana-program/memo` so users can seal any prediction forecast on-chain and link directly to Solscan.
+6. **Android Share Intent & Seeker Home Screen Widget:** `expo-share-intent` parses Solana mints, Solana Pay URIs, and DEX/Explorer URLs straight into Tab 1 `Forecast`, while `react-native-android-widget` renders the Sunlit Porcelain (`#FAFBFD`) `TapCheckWidget` on the Seeker launcher with live price, 24h sparkline, dashed TP/SL target line, and `Data powered by CoinGecko` attribution.
+
+---
+
+## How the 3-Model Quant Ensemble Works
+
+Runtime inference runs deterministically in pure TypeScript (`packages/shared/src/exitEnsemble.ts`) using pre-trained weights in `packages/shared/src/model/ensembleArtifacts.json` (`809,898` bytes / `0.772 MB` uncompressed) in **`< 15ms`** inside Cloudflare Workers:
+
+- **Model A — PyTorch 1D-CNN + ResMLP:** `Conv1d(6->24, k=5) -> Conv1d(24->32, k=3) -> GlobalAvg/MaxPool(64)` over a `(48, 6)` normalized OHLCV + SOL-relative sequence fused with `Linear(24->48) -> LayerNorm -> ResBlock(48)` over `24` tabular features (`Linear(112->48) -> Linear(48->6)`).
+- **Model B — LightGBM:** `6` gradient-boosted tree heads (`max_depth=4`, `num_leaves=15`) over `36` features (`24` tabular + `12` sequence summary), with `153–165` trees per head (`drop4h=153`, `drop12h=155`, `drop24h=155`, `upside24h=165`, `optTp24h=157`, `optSl24h=155`).
+- **Model C — Top-50 Historical Analog k-NN:** `1,600` stratified real Train market states quantized to `int8` (`quantScale=32.0`) over `16` features, retrieving the Top-50 cosine-similar historical setups.
+- **Calibrated Meta-Stacker:** LogisticRegression + temperature scaling (`T=0.975`) + Isotonic calibration fitted strictly on the Validation split.
+- **Hard RugCheck Safety Cap:** Deterministically caps `upsideProb24hPct <= 25%` and floors `dropProb24hPct >= 65%` when RugCheck reports `criticalRiskFlag`, `insiderRiskFlag`, or unlocked LP `< 10%` (unless deep liquidity `>= $500k` with low RugCheck score or burned LP).
+
+### Out-of-Sample Backtest Metrics (Verbatim from [`eval/BACKTEST_REPORT.md`](./eval/BACKTEST_REPORT.md))
+
+**Dataset:** `93` real Solana pools, `58,873` hourly market states (`41,274` Train / `6,723` Validation / `6,650` Untouched Test, with **`24h` purge gaps** at both Train/Val and Val/Test boundaries for zero lookahead).
+
+#### Out-of-Sample ROC-AUC (Untouched Test Split)
+
+| Target Horizon | Model A (1D-CNN + ResMLP) | Model B (LightGBM) | Model C (Analog k-NN) | Stacked Ensemble |
+| --- | ---: | ---: | ---: | ---: |
+| `drop4h` (low <= -3% in 4h) | 0.7411 | 0.7541 | 0.6740 | **0.7517** |
+| `drop12h` (low <= -4% in 12h) | 0.6778 | 0.7028 | 0.6327 | **0.6880** |
+| `drop24h` (low <= -5% in 24h) | 0.6452 | 0.6886 | 0.5932 | **0.6607** |
+| `upside24h` (high >= +5% in 24h) | 0.7411 | 0.6777 | 0.6375 | **0.7097** |
+
+#### Probability Calibration & High-Conviction Precision (`drop24h` Test)
+
+| Metric | Uncalibrated Stacker | Calibrated (Temp + Isotonic) |
+| --- | ---: | ---: |
+| Brier Score (lower is better) | 0.1689 | **0.1744** |
+| 10-Bin ECE (lower is better) | 0.1459 | **0.1515** |
+
+- **Base `drop24h` prevalence on Test:** `18.41%`
+- **High-Conviction 3/3 Agreement (`>= 0.50` across CNN, LightGBM, Analog):** `433` signals, **Precision = `64.67%`**
+
+#### After-Slippage 24h Simulated PnL (Untouched Test Split)
+
+Exit threshold `p_drop24h >= 0.71` selected strictly on Validation split; exited states incur simulated 1k exit slippage (`slip1kPct`).
+
+| Strategy | Mean 24h Return (%) | Std Dev (%) | Risk-Adj Ratio | P10 Tail Return (%) | >=5% Drop Exposure (%) | Exit Rate (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Buy & Hold | +1.2863% | 8.9673% | +0.1434 | -4.6760% | 9.10% | 0.00% |
+| RSI(14) >= 70 Exit | +1.4030% | 8.5745% | +0.1636 | -4.2537% | 7.61% | 4.05% |
+| **3-Model Quant Ensemble** | **+1.3709%** | 8.5031% | **+0.1612** | **-4.2940%** | **7.64%** | 3.11% |
+
+---
+
+## Monorepo Architecture & Zero-Secrets Configuration
+
+```text
+tapcheck-seeker/
+├── packages/shared/       # @tapcheck/shared: 3-model TS inference (exitEnsemble.ts), ensembleArtifacts.json, positionPlan, Zod schemas
+├── apps/proxy/            # Cloudflare Workers + Hono API (CoinGecko Pro, RugCheck, DexScreener, Jupiter, SIWS/SGT, 5m Cron)
+├── apps/mobile/           # Seeker Android Expo/RN app (Forecast, Track Record, Alerts, DraggableTargetChart, PreTradeGuardSheet, Widget)
+├── apps/web/              # Web Showcase + same-origin Service Binding proxy (hindsight.tapcheck-proxy.workers.dev)
+├── ml/                    # Offline Python pipeline (fetch_dataset.py, train_ensemble.py) via .github/workflows/train-exit-model.yml
+├── eval/                  # BACKTEST_REPORT.md & MODEL_CARD.md
+├── dapp-store/            # Solana dApp Store config.yaml, PRIVACY.md, icon, banner & screenshots
+└── scripts/               # verify_no_leaked_keys.mjs (scans repo + unpacked APK Hermes/DEX/AXML)
+```
+
+### Zero-Secrets `.env.example` Architecture
+
+- Root [`.env.example`](./.env.example) contains **zero real secrets**.
+- Mobile builds only accept public values (`EXPO_PUBLIC_PROXY_URL`, `EXPO_PUBLIC_SOLANA_CLUSTER`).
+- Sensitive keys (`COINGECKO_API_KEY`, `SOLANA_MAINNET_RPC_URL`, optional `BIRDEYE_API_KEY` / `SOLSCAN_API_KEY` / `CRYPTOPANIC_API_KEY`) live exclusively in Cloudflare Worker secrets (`wrangler secret put`) or gitignored `apps/proxy/.dev.vars`.
+- Every CI build and verification run enforces `node scripts/verify_no_leaked_keys.mjs` (including `--apk` scanning of Hermes bytecode, DEX pools, `resources.arsc`, and `AndroidManifest.xml`).
+
+---
+
+## Local Setup, Testing & Sideloading
+
+### 1. Install, Build & Run All Tests
 
 ```bash
-npm install
-npm run build --workspace=@tapcheck/shared
+npm ci
+npm run build:shared
 npm test
 npm run typecheck
 npm run lint
-node apps/proxy/scripts/smoke_live.mjs
 node scripts/verify_no_leaked_keys.mjs
+```
+
+### 2. Run Live Proxy Smoke Checks
+
+```bash
+node apps/proxy/scripts/smoke_live.mjs
+```
+
+### 3. Sideload the Android Release APK (`hindsight-v5.0.0-apk`)
+
+1. Download the `hindsight-v5.0.0-apk` artifact from the latest GitHub Actions run of [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml) and unzip `app-release.apk`.
+2. Connect your Seeker device (or Android emulator) with USB debugging enabled and install:
+
+```bash
+adb install -r app-release.apk
 ```

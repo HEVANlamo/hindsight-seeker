@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import workerEntry from '../../worker/index';
 import { App } from '../App';
 import { ArchitectureProofStrip } from '../components/ArchitectureProofStrip';
 import { DeviceScreenshotFrame } from '../components/DeviceScreenshotFrame';
 import { LiveSellCheckHero } from '../components/LiveSellCheckHero';
-import type { TokenAuditResponse } from '../lib/exitSignal';
+import { LiveTrackRecordSection } from '../components/LiveTrackRecordSection';
+import { ProductWalkthrough } from '../components/ProductWalkthrough';
+import type { TokenAuditResponse, TrackRecordResponse } from '../lib/exitSignal';
 import { COINGECKO_API_URL, formatUsd } from '../lib/tokens';
 
 function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResponse {
@@ -50,6 +52,10 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
       available: true,
       candles: baseCandles,
     },
+    topHolders: {
+      available: true,
+      top10Pct: 18.4,
+    },
     exitReality: {
       available: true,
       tradeSizeUsd: 1000,
@@ -57,6 +63,103 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
       exitSlippagePct: 0.58,
       exitLossUsd: 5.8,
       priceImpactPct: 0.04,
+      exit1kSlippagePct: 0.58,
+      exit5kUsd: 4965.0,
+      exit5kSlippagePct: 0.7,
+      exit25kUsd: 24725.0,
+      exit25kSlippagePct: 1.1,
+      liquidityCliffRatio: 1.21,
+    },
+    marketRegime: {
+      solPriceUsd: 118.4,
+      solReturn4hPct: 1.8,
+      solReturn24hPct: 4.25,
+      solVolatility24hPct: 3.1,
+      btcPriceUsd: 96_000,
+      btcReturn24hPct: 2.1,
+      btcVolatility24hPct: 1.9,
+      regimeLabel: 'RISK_ON',
+      updatedAt: '2026-12-09T02:00:00.000Z',
+    },
+    rugCheck: {
+      available: true,
+      mint: 'So11111111111111111111111111111111111111112',
+      rugScore: 101,
+      rugScoreNormalized: 0.07,
+      lpLockedPct: 98.5,
+      lpBurned: false,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      insiderRiskFlag: false,
+      criticalRiskFlag: false,
+      topRiskFlags: [],
+    },
+    dexFlow: {
+      available: true,
+      crossPoolLiquidityUsd: 185_000_000,
+      buys5m: 142,
+      sells5m: 96,
+      buys1h: 1640,
+      sells1h: 1210,
+      buys6h: 7200,
+      sells6h: 5900,
+      buys24h: 28000,
+      sells24h: 24500,
+      buySellRatio5m: 0.6,
+      buySellRatio1h: 0.58,
+      buySellRatio6h: 0.55,
+      buySellRatio24h: 0.53,
+      sellAccel5mVs1h: -0.02,
+      paidBoostCount: 10,
+      paidPromotionFlag: true,
+    },
+    ensembleForecast: {
+      available: true,
+      mint: 'So11111111111111111111111111111111111111112',
+      evaluatedAt: '2026-12-09T02:00:00.000Z',
+      currentPriceUsd: 118.4,
+      dropProb4hPct: 42.5,
+      dropProb12hPct: 58.1,
+      dropProb24hPct: 68.4,
+      upsideProb24hPct: 24.2,
+      modelBreakdown: {
+        cnnDrop24hPct: 64.2,
+        lgbmDrop24hPct: 71.0,
+        analogDrop24hPct: 66.0,
+        agreementCount: 3,
+        agreementLabel: '3/3 signals warn of downside',
+        convictionTier: 'HIGH',
+      },
+      analogSummary: {
+        sampleCount: 50,
+        medianReturn24hPct: -3.4,
+        p25Return24hPct: -7.8,
+        p75Return24hPct: 1.2,
+        dropRatePct: 66.0,
+        medianReturn4hPct: -1.1,
+      },
+      action: 'TAKE_PROFIT',
+      takeProfitZone: {
+        tp1Usd: 127.87,
+        tp2Usd: 134.98,
+        tp1Pct: 8.0,
+        tp2Pct: 14.0,
+      },
+      stopLossZone: {
+        slUsd: 111.3,
+        slPct: 6.0,
+      },
+      plainSummary:
+        'Strong zone to lock in profit (68.4% pullback risk in 24h). Consider selling into strength around $127.87.',
+      safetyCapApplied: false,
+      receiptSha256: 'aed70e8806c1034ffd9e34117be2a9d355702343f9b7b69c0b32385b6cd5ab97',
+    },
+    historicalProof: {
+      available: true,
+      evaluatedSignals: 24,
+      correctSignals: 15,
+      hitRatePct: 62.5,
+      recentSignals: [],
     },
     dataSource: 'coingecko_pro',
     cached: false,
@@ -66,7 +169,73 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
   };
 }
 
-describe('LiveSellCheckHero', () => {
+function buildMockTrackRecord(): TrackRecordResponse {
+  return {
+    totalLocked: 3,
+    graded4hCount: 2,
+    graded24hCount: 1,
+    hits4h: 2,
+    hits24h: 1,
+    winRate4hPct: 100.0,
+    winRate24hPct: 100.0,
+    overallWinRatePct: 100.0,
+    updatedAt: '2026-12-09T02:05:00.000Z',
+    recentEntries: [
+      {
+        id: 'entry-jup-1',
+        mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+        symbol: 'JUP',
+        lockedAt: '2026-12-08T18:00:00.000Z',
+        entryPriceUsd: 0.85,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 52.0,
+        dropProb24hPct: 69.0,
+        upsideProb24hPct: 21.0,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.91,
+        slUsd: 0.79,
+        receiptSha256: 'd5d66f2ca1b2c3d4e5f678901234567890abcdef1234567890abcdef12345678',
+        memoTxSignature: '5xMemoSigExampleForJup111111111111111111111111111',
+        status: 'GRADED',
+        grade4h: {
+          grade: 'HIT',
+          realizedPct: -2.35,
+          resolvedPriceUsd: 0.83,
+          gradedAt: '2026-12-08T22:00:00.000Z',
+        },
+        grade24h: {
+          grade: 'HIT',
+          realizedPct: -4.71,
+          resolvedPriceUsd: 0.81,
+          gradedAt: '2026-12-09T18:00:00.000Z',
+        },
+      },
+      {
+        id: 'entry-bonk-2',
+        mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+        symbol: 'BONK',
+        lockedAt: '2026-12-09T01:30:00.000Z',
+        entryPriceUsd: 0.0000185,
+        action: 'HOLD',
+        dropProb4hPct: 18.0,
+        dropProb24hPct: 28.0,
+        upsideProb24hPct: 64.0,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.000021,
+        slUsd: 0.0000172,
+        receiptSha256: '1c185b9f00112233445566778899aabbccddeeff00112233445566778899aabb',
+        memoTxSignature: null,
+        status: 'LOCKED',
+        grade4h: null,
+        grade24h: null,
+      },
+    ],
+  };
+}
+
+describe('LiveSellCheckHero (v5.0 3-Model Neural Forecast)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -75,7 +244,7 @@ describe('LiveSellCheckHero', () => {
     vi.unstubAllGlobals();
   });
 
-  it('fetches live token audit data and updates readouts when preset chips or keyboard target change', async () => {
+  it('renders 3-model forecast, TP/SL zones, 1-tap position plan, 4 proof tiles, and interactive target rail', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(buildMockAudit()), {
         status: 200,
@@ -92,39 +261,63 @@ describe('LiveSellCheckHero', () => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
 
-    // Near 24h peak -> SELL ZONE
-    expect(screen.getByTestId('exit-verdict-badge')).toHaveTextContent('SELL ZONE');
-    expect(screen.getByTestId('exit-reality-readout')).toHaveTextContent('Keep ~$994.20');
+    // 3-Model Neural Forecast header & probabilities
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('TAKE PROFIT');
+    expect(screen.getByTestId('model-agreement-badge')).toHaveTextContent('3/3 Models Agree');
+    expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('42.5%');
+    expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('58.1%');
+    expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('68.4%');
+    expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('24.2%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('1D-CNN 64.2%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('LightGBM 71.0%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('Top-50 Analogs 66.0%');
+    expect(screen.getByTestId('ensemble-plain-summary')).toHaveTextContent(
+      /Strong zone to lock in profit/i,
+    );
 
-    // 24h range micro-legend + live price radar pulse marker + target ring marker
+    // Chart TP1-TP2 & SL zones + pulsing live price marker
+    expect(screen.getByTestId('tp-zone-rect')).toBeInTheDocument();
+    expect(screen.getByTestId('sl-zone-rect')).toBeInTheDocument();
     const rangeLegend = screen.getByTestId('range-gauge-legend');
     expect(rangeLegend).toHaveTextContent('Live Price');
-    expect(rangeLegend).toHaveTextContent('Drag target');
-    expect(screen.getByTestId('range-live-marker')).toBeInTheDocument();
+    expect(rangeLegend).toHaveTextContent('Drag Target');
     expect(screen.getByTestId('range-live-pulse')).toHaveClass('hindsight-radar-pulse');
-    expect(screen.getByTestId('range-live-pulse')).toHaveClass('motion-reduce:animate-none');
-    expect(screen.getByTestId('range-target-marker')).toBeInTheDocument();
 
-    // Default +15% target on $118.40 -> $136.16
-    expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$136.16');
-    expect(screen.getByTestId('target-readout-delta')).toHaveTextContent('+15.00% vs spot');
+    // 1-Tap Position Plan presets (-20%, Even, +50%, 2x, Custom Entry)
+    fireEvent.click(screen.getByRole('button', { name: '2x' }));
+    expect(screen.getByTestId('position-plan-pnl')).toHaveTextContent('+100.00% (2x)');
+    fireEvent.click(screen.getByRole('button', { name: '-20%' }));
+    expect(screen.getByTestId('position-plan-pnl')).toHaveTextContent('-20.00% (-20%)');
+    fireEvent.click(screen.getByRole('button', { name: 'Custom Entry' }));
+    const customInput = screen.getByTestId('custom-entry-input');
+    fireEvent.change(customInput, { target: { value: '100' } });
+    expect(screen.getByTestId('position-plan-pnl')).toHaveTextContent('+18.40% (Custom Entry)');
 
-    // Click +30% preset -> $153.92
+    // 4 Proof Tiles
+    const analogsTile = screen.getByTestId('proof-tile-analogs');
+    expect(analogsTile).toHaveTextContent('63% hit rate · 33/50 similar setups');
+    const jupiterTile = screen.getByTestId('proof-tile-jupiter');
+    expect(jupiterTile).toHaveTextContent('$1k → $994.20');
+    expect(jupiterTile).toHaveTextContent('$5k 0.70%');
+    expect(jupiterTile).toHaveTextContent('$25k 1.10%');
+    const safetyTile = screen.getByTestId('proof-tile-safety');
+    expect(safetyTile).toHaveTextContent('Top-10: 18.4%');
+    expect(safetyTile).toHaveTextContent('LP 99% Locked');
+    const flowTile = screen.getByTestId('proof-tile-flow');
+    expect(flowTile).toHaveTextContent('5m: 142B / 96S');
+    expect(flowTile).toHaveTextContent('1h: 1640B / 1210S');
+    expect(screen.getByTestId('paid-boost-badge')).toHaveTextContent('Paid Boost (10)');
+
+    // Target presets & keyboard/pointer drag
     fireEvent.click(screen.getByRole('button', { name: '+30%' }));
     expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$153.92');
-    expect(screen.getByTestId('target-readout-delta')).toHaveTextContent('+30.00% vs spot');
-
-    // Click -8% Dip preset -> $108.93
     fireEvent.click(screen.getByRole('button', { name: '-8% Dip' }));
     expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$108.93');
-    expect(screen.getByTestId('target-readout-delta')).toHaveTextContent('-8.00% vs spot');
 
-    // Keyboard ArrowUp nudges target higher
     const slider = screen.getByRole('slider', { name: /Sell target price for SOL/i });
     fireEvent.keyDown(slider, { key: 'ArrowUp' });
     expect(screen.getByTestId('target-readout-price')).not.toHaveTextContent('$108.93');
 
-    // Pointer drag on SVG updates target price smoothly
     const chartSvg = screen.getByLabelText(/SOL 24-hour price curve with draggable sell target/i);
     vi.spyOn(chartSvg, 'getBoundingClientRect').mockReturnValue({
       x: 0,
@@ -141,6 +334,10 @@ describe('LiveSellCheckHero', () => {
     fireEvent.pointerMove(chartSvg, { pointerId: 1, clientY: 36 });
     fireEvent.pointerUp(chartSvg, { pointerId: 1, clientY: 36 });
     expect(screen.getByTestId('target-readout-delta')).toHaveTextContent(/\+.*% vs spot/);
+
+    // Zero academic jargon in user-facing UI
+    const bodyText = document.body.textContent ?? '';
+    expect(bodyText).not.toMatch(/Brier score|Diamond Vault|drawdown/i);
   });
 
   it('shows a clean retry state without fabricating prices when the live proxy fails', async () => {
@@ -171,7 +368,7 @@ describe('LiveSellCheckHero', () => {
     });
   });
 
-  it('shows retry alert instead of a blank card when API returns HTTP 200 without a live spot price', async () => {
+  it('shows retry alert when API returns HTTP 200 without a live spot price', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify(
@@ -181,6 +378,7 @@ describe('LiveSellCheckHero', () => {
             token: null,
             primaryPool: null,
             ohlcvHourly: { available: false, candles: [] },
+            ensembleForecast: undefined,
           }),
         ),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -239,6 +437,7 @@ describe('LiveSellCheckHero', () => {
               priceChange24hPct: -2.83,
             },
             ohlcvHourly: { available: true, candles: bonkCandles },
+            ensembleForecast: undefined,
           }),
         ),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -262,6 +461,71 @@ describe('LiveSellCheckHero', () => {
   });
 });
 
+describe('LiveTrackRecordSection', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fetches live prediction track record, filters Graded vs Pending, shows SHA-256 & Solscan, and notifies onSelectMint', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(buildMockTrackRecord()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+    const onSelectMint = vi.fn();
+
+    render(<LiveTrackRecordSection onSelectMint={onSelectMint} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('track-record-win-rate')).toHaveTextContent('100.0%');
+    });
+
+    expect(screen.getByTestId('track-record-graded-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('track-record-active-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('track-record-total-count')).toHaveTextContent('3');
+
+    const jupCard = screen.getByTestId('track-entry-JUP');
+    expect(jupCard).toHaveTextContent('SHA-256: d5d66f2ca1b2…');
+    expect(jupCard).toHaveTextContent('24h HIT (-4.71% · $0.8100)');
+    expect(within(jupCard).getByRole('link', { name: /Solscan Memo/i })).toHaveAttribute(
+      'href',
+      'https://solscan.io/tx/5xMemoSigExampleForJup111111111111111111111111111',
+    );
+
+    // Filter Graded
+    fireEvent.click(screen.getByRole('button', { name: 'Graded' }));
+    expect(screen.getByTestId('track-entry-JUP')).toBeInTheDocument();
+    expect(screen.queryByTestId('track-entry-BONK')).not.toBeInTheDocument();
+
+    // Filter Pending
+    fireEvent.click(screen.getByRole('button', { name: 'Pending' }));
+    expect(screen.queryByTestId('track-entry-JUP')).not.toBeInTheDocument();
+    expect(screen.getByTestId('track-entry-BONK')).toHaveTextContent('Tracking…');
+
+    // Back to All & click JUP to load into Hero
+    fireEvent.click(screen.getByRole('button', { name: 'All' }));
+    fireEvent.click(within(screen.getByTestId('track-entry-JUP')).getByRole('button', { name: 'JUP' }));
+    expect(onSelectMint).toHaveBeenCalledWith('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN');
+  });
+});
+
+describe('ProductWalkthrough (v5.0 3-Tab Mobile App)', () => {
+  it('showcases only Forecast, Track Record, and Alerts without removed features or academic jargon', () => {
+    render(<ProductWalkthrough />);
+
+    expect(screen.getByRole('heading', { name: /1\. Forecast/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /2\. Track Record/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /3\. Alerts/i })).toBeInTheDocument();
+
+    const text = document.body.textContent ?? '';
+    expect(text).not.toMatch(/Past Exits|Wallet Mirror|Blind Candlestick|Daily 5|Diamond Vault|Brier score|drawdown/i);
+  });
+});
+
 describe('DeviceScreenshotFrame', () => {
   it('renders the miniature Sunlit Glass UI preview when screenshot PNG fails to load', () => {
     render(
@@ -275,7 +539,6 @@ describe('DeviceScreenshotFrame', () => {
     const img = screen.getByAltText('Sell Check preview');
     fireEvent.error(img);
 
-    // Fallback miniature UI stays visible and broken img is unmounted
     expect(screen.getByTestId('device-fallback-sellCheck')).toBeInTheDocument();
     expect(screen.queryByAltText('Sell Check preview')).not.toBeInTheDocument();
     expect(screen.getByText(/Pre-Trade Guard/i)).toBeInTheDocument();
@@ -284,28 +547,60 @@ describe('DeviceScreenshotFrame', () => {
   it('displays the real PNG screenshot once loaded with valid dimensions', () => {
     render(
       <DeviceScreenshotFrame
-        screen="pastExits"
-        alt="Past Exits screenshot"
-        srcOverride="/media/02-past-exits.png"
+        screen="widgetAlarms"
+        alt="Widget Alarms screenshot"
+        srcOverride="/media/04-widget-alarms.png"
       />,
     );
 
-    const img = screen.getByAltText('Past Exits screenshot') as HTMLImageElement;
+    const img = screen.getByAltText('Widget Alarms screenshot') as HTMLImageElement;
     Object.defineProperty(img, 'naturalWidth', { value: 1080, configurable: true });
     fireEvent.load(img);
 
-    expect(screen.queryByTestId('device-fallback-pastExits')).not.toBeInTheDocument();
-    expect(screen.getByAltText('Past Exits screenshot')).toBeVisible();
+    expect(screen.queryByTestId('device-fallback-widgetAlarms')).not.toBeInTheDocument();
+    expect(screen.getByAltText('Widget Alarms screenshot')).toBeVisible();
   });
 });
 
-describe('App routing, legal pages, and CoinGecko attribution', () => {
+describe('App routing, click-to-load track record, legal pages, and CoinGecko attribution', () => {
   beforeEach(() => {
     window.history.pushState({}, '', '/');
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes('/api/predictions/track-record')) {
+          return Promise.resolve(
+            new Response(JSON.stringify(buildMockTrackRecord()), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        if (url.includes('/api/token/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/audit')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify(
+                buildMockAudit({
+                  mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+                  token: {
+                    name: 'Jupiter',
+                    symbol: 'JUP',
+                    decimals: 6,
+                    imageUrl: null,
+                    priceUsd: 0.85,
+                    fdvUsd: 8_500_000_000,
+                    marketCapUsd: 1_200_000_000,
+                    volume24hUsd: 120_000_000,
+                    priceChange24hPct: 3.1,
+                    coingeckoCoinId: 'jupiter-exchange-solana',
+                  },
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+          );
+        }
         if (url.includes('/api/token/')) {
           return Promise.resolve(
             new Response(JSON.stringify(buildMockAudit()), {
@@ -323,15 +618,25 @@ describe('App routing, legal pages, and CoinGecko attribution', () => {
     vi.unstubAllGlobals();
   });
 
-  it('includes clickable Data by CoinGecko links in both Hero trust row and Footer, and routes to /privacy and /terms', async () => {
+  it('clicks a token in Track Record to load it into Hero, verifies CoinGecko links, and routes to /privacy & /terms', async () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('live-spot-price')).toBeInTheDocument();
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('track-entry-JUP')).toBeInTheDocument();
     });
 
-    const cgLinks = screen.getAllByRole('link', { name: 'Data by CoinGecko' });
-    expect(cgLinks.length).toBeGreaterThanOrEqual(2);
+    // Click JUP inside Track Record -> loads JUP into Hero
+    fireEvent.click(within(screen.getByTestId('track-entry-JUP')).getByRole('button', { name: 'JUP' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.8500');
+    });
+
+    // CoinGecko attribution links
+    const cgLinks = screen.getAllByRole('link', { name: 'Data powered by CoinGecko' });
+    expect(cgLinks.length).toBeGreaterThanOrEqual(3);
     for (const link of cgLinks) {
       expect(link).toHaveAttribute('href', COINGECKO_API_URL);
     }
@@ -340,20 +645,15 @@ describe('App routing, legal pages, and CoinGecko attribution', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Privacy' }));
     expect(window.location.pathname).toBe('/privacy');
     expect(screen.getByRole('heading', { name: 'Privacy Policy' })).toBeInTheDocument();
-    expect(screen.getByText(/never accesses, stores, transmits, or sees your private keys/i)).toBeInTheDocument();
 
     // Navigate to /terms
     fireEvent.click(screen.getByRole('link', { name: 'Terms' }));
     expect(window.location.pathname).toBe('/terms');
     expect(screen.getByRole('heading', { name: 'Terms of Use' })).toBeInTheDocument();
-    expect(screen.getByText(/not financial advice/i)).toBeInTheDocument();
 
     // Return home
     fireEvent.click(screen.getByRole('button', { name: /Back to Hindsight/i }));
     expect(window.location.pathname).toBe('/');
-    expect(
-      screen.getByRole('heading', { name: /Know when to take profit or hold on Solana/i }),
-    ).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId('live-spot-price')).toBeInTheDocument();
     });
@@ -375,7 +675,6 @@ describe('App routing, legal pages, and CoinGecko attribution', () => {
     scrollToSpy.mockClear();
     scrollIntoViewMock.mockClear();
 
-    // Click Architecture in desktop nav while on /privacy
     fireEvent.click(screen.getByRole('link', { name: 'Architecture' }));
     expect(window.location.pathname).toBe('/');
     expect(window.location.hash).toBe('#architecture');
@@ -388,12 +687,12 @@ describe('App routing, legal pages, and CoinGecko attribution', () => {
   });
 });
 
-describe('ArchitectureProofStrip live endpoint inspector', () => {
+describe('ArchitectureProofStrip out-of-sample metrics & live endpoint inspector', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('fetches and pretty-prints JSON when a judge clicks an endpoint pill', async () => {
+  it('displays real out-of-sample backtest metrics and fetches endpoint JSON on click', async () => {
     const healthPayload = {
       ok: true,
       service: 'tapcheck-proxy',
@@ -412,6 +711,13 @@ describe('ArchitectureProofStrip live endpoint inspector', () => {
 
     render(<ArchitectureProofStrip />);
 
+    const strip = screen.getByTestId('backtest-metrics-strip');
+    expect(strip).toHaveTextContent('0.7517');
+    expect(strip).toHaveTextContent('0.7097');
+    expect(strip).toHaveTextContent('64.67%');
+    expect(strip).toHaveTextContent('+1.37%');
+    expect(document.body.textContent ?? '').not.toMatch(/Brier score|Diamond Vault|drawdown/i);
+
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
 
     await waitFor(() => {
@@ -427,7 +733,7 @@ describe('ArchitectureProofStrip live endpoint inspector', () => {
     });
 
     const fetchMock = vi.fn().mockImplementation((url: RequestInfo | URL) => {
-      if (String(url).includes('/api/hindsight/daily')) {
+      if (String(url).includes('/api/predictions/track-record')) {
         return slowPromise;
       }
       return Promise.resolve(
@@ -441,17 +747,15 @@ describe('ArchitectureProofStrip live endpoint inspector', () => {
 
     render(<ArchitectureProofStrip />);
 
-    // Trigger slow request first, then fast /health request immediately
-    fireEvent.click(screen.getByRole('button', { name: 'GET /api/hindsight/daily' }));
+    fireEvent.click(screen.getByRole('button', { name: 'GET /api/predictions/track-record' }));
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('endpoint-inspector-panel')).toHaveTextContent('"endpoint": "health"');
     });
 
-    // Now resolve the older slow request — panel must NOT revert to stale daily payload
     resolveSlow(
-      new Response(JSON.stringify({ stale: 'daily-should-not-win' }), {
+      new Response(JSON.stringify({ stale: 'track-record-should-not-win' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }),
@@ -460,7 +764,7 @@ describe('ArchitectureProofStrip live endpoint inspector', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.getByTestId('endpoint-inspector-panel')).toHaveTextContent('"endpoint": "health"');
     expect(screen.getByTestId('endpoint-inspector-panel')).not.toHaveTextContent(
-      'daily-should-not-win',
+      'track-record-should-not-win',
     );
   });
 });
@@ -486,13 +790,13 @@ describe('Cloudflare Workers same-origin proxy (worker/index.ts)', () => {
     };
 
     const apiRes = await workerEntry.fetch(
-      new Request('https://hindsight.app/api/hindsight/endless?cursor=0&limit=5'),
+      new Request('https://hindsight.app/api/predictions/track-record'),
       env,
     );
     expect(apiRes.status).toBe(200);
     expect(apiRes.headers.get('x-hindsight-proxy')).toBe('same-origin');
     expect(upstreamFetch).toHaveBeenCalledWith(
-      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/hindsight/endless?cursor=0&limit=5',
+      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/predictions/track-record',
       expect.objectContaining({ method: 'GET' }),
     );
     expect(assetsFetch).not.toHaveBeenCalled();

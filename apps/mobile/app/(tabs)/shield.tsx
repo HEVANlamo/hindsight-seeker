@@ -1,3 +1,3 @@
-export default function WalletShieldTabRoute() {
+export default function TrackRecordTabRoute() {
   return null
 }
