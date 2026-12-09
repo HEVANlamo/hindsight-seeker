@@ -168,6 +168,7 @@ export function isDevnetFaucetFallbackError(err: unknown): boolean {
 
 const PUBLIC_DEVNET_RPC_URL = 'https://api.devnet.solana.com'
 const DEVNET_FAUCET_TIMEOUT_MS = 7_000
+const RETRY_DEVNET_AIRDROP_LAMPORTS = 250_000_000
 
 async function attemptDevnetAirdrop(
   rpcUrl: string,
@@ -253,15 +254,30 @@ export async function requestDevnetAirdropSol(
     return { signature: primary.signature, explorerUrl: primary.explorerUrl }
   }
 
-  const fallback = await attemptDevnetAirdrop(AppConfig.devnetRpcUrl, address, lamports, fetchFn)
+  const directRetry = await attemptDevnetAirdrop(
+    PUBLIC_DEVNET_RPC_URL,
+    address,
+    RETRY_DEVNET_AIRDROP_LAMPORTS,
+    fetchFn,
+  )
+  if (directRetry.ok) {
+    return { signature: directRetry.signature, explorerUrl: directRetry.explorerUrl }
+  }
+
+  const fallback = await attemptDevnetAirdrop(
+    AppConfig.devnetRpcUrl,
+    address,
+    RETRY_DEVNET_AIRDROP_LAMPORTS,
+    fetchFn,
+  )
   if (fallback.ok) {
     return { signature: fallback.signature, explorerUrl: fallback.explorerUrl }
   }
 
-  if (primary.error.rateLimited && !fallback.error.rateLimited) {
-    throw primary.error
-  }
-  throw fallback.error
+  throw new DevnetFaucetError(
+    'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+    { rateLimited: true, unavailable: true },
+  )
 }
 
 export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uint8Array {

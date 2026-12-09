@@ -64,6 +64,7 @@ import {
   savePinnedWidgetSnapshot,
   snapshotFromMissedTrade,
   snapshotFromTokenAudit,
+  syncAlarmsToWidget,
 } from '@/src/widget/widgetStorage'
 
 interface QuickCoinOption {
@@ -624,37 +625,71 @@ export function MirrorScreen({
     ]
   }, [activeSymbol, selectedMint])
 
+  const syncWidgetAlarmsInBackground = (mint: string, priceUsd: number | null) => {
+    if (!wallet.account?.address) {
+      return
+    }
+    const walletAddress = String(wallet.account.address)
+    void apiClient
+      .listAlerts(walletAddress)
+      .then((res) =>
+        syncAlarmsToWidget(
+          res.rules,
+          typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0
+            ? { [mint]: priceUsd }
+            : {},
+        ),
+      )
+      .catch(() => undefined)
+  }
+
   const handlePinWidget = async () => {
     if (activeAudit) {
-      await savePinnedWidgetSnapshot(snapshotFromTokenAudit(activeAudit))
+      const snap = snapshotFromTokenAudit(activeAudit)
+      const saved = await savePinnedWidgetSnapshot(snap)
       setPinNotice(`Pinned ${formatTicker(activeSymbol)} Exit Signal to Home Widget`)
       setTimeout(() => setPinNotice(null), 2400)
+      if (!saved?.activeTargetPriceUsd) {
+        syncWidgetAlarmsInBackground(snap.mint, snap.priceUsd)
+      }
       return
     }
     if (!mirror) return
     const topTrade = mirror.paperHandsTop[0] ?? mirror.bestDodges[0]
     if (topTrade) {
-      await savePinnedWidgetSnapshot(
-        snapshotFromMissedTrade(topTrade, dailyStreakDays, undefined, endlessBestStreak, rankTier),
+      const snap = snapshotFromMissedTrade(
+        topTrade,
+        dailyStreakDays,
+        undefined,
+        endlessBestStreak,
+        rankTier,
       )
+      const saved = await savePinnedWidgetSnapshot(snap)
       setPinNotice(`Pinned ${formatTicker(topTrade.symbol)} to Home Widget`)
+      if (!saved?.activeTargetPriceUsd) {
+        syncWidgetAlarmsInBackground(snap.mint, snap.priceUsd)
+      }
     } else {
-      await savePinnedWidgetSnapshot({
+      const snap = {
         mint: SAMPLE_MINTS.SOL,
         symbol: 'SOL',
         name: mirror.archetypeTitle,
         priceUsd: null,
         priceChange24hPct: mirror.solBenchmarkDeltaPct,
         riskScore: null,
-        overallStatus: 'SAFE',
+        overallStatus: 'SAFE' as const,
         missedDeltaUsd: 0,
         dailyStreakDays: dailyStreakDays > 0 ? dailyStreakDays : null,
         endlessBestStreak: endlessBestStreak > 0 ? endlessBestStreak : null,
         rankTier: rankTier ?? null,
         tagline: 'Sell Timing Signal',
         updatedAt: new Date().toISOString(),
-      })
+      }
+      const saved = await savePinnedWidgetSnapshot(snap)
       setPinNotice('Pinned summary to Home Widget')
+      if (!saved?.activeTargetPriceUsd) {
+        syncWidgetAlarmsInBackground(snap.mint, snap.priceUsd)
+      }
     }
     setTimeout(() => setPinNotice(null), 2400)
   }

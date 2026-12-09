@@ -181,15 +181,19 @@ vi.mock('@/src/services/notifications', () => ({
   triggerLocalAlertNotification: mocks.triggerLocalAlertNotification,
 }))
 
-vi.mock('@/src/services/solanaTx', () => ({
-  buildRiskAttestationMemoText: vi.fn(
-    (mint: string, score: number, ts = 1700000000) =>
-      `TapCheck|mint:${mint}|score:${Math.round(score)}|ts:${ts}`,
-  ),
-  sendDevnetRiskAttestationMemo: mocks.sendDevnetRiskAttestationMemo,
-  precheckTradeGuard: mocks.precheckTradeGuard,
-  executeMainnetSafeSwap: mocks.executeMainnetSafeSwap,
-}))
+vi.mock('@/src/services/solanaTx', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/src/services/solanaTx')>()
+  return {
+    ...actual,
+    buildRiskAttestationMemoText: vi.fn(
+      (mint: string, score: number, ts = 1700000000) =>
+        `TapCheck|mint:${mint}|score:${Math.round(score)}|ts:${ts}`,
+    ),
+    sendDevnetRiskAttestationMemo: mocks.sendDevnetRiskAttestationMemo,
+    precheckTradeGuard: mocks.precheckTradeGuard,
+    executeMainnetSafeSwap: mocks.executeMainnetSafeSwap,
+  }
+})
 
 vi.mock('@/src/services/walletAdapter', () => ({
   isWalletCancelledError: vi.fn((error: unknown) => {
@@ -1572,9 +1576,9 @@ describe('Gate 4 UI & Contract Tests', () => {
       })
     })
 
-    it('renders request-devnet-airdrop-button when Devnet balance < 0.001 SOL, updates balance on requestAirdrop, and handles 429/503 calmly', async () => {
+    it('renders request-devnet-airdrop-button when Devnet balance < 0.001 SOL, updates balance on requestAirdrop, and handles 429/503 calmly with zero Fake Wallet text', async () => {
       mocks.walletState.connected = true
-      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Fake Wallet' }
+      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker Wallet' }
 
       let balanceLamports = 0
       fetchSpy.mockImplementation(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -1610,16 +1614,17 @@ describe('Gate 4 UI & Contract Tests', () => {
 
       const airdropBtn = await screen.findByTestId('request-devnet-airdrop-button')
       expect(within(airdropBtn).getByText('Get Free Devnet SOL')).toBeTruthy()
-      expect(screen.getByText('Or tap Airdrop inside Fake Wallet')).toBeTruthy()
+      expect(screen.queryByText(/Fake Wallet/i)).toBeNull()
+      expect(JSON.stringify(screen.toJSON())).not.toMatch(/Fake Wallet/i)
 
       await fireEvent.press(airdropBtn)
       expect(await screen.findByTestId('airdrop-notice-banner')).toBeTruthy()
-      expect(screen.getByText('Added 1.00 Devnet SOL — ready to sign.')).toBeTruthy()
+      expect(screen.getByText(/Added Devnet SOL \(AirdropS\.\.\.\) — ready to sign\./)).toBeTruthy()
       expect(screen.getByTestId('devnet-balance-label').props.children).toBe(
         'Devnet Balance: 1.0000 SOL',
       )
       expect(fetchSpy).toHaveBeenCalledWith(
-        AppConfig.getRpcUrl('devnet'),
+        'https://api.devnet.solana.com',
         expect.objectContaining({
           method: 'POST',
           body: expect.stringContaining('"method":"requestAirdrop"'),
@@ -1655,13 +1660,16 @@ describe('Gate 4 UI & Contract Tests', () => {
         const btn = await limitScreen.findByTestId('request-devnet-airdrop-button')
         await fireEvent.press(btn)
         const banner = await limitScreen.findByTestId('airdrop-notice-banner')
-        expect(within(banner).getByText(/Devnet faucet is temporarily rate-limited/i)).toBeTruthy()
+        expect(
+          within(banner).getByText(/Devnet RPC faucet is busy — your wallet address has been copied/i),
+        ).toBeTruthy()
+        expect(await limitScreen.findByTestId('pretrade-open-faucet-btn')).toBeTruthy()
       }
     })
 
     it('renders human-readable error for -32002 / AccountNotFound without exposing @solana/errors decoder hints', async () => {
       mocks.walletState.connected = true
-      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Fake Wallet' }
+      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker Wallet' }
 
       mocks.sendDevnetRiskAttestationMemo.mockRejectedValueOnce(
         new Error(
@@ -1702,7 +1710,7 @@ describe('Gate 4 UI & Contract Tests', () => {
 
     it('maps @solana/kit SolanaError chains (-32002 context/cause, #7050003, #7050005) to 0-SOL Devnet message without exposing simulation failure or decoder hints', async () => {
       mocks.walletState.connected = true
-      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Fake Wallet' }
+      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker Wallet' }
 
       const solanaErrorVariants: Error[] = [
         Object.assign(new Error('Transaction simulation failed'), {

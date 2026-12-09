@@ -96,6 +96,15 @@ describe('LiveSellCheckHero', () => {
     expect(screen.getByTestId('exit-verdict-badge')).toHaveTextContent('SELL ZONE');
     expect(screen.getByTestId('exit-reality-readout')).toHaveTextContent('Keep ~$994.20');
 
+    // 24h range micro-legend + live price radar pulse marker + target ring marker
+    const rangeLegend = screen.getByTestId('range-gauge-legend');
+    expect(rangeLegend).toHaveTextContent('Live Price');
+    expect(rangeLegend).toHaveTextContent('Drag target');
+    expect(screen.getByTestId('range-live-marker')).toBeInTheDocument();
+    expect(screen.getByTestId('range-live-pulse')).toHaveClass('hindsight-radar-pulse');
+    expect(screen.getByTestId('range-live-pulse')).toHaveClass('motion-reduce:animate-none');
+    expect(screen.getByTestId('range-target-marker')).toBeInTheDocument();
+
     // Default +15% target on $118.40 -> $136.16
     expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$136.16');
     expect(screen.getByTestId('target-readout-delta')).toHaveTextContent('+15.00% vs spot');

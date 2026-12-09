@@ -212,7 +212,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       displayLabel: 'Demo Solana Trader',
       isDemo: true,
       archetype: 'PAPER_HANDS',
-      archetypeTitle: 'Certified Paper Hands',
+      archetypeTitle: 'Early Exiter',
       archetypeCopy: 'Sold early.',
       totalMissedUsd: 1000,
       totalDodgedUsd: 100,

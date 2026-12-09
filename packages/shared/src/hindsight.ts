@@ -195,7 +195,7 @@ export function classifyTraderArchetype(
   if (tradeCount <= 0) {
     return {
       archetype: 'DIAMOND_VAULT',
-      archetypeTitle: 'Diamond Vault',
+      archetypeTitle: 'Disciplined Holder',
       archetypeCopy: 'No recent Solana DEX exits found — holding steady on-chain.',
     };
   }
@@ -206,7 +206,7 @@ export function classifyTraderArchetype(
   ) {
     return {
       archetype: 'PAPER_HANDS',
-      archetypeTitle: 'Certified Paper Hands',
+      archetypeTitle: 'Early Exiter',
       archetypeCopy:
         'Exited winning Solana positions early before their major follow-through rallies.',
     };
@@ -218,7 +218,7 @@ export function classifyTraderArchetype(
   ) {
     return {
       archetype: 'RUG_DODGER',
-      archetypeTitle: 'Apex Rug Dodger',
+      archetypeTitle: 'Drawdown Dodger',
       archetypeCopy:
         'Rotated out ahead of sharp drawdowns, preserving capital before pools bled.',
     };
@@ -227,7 +227,7 @@ export function classifyTraderArchetype(
   if (distinctMintsCount >= 4 || tradeCount >= 8) {
     return {
       archetype: 'LONGTAIL_HUNTER',
-      archetypeTitle: 'Long-Tail Hunter',
+      archetypeTitle: 'Active Rotator',
       archetypeCopy:
         'Actively rotating across emerging Solana DEX pools with balanced wins and dodges.',
     };
@@ -235,7 +235,7 @@ export function classifyTraderArchetype(
 
   return {
     archetype: 'DIAMOND_VAULT',
-    archetypeTitle: 'Diamond Vault',
+    archetypeTitle: 'Disciplined Holder',
     archetypeCopy:
       'Disciplined execution with minimal regret across recent Solana DEX positions.',
   };

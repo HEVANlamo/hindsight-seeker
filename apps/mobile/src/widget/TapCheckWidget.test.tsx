@@ -377,4 +377,107 @@ describe('TapCheckWidget', () => {
     expect(clearedSnap?.activeTargetCondition).toBeNull()
     expect(clearedSnap?.activeAlertsCount).toBe(0)
   })
+
+  it('syncs active target in BOTH orders: (a) Create JUP alarm -> Pin JUP and (b) Pin JUP -> Create JUP alarm', async () => {
+    const jupRiskScore = computePocketRiskScore({
+      liquidityUsd: 650_000,
+      top10HolderPct: 22,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      gtScore: 85,
+      poolAgeHours: 500,
+      h1Buys: 100,
+      h1Sells: 80,
+      priceDeviationBps: 12,
+      priceChange24hPct: 4.5,
+    })
+
+    const jupAudit: TokenAuditResponse = {
+      mint: SAMPLE_MINTS.JUP,
+      found: true,
+      pooled: true,
+      token: {
+        name: 'Jupiter',
+        symbol: 'JUP',
+        decimals: 6,
+        imageUrl: null,
+        priceUsd: 1.25,
+        fdvUsd: 125_000_000,
+        marketCapUsd: 90_000_000,
+        volume24hUsd: 4_500_000,
+        priceChange24hPct: 4.5,
+        coingeckoCoinId: 'jupiter-exchange-solana',
+      },
+      primaryPool: null,
+      pools: [],
+      ohlcvHourly: {
+        available: true,
+        candles: [
+          { timestamp: 1700000000, open: 1.0, high: 1.1, low: 0.98, close: 1.05, volume: 1000 },
+          { timestamp: 1700003600, open: 1.05, high: 1.3, low: 1.04, close: 1.25, volume: 2000 },
+        ],
+      },
+      recentTrades: { available: false, trades: [] },
+      topHolders: { available: false, top10Pct: null, holders: null },
+      holdersChart: { available: false, points: null },
+      security: { mintAuthorityActive: false, freezeAuthorityActive: false, gtScore: 85 },
+      jupiterSpread: { available: true, deviationBps: 12, jupiterImpliedPriceUsd: 1.251 },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 996,
+        exitSlippagePct: -0.4,
+        exitLossUsd: 4,
+        priceImpactPct: 0.4,
+      },
+      riskScore: jupRiskScore,
+      dataSource: 'coingecko_pro',
+      cached: false,
+      fetchedAt: '2026-12-08T10:00:00.000Z',
+      warnings: [],
+    }
+
+    const jupRule: AlertRule = {
+      id: 'rule-jup-sync',
+      walletAddress: SAMPLE_MINTS.SOL,
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      metric: 'price_usd',
+      condition: 'above',
+      threshold: 1.65,
+      active: true,
+      createdAt: '2026-12-08T10:00:00.000Z',
+    }
+
+    // Order (a): Create JUP alarm -> Pin JUP => widget immediately has JUP's activeTargetPriceUsd & activeTargetCondition
+    await syncAlarmsToWidget([jupRule], { [SAMPLE_MINTS.JUP]: 1.25 })
+    const pinnedAfterAlarm = await savePinnedWidgetSnapshot(snapshotFromTokenAudit(jupAudit))
+    expect(pinnedAfterAlarm.mint).toBe(SAMPLE_MINTS.JUP)
+    expect(pinnedAfterAlarm.activeTargetPriceUsd).toBe(1.65)
+    expect(pinnedAfterAlarm.activeTargetCondition).toBe('above')
+    expect(pinnedAfterAlarm.activeAlertsCount).toBe(1)
+
+    const storedAfterA = await getPinnedWidgetSnapshot()
+    expect(storedAfterA?.activeTargetPriceUsd).toBe(1.65)
+    expect(storedAfterA?.activeTargetCondition).toBe('above')
+    const treeA = expandElementTree(React.createElement(TapCheckWidget, { snapshot: storedAfterA }))
+    const svgA = String(treeA.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
+    expect(svgA).toContain('stroke-dasharray="4,3"')
+
+    // Reset storage and test Order (b): Pin JUP -> Create JUP alarm => widget updates with JUP's target line
+    await AsyncStorage.clear()
+    const pinnedFirst = await savePinnedWidgetSnapshot(snapshotFromTokenAudit(jupAudit))
+    expect(pinnedFirst.activeTargetPriceUsd).toBeNull()
+    expect(pinnedFirst.activeTargetCondition).toBeNull()
+
+    await syncAlarmsToWidget([jupRule], { [SAMPLE_MINTS.JUP]: 1.25 })
+    const storedAfterB = await getPinnedWidgetSnapshot()
+    expect(storedAfterB?.mint).toBe(SAMPLE_MINTS.JUP)
+    expect(storedAfterB?.activeTargetPriceUsd).toBe(1.65)
+    expect(storedAfterB?.activeTargetCondition).toBe('above')
+    expect(storedAfterB?.activeAlertsCount).toBe(1)
+    const treeB = expandElementTree(React.createElement(TapCheckWidget, { snapshot: storedAfterB }))
+    const svgB = String(treeB.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
+    expect(svgB).toContain('stroke-dasharray="4,3"')
+  })
 })

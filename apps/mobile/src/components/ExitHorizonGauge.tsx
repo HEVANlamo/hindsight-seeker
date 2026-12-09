@@ -4,10 +4,14 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { type LayoutChangeEvent, StyleSheet, Text, View } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
+  Easing,
   ReduceMotion,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
+  withRepeat,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated'
 import { scheduleOnRN } from 'react-native-worklets'
 import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
@@ -39,6 +43,8 @@ const HORIZON_SPRING_CONFIG = {
   overshootClamping: true,
   reduceMotion: ReduceMotion.System,
 } as const
+
+const HALO_PULSE_EASING = Easing.bezier(0.23, 1, 0.32, 1)
 
 function clampPct(value: number): number {
   if (!Number.isFinite(value)) {
@@ -100,6 +106,7 @@ export function ExitHorizonGauge({
   testID = 'exit-horizon-gauge',
 }: ExitHorizonGaugeProps) {
   const outerPanRef = useOuterSwipeRef()
+  const reducedMotion = useReducedMotion()
   const clampedPos = clampPct(rangePositionPct)
   const [trackWidth, setTrackWidth] = useState(280)
 
@@ -118,6 +125,29 @@ export function ExitHorizonGauge({
   const high24hSv = useSharedValue(hasValidRange ? high24hUsd : 0)
   const canScrubSv = useSharedValue(canScrub ? 1 : 0)
   const lastCommittedPriceSv = useSharedValue(targetPriceUsd ?? 0)
+  const haloProgressSv = useSharedValue(0)
+  const haloActiveSv = useSharedValue(reducedMotion ? 0 : 1)
+
+  useEffect(() => {
+    if (reducedMotion) {
+      haloActiveSv.set(0)
+      haloProgressSv.set(0)
+      return
+    }
+    haloActiveSv.set(1)
+    haloProgressSv.set(0)
+    haloProgressSv.set(
+      withRepeat(
+        withTiming(1, {
+          duration: 1600,
+          easing: HALO_PULSE_EASING,
+          reduceMotion: ReduceMotion.System,
+        }),
+        -1,
+        false,
+      ),
+    )
+  }, [haloActiveSv, haloProgressSv, reducedMotion])
 
   useEffect(() => {
     trackWidthSv.set(trackWidth)
@@ -240,6 +270,20 @@ export function ExitHorizonGauge({
     }
   })
 
+  const nowHaloAnimatedStyle = useAnimatedStyle(() => {
+    if (haloActiveSv.get() === 0) {
+      return {
+        opacity: 0,
+        transform: [{ scale: 1 }],
+      }
+    }
+    const progress = haloProgressSv.get()
+    return {
+      opacity: 0.45 * (1 - progress),
+      transform: [{ scale: 1 + 0.85 * progress }],
+    }
+  })
+
   const handleTrackLayout = (event: LayoutChangeEvent) => {
     const nextWidth = event.nativeEvent.layout.width
     if (nextWidth > 0 && Math.abs(nextWidth - trackWidth) > 1) {
@@ -269,6 +313,21 @@ export function ExitHorizonGauge({
 
   return (
     <View testID={testID} style={styles.container}>
+      <View testID="exit-horizon-legend" style={styles.legendRow}>
+        <View style={styles.legendItem}>
+          <View style={[styles.legendNowDot, { backgroundColor: nowColors.dot }]} />
+          <Text style={styles.legendText} numberOfLines={1}>
+            Live Price
+          </Text>
+        </View>
+        <View style={styles.legendItem}>
+          <View style={styles.legendTargetRing} />
+          <Text style={styles.legendText} numberOfLines={1}>
+            Target · Drag bar
+          </Text>
+        </View>
+      </View>
+
       <GestureDetector gesture={scrubGesture}>
         <View
           testID="exit-horizon-track"
@@ -298,12 +357,16 @@ export function ExitHorizonGauge({
             testID="exit-horizon-now-dot"
             accessibilityLabel={centerLabel}
             pointerEvents="none"
-            style={[
-              styles.nowHalo,
-              { backgroundColor: nowColors.halo },
-              nowDotAnimatedStyle,
-            ]}
+            style={[styles.nowMarkerWrap, nowDotAnimatedStyle]}
           >
+            <Animated.View
+              testID="exit-horizon-now-halo"
+              style={[
+                styles.nowHalo,
+                { backgroundColor: nowColors.dot },
+                nowHaloAnimatedStyle,
+              ]}
+            />
             <View style={[styles.nowDot, { backgroundColor: nowColors.dot }]} />
           </Animated.View>
         </View>
@@ -328,6 +391,35 @@ const styles = StyleSheet.create({
   container: {
     gap: 2,
     paddingVertical: 2,
+  },
+  legendRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  legendNowDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  legendTargetRing: {
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
+    borderWidth: 2,
+    borderColor: SUNLIT_COLORS.textPrimary,
+    backgroundColor: SUNLIT_COLORS.elevated,
+  },
+  legendText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
   },
   trackRow: {
     height: TOUCH_TARGET_HEIGHT,
@@ -356,15 +448,20 @@ const styles = StyleSheet.create({
     backgroundColor: SUNLIT_COLORS.elevated,
     boxShadow: SUNLIT_SHADOWS.pill,
   },
-  nowHalo: {
+  nowMarkerWrap: {
     position: 'absolute',
     top: (TOUCH_TARGET_HEIGHT - NOW_HALO_SIZE) / 2,
     left: -(NOW_HALO_SIZE / 2),
     width: NOW_HALO_SIZE,
     height: NOW_HALO_SIZE,
-    borderRadius: NOW_HALO_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  nowHalo: {
+    position: 'absolute',
+    width: NOW_HALO_SIZE,
+    height: NOW_HALO_SIZE,
+    borderRadius: NOW_HALO_SIZE / 2,
   },
   nowDot: {
     width: NOW_DOT_SIZE,

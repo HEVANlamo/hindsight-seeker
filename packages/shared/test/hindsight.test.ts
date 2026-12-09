@@ -54,7 +54,7 @@ describe('HINDSIGHT shared schemas', () => {
       displayLabel: 'Demo Solana Trader',
       isDemo: true,
       archetype: 'PAPER_HANDS',
-      archetypeTitle: 'Certified Paper Hands',
+      archetypeTitle: 'Early Exiter',
       archetypeCopy: 'Sold winners too early.',
       totalMissedUsd: 750,
       totalDodgedUsd: 0,
@@ -104,7 +104,7 @@ describe('classifyTraderArchetype', () => {
       tradeCount: 0,
     });
     expect(res.archetype).toBe('DIAMOND_VAULT');
-    expect(res.archetypeTitle).toBe('Diamond Vault');
+    expect(res.archetypeTitle).toBe('Disciplined Holder');
     expect(res.archetypeCopy).toContain('No recent Solana DEX exits');
   });
 
@@ -117,6 +117,7 @@ describe('classifyTraderArchetype', () => {
       tradeCount: 6,
     });
     expect(res.archetype).toBe('PAPER_HANDS');
+    expect(res.archetypeTitle).toBe('Early Exiter');
   });
 
   it('classifies RUG_DODGER when dodged drawdowns dominate', () => {
@@ -128,6 +129,7 @@ describe('classifyTraderArchetype', () => {
       tradeCount: 5,
     });
     expect(res.archetype).toBe('RUG_DODGER');
+    expect(res.archetypeTitle).toBe('Drawdown Dodger');
   });
 
   it('classifies LONGTAIL_HUNTER on broad active rotation with balanced outcomes', () => {
@@ -140,6 +142,7 @@ describe('classifyTraderArchetype', () => {
       distinctMintsCount: 6,
     });
     expect(res.archetype).toBe('LONGTAIL_HUNTER');
+    expect(res.archetypeTitle).toBe('Active Rotator');
   });
 
   it('classifies low-turnover balanced traders as DIAMOND_VAULT', () => {
@@ -152,6 +155,7 @@ describe('classifyTraderArchetype', () => {
       distinctMintsCount: 2,
     });
     expect(res.archetype).toBe('DIAMOND_VAULT');
+    expect(res.archetypeTitle).toBe('Disciplined Holder');
   });
 });
 

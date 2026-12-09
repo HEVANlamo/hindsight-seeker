@@ -148,8 +148,8 @@ const DEMO_MIRROR: WalletMirrorResponse = {
   displayLabel: 'Active Trader',
   isDemo: true,
   archetype: 'PAPER_HANDS',
-  archetypeTitle: 'Certified Paper Hands',
-  archetypeCopy: 'Sold winners early before major rallies.',
+  archetypeTitle: 'Early Exiter',
+  archetypeCopy: 'Exited winning Solana positions early before their major follow-through rallies.',
   totalMissedUsd: 1850,
   totalDodgedUsd: 420,
   solBenchmarkDeltaPct: 14.5,
@@ -413,7 +413,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     // Below-the-fold Past Exits
     const verdictEl = await screen.findByTestId('mirror-verdict-title')
-    expect(verdictEl.props.children).toContain('Certified Paper Hands')
+    expect(verdictEl.props.children).toContain('Early Exiter')
     expect(screen.getByTestId('story-card-got-away')).toBeTruthy()
     expect(screen.getByTestId('story-card-best-dodge')).toBeTruthy()
     expect(screen.getByTestId('story-card-sol-benchmark')).toBeTruthy()
@@ -543,25 +543,36 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     }
 
     expect(await screen.findByTestId('daily-completion-card')).toBeTruthy()
+    expect(screen.getByText('Exit Trainer')).toBeTruthy()
     expect(screen.getByTestId('daily-accuracy-ring')).toBeTruthy()
     expect(screen.getByTestId('daily-result-share-card')).toBeTruthy()
+    expect(within(screen.getByTestId('daily-result-share-card')).getByText('HINDSIGHT EXIT TRAINER · 2026-12-07')).toBeTruthy()
     expect(within(screen.getByTestId('daily-result-share-card')).getByText('Data by CoinGecko')).toBeTruthy()
     expect(within(screen.getByTestId('daily-tile-watch-btn')).getByText('Set Price Alarm')).toBeTruthy()
     expect(screen.queryByTestId('daily-completion-sculpture')).toBeNull()
-    expect(screen.getByTestId('daily-completion-score').props.children).toBe('5 / 5')
+    expect(screen.queryByTestId('daily-celebration-hero')).toBeNull()
+    expect(screen.getByTestId('daily-completion-summary')).toBeTruthy()
+    expect(screen.getByTestId('daily-completion-candlestick-chart')).toBeTruthy()
+    expect(screen.getByTestId('daily-completion-score').props.children).toBe('5/5')
     expect(screen.getByTestId('daily-completion-verdict').props.children).toBe('Market Legend')
 
-    // Zero raw Unicode emojis rendered anywhere inside the UI tree
+    // Zero raw Unicode emojis rendered anywhere inside the UI tree & no duplicate celebrationHero
     const serializedTree = JSON.stringify(screen.toJSON())
     expect(serializedTree).not.toMatch(/[🟩🟥🔥🛡️]/)
+    expect(serializedTree).not.toContain('celebrationHero')
 
-    // 5 interactive glass round tiles + 1-line summary bar
+    // 5 interactive glass round tiles + 1-line summary bar + in-place center BlindCandlestickChart switching
     for (let i = 0; i < 5; i += 1) {
       expect(screen.getByTestId(`daily-round-tile-${i}`)).toBeTruthy()
     }
     await fireEvent.press(screen.getByTestId('daily-round-tile-2'))
     const summaryEl = screen.getByTestId('daily-selected-tile-summary')
     expect(within(summaryEl).getByText(/\$TOK2/)).toBeTruthy()
+    expect(screen.getByTestId('daily-completion-candlestick-chart')).toBeTruthy()
+
+    await fireEvent.press(screen.getByTestId('daily-round-tile-4'))
+    expect(within(screen.getByTestId('daily-selected-tile-summary')).getByText(/\$TOK4/)).toBeTruthy()
+    expect(screen.getByTestId('daily-completion-candlestick-chart')).toBeTruthy()
 
     // Share Result invokes shareDailyResultCardPng
     await fireEvent.press(screen.getByTestId('daily-share-result-btn'))
@@ -835,6 +846,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     await fireEvent.press(enterEndless)
 
     expect(await screen.findByTestId('endless-hud')).toBeTruthy()
+    expect(screen.getByText('Endless Arena')).toBeTruthy()
     expect(await screen.findByTestId('endless-mystery-card')).toBeTruthy()
     expect(screen.getByTestId('train-prompt-banner')).toBeTruthy()
     expect(within(screen.getByTestId('endless-pick-dump')).getByText('SELL NOW')).toBeTruthy()

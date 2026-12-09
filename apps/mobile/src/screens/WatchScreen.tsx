@@ -249,7 +249,7 @@ export function WatchScreen({
         const res = await apiClient.listAlerts(targetWallet)
         setAlertsList(res)
         onAlertsCountChange?.(res.rules.length)
-        void syncAlarmsToWidget(res.rules, priceByMintRef.current)
+        await syncAlarmsToWidget(res.rules, priceByMintRef.current)
       } catch (err) {
         setAlertsError(err instanceof Error ? err.message : 'Unable to load alarms.')
       } finally {
@@ -283,12 +283,22 @@ export function WatchScreen({
       mintsToHydrate.add(prefillAlert.mint)
     }
 
-    void Promise.resolve().then(() => {
+    void Promise.resolve().then(async () => {
       if (cancelled) return
+      const pendingRuleMints: Promise<number | null>[] = []
       for (const mint of mintsToHydrate) {
         if (isValidSolanaAddress(mint) && !hydratedMintsRef.current.has(mint)) {
           hydratedMintsRef.current.add(mint)
-          void hydrateMintPrice(mint)
+          const pending = hydrateMintPrice(mint)
+          if (rules.some((rule) => rule.mint === mint)) {
+            pendingRuleMints.push(pending)
+          }
+        }
+      }
+      if (pendingRuleMints.length > 0) {
+        const resolved = await Promise.all(pendingRuleMints)
+        if (!cancelled && resolved.some((price) => price !== null)) {
+          await syncAlarmsToWidget(rules, priceByMintRef.current)
         }
       }
     })
@@ -438,7 +448,7 @@ export function WatchScreen({
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
       const nextPriceMap = { ...priceByMintRef.current, [SAMPLE_MINTS.JUP]: jupPrice }
-      void syncAlarmsToWidget(created.list.rules, nextPriceMap)
+      await syncAlarmsToWidget(created.list.rules, nextPriceMap)
       setStarterNotice(
         `${kind === 'tp' ? 'Take Profit' : 'Buy-Back Dip'} alarm set for $JUP at ${formatUsd(threshold)}.`,
       )
@@ -483,15 +493,17 @@ export function WatchScreen({
       onAlertsCountChange?.(created.list.rules.length)
       setCreateSheetOpen(false)
       const nextPriceMap = { ...priceByMintRef.current }
-      void syncAlarmsToWidget(created.list.rules, nextPriceMap)
-      void hydrateMintPrice(extracted).then((fresh) => {
-        if (fresh !== null) {
-          void syncAlarmsToWidget(created.list.rules, {
-            ...priceByMintRef.current,
-            [extracted]: fresh,
-          })
-        }
-      })
+      void syncAlarmsToWidget(created.list.rules, nextPriceMap).then(() =>
+        hydrateMintPrice(extracted).then((fresh) => {
+          if (fresh !== null) {
+            return syncAlarmsToWidget(created.list.rules, {
+              ...priceByMintRef.current,
+              [extracted]: fresh,
+            })
+          }
+          return undefined
+        }),
+      )
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {

@@ -38,6 +38,7 @@ import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
 import {
   DailyResultShareCard,
   ExitAccuracyRing,
+  type ExitAccuracySegmentState,
 } from '@/src/components/DailyResultShareCard'
 import { ErrorStateCard } from '@/src/components/ErrorStateCard'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
@@ -48,15 +49,19 @@ import {
 import { SpringPressable } from '@/src/components/SpringPressable'
 import { apiClient, type ApiError, isApiError } from '@/src/services/apiClient'
 import {
+  loadCachedDailyChallenge,
   loadDailyState,
   recordDailyPick,
+  saveCachedDailyChallenge,
   saveDailyState,
   type StoredDailyState,
 } from '@/src/services/dailyStorage'
 import {
+  loadCachedEndlessDeck,
   loadEndlessStats,
   recordEndlessResult,
   resetPracticeBankroll,
+  saveCachedEndlessDeck,
   saveEndlessStats,
 } from '@/src/services/endlessStorage'
 import { triggerRiskHaptic, triggerSuccessHaptic } from '@/src/services/haptics'
@@ -206,6 +211,7 @@ export function DailyChallengeScreen({
     setError(null)
     try {
       const data = await apiClient.getHindsightDaily()
+      void saveCachedDailyChallenge(data)
       const persisted = await loadDailyState(data.dateKey)
       setDaily(data)
       setStoredState(persisted)
@@ -235,6 +241,7 @@ export function DailyChallengeScreen({
     setEndlessError(null)
     try {
       const page = await apiClient.getHindsightEndless(0, 10)
+      void saveCachedEndlessDeck(page)
       setEndlessCards(page.cards)
       setEndlessIndex(0)
       setEndlessNextCursor(page.nextCursor)
@@ -271,28 +278,124 @@ export function DailyChallengeScreen({
 
   useEffect(() => {
     let cancelled = false
-    void Promise.resolve().then(() => {
+    void Promise.resolve().then(async () => {
+      if (cancelled) return
+      const todayUtcKey = new Date().toISOString().slice(0, 10)
+
+      const [cachedDailyRes, cachedEndlessRes, endlessStatsRes] = await Promise.allSettled([
+        loadCachedDailyChallenge(todayUtcKey),
+        loadCachedEndlessDeck(todayUtcKey),
+        loadEndlessStats(),
+      ])
+      if (cancelled) return
+
+      if (endlessStatsRes.status === 'fulfilled') {
+        setEndlessStats(endlessStatsRes.value)
+        onEndlessStatsChange?.(endlessStatsRes.value.bestStreak, endlessStatsRes.value.rankTier)
+      }
+
+      const hydratedDaily = cachedDailyRes.status === 'fulfilled' ? cachedDailyRes.value : null
+      if (hydratedDaily) {
+        const persisted = await loadDailyState(hydratedDaily.dateKey)
+        if (cancelled) return
+        setDaily(hydratedDaily)
+        setStoredState(persisted)
+        const firstUnpicked = hydratedDaily.cards.findIndex((c) => !persisted.picks[c.id])
+        setCurrentIndex(firstUnpicked === -1 ? hydratedDaily.cards.length : firstUnpicked)
+        const remaining = hydratedDaily.cards.filter((c) => !persisted.picks[c.id]).length
+        onStreakChange?.(persisted.streakDays, remaining)
+        setLoading(false)
+      }
+
+      const hydratedEndless = cachedEndlessRes.status === 'fulfilled' ? cachedEndlessRes.value : null
+      if (hydratedEndless) {
+        setEndlessCards(hydratedEndless.cards)
+        setEndlessIndex(0)
+        setEndlessNextCursor(hydratedEndless.nextCursor)
+        setEndlessLoading(false)
+      } else {
+        setEndlessLoading(true)
+      }
+
+      endlessPrefetchingRef.current = true
+      const [dailyFetchRes, endlessFetchRes] = await Promise.allSettled([
+        apiClient.getHindsightDaily(),
+        apiClient.getHindsightEndless(0, 10),
+      ])
+      endlessPrefetchingRef.current = false
+      if (cancelled) return
+
+      if (dailyFetchRes.status === 'fulfilled') {
+        const freshDaily = dailyFetchRes.value
+        void saveCachedDailyChallenge(freshDaily)
+        const persisted = await loadDailyState(freshDaily.dateKey)
+        if (!cancelled) {
+          setDaily(freshDaily)
+          setError(null)
+          if (hydratedDaily?.dateKey !== freshDaily.dateKey) {
+            setStoredState(persisted)
+            const firstUnpicked = freshDaily.cards.findIndex((c) => !persisted.picks[c.id])
+            setCurrentIndex(firstUnpicked === -1 ? freshDaily.cards.length : firstUnpicked)
+            const remaining = freshDaily.cards.filter((c) => !persisted.picks[c.id]).length
+            onStreakChange?.(persisted.streakDays, remaining)
+          }
+          setLoading(false)
+        }
+      } else if (!hydratedDaily) {
+        const err = dailyFetchRes.reason
+        setError(
+          isApiError(err)
+            ? err
+            : err instanceof Error
+              ? err
+              : new Error('Unable to load Exit Timing Training.'),
+        )
+        setLoading(false)
+      }
+
+      if (endlessFetchRes.status === 'fulfilled') {
+        const freshEndless = endlessFetchRes.value
+        void saveCachedEndlessDeck(freshEndless, todayUtcKey)
+        if (!cancelled) {
+          setEndlessError(null)
+          if (!hydratedEndless) {
+            setEndlessCards(freshEndless.cards)
+            setEndlessIndex(0)
+            setEndlessNextCursor(freshEndless.nextCursor)
+          } else {
+            setEndlessCards((prev) => {
+              const seen = new Set(prev.map((c) => c.id))
+              const extras = freshEndless.cards.filter((c) => !seen.has(c.id))
+              return extras.length > 0 ? [...prev, ...extras] : prev
+            })
+          }
+        }
+      } else if (!hydratedEndless) {
+        const err = endlessFetchRes.reason
+        setEndlessError(
+          isApiError(err)
+            ? err
+            : err instanceof Error
+              ? err
+              : new Error('Unable to load Endless Arena deck.'),
+        )
+      }
       if (!cancelled) {
-        void loadChallenge().finally(() => {
-          if (!cancelled) {
-            void loadEndlessInitial()
-          }
-        })
-        void loadEndlessStats().then((loaded) => {
-          if (!cancelled) {
-            setEndlessStats(loaded)
-            onEndlessStatsChange?.(loaded.bestStreak, loaded.rankTier)
-          }
-        })
+        setEndlessLoading(false)
       }
     })
     return () => {
       cancelled = true
     }
-  }, [loadChallenge, loadEndlessInitial, onEndlessStatsChange])
+  }, [onEndlessStatsChange, onStreakChange])
 
   useEffect(() => {
-    if (arenaMode !== 'endless' || endlessCards.length > 0 || endlessLoading) {
+    if (
+      arenaMode !== 'endless' ||
+      endlessCards.length > 0 ||
+      endlessLoading ||
+      endlessError !== null
+    ) {
       return
     }
     let cancelled = false
@@ -304,7 +407,7 @@ export function DailyChallengeScreen({
     return () => {
       cancelled = true
     }
-  }, [arenaMode, endlessCards.length, endlessLoading, loadEndlessInitial])
+  }, [arenaMode, endlessCards.length, endlessError, endlessLoading, loadEndlessInitial])
 
   useEffect(() => {
     if (arenaMode !== 'endless' || endlessCards.length === 0) {
@@ -661,6 +764,16 @@ export function DailyChallengeScreen({
       ? Math.round((endlessStats.correctCount / endlessStats.totalPlayed) * 100)
       : 0
 
+  const dailySegmentStates = useMemo<ExitAccuracySegmentState[]>(
+    () =>
+      cards.map((c) => {
+        const pick = storedState?.picks[c.id]
+        if (!pick) return 'pending'
+        return pick.correct ? 'correct' : 'wrong'
+      }),
+    [cards, storedState],
+  )
+
   return (
     <AmbientBackdrop>
       <SafeAreaView edges={['top']} style={styles.safeArea}>
@@ -675,32 +788,29 @@ export function DailyChallengeScreen({
           <View style={styles.headerRow}>
             <View style={styles.headerTitleGroup}>
               <ExitAccuracyRing
-                testID={
-                  arenaMode === 'daily' && isComplete
-                    ? 'daily-header-accuracy-ring'
-                    : 'daily-accuracy-ring'
-                }
+                testID="daily-accuracy-ring"
                 correctCount={arenaMode === 'endless' ? endlessStats.correctCount : correctCount}
                 totalCount={
                   arenaMode === 'endless'
                     ? Math.max(1, endlessStats.totalPlayed)
                     : totalCardsCount
                 }
+                segmentStates={arenaMode === 'daily' ? dailySegmentStates : undefined}
+                ringStyle={arenaMode === 'endless' ? 'arc' : 'segments'}
                 labelText={
                   arenaMode === 'endless'
                     ? `${endlessAccPct}%`
                     : `${correctCount}/${totalCardsCount}`
                 }
                 size={42}
-                strokeWidth={8}
               />
               <View style={styles.headerTextCol}>
                 <View style={styles.headerOverlineRow}>
                   <Text numberOfLines={1} style={styles.overline}>
-                    {arenaMode === 'endless' ? 'ENDLESS ARENA' : 'EXIT TRAINER'}
+                    {arenaMode === 'endless' ? `${endlessStats.rankTier} INSTINCT` : 'DAILY 5'}
                   </Text>
                   <View testID="daily-streak-pill" style={styles.frostedStreakPill}>
-                    <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.warn }]} />
+                    <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.accent }]} />
                     <Text style={styles.frostedStreakText}>
                       {arenaMode === 'endless' ? `${endlessStats.currentStreak}` : `${streakDays}d`}
                     </Text>
@@ -709,14 +819,10 @@ export function DailyChallengeScreen({
                 <Text
                   numberOfLines={1}
                   adjustsFontSizeToFit
-                  minimumFontScale={0.8}
+                  minimumFontScale={0.85}
                   style={styles.titleText}
                 >
-                  {arenaMode === 'endless'
-                    ? `${endlessStats.rankTier} Instinct`
-                    : daily
-                      ? `HINDSIGHT #${String(daily.challengeNumber).padStart(3, '0')}`
-                      : 'Loading...'}
+                  {arenaMode === 'endless' ? 'Endless Arena' : 'Exit Trainer'}
                 </Text>
               </View>
             </View>
@@ -777,37 +883,28 @@ export function DailyChallengeScreen({
                 />
               ) : isComplete ? (
                 <GlassCard testID="daily-completion-card" variant="hero" style={styles.completionCard}>
-                  <View style={styles.celebrationHero}>
-                    <View pointerEvents="none" style={styles.radialGlow} />
-
-                    <ExitAccuracyRing
-                      testID="daily-accuracy-ring"
-                      correctCount={correctCount}
-                      totalCount={cards.length}
-                      labelText={`${correctCount}/${cards.length}`}
-                      size={136}
-                      strokeWidth={7}
-                    />
-
-                    <Text testID="daily-completion-score" style={styles.completionScore}>
-                      {`${correctCount} / ${cards.length}`}
+                  <View testID="daily-completion-summary" style={styles.completionSummaryBar}>
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.85}
+                      style={styles.completionSummaryText}
+                    >
+                      {'Daily Complete · '}
+                      <Text testID="daily-completion-score" style={styles.completionSummaryScore}>
+                        {`${correctCount}/${cards.length}`}
+                      </Text>
+                      {' · '}
+                      <Text testID="daily-completion-verdict" style={styles.completionSummaryVerdict}>
+                        {completionVerdict}
+                      </Text>
                     </Text>
-                    <Text testID="daily-completion-verdict" style={styles.completionVerdict}>
-                      {completionVerdict}
-                    </Text>
-
-                    <View style={styles.completionMetaRow}>
+                    {seekerVerified ? (
                       <View style={styles.frostedMetaPill}>
-                        <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.warn }]} />
-                        <Text style={styles.frostedMetaText}>{`${streakDays}d Streak`}</Text>
+                        <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.safe }]} />
+                        <Text style={styles.frostedMetaText}>Seeker SGT</Text>
                       </View>
-                      {seekerVerified ? (
-                        <View style={styles.frostedMetaPill}>
-                          <View style={[styles.frostedDot, { backgroundColor: SUNLIT_COLORS.safe }]} />
-                          <Text style={styles.frostedMetaText}>Seeker SGT</Text>
-                        </View>
-                      ) : null}
-                    </View>
+                    ) : null}
                   </View>
 
                   <View testID="daily-round-tiles-row" style={styles.tilesRow}>
@@ -850,38 +947,63 @@ export function DailyChallengeScreen({
                   </View>
 
                   {selectedTileCard ? (
-                    <View testID="daily-selected-tile-summary" style={styles.tileSummaryBar}>
-                      <View style={styles.tileSummaryCopy}>
+                    <View testID="daily-selected-tile-summary" style={styles.tileReviewSection}>
+                      <View style={styles.tileReviewHeader}>
                         <Text numberOfLines={1} style={styles.tileSummaryTitle}>
-                          {`${formatTicker(selectedTileCard.symbol)} · ${
-                            selectedTileCard.outcome === 'DUMP' ? 'SELL NOW' : 'HOLD'
-                          } ${formatPct(selectedTileCard.movePct)}`}
+                          {`${formatTicker(selectedTileCard.symbol)} · ${selectedTileCard.name}`}
                         </Text>
-                        <Text numberOfLines={1} style={styles.tileSummaryMeta}>
-                          {`Liq ${formatCompactUsd(selectedTileCard.liquidityUsd)} · $1k Slip ${
-                            selectedTileCard.exit1kSlippagePct !== null
-                              ? `${selectedTileCard.exit1kSlippagePct.toFixed(2)}%`
-                              : '--'
-                          }${
-                            selectedTilePick
-                              ? ` · Picked ${selectedTilePick.guess === 'DUMP' ? 'SELL NOW' : 'HOLD'}`
-                              : ''
-                          }`}
-                        </Text>
+                        <GlassPill
+                          tone={selectedTileCard.outcome === 'PUMP' ? 'safe' : 'danger'}
+                          active
+                        >
+                          <Text style={styles.outcomeBadgeText}>
+                            {`${selectedTileCard.outcome === 'DUMP' ? 'SELL NOW' : 'HOLD'} ${formatPct(selectedTileCard.movePct)}`}
+                          </Text>
+                        </GlassPill>
                       </View>
 
-                      {onWatchToken ? (
-                        <GlassPill
-                          testID="daily-tile-watch-btn"
-                          tone="accent"
-                          active
-                          onPress={() => onWatchToken(buildWatchPrefillFromCard(selectedTileCard))}
-                          style={styles.tileWatchPill}
-                        >
-                          <Ionicons name="notifications-outline" size={14} color={SUNLIT_COLORS.accent} />
-                          <Text style={styles.watchBtnText}>Set Price Alarm</Text>
-                        </GlassPill>
-                      ) : null}
+                      <BlindCandlestickChart
+                        testID="daily-completion-candlestick-chart"
+                        visibleCandles={selectedTileCard.visibleCandles}
+                        revealCandles={selectedTileCard.revealCandles}
+                        revealed
+                        outcome={selectedTileCard.outcome}
+                        movePct={selectedTileCard.movePct}
+                      />
+
+                      <View style={styles.tileSummaryBar}>
+                        <View style={styles.tileSummaryCopy}>
+                          <Text numberOfLines={1} style={styles.tileSummaryMeta}>
+                            {selectedTilePick
+                              ? `Picked ${selectedTilePick.guess === 'DUMP' ? 'SELL NOW' : 'HOLD'} · Actual ${
+                                  selectedTileCard.outcome === 'DUMP' ? 'SELL NOW' : 'HOLD'
+                                } ${formatPct(selectedTileCard.movePct)}`
+                              : `Actual ${
+                                  selectedTileCard.outcome === 'DUMP' ? 'SELL NOW' : 'HOLD'
+                                } ${formatPct(selectedTileCard.movePct)}`}
+                          </Text>
+                          <Text numberOfLines={1} style={styles.tileSummaryMeta}>
+                            {`Liq ${formatCompactUsd(selectedTileCard.liquidityUsd)} · $1k Slip ${
+                              selectedTileCard.exit1kSlippagePct !== null
+                                ? `${selectedTileCard.exit1kSlippagePct.toFixed(2)}%`
+                                : '--'
+                            }`}
+                          </Text>
+                        </View>
+
+                        {onWatchToken ? (
+                          <GlassPill
+                            testID="daily-tile-watch-btn"
+                            tone="accent"
+                            active
+                            onPress={() => onWatchToken(buildWatchPrefillFromCard(selectedTileCard))}
+                            style={styles.tileWatchPill}
+                          >
+                            <Ionicons name="notifications-outline" size={14} color={SUNLIT_COLORS.accent} />
+                            <Text style={styles.watchBtnText}>Set Price Alarm</Text>
+                          </GlassPill>
+                        ) : null}
+                      </View>
                     </View>
                   ) : null}
 
@@ -892,7 +1014,7 @@ export function DailyChallengeScreen({
                     style={styles.enterEndlessBtn}
                   >
                     <Ionicons name="infinite-outline" size={18} color="#FFFFFF" />
-                    <Text style={styles.primaryBtnText}>Enter Endless Arena →</Text>
+                    <Text style={styles.primaryBtnText}>Enter Endless Arena</Text>
                   </SpringPressable>
 
                   <View style={styles.completionActions}>
@@ -907,7 +1029,7 @@ export function DailyChallengeScreen({
                       ) : (
                         <Ionicons name="share-social-outline" size={17} color="#FFFFFF" />
                       )}
-                      <Text style={styles.primaryBtnText}>Share Result</Text>
+                      <Text style={styles.primaryBtnText}>Share Card</Text>
                     </SpringPressable>
 
                     <GlassPill
@@ -922,7 +1044,7 @@ export function DailyChallengeScreen({
                       ) : (
                         <Ionicons name="ribbon-outline" size={17} color={SUNLIT_COLORS.textPrimary} />
                       )}
-                      <Text style={styles.frostedSealBtnText}>Seal Daily Streak On-Chain</Text>
+                      <Text style={styles.frostedSealBtnText}>Seal On-Chain</Text>
                     </GlassPill>
                   </View>
                 </GlassCard>
@@ -1422,6 +1544,7 @@ export function DailyChallengeScreen({
             <DailyResultShareCard
               cardRef={dailyShareCardRef}
               challengeNumber={daily.challengeNumber}
+              dateKey={daily.dateKey}
               correctCount={correctCount}
               totalCount={cards.length}
               streakDays={storedState.streakDays}
@@ -1771,59 +1894,55 @@ const styles = StyleSheet.create({
   },
   completionCard: {
     alignItems: 'stretch',
-    gap: 14,
+    gap: 12,
   },
-  celebrationHero: {
+  completionSummaryBar: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-    paddingTop: 6,
-    gap: 6,
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  radialGlow: {
-    position: 'absolute',
-    top: 4,
-    width: 152,
-    height: 152,
-    borderRadius: 76,
-    backgroundColor: 'rgba(22, 163, 74, 0.09)',
-  },
-  completionScore: {
-    fontSize: 30,
-    fontWeight: '800',
-    letterSpacing: -0.6,
+  completionSummaryText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
-  completionVerdict: {
-    fontSize: 16,
+  completionSummaryScore: {
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  completionSummaryVerdict: {
     fontWeight: '700',
     color: SUNLIT_COLORS.accent,
-  },
-  completionMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    marginTop: 4,
   },
   frostedMetaPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 28,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    gap: 6,
+    minHeight: 26,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    gap: 5,
     borderRadius: GLASS_RADII.pill,
     backgroundColor: 'rgba(255, 255, 255, 0.80)',
     borderWidth: 1,
     borderColor: 'rgba(11, 18, 32, 0.08)',
   },
   frostedMetaText: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
+  },
+  tileReviewSection: {
+    gap: 10,
+  },
+  tileReviewHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   tilesRow: {
     flexDirection: 'row',

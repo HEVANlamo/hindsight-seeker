@@ -374,6 +374,27 @@ export function LiveSellCheckHero() {
   const shadedTopY = Math.min(spotY, targetY);
   const shadedHeight = Math.abs(targetY - spotY);
 
+  const liveRangePct = Math.min(100, Math.max(0, signal.rangePositionPct));
+  const liveRangeColor =
+    signal.rangePositionPct >= 75
+      ? '#16A34A'
+      : signal.rangePositionPct <= 25
+        ? '#0EA5E9'
+        : '#007AFF';
+  const rangeTargetPct = useMemo(() => {
+    if (
+      effectiveTarget === null ||
+      signal.low24hUsd === null ||
+      signal.high24hUsd === null ||
+      signal.high24hUsd <= signal.low24hUsd
+    ) {
+      return null;
+    }
+    const rawPct =
+      ((effectiveTarget - signal.low24hUsd) / (signal.high24hUsd - signal.low24hUsd)) * 100;
+    return Math.min(100, Math.max(0, rawPct));
+  }, [effectiveTarget, signal.low24hUsd, signal.high24hUsd]);
+
   const targetPillLabel = `${isDipTarget ? 'Dip ' : 'Target '}${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`;
   // Dynamically size pill width to fit long sub-cent prices (e.g., BONK) and high prices (cbBTC) cleanly inside PLOT_RIGHT.
   const targetPillWidth = Math.min(
@@ -765,20 +786,66 @@ export function LiveSellCheckHero() {
                   </svg>
 
                   {/* Synchronized 24h range position gauge */}
-                  <div className="mt-1 px-2 pb-1">
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E7EDF6]">
-                      <div
-                        className="h-full rounded-full transition-all duration-150"
-                        style={{
-                          width: `${Math.max(6, signal.rangePositionPct)}%`,
-                          background:
-                            signal.rangePositionPct >= 75
-                              ? '#16A34A'
-                              : signal.rangePositionPct <= 25
-                                ? '#0EA5E9'
-                                : '#007AFF',
-                        }}
-                      />
+                  <div className="mt-1.5 px-2 pb-1">
+                    <div
+                      data-testid="range-gauge-legend"
+                      className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[#64748B]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="h-2 w-2 rounded-full ring-2 ring-white shadow-2xs"
+                          style={{ backgroundColor: liveRangeColor }}
+                          aria-hidden="true"
+                        />
+                        <span>Live Price</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full border-2 border-[#0B1220] bg-white shadow-2xs"
+                          aria-hidden="true"
+                        />
+                        <span>Drag target</span>
+                      </span>
+                    </div>
+
+                    <div className="relative flex h-4 items-center">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E7EDF6]">
+                        <div
+                          className="h-full rounded-full transition-all duration-150"
+                          style={{
+                            width: `${Math.max(6, liveRangePct)}%`,
+                            background: liveRangeColor,
+                          }}
+                        />
+                      </div>
+
+                      {rangeTargetPct !== null && (
+                        <span
+                          data-testid="range-target-marker"
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#0B1220] bg-white shadow-xs transition-[left] duration-150"
+                          style={{ left: `${rangeTargetPct}%` }}
+                        />
+                      )}
+
+                      <span
+                        data-testid="range-live-marker"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 transition-[left] duration-150"
+                        style={{ left: `${liveRangePct}%` }}
+                      >
+                        <span className="relative flex h-3 w-3 items-center justify-center">
+                          <span
+                            data-testid="range-live-pulse"
+                            className="hindsight-radar-pulse motion-reduce:animate-none absolute inset-0 rounded-full"
+                            style={{ backgroundColor: liveRangeColor }}
+                          />
+                          <span
+                            className="relative h-2.5 w-2.5 rounded-full border-2 border-white shadow-xs"
+                            style={{ backgroundColor: liveRangeColor }}
+                          />
+                        </span>
+                      </span>
                     </div>
                   </div>
                 </div>

@@ -1,7 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import type { DailyCandleOutcome } from '@tapcheck/shared'
+import type { DailyCandleOutcome, DailyChallengeResponse } from '@tapcheck/shared'
 
 export const DAILY_STORAGE_KEY = 'hindsight:daily:state:v1'
+export const DAILY_DECK_CACHE_PREFIX = '@hindsight/daily-deck:'
 
 export interface DailyPickRecord {
   guess: DailyCandleOutcome
@@ -128,4 +129,38 @@ export async function getStoredDailyStreak(): Promise<number> {
   const todayKey = new Date().toISOString().slice(0, 10)
   const state = await loadDailyState(todayKey)
   return state.streakDays
+}
+
+export async function loadCachedDailyChallenge(
+  dateKey: string,
+): Promise<DailyChallengeResponse | null> {
+  try {
+    const raw = await AsyncStorage.getItem(`${DAILY_DECK_CACHE_PREFIX}${dateKey}`)
+    if (!raw) {
+      return null
+    }
+    const parsed = JSON.parse(raw) as Partial<DailyChallengeResponse> | null
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.dateKey !== dateKey ||
+      typeof parsed.challengeNumber !== 'number' ||
+      !Array.isArray(parsed.cards) ||
+      parsed.cards.length === 0 ||
+      typeof parsed.updatedAt !== 'string'
+    ) {
+      return null
+    }
+    return parsed as DailyChallengeResponse
+  } catch {
+    return null
+  }
+}
+
+export async function saveCachedDailyChallenge(data: DailyChallengeResponse): Promise<void> {
+  try {
+    await AsyncStorage.setItem(`${DAILY_DECK_CACHE_PREFIX}${data.dateKey}`, JSON.stringify(data))
+  } catch {
+    // Ignore storage write errors on constrained devices
+  }
 }

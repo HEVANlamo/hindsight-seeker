@@ -6,12 +6,16 @@ import {
 } from '@tapcheck/shared'
 import React, { type ComponentRef } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
-import Svg, { Circle } from 'react-native-svg'
+import Svg, { Circle, Path } from 'react-native-svg'
 import { formatPct, SUNLIT_COLORS, TABULAR_NUMS_STYLE } from '@/src/theme/tokens'
+
+export type ExitAccuracySegmentState = 'correct' | 'wrong' | 'pending'
 
 export interface ExitAccuracyRingProps {
   correctCount: number
   totalCount: number
+  segmentStates?: readonly ExitAccuracySegmentState[]
+  ringStyle?: 'auto' | 'segments' | 'arc'
   size?: number
   strokeWidth?: number
   labelText?: string
@@ -19,35 +23,87 @@ export interface ExitAccuracyRingProps {
   testID?: string
 }
 
+const RING_CENTER = 50
+const RING_RADIUS = 40
+const SEGMENT_GAP_DEG = 12
+const SEGMENT_WRONG_COLOR = 'rgba(220, 38, 38, 0.30)'
+const SEGMENT_PENDING_COLOR = 'rgba(11, 18, 32, 0.10)'
+
+function describeSvgArc(
+  cx: number,
+  cy: number,
+  r: number,
+  startAngleDeg: number,
+  endAngleDeg: number,
+): string {
+  const startRad = ((startAngleDeg - 90) * Math.PI) / 180
+  const endRad = ((endAngleDeg - 90) * Math.PI) / 180
+  const x1 = cx + r * Math.cos(startRad)
+  const y1 = cy + r * Math.sin(startRad)
+  const x2 = cx + r * Math.cos(endRad)
+  const y2 = cy + r * Math.sin(endRad)
+  const sweepDeg = endAngleDeg - startAngleDeg
+  const largeArcFlag = sweepDeg > 180 ? 1 : 0
+  return `M ${x1.toFixed(3)} ${y1.toFixed(3)} A ${r} ${r} 0 ${largeArcFlag} 1 ${x2.toFixed(3)} ${y2.toFixed(3)}`
+}
+
+function getSegmentColor(state: ExitAccuracySegmentState): string {
+  if (state === 'correct') {
+    return SUNLIT_COLORS.safe
+  }
+  if (state === 'wrong') {
+    return SEGMENT_WRONG_COLOR
+  }
+  return SEGMENT_PENDING_COLOR
+}
+
 /**
- * Vector circular accuracy ring used across Train header, completion hero, and PNG share card.
+ * Vector circular accuracy ring used across Train header and PNG share card.
  */
 export function ExitAccuracyRing({
   correctCount,
   totalCount,
+  segmentStates,
+  ringStyle = 'auto',
   size = 46,
   strokeWidth,
   labelText,
   showCaption,
   testID,
 }: ExitAccuracyRingProps) {
-  const safeTotal = Math.max(1, totalCount)
-  const ratio = Math.min(1, Math.max(0, correctCount / safeTotal))
-  const radius = 39
-  const circumference = 2 * Math.PI * radius
-  const strokeDashoffset = circumference * (1 - ratio)
-  const strokeColor =
-    ratio >= 0.8
-      ? SUNLIT_COLORS.safe
-      : ratio >= 0.5
-        ? SUNLIT_COLORS.accent
-        : ratio > 0
-          ? SUNLIT_COLORS.warn
-          : SUNLIT_COLORS.textMuted
+  const safeTotal = Math.max(1, Math.floor(totalCount))
+  const safeCorrect = Math.max(0, Math.min(safeTotal, Math.floor(correctCount)))
+  const ratio = Math.min(1, Math.max(0, safeCorrect / safeTotal))
+  const useSegments = ringStyle === 'segments' || (ringStyle === 'auto' && safeTotal <= 5)
+
   const centerLabel = labelText ?? `${correctCount}/${totalCount}`
   const isCompact = size <= 64
-  const resolvedStroke = strokeWidth ?? (isCompact ? 8 : 7)
+  const resolvedStroke = strokeWidth ?? (size <= 46 ? 4 : isCompact ? 5 : 7)
   const shouldShowCaption = showCaption ?? (!isCompact && size >= 110)
+
+  const arcColor = ratio >= 0.7 ? SUNLIT_COLORS.safe : SUNLIT_COLORS.accent
+
+  const discreteSegments = useSegments
+    ? Array.from({ length: safeTotal }, (_, idx) => {
+        const state: ExitAccuracySegmentState =
+          segmentStates && segmentStates.length > 0
+            ? (segmentStates[idx] ?? 'pending')
+            : idx < safeCorrect
+              ? 'correct'
+              : 'pending'
+        const pitchDeg = 360 / safeTotal
+        const startDeg = idx * pitchDeg + SEGMENT_GAP_DEG / 2
+        const endDeg = (idx + 1) * pitchDeg - SEGMENT_GAP_DEG / 2
+        return {
+          idx,
+          color: getSegmentColor(state),
+          path:
+            safeTotal === 1
+              ? null
+              : describeSvgArc(RING_CENTER, RING_CENTER, RING_RADIUS, startDeg, endDeg),
+        }
+      })
+    : null
 
   return (
     <View
@@ -59,25 +115,54 @@ export function ExitAccuracyRing({
     >
       <Svg width={size} height={size} viewBox="0 0 100 100">
         <Circle
-          cx={50}
-          cy={50}
-          r={radius}
-          stroke="rgba(11, 18, 32, 0.08)"
-          strokeWidth={resolvedStroke}
+          cx={RING_CENTER}
+          cy={RING_CENTER}
+          r={RING_RADIUS}
+          stroke={useSegments ? 'none' : SEGMENT_PENDING_COLOR}
+          strokeWidth={useSegments ? 0 : resolvedStroke}
           fill="rgba(255, 255, 255, 0.72)"
         />
-        <Circle
-          cx={50}
-          cy={50}
-          r={radius}
-          stroke={strokeColor}
-          strokeWidth={resolvedStroke}
-          strokeLinecap="round"
-          strokeDasharray={`${circumference} ${circumference}`}
-          strokeDashoffset={strokeDashoffset}
-          transform="rotate(-90 50 50)"
-          fill="none"
-        />
+        {useSegments && discreteSegments ? (
+          discreteSegments.map((seg) =>
+            seg.path === null ? (
+              <Circle
+                key={seg.idx}
+                cx={RING_CENTER}
+                cy={RING_CENTER}
+                r={RING_RADIUS}
+                stroke={seg.color}
+                strokeWidth={resolvedStroke}
+                fill="none"
+              />
+            ) : (
+              <Path
+                key={seg.idx}
+                d={seg.path}
+                stroke={seg.color}
+                strokeWidth={resolvedStroke}
+                strokeLinecap="round"
+                fill="none"
+              />
+            ),
+          )
+        ) : ratio >= 0.999 ? (
+          <Circle
+            cx={RING_CENTER}
+            cy={RING_CENTER}
+            r={RING_RADIUS}
+            stroke={arcColor}
+            strokeWidth={resolvedStroke}
+            fill="none"
+          />
+        ) : ratio > 0 ? (
+          <Path
+            d={describeSvgArc(RING_CENTER, RING_CENTER, RING_RADIUS, 0, ratio * 360)}
+            stroke={arcColor}
+            strokeWidth={resolvedStroke}
+            strokeLinecap="round"
+            fill="none"
+          />
+        ) : null}
       </Svg>
       <View pointerEvents="none" style={styles.accuracyRingCenter}>
         <Text
@@ -106,7 +191,8 @@ export interface DailyResultPickSummary {
 
 export interface DailyResultShareCardProps {
   cardRef?: React.Ref<ComponentRef<typeof View>>
-  challengeNumber: number
+  challengeNumber?: number
+  dateKey?: string
   correctCount: number
   totalCount: number
   streakDays: number
@@ -135,7 +221,7 @@ export function getDailyShareVerdictTitle(correctCount: number, totalCount: numb
  */
 export function DailyResultShareCard({
   cardRef,
-  challengeNumber,
+  dateKey,
   correctCount,
   totalCount,
   streakDays,
@@ -143,15 +229,20 @@ export function DailyResultShareCard({
   cards,
   picks,
 }: DailyResultShareCardProps) {
-  const safeNumber = Number.isFinite(challengeNumber)
-    ? Math.max(1, Math.floor(challengeNumber))
-    : 1
   const safeStreak = Number.isFinite(streakDays)
     ? Math.max(0, Math.floor(streakDays))
     : 0
-  const paddedNumber = String(safeNumber).padStart(3, '0')
+  const displayDateKey =
+    dateKey && dateKey.trim().length > 0
+      ? dateKey.trim()
+      : new Date().toISOString().slice(0, 10)
   const verdictTitle = getDailyShareVerdictTitle(correctCount, totalCount)
   const displayCards = cards.slice(0, 5)
+  const segmentStates: ExitAccuracySegmentState[] = displayCards.map((card) => {
+    const pick = picks[card.id]
+    if (!pick) return 'pending'
+    return pick.correct ? 'correct' : 'wrong'
+  })
 
   return (
     <View
@@ -162,11 +253,11 @@ export function DailyResultShareCard({
     >
       <View style={styles.headerBlock}>
         <Text style={styles.brandOverline}>
-          {`HINDSIGHT EXIT TRAINER · #${paddedNumber}`}
+          {`HINDSIGHT EXIT TRAINER · ${displayDateKey}`}
         </Text>
         <View style={styles.headerPillsRow}>
           <View style={styles.frostedPill}>
-            <View style={[styles.pillDot, { backgroundColor: SUNLIT_COLORS.warn }]} />
+            <View style={[styles.pillDot, { backgroundColor: SUNLIT_COLORS.accent }]} />
             <Text style={styles.frostedPillText}>{`${safeStreak}d Streak`}</Text>
           </View>
           {seekerVerified ? (
@@ -182,6 +273,7 @@ export function DailyResultShareCard({
         <ExitAccuracyRing
           correctCount={correctCount}
           totalCount={totalCount}
+          segmentStates={segmentStates}
           size={72}
           strokeWidth={7}
           labelText={`${correctCount}/${totalCount}`}

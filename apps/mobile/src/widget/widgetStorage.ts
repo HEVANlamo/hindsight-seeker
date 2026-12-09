@@ -13,6 +13,23 @@ import { TapCheckWidget, type TapCheckWidgetSnapshot } from './TapCheckWidget'
 
 export const TAPCHECK_WIDGET_NAME = 'TapCheckWidget'
 export const WIDGET_SNAPSHOT_STORAGE_KEY = 'tapcheck:widget:pinned_snapshot:v1'
+export const WIDGET_ALERTS_CACHE_KEY = 'tapcheck:widget:cached_alerts:v1'
+
+async function readCachedWidgetAlerts(): Promise<{ hasCache: boolean; rules: AlertRule[] }> {
+  try {
+    const raw = await AsyncStorage.getItem(WIDGET_ALERTS_CACHE_KEY)
+    if (raw === null) {
+      return { hasCache: false, rules: [] }
+    }
+    const parsed = JSON.parse(raw) as unknown
+    return {
+      hasCache: true,
+      rules: Array.isArray(parsed) ? (parsed as AlertRule[]) : [],
+    }
+  } catch {
+    return { hasCache: false, rules: [] }
+  }
+}
 
 const VALID_EXIT_BADGES = new Set<ExitTimingShortBadge>([
   'SELL ZONE',
@@ -169,34 +186,79 @@ export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot 
 
 export async function savePinnedWidgetSnapshot(
   snapshot: TapCheckWidgetSnapshot,
+  options?: { preserveExplicitNullTarget?: boolean },
 ): Promise<TapCheckWidgetSnapshot> {
+  const existing = await getPinnedWidgetSnapshot()
   const sparklinePrices = sanitizeSparklinePrices(snapshot.sparklinePrices)
+
+  const resolvedDailyStreakDays =
+    snapshot.dailyStreakDays !== undefined
+      ? snapshot.dailyStreakDays
+      : (existing?.dailyStreakDays ?? null)
+  const resolvedEndlessBestStreak =
+    snapshot.endlessBestStreak !== undefined
+      ? snapshot.endlessBestStreak
+      : (existing?.endlessBestStreak ?? null)
+  const resolvedRankTier =
+    snapshot.rankTier !== undefined ? snapshot.rankTier : (existing?.rankTier ?? null)
+
+  let resolvedTargetPriceUsd =
+    typeof snapshot.activeTargetPriceUsd === 'number' &&
+    Number.isFinite(snapshot.activeTargetPriceUsd) &&
+    snapshot.activeTargetPriceUsd > 0
+      ? snapshot.activeTargetPriceUsd
+      : null
+  let resolvedTargetCondition =
+    snapshot.activeTargetCondition === 'above' || snapshot.activeTargetCondition === 'below'
+      ? snapshot.activeTargetCondition
+      : null
+  let resolvedAlertsCount =
+    typeof snapshot.activeAlertsCount === 'number' &&
+    Number.isFinite(snapshot.activeAlertsCount) &&
+    snapshot.activeAlertsCount >= 0
+      ? Math.floor(snapshot.activeAlertsCount)
+      : null
+
+  if (!options?.preserveExplicitNullTarget && snapshot.activeTargetPriceUsd === undefined) {
+    const { hasCache, rules: cachedRules } = await readCachedWidgetAlerts()
+    if (hasCache) {
+      const matched = cachedRules.find(
+        (rule) =>
+          rule.mint === snapshot.mint &&
+          rule.metric === 'price_usd' &&
+          (rule as { active?: boolean }).active !== false,
+      )
+      if (
+        matched &&
+        typeof matched.threshold === 'number' &&
+        Number.isFinite(matched.threshold) &&
+        matched.threshold > 0
+      ) {
+        resolvedTargetPriceUsd = matched.threshold
+        resolvedTargetCondition = matched.condition
+      } else {
+        resolvedTargetPriceUsd = null
+        resolvedTargetCondition = null
+      }
+      if (snapshot.activeAlertsCount === undefined) {
+        resolvedAlertsCount = cachedRules.length
+      }
+    }
+  }
+
   const normalized: TapCheckWidgetSnapshot = {
     ...snapshot,
     exitBadge: snapshot.exitBadge ?? null,
     exitSlippagePct: snapshot.exitSlippagePct ?? null,
     exit1kUsd: snapshot.exit1kUsd ?? null,
     missedDeltaUsd: snapshot.missedDeltaUsd ?? null,
-    dailyStreakDays: snapshot.dailyStreakDays ?? null,
-    endlessBestStreak: snapshot.endlessBestStreak ?? null,
-    rankTier: snapshot.rankTier ?? null,
+    dailyStreakDays: resolvedDailyStreakDays,
+    endlessBestStreak: resolvedEndlessBestStreak,
+    rankTier: resolvedRankTier,
     tagline: snapshot.tagline ?? null,
-    activeTargetPriceUsd:
-      typeof snapshot.activeTargetPriceUsd === 'number' &&
-      Number.isFinite(snapshot.activeTargetPriceUsd) &&
-      snapshot.activeTargetPriceUsd > 0
-        ? snapshot.activeTargetPriceUsd
-        : null,
-    activeTargetCondition:
-      snapshot.activeTargetCondition === 'above' || snapshot.activeTargetCondition === 'below'
-        ? snapshot.activeTargetCondition
-        : null,
-    activeAlertsCount:
-      typeof snapshot.activeAlertsCount === 'number' &&
-      Number.isFinite(snapshot.activeAlertsCount) &&
-      snapshot.activeAlertsCount >= 0
-        ? Math.floor(snapshot.activeAlertsCount)
-        : null,
+    activeTargetPriceUsd: resolvedTargetPriceUsd,
+    activeTargetCondition: resolvedTargetCondition,
+    activeAlertsCount: resolvedAlertsCount,
     ...(sparklinePrices ? { sparklinePrices } : { sparklinePrices: undefined }),
   }
   if (!sparklinePrices) {
@@ -227,6 +289,7 @@ export async function syncAlarmsToWidget(
   rules: readonly AlertRule[],
   priceByMint: Record<string, number>,
 ): Promise<void> {
+  await AsyncStorage.setItem(WIDGET_ALERTS_CACHE_KEY, JSON.stringify(rules))
   const existing = await getPinnedWidgetSnapshot()
   const nowIso = new Date().toISOString()
 
@@ -243,14 +306,17 @@ export async function syncAlarmsToWidget(
         ? latestPrice
         : existing.priceUsd
 
-    await savePinnedWidgetSnapshot({
-      ...existing,
-      priceUsd: nextPriceUsd,
-      activeTargetPriceUsd: matchingRule ? matchingRule.threshold : null,
-      activeTargetCondition: matchingRule ? matchingRule.condition : null,
-      activeAlertsCount: rules.length,
-      updatedAt: nowIso,
-    })
+    await savePinnedWidgetSnapshot(
+      {
+        ...existing,
+        priceUsd: nextPriceUsd,
+        activeTargetPriceUsd: matchingRule ? matchingRule.threshold : null,
+        activeTargetCondition: matchingRule ? matchingRule.condition : null,
+        activeAlertsCount: rules.length,
+        updatedAt: nowIso,
+      },
+      { preserveExplicitNullTarget: true },
+    )
     return
   }
 

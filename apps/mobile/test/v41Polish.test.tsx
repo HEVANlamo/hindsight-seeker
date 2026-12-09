@@ -7,7 +7,7 @@ import { Share } from 'react-native'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { captureRef } from 'react-native-view-shot'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { DailyResultShareCard } from '@/src/components/DailyResultShareCard'
+import { DailyResultShareCard, ExitAccuracyRing } from '@/src/components/DailyResultShareCard'
 import { filterPopularCoins, POPULAR_SOLANA_COINS } from '@/src/constants/popularCoins'
 import { shareDailyResultCardPng } from '@/src/services/hindsightShare'
 import { DevnetFaucetError, requestDevnetAirdropSol } from '@/src/services/solanaTx'
@@ -51,6 +51,46 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
     })
   })
 
+  describe('ExitAccuracyRing', () => {
+    it('renders 5 discrete Path segments for Daily 5 (1/5 fills 1/5 with no muddy orange) and proportional arc for Endless %', async () => {
+      const dailyRing = await render(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <ExitAccuracyRing
+            testID="ring-daily-1-of-5"
+            correctCount={1}
+            totalCount={5}
+            ringStyle="segments"
+          />
+        </SafeAreaProvider>,
+      )
+
+      const dailyRingEl = dailyRing.getByTestId('ring-daily-1-of-5')
+      expect(within(dailyRingEl).getByText('1/5')).toBeTruthy()
+      const dailyJson = JSON.stringify(dailyRingEl.toJSON())
+      expect(dailyJson.match(/"type":"Path"/g)?.length).toBe(5)
+      expect(dailyJson).toContain('#16A34A')
+      expect(dailyJson).not.toContain('#F59E0B')
+      expect(dailyJson).not.toContain('#D97706')
+
+      const endlessRing = await render(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <ExitAccuracyRing
+            testID="ring-endless-pct"
+            correctCount={3}
+            totalCount={6}
+            ringStyle="arc"
+            labelText="50%"
+          />
+        </SafeAreaProvider>,
+      )
+
+      const endlessRingEl = endlessRing.getByTestId('ring-endless-pct')
+      expect(within(endlessRingEl).getByText('50%')).toBeTruthy()
+      const endlessJson = JSON.stringify(endlessRingEl.toJSON())
+      expect(endlessJson.match(/"type":"Path"/g)?.length).toBe(1)
+    })
+  })
+
   describe('DailyResultShareCard & shareDailyResultCardPng', () => {
     const sampleCards: DailyCandleCard[] = [0, 1, 2, 3, 4].map((idx) => ({
       id: `2026-12-08-${idx}`,
@@ -86,6 +126,7 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
           <DailyResultShareCard
             challengeNumber={342}
+            dateKey="2026-12-08"
             correctCount={4}
             totalCount={5}
             streakDays={7}
@@ -98,7 +139,8 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
 
       const card = screen.getByTestId('daily-result-share-card')
       expect(card).toBeTruthy()
-      expect(within(card).getByText('HINDSIGHT EXIT TRAINER · #342')).toBeTruthy()
+      expect(within(card).getByText('HINDSIGHT EXIT TRAINER · 2026-12-08')).toBeTruthy()
+      expect(within(card).queryByText(/#342/)).toBeNull()
       expect(within(card).getByText('7d Streak')).toBeTruthy()
       expect(within(card).getByText('Seeker SGT Verified')).toBeTruthy()
       expect(within(card).getByText('4/5')).toBeTruthy()
@@ -158,7 +200,7 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
   })
 
   describe('requestDevnetAirdropSol', () => {
-    it('tries direct https://api.devnet.solana.com with 500_000_000 lamports first, then falls back to AppConfig.devnetRpcUrl', async () => {
+    it('runs 3-step chain: 500_000_000 direct -> 250_000_000 direct -> AppConfig.devnetRpcUrl fallback -> DevnetFaucetError', async () => {
       const sigPrimary = '2'.repeat(88)
       const fetchPrimary = vi.fn(async () =>
         new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: sigPrimary }), {
@@ -183,10 +225,44 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
         }),
       )
 
-      // Fallback path when direct Solana faucet returns 429
+      // Step 2: direct retry with 250_000_000 lamports succeeds when 500_000_000 returns 429
+      const sigDirectRetry = '4'.repeat(88)
+      const fetchDirectRetry = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'RATE_LIMITED', message: 'Busy' }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: sigDirectRetry }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+
+      const resDirectRetry = await requestDevnetAirdropSol(
+        SAMPLE_MINTS.SOL,
+        500_000_000,
+        fetchDirectRetry,
+      )
+      expect(resDirectRetry.signature).toBe(sigDirectRetry)
+      expect(fetchDirectRetry).toHaveBeenCalledTimes(2)
+      expect(fetchDirectRetry.mock.calls[0]?.[0]).toBe('https://api.devnet.solana.com')
+      expect(fetchDirectRetry.mock.calls[1]?.[0]).toBe('https://api.devnet.solana.com')
+      expect(String(fetchDirectRetry.mock.calls[1]?.[1]?.body)).toContain('250000000')
+
+      // Step 3: fallback to AppConfig.devnetRpcUrl when both direct Solana faucet attempts return 429
       const sigFallback = '3'.repeat(88)
       const fetchFallback = vi
         .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'RATE_LIMITED', message: 'Busy' }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
         .mockResolvedValueOnce(
           new Response(JSON.stringify({ error: 'RATE_LIMITED', message: 'Busy' }), {
             status: 429,
@@ -202,19 +278,27 @@ describe('Hindsight v4.1.0 Polish Unit Suites', () => {
 
       const resFallback = await requestDevnetAirdropSol(SAMPLE_MINTS.SOL, 500_000_000, fetchFallback)
       expect(resFallback.signature).toBe(sigFallback)
-      expect(fetchFallback).toHaveBeenCalledTimes(2)
+      expect(fetchFallback).toHaveBeenCalledTimes(3)
       expect(fetchFallback.mock.calls[0]?.[0]).toBe('https://api.devnet.solana.com')
-      expect(fetchFallback.mock.calls[1]?.[0]).toBe(AppConfig.devnetRpcUrl)
+      expect(fetchFallback.mock.calls[1]?.[0]).toBe('https://api.devnet.solana.com')
+      expect(fetchFallback.mock.calls[2]?.[0]).toBe(AppConfig.devnetRpcUrl)
+      expect(String(fetchFallback.mock.calls[2]?.[1]?.body)).toContain('250000000')
 
-      // Both failing throws DevnetFaucetError
-      const fetchBothFail = vi
+      // Step 4: all 3 attempts failing throws calm DevnetFaucetError
+      const fetchAllFail = vi
         .fn()
+        .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
         .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
         .mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
 
       await expect(
-        requestDevnetAirdropSol(SAMPLE_MINTS.SOL, 500_000_000, fetchBothFail),
-      ).rejects.toBeInstanceOf(DevnetFaucetError)
+        requestDevnetAirdropSol(SAMPLE_MINTS.SOL, 500_000_000, fetchAllFail),
+      ).rejects.toMatchObject({
+        name: 'DevnetFaucetError',
+        rateLimited: true,
+        unavailable: true,
+        message: expect.stringContaining('Devnet RPC faucet is busy'),
+      })
     })
   })
 })

@@ -6,6 +6,10 @@ import {
   WalletMirrorResponseSchema,
   isValidSolanaAddress,
 } from '@tapcheck/shared';
+import {
+  isTrainableCandleCard,
+  isTrainableOhlcv,
+} from '../src/services/hindsight';
 import { createApp } from '../src/index';
 import {
   clearMemoryCache,
@@ -396,8 +400,9 @@ describe('HINDSIGHT proxy endpoints', () => {
     expect(parsed.archetype).toBe('DIAMOND_VAULT');
   });
 
-  it('GET /api/hindsight/daily builds 5 deterministic UTC-seeded cards, splits 70/30, and caches 300s', async () => {
+  it('GET /api/hindsight/daily builds 5 deterministic UTC-seeded cards, splits 70/30, never calls new_pools, and caches 300s', async () => {
     let ohlcvCalls = 0;
+    const requestedUrls: string[] = [];
     const kv = createMockKv();
     const env: Env = {
       TAPCHECK_KV: kv,
@@ -411,17 +416,18 @@ describe('HINDSIGHT proxy endpoints', () => {
         sleepFn: async () => undefined,
         fetchFn: async (input) => {
           const url = typeof input === 'string' ? input : input.toString();
+          requestedUrls.push(url);
           if (url.includes('/trending_pools')) {
-            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(0, 4), 'trd'));
+            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(0, 8), 'trd'));
           }
-          if (url.includes('/new_pools')) {
-            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(4, 8), 'new'));
+          if (url.includes('/tokens/multi/')) {
+            return jsonResponse({ data: [], included: [] });
           }
           if (url.includes('/ohlcv/hour')) {
             ohlcvCalls += 1;
             const isPump = ohlcvCalls % 2 === 1;
-            const list = Array.from({ length: 10 }, (_, idx) => {
-              const price = idx < 7 ? 1.0 + idx * 0.02 : isPump ? 1.5 + idx * 0.1 : 0.6 - idx * 0.02;
+            const list = Array.from({ length: 24 }, (_, idx) => {
+              const price = idx < 17 ? 1.0 + idx * 0.01 : isPump ? 1.35 + (idx - 17) * 0.04 : 0.78 - (idx - 17) * 0.02;
               return [1_700_000_000 + idx * 3600, price, price * 1.03, price * 0.97, price, 5000];
             });
             return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
@@ -433,15 +439,17 @@ describe('HINDSIGHT proxy endpoints', () => {
 
     const first = await app.request('http://localhost/api/hindsight/daily', {}, env);
     expect(first.status).toBe(200);
+    expect(requestedUrls.some((u) => u.includes('/new_pools'))).toBe(false);
     const parsed = DailyChallengeResponseSchema.parse(await first.json());
     expect(parsed.dateKey).toBe('2026-12-07');
     expect(parsed.cards).toHaveLength(5);
     expect(new Set(parsed.cards.map((c) => c.mint)).size).toBe(5);
     for (const card of parsed.cards) {
-      expect(card.visibleCandles).toHaveLength(7);
-      expect(card.revealCandles).toHaveLength(3);
-      expect(card.liquidityUsd).toBeGreaterThan(0);
+      expect(card.visibleCandles.length).toBeGreaterThanOrEqual(8);
+      expect(card.revealCandles.length).toBeGreaterThanOrEqual(4);
+      expect(card.liquidityUsd).toBeGreaterThanOrEqual(50_000);
       expect(card.exit1kSlippagePct).not.toBeNull();
+      expect(isTrainableCandleCard(card)).toBe(true);
     }
 
     const callsAfterFirst = ohlcvCalls;
@@ -472,18 +480,18 @@ describe('HINDSIGHT proxy endpoints', () => {
           if (url.includes('/trending_pools')) {
             return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(0, 5), 'trd'));
           }
-          if (url.includes('/new_pools')) {
-            return jsonResponse({ data: [], included: [] });
-          }
           if (url.includes('/ohlcv/hour')) {
-            const list = Array.from({ length: 10 }, (_, idx) => [
-              1_700_000_000 + idx * 3600,
-              1,
-              1.1,
-              0.9,
-              idx < 7 ? 1 : 1.5,
-              1000,
-            ]);
+            const list = Array.from({ length: 24 }, (_, idx) => {
+              const close = idx < 17 ? 1 + idx * 0.01 : 1.4 + (idx - 17) * 0.03;
+              return [
+                1_700_000_000 + idx * 3600,
+                close,
+                close * 1.05,
+                close * 0.95,
+                close,
+                1000,
+              ];
+            });
             return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
           }
           if (url.includes('/tokens/multi/')) {
@@ -651,10 +659,13 @@ describe('HINDSIGHT proxy endpoints', () => {
           }
           const url = typeof input === 'string' ? input : input.toString();
           if (url.includes('/trending_pools')) {
-            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(0, 4), 'trd'));
+            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(0, 8), 'trd'));
           }
           if (url.includes('/new_pools')) {
-            return jsonResponse(makePoolListPayload(CANDIDATE_MINTS.slice(4, 8), 'new'));
+            throw new Error('new_pools must never be called');
+          }
+          if (url.includes('/tokens/multi/')) {
+            return jsonResponse({ data: [], included: [] });
           }
           if (url.includes('/pools?')) {
             return jsonResponse({ data: [], included: [] });
@@ -956,10 +967,13 @@ describe('HINDSIGHT proxy endpoints', () => {
         fetchFn: async (input) => {
           const url = typeof input === 'string' ? input : input.toString();
           if (url.includes('/trending_pools')) {
-            return jsonResponse(makePoolListPayload(sixteenMints.slice(0, 8), 'trd'));
+            return jsonResponse(makePoolListPayload(sixteenMints, 'trd'));
           }
           if (url.includes('/new_pools')) {
-            return jsonResponse(makePoolListPayload(sixteenMints.slice(8, 16), 'new'));
+            throw new Error('new_pools must never be called');
+          }
+          if (url.includes('/tokens/multi/')) {
+            return jsonResponse({ data: [], included: [] });
           }
           if (url.includes('/pools?')) {
             return jsonResponse({ data: [], included: [] });
@@ -993,5 +1007,316 @@ describe('HINDSIGHT proxy endpoints', () => {
         expect(parsed.cards[i].mint).not.toBe(parsed.cards[i - 1].mint);
       }
     }
+  });
+
+  it('isTrainableOhlcv and isTrainableCandleCard reject outliers, broken wicks, micro-liquidity, and flatlines', () => {
+    const makeSeries = (
+      count: number,
+      opts: {
+        priceFn?: (idx: number) => number;
+        wickHighMult?: (idx: number) => number;
+        wickLowMult?: (idx: number) => number;
+      } = {},
+    ) =>
+      Array.from({ length: count }, (_, idx) => {
+        const close = opts.priceFn ? opts.priceFn(idx) : 1 + idx * 0.02;
+        return {
+          timestamp: 1_700_000_000 + idx * 3600,
+          open: close,
+          high: close * (opts.wickHighMult ? opts.wickHighMult(idx) : 1.03),
+          low: close * (opts.wickLowMult ? opts.wickLowMult(idx) : 0.97),
+          close,
+          volume: 5000,
+        };
+      });
+
+    const validCandles = makeSeries(16);
+    const validSplit = {
+      visibleCandles: validCandles.slice(0, 11),
+      revealCandles: validCandles.slice(11),
+      movePct: 8.33,
+    };
+    expect(isTrainableOhlcv(validCandles, validSplit)).toBe(true);
+
+    const baseCard = {
+      id: '2026-12-07-0-So111111',
+      dateKey: '2026-12-07',
+      index: 0,
+      mint: SAMPLE_MINTS.SOL,
+      symbol: 'SOL',
+      name: 'Solana',
+      visibleCandles: validSplit.visibleCandles,
+      revealCandles: validSplit.revealCandles,
+      outcome: 'PUMP' as const,
+      movePct: 8.33,
+      liquidityUsd: 120_000,
+      exit1kSlippagePct: 1.64,
+      quickRiskLabel: 'SAFE · Healthy pool liquidity',
+    };
+    expect(isTrainableCandleCard(baseCard)).toBe(true);
+
+    // 1. Outlier pump (+168,000% and >180%)
+    expect(isTrainableOhlcv(validCandles, { ...validSplit, movePct: 168_000 })).toBe(false);
+    expect(isTrainableCandleCard({ ...baseCard, movePct: 185 })).toBe(false);
+
+    // 2. Broken outlier wick (high / low > 4.0)
+    const brokenWickCandles = makeSeries(16, {
+      wickHighMult: (idx) => (idx === 5 ? 4.5 : 1.03),
+      wickLowMult: (idx) => (idx === 5 ? 0.9 : 0.97),
+    });
+    expect(
+      isTrainableOhlcv(brokenWickCandles, {
+        visibleCandles: brokenWickCandles.slice(0, 11),
+        revealCandles: brokenWickCandles.slice(11),
+        movePct: 8.33,
+      }),
+    ).toBe(false);
+    expect(
+      isTrainableCandleCard({
+        ...baseCard,
+        visibleCandles: brokenWickCandles.slice(0, 11),
+        revealCandles: brokenWickCandles.slice(11),
+      }),
+    ).toBe(false);
+
+    // 3. Micro-liquidity ($5,000 < $50,000)
+    expect(isTrainableCandleCard({ ...baseCard, liquidityUsd: 5_000 })).toBe(false);
+    expect(isTrainableCandleCard({ ...baseCard, liquidityUsd: 49_999 })).toBe(false);
+
+    // 4. Dead flatline (< 1.5% move OR < 60% moving candles)
+    expect(isTrainableOhlcv(validCandles, { ...validSplit, movePct: 0.9 })).toBe(false);
+    expect(isTrainableCandleCard({ ...baseCard, movePct: -1.2 })).toBe(false);
+
+    const flatWickCandles = makeSeries(16, {
+      wickHighMult: (idx) => (idx < 8 ? 1.02 : 1.0),
+      wickLowMult: (idx) => (idx < 8 ? 0.98 : 1.0),
+    }); // 8/16 = 50% < 60%
+    expect(
+      isTrainableOhlcv(flatWickCandles, {
+        visibleCandles: flatWickCandles.slice(0, 11),
+        revealCandles: flatWickCandles.slice(11),
+        movePct: 8.33,
+      }),
+    ).toBe(false);
+
+    // 5. Too few candles (< 8 visible or < 4 reveal)
+    expect(
+      isTrainableOhlcv(validCandles.slice(0, 11), {
+        visibleCandles: validCandles.slice(0, 7),
+        revealCandles: validCandles.slice(7, 11),
+        movePct: 8.33,
+      }),
+    ).toBe(false);
+    expect(
+      isTrainableOhlcv(validCandles.slice(0, 11), {
+        visibleCandles: validCandles.slice(0, 8),
+        revealCandles: validCandles.slice(8, 11),
+        movePct: 8.33,
+      }),
+    ).toBe(false);
+  });
+
+  it('filters out micro-liquidity, outlier, broken-wick, and flatline pools while blending curated liquid Solana pools without calling new_pools', async () => {
+    const kv = createMockKv();
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+    };
+
+    const microMint = makeMint(301);
+    const outlierMint = makeMint(302);
+    const brokenWickMint = makeMint(303);
+    const flatlineMint = makeMint(304);
+    const flatMoveMint = makeMint(305);
+    const healthyTrendMint = makeMint(306);
+
+    const DRIFT_MINT = 'DriFtupJYLTosbwoN8koMbEYSx54aFAVLddWsbksjwg7';
+    const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
+
+    const poolForMint: Record<string, string> = {
+      [microMint]: makeMint(401),
+      [outlierMint]: makeMint(402),
+      [brokenWickMint]: makeMint(403),
+      [flatlineMint]: makeMint(404),
+      [flatMoveMint]: makeMint(405),
+      [healthyTrendMint]: makeMint(406),
+      [SAMPLE_MINTS.SOL]: 'PoolSOLTrain1111111111111111111111111111111',
+      [SAMPLE_MINTS.JUP]: 'PoolJUPTrain1111111111111111111111111111111',
+      [WIF_MINT]: 'PoolWIFTrain1111111111111111111111111111111',
+      [SAMPLE_MINTS.BONK]: 'PoolBONKTrain111111111111111111111111111111',
+      [DRIFT_MINT]: 'PoolDRIFTTrain11111111111111111111111111111',
+    };
+
+    const requestedUrls: string[] = [];
+
+    const makeValidOhlcv = (count: number, stepSec: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const p = idx < Math.round(count * 0.7) ? 1 + idx * 0.01 : 1.3 + idx * 0.02;
+        return [1_700_000_000 + idx * stepSec, p, p * 1.03, p * 0.97, p, 5000];
+      });
+
+    const app = createApp({
+      hindsightOpts: {
+        nowFn: () => Date.UTC(2026, 11, 8, 12, 0, 0),
+        sleepFn: async () => undefined,
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          requestedUrls.push(url);
+
+          if (url.includes('/new_pools')) {
+            throw new Error('new_pools must never be requested');
+          }
+
+          if (url.includes('/trending_pools')) {
+            const entries = [
+              { mint: microMint, symbol: 'MICRO', liq: '5000' },
+              { mint: outlierMint, symbol: 'OUTLIER', liq: '200000' },
+              { mint: brokenWickMint, symbol: 'WICK', liq: '200000' },
+              { mint: flatlineMint, symbol: 'FLAT', liq: '200000' },
+              { mint: flatMoveMint, symbol: 'STABLE', liq: '200000' },
+              { mint: healthyTrendMint, symbol: 'TREND', liq: '75000' },
+            ];
+            return jsonResponse({
+              data: entries.map((e) => ({
+                id: `solana_${poolForMint[e.mint]}`,
+                type: 'pool',
+                attributes: {
+                  address: poolForMint[e.mint],
+                  name: `${e.symbol} / SOL`,
+                  base_token_price_usd: '1.0',
+                  price_change_percentage: { h24: '12.0' },
+                  reserve_in_usd: e.liq,
+                  pool_created_at: '2026-09-01T00:00:00.000Z',
+                },
+                relationships: {
+                  base_token: { data: { id: `solana_${e.mint}` } },
+                  quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+                },
+              })),
+              included: entries.map((e) => ({
+                id: `solana_${e.mint}`,
+                type: 'token',
+                attributes: { address: e.mint, symbol: e.symbol, name: e.symbol, price_usd: '1.0' },
+              })),
+            });
+          }
+
+          if (url.includes('/tokens/multi/')) {
+            const curated = [
+              { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana', liq: '12000000' },
+              { mint: SAMPLE_MINTS.JUP, symbol: 'JUP', name: 'Jupiter', liq: '8500000' },
+              { mint: WIF_MINT, symbol: 'WIF', name: 'dogwifhat', liq: '4200000' },
+              { mint: SAMPLE_MINTS.BONK, symbol: 'BONK', name: 'Bonk', liq: '3100000' },
+              { mint: DRIFT_MINT, symbol: 'DRIFT', name: 'Drift', liq: '1800000' },
+            ];
+            return jsonResponse({
+              data: curated.map((c) => ({
+                id: `solana_${c.mint}`,
+                type: 'token',
+                attributes: { address: c.mint, symbol: c.symbol, name: c.name, price_usd: '2.0' },
+                relationships: {
+                  top_pools: { data: [{ id: `solana_${poolForMint[c.mint]}`, type: 'pool' }] },
+                },
+              })),
+              included: curated.map((c) => ({
+                id: `solana_${poolForMint[c.mint]}`,
+                type: 'pool',
+                attributes: {
+                  address: poolForMint[c.mint],
+                  base_token_price_usd: '2.0',
+                  reserve_in_usd: c.liq,
+                  price_change_percentage: { h24: '8.5' },
+                  pool_created_at: '2025-01-01T00:00:00.000Z',
+                },
+                relationships: {
+                  base_token: { data: { id: `solana_${c.mint}` } },
+                  quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+                },
+              })),
+            });
+          }
+
+          if (url.includes('/pools?')) {
+            return jsonResponse({ data: [], included: [] });
+          }
+
+          const ohlcvMatch = /\/pools\/([^/]+)\/ohlcv\/(hour|day)/.exec(url);
+          if (ohlcvMatch) {
+            const poolAddr = ohlcvMatch[1];
+            const isDay = ohlcvMatch[2] === 'day';
+            const count = isDay ? 30 : 48;
+            const stepSec = isDay ? 86_400 : 3600;
+
+            if (poolAddr === poolForMint[microMint]) {
+              return jsonResponse({ data: { attributes: { ohlcv_list: makeValidOhlcv(count, stepSec) } } });
+            }
+            if (poolAddr === poolForMint[outlierMint]) {
+              // +168,000% glitch pump (1 -> 1681)
+              const list = Array.from({ length: count }, (_, idx) => {
+                const p = idx < Math.round(count * 0.7) ? 1 : 1681;
+                return [1_700_000_000 + idx * stepSec, p, p * 1.02, p * 0.98, p, 1000];
+              });
+              return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
+            }
+            if (poolAddr === poolForMint[brokenWickMint]) {
+              // Broken outlier wick high/low = 6.0 > 4.0
+              const list = Array.from({ length: count }, (_, idx) => {
+                const p = idx < Math.round(count * 0.7) ? 1 : 1.25;
+                return [1_700_000_000 + idx * stepSec, p, idx === 4 ? p * 6 : p * 1.02, p * 0.98, p, 1000];
+              });
+              return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
+            }
+            if (poolAddr === poolForMint[flatlineMint]) {
+              // Flatline: all candles have high === low
+              const list = Array.from({ length: count }, (_, idx) => {
+                const p = idx < Math.round(count * 0.7) ? 1 : 1.15;
+                return [1_700_000_000 + idx * stepSec, p, p, p, p, 1000];
+              });
+              return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
+            }
+            if (poolAddr === poolForMint[flatMoveMint]) {
+              // Flat move (< 1.5% movePct)
+              const list = Array.from({ length: count }, (_, idx) => {
+                const p = idx < Math.round(count * 0.7) ? 1.0 : 1.005;
+                return [1_700_000_000 + idx * stepSec, p, p * 1.01, p * 0.99, p, 1000];
+              });
+              return jsonResponse({ data: { attributes: { ohlcv_list: list } } });
+            }
+            return jsonResponse({ data: { attributes: { ohlcv_list: makeValidOhlcv(count, stepSec) } } });
+          }
+
+          return jsonResponse({}, 404);
+        },
+      },
+    });
+
+    const dailyRes = await app.request('http://localhost/api/hindsight/daily', {}, env);
+    expect(dailyRes.status).toBe(200);
+    const daily = DailyChallengeResponseSchema.parse(await dailyRes.json());
+    expect(daily.cards).toHaveLength(5);
+
+    const badMints = new Set([microMint, outlierMint, brokenWickMint, flatlineMint, flatMoveMint]);
+    for (const card of daily.cards) {
+      expect(badMints.has(card.mint)).toBe(false);
+      expect(card.liquidityUsd).toBeGreaterThanOrEqual(50_000);
+      expect(isTrainableCandleCard(card)).toBe(true);
+    }
+
+    // healthyTrendMint has $75k liquidity (< $100k), while all 5 curated blue-chips have >= $1M,
+    // so sorting prefers >= $100k candidates first!
+    expect(daily.cards.every((c) => c.liquidityUsd >= 100_000)).toBe(true);
+
+    const endlessRes = await app.request('http://localhost/api/hindsight/endless?cursor=0&limit=15', {}, env);
+    expect(endlessRes.status).toBe(200);
+    const endless = EndlessDeckResponseSchema.parse(await endlessRes.json());
+    expect(endless.cards.length).toBeGreaterThanOrEqual(5);
+    for (const card of endless.cards) {
+      expect(badMints.has(card.mint)).toBe(false);
+      expect(card.liquidityUsd).toBeGreaterThanOrEqual(50_000);
+      expect(isTrainableCandleCard(card)).toBe(true);
+    }
+
+    expect(requestedUrls.some((u) => u.includes('/new_pools'))).toBe(false);
   });
 });

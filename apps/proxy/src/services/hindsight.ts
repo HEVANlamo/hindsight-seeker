@@ -161,6 +161,80 @@ const MIRROR_PRESETS: Record<MirrorPresetId, MirrorPresetConfig> = {
   },
 };
 
+const MIN_TRAIN_LIQUIDITY_USD = 50_000;
+const PREFERRED_TRAIN_LIQUIDITY_USD = 100_000;
+const MIN_TRAIN_VISIBLE_CANDLES = 8;
+const MIN_TRAIN_REVEAL_CANDLES = 4;
+const MIN_TRAIN_MOVE_PCT = 1.5;
+const MAX_TRAIN_MOVE_PCT = 180;
+const MAX_CANDLE_WICK_RATIO = 4.0;
+
+const CURATED_TRAIN_TOKENS: readonly PresetBaselineToken[] = [
+  { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana' },
+  { mint: SAMPLE_MINTS.JUP, symbol: 'JUP', name: 'Jupiter' },
+  {
+    mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
+    symbol: 'WIF',
+    name: 'dogwifhat',
+  },
+  { mint: SAMPLE_MINTS.BONK, symbol: 'BONK', name: 'Bonk' },
+  {
+    mint: 'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3',
+    symbol: 'PYTH',
+    name: 'Pyth Network',
+  },
+  {
+    mint: '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R',
+    symbol: 'RAY',
+    name: 'Raydium',
+  },
+  {
+    mint: 'orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE',
+    symbol: 'ORCA',
+    name: 'Orca',
+  },
+  {
+    mint: 'jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL',
+    symbol: 'JTO',
+    name: 'Jito',
+  },
+  {
+    mint: 'KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS',
+    symbol: 'KMNO',
+    name: 'Kamino',
+  },
+  {
+    mint: '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
+    symbol: 'POPCAT',
+    name: 'Popcat',
+  },
+  {
+    mint: 'rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof',
+    symbol: 'RENDER',
+    name: 'Render Token',
+  },
+  {
+    mint: 'hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux',
+    symbol: 'HNT',
+    name: 'Helium',
+  },
+  {
+    mint: 'MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5',
+    symbol: 'MEW',
+    name: 'cat in a dogs world',
+  },
+  {
+    mint: 'ukHH6c7mMyiWCf1b9pnWe25TSpkDDt3H5pQZgZ74J82',
+    symbol: 'BOME',
+    name: 'BOOK OF MEME',
+  },
+  {
+    mint: 'DriFtupJYLTosbwoN8koMbEYSx54aFAVLddWsbksjwg7',
+    symbol: 'DRIFT',
+    name: 'Drift',
+  },
+];
+
 interface LiveTokenInfo {
   mint: string;
   symbol: string | null;
@@ -168,6 +242,9 @@ interface LiveTokenInfo {
   priceUsd: number | null;
   topPoolAddress: string | null;
   topPoolIsBase: boolean;
+  topPoolLiquidityUsd: number | null;
+  topPoolPriceChange24hPct: number | null;
+  topPoolAgeHours: number | null;
 }
 
 interface DailyPoolCandidate {
@@ -227,7 +304,9 @@ async function fetchMultiTokensLive(
   mints: readonly string[],
   cfg: ReturnType<typeof getRequestConfig>,
   httpOpts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>,
+  opts: { nowMs?: number; skipSimplePriceFallback?: boolean } = {},
 ): Promise<Map<string, LiveTokenInfo>> {
+  const nowMs = opts.nowMs ?? Date.now();
   const result = new Map<string, LiveTokenInfo>();
   const uniqueMints = Array.from(
     new Set(mints.map((m) => m.trim()).filter((m) => isValidSolanaAddress(m))),
@@ -246,6 +325,9 @@ async function fetchMultiTokensLive(
         priceUsd: 1.0,
         topPoolAddress: null,
         topPoolIsBase: true,
+        topPoolLiquidityUsd: null,
+        topPoolPriceChange24hPct: null,
+        topPoolAgeHours: null,
       });
     }
   }
@@ -302,6 +384,16 @@ async function fetchMultiTokensLive(
         ? toFiniteNumber(topPoolAttrs?.base_token_price_usd ?? topPoolAttrs?.token_price_usd)
         : toFiniteNumber(topPoolAttrs?.quote_token_price_usd ?? topPoolAttrs?.token_price_usd);
 
+      const topPoolLiquidityUsd = toFiniteNumber(topPoolAttrs?.reserve_in_usd);
+      const topPoolPriceChange24hPct = toFiniteNumber(topPoolAttrs?.price_change_percentage?.h24);
+      let topPoolAgeHours: number | null = null;
+      if (typeof topPoolAttrs?.pool_created_at === 'string') {
+        const createdMs = Date.parse(topPoolAttrs.pool_created_at);
+        if (Number.isFinite(createdMs)) {
+          topPoolAgeHours = Math.max(0, (nowMs - createdMs) / 3_600_000);
+        }
+      }
+
       result.set(mint, {
         mint,
         symbol: typeof attrs.symbol === 'string' && attrs.symbol.trim() ? attrs.symbol.trim() : null,
@@ -309,8 +401,15 @@ async function fetchMultiTokensLive(
         priceUsd: toFiniteNumber(attrs.price_usd) ?? poolPriceUsd,
         topPoolAddress: topPoolAddress ?? null,
         topPoolIsBase,
+        topPoolLiquidityUsd,
+        topPoolPriceChange24hPct,
+        topPoolAgeHours,
       });
     }
+  }
+
+  if (opts.skipSimplePriceFallback) {
+    return result;
   }
 
   const missingPriceMints = queryMints.filter((m) => {
@@ -337,6 +436,9 @@ async function fetchMultiTokensLive(
             priceUsd,
             topPoolAddress: existing?.topPoolAddress ?? null,
             topPoolIsBase: existing?.topPoolIsBase ?? true,
+            topPoolLiquidityUsd: existing?.topPoolLiquidityUsd ?? null,
+            topPoolPriceChange24hPct: existing?.topPoolPriceChange24hPct ?? null,
+            topPoolAgeHours: existing?.topPoolAgeHours ?? null,
           });
         }
       }
@@ -1020,7 +1122,7 @@ export async function getHindsightMirror(
 
   const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
   const mode = resolveCoingeckoMode(env);
-  const cacheKey = `hindsight:mirror:v2:${mode}:${normalizedWallet}`;
+  const cacheKey = `hindsight:mirror:v3:${mode}:${normalizedWallet}`;
 
   const withDisplayLabel = (resp: WalletMirrorResponse): WalletMirrorResponse =>
     skrDisplayName ? { ...resp, displayLabel: skrDisplayName } : resp;
@@ -1057,6 +1159,171 @@ export async function getHindsightMirror(
     }
     throw err;
   }
+}
+
+/**
+ * Validates OHLCV candles and 70/30 split metrics to exclude glitch pumps,
+ * dead flatlines, and broken outlier wicks from training charts.
+ */
+export function isTrainableOhlcv(
+  candles: readonly OhlcvCandle[],
+  split: {
+    visibleCandles: readonly OhlcvCandle[];
+    revealCandles: readonly OhlcvCandle[];
+    movePct: number;
+  },
+): boolean {
+  if (
+    !split ||
+    !Array.isArray(split.visibleCandles) ||
+    !Array.isArray(split.revealCandles) ||
+    split.visibleCandles.length < MIN_TRAIN_VISIBLE_CANDLES ||
+    split.revealCandles.length < MIN_TRAIN_REVEAL_CANDLES
+  ) {
+    return false;
+  }
+
+  if (
+    typeof split.movePct !== 'number' ||
+    !Number.isFinite(split.movePct) ||
+    Math.abs(split.movePct) < MIN_TRAIN_MOVE_PCT ||
+    Math.abs(split.movePct) > MAX_TRAIN_MOVE_PCT
+  ) {
+    return false;
+  }
+
+  const allCandles = [...split.visibleCandles, ...split.revealCandles];
+  if (candles.length > 0 && candles.length < allCandles.length) {
+    return false;
+  }
+
+  let movingCount = 0;
+  for (const candle of allCandles) {
+    if (
+      !Number.isFinite(candle.open) ||
+      !Number.isFinite(candle.high) ||
+      !Number.isFinite(candle.low) ||
+      !Number.isFinite(candle.close) ||
+      candle.open <= 0 ||
+      candle.close <= 0 ||
+      candle.low <= 0 ||
+      candle.high < candle.low ||
+      candle.high / candle.low > MAX_CANDLE_WICK_RATIO
+    ) {
+      return false;
+    }
+    if (candle.high > candle.low) {
+      movingCount += 1;
+    }
+  }
+
+  return movingCount * 5 >= allCandles.length * 3;
+}
+
+/**
+ * Validates that a Daily/Endless training card meets liquidity and OHLCV quality floors.
+ */
+export function isTrainableCandleCard(card: DailyCandleCard): boolean {
+  if (
+    !card ||
+    typeof card.liquidityUsd !== 'number' ||
+    !Number.isFinite(card.liquidityUsd) ||
+    card.liquidityUsd < MIN_TRAIN_LIQUIDITY_USD
+  ) {
+    return false;
+  }
+
+  const combined = [...card.visibleCandles, ...card.revealCandles];
+  return isTrainableOhlcv(combined, {
+    visibleCandles: card.visibleCandles,
+    revealCandles: card.revealCandles,
+    movePct: card.movePct,
+  });
+}
+
+function mergeCandidate(
+  byMint: Map<string, DailyPoolCandidate>,
+  candidate: DailyPoolCandidate,
+): void {
+  if (!Number.isFinite(candidate.liquidityUsd) || candidate.liquidityUsd < MIN_TRAIN_LIQUIDITY_USD) {
+    return;
+  }
+  const existing = byMint.get(candidate.mint);
+  if (!existing || candidate.liquidityUsd > existing.liquidityUsd) {
+    byMint.set(candidate.mint, candidate);
+  }
+}
+
+function sortTrainCandidates(
+  candidates: readonly DailyPoolCandidate[],
+  seedPrefix: string,
+): DailyPoolCandidate[] {
+  return candidates
+    .filter((c) => Number.isFinite(c.liquidityUsd) && c.liquidityUsd >= MIN_TRAIN_LIQUIDITY_USD)
+    .slice()
+    .sort((a, b) => {
+      const aPreferred = a.liquidityUsd >= PREFERRED_TRAIN_LIQUIDITY_USD ? 1 : 0;
+      const bPreferred = b.liquidityUsd >= PREFERRED_TRAIN_LIQUIDITY_USD ? 1 : 0;
+      if (aPreferred !== bPreferred) {
+        return bPreferred - aPreferred;
+      }
+      const ha = fnv1aHash(`${seedPrefix}:${a.mint}`);
+      const hb = fnv1aHash(`${seedPrefix}:${b.mint}`);
+      if (ha !== hb) return ha - hb;
+      return a.mint.localeCompare(b.mint);
+    });
+}
+
+async function fetchCuratedPoolCandidates(
+  cfg: ReturnType<typeof getRequestConfig>,
+  nowMs: number,
+  httpOpts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>,
+): Promise<DailyPoolCandidate[]> {
+  const mints = CURATED_TRAIN_TOKENS.map((t) => t.mint);
+  let liveMap = await fetchMultiTokensLive(mints, cfg, httpOpts, {
+    nowMs,
+    skipSimplePriceFallback: true,
+  });
+
+  if (liveMap.size === 0 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+    liveMap = await fetchMultiTokensLive(
+      mints,
+      {
+        ...cfg,
+        onchainBase: GECKOTERMINAL_BASE,
+        onchainHeaders: {},
+      },
+      httpOpts,
+      {
+        nowMs,
+        skipSimplePriceFallback: true,
+      },
+    );
+  }
+
+  const out: DailyPoolCandidate[] = [];
+  for (const token of CURATED_TRAIN_TOKENS) {
+    const info = liveMap.get(token.mint);
+    if (
+      !info?.topPoolAddress ||
+      info.topPoolLiquidityUsd === null ||
+      info.topPoolLiquidityUsd < MIN_TRAIN_LIQUIDITY_USD
+    ) {
+      continue;
+    }
+    out.push({
+      mint: token.mint,
+      symbol: info.symbol ?? token.symbol,
+      name: info.name ?? token.name,
+      poolAddress: info.topPoolAddress,
+      liquidityUsd: info.topPoolLiquidityUsd,
+      priceChange24hPct: info.topPoolPriceChange24hPct,
+      poolAgeHours: info.topPoolAgeHours,
+      isBaseToken: info.topPoolIsBase,
+    });
+  }
+
+  return out;
 }
 
 function extractPoolCandidates(
@@ -1104,7 +1371,7 @@ function extractPoolCandidates(
     }
 
     const liquidityUsd = toFiniteNumber(attrs.reserve_in_usd);
-    if (liquidityUsd === null || liquidityUsd <= 0) {
+    if (liquidityUsd === null || liquidityUsd < MIN_TRAIN_LIQUIDITY_USD) {
       continue;
     }
 
@@ -1159,7 +1426,7 @@ export async function getHindsightDailyChallenge(
   const dateKey = new Date(nowMs).toISOString().slice(0, 10);
   const challengeNumber = getDailyChallengeNumber(dateKey);
   const mode = resolveCoingeckoMode(env);
-  const cacheKey = `hindsight:daily:v1:${mode}:${dateKey}`;
+  const cacheKey = `hindsight:daily:v2:${mode}:${dateKey}`;
 
   const fresh = await cacheGet<DailyChallengeResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
   if (fresh) {
@@ -1176,75 +1443,121 @@ export async function getHindsightDailyChallenge(
   try {
     let sawRateLimit = false;
     const seenMints = new Set<string>();
-    const candidates: DailyPoolCandidate[] = [];
+    const candidateByMint = new Map<string, DailyPoolCandidate>();
 
     const proTrendingUrl = `${cfg.onchainBase}/networks/solana/trending_pools?include=base_token&duration=24h`;
-    const proNewUrl = `${cfg.onchainBase}/networks/solana/new_pools?include=base_token`;
     const gtTrendingUrl = `${GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=24h`;
-    const gtNewUrl = `${GECKOTERMINAL_BASE}/networks/solana/new_pools?include=base_token`;
 
     const collectFromSettled = (settled: PromiseSettledResult<HttpResult<any>>) => {
       if (settled.status === 'fulfilled') {
         if (settled.value.ok && settled.value.data) {
-          candidates.push(...extractPoolCandidates(settled.value.data, nowMs, seenMints));
+          for (const cand of extractPoolCandidates(settled.value.data, nowMs, seenMints)) {
+            mergeCandidate(candidateByMint, cand);
+          }
         }
       } else if (settled.reason instanceof RateLimitError) {
         sawRateLimit = true;
       }
     };
 
-    const primaryResults = await Promise.allSettled([
+    const [trendingSettled, curatedSettled] = await Promise.allSettled([
       fetchJsonWithBackoff<any>(proTrendingUrl, cfg.onchainHeaders, httpOpts),
-      fetchJsonWithBackoff<any>(proNewUrl, cfg.onchainHeaders, httpOpts),
+      fetchCuratedPoolCandidates(cfg, nowMs, httpOpts),
     ]);
-    primaryResults.forEach(collectFromSettled);
+    collectFromSettled(trendingSettled);
+    if (curatedSettled.status === 'fulfilled') {
+      for (const cand of curatedSettled.value) {
+        mergeCandidate(candidateByMint, cand);
+      }
+    } else if (curatedSettled.reason instanceof RateLimitError) {
+      sawRateLimit = true;
+    }
 
-    if (candidates.length < 5 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+    if (candidateByMint.size < 8 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
       const gtResults = await Promise.allSettled([
         fetchJsonWithBackoff<any>(gtTrendingUrl, {}, httpOpts),
-        fetchJsonWithBackoff<any>(gtNewUrl, {}, httpOpts),
       ]);
       gtResults.forEach(collectFromSettled);
     }
 
-    const sortedCandidates = candidates
-      .slice()
-      .sort((a, b) => {
-        const ha = fnv1aHash(`${dateKey}:${a.mint}`);
-        const hb = fnv1aHash(`${dateKey}:${b.mint}`);
-        if (ha !== hb) return ha - hb;
-        return a.mint.localeCompare(b.mint);
-      })
-      .slice(0, 15);
+    const sortedCandidates = sortTrainCandidates(
+      Array.from(candidateByMint.values()),
+      dateKey,
+    ).slice(0, 18);
+
+    const fetchWithFallback = async (
+      candidate: DailyPoolCandidate,
+      timeframe: 'hour' | 'day',
+      limit: number,
+    ): Promise<OhlcvCandle[]> => {
+      let candles = await fetchPoolOhlcv(
+        candidate.poolAddress,
+        timeframe,
+        limit,
+        candidate.isBaseToken,
+        cfg.onchainBase,
+        cfg.onchainHeaders,
+        httpOpts,
+      );
+      if (candles.length < 12 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+        candles = await fetchPoolOhlcv(
+          candidate.poolAddress,
+          timeframe,
+          limit,
+          candidate.isBaseToken,
+          GECKOTERMINAL_BASE,
+          {},
+          httpOpts,
+        );
+      }
+      return candles;
+    };
+
+    const pickDailyCardFromOhlcv = (
+      candidate: DailyPoolCandidate,
+      candles: readonly OhlcvCandle[],
+      cardIndex: number,
+      timeframeLabel?: string,
+    ): DailyCandleCard | null => {
+      const windows: Array<readonly OhlcvCandle[]> = [];
+      if (candles.length >= 36) {
+        const half = Math.floor(candles.length / 2);
+        const firstHalf = candles.slice(0, half);
+        const secondHalf = candles.slice(half);
+        const preferRecent = fnv1aHash(`${dateKey}:win:${candidate.mint}`) % 2 === 0;
+        if (preferRecent) {
+          windows.push(secondHalf, firstHalf);
+        } else {
+          windows.push(firstHalf, secondHalf);
+        }
+      }
+      windows.push(candles);
+
+      for (const windowCandles of windows) {
+        const card = buildCardFromCandles(
+          candidate,
+          windowCandles,
+          dateKey,
+          null,
+          cardIndex,
+          timeframeLabel,
+        );
+        if (card) {
+          return card;
+        }
+      }
+      return null;
+    };
 
     const cards: DailyCandleCard[] = [];
-    const BATCH_SIZE = 5;
+    const BATCH_SIZE = 6;
 
     for (let offset = 0; offset < sortedCandidates.length && cards.length < 5; offset += BATCH_SIZE) {
       const batch = sortedCandidates.slice(offset, offset + BATCH_SIZE);
       const batchSettled = await Promise.allSettled(
         batch.map(async (candidate) => {
-          let candles = await fetchPoolOhlcv(
-            candidate.poolAddress,
-            'hour',
-            24,
-            candidate.isBaseToken,
-            cfg.onchainBase,
-            cfg.onchainHeaders,
-            httpOpts,
-          );
-          if (candles.length < 4 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
-            candles = await fetchPoolOhlcv(
-              candidate.poolAddress,
-              'hour',
-              24,
-              candidate.isBaseToken,
-              GECKOTERMINAL_BASE,
-              {},
-              httpOpts,
-            );
-          }
-          return { candidate, candles };
+          const hourlyCandles = await fetchWithFallback(candidate, 'hour', 48);
+          return { candidate, hourlyCandles };
         }),
       );
 
@@ -1257,36 +1570,24 @@ export async function getHindsightDailyChallenge(
           continue;
         }
 
-        const { candidate, candles } = res.value;
-        if (candles.length < 4) {
-          continue;
-        }
-        const split = splitCandlesForReveal(candles);
-        if (!split) {
-          continue;
+        const { candidate, hourlyCandles } = res.value;
+        const cardIndex = cards.length;
+        let card = pickDailyCardFromOhlcv(candidate, hourlyCandles, cardIndex);
+
+        if (!card) {
+          try {
+            const dailyCandles = await fetchWithFallback(candidate, 'day', 30);
+            card = pickDailyCardFromOhlcv(candidate, dailyCandles, cardIndex, '30d History');
+          } catch (err) {
+            if (err instanceof RateLimitError) {
+              sawRateLimit = true;
+            }
+          }
         }
 
-        const quick = classifyRadarQuickStatus({
-          liquidityUsd: candidate.liquidityUsd,
-          poolAgeHours: candidate.poolAgeHours,
-          priceChange24hPct: candidate.priceChange24hPct,
-        });
-        const cardIndex = cards.length;
-        cards.push({
-          id: `${dateKey}-${cardIndex}-${candidate.mint.slice(0, 8)}`,
-          dateKey,
-          index: cardIndex,
-          mint: candidate.mint,
-          symbol: candidate.symbol,
-          name: candidate.name,
-          visibleCandles: split.visibleCandles,
-          revealCandles: split.revealCandles,
-          outcome: split.outcome,
-          movePct: split.movePct,
-          liquidityUsd: round2(candidate.liquidityUsd),
-          exit1kSlippagePct: estimateExit1kSlippageFromLiquidity(candidate.liquidityUsd),
-          quickRiskLabel: `${quick.quickStatus} · ${quick.quickReason}`,
-        });
+        if (card && isTrainableCandleCard(card)) {
+          cards.push(card);
+        }
       }
     }
 
@@ -1339,12 +1640,15 @@ function buildCardFromCandles(
   candidate: DailyPoolCandidate,
   candles: readonly OhlcvCandle[],
   dateKey: string,
-  suffix: string,
+  suffix: string | null,
   cardIndex: number,
   timeframeLabel?: string,
 ): DailyCandleCard | null {
+  if (!Number.isFinite(candidate.liquidityUsd) || candidate.liquidityUsd < MIN_TRAIN_LIQUIDITY_USD) {
+    return null;
+  }
   const split = splitCandlesForReveal(candles);
-  if (!split) {
+  if (!split || !isTrainableOhlcv(candles, split)) {
     return null;
   }
   const quick = classifyRadarQuickStatus({
@@ -1352,8 +1656,10 @@ function buildCardFromCandles(
     poolAgeHours: candidate.poolAgeHours,
     priceChange24hPct: candidate.priceChange24hPct,
   });
-  return {
-    id: `${dateKey}-${suffix}-${cardIndex}-${candidate.mint.slice(0, 8)}`,
+  const card: DailyCandleCard = {
+    id: suffix
+      ? `${dateKey}-${suffix}-${cardIndex}-${candidate.mint.slice(0, 8)}`
+      : `${dateKey}-${cardIndex}-${candidate.mint.slice(0, 8)}`,
     dateKey,
     index: cardIndex,
     mint: candidate.mint,
@@ -1368,6 +1674,7 @@ function buildCardFromCandles(
     quickRiskLabel: `${quick.quickStatus} · ${quick.quickReason}`,
     ...(timeframeLabel ? { timeframeLabel } : {}),
   };
+  return isTrainableCandleCard(card) ? card : null;
 }
 
 /**
@@ -1383,7 +1690,7 @@ export async function getHindsightEndlessDeck(
   const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
   const dateKey = new Date(nowMs).toISOString().slice(0, 10);
   const mode = resolveCoingeckoMode(env);
-  const cacheKey = `hindsight:endless:v2:${mode}:${dateKey}`;
+  const cacheKey = `hindsight:endless:v3:${mode}:${dateKey}`;
 
   const safeCursor = Number.isFinite(cursorParam) ? Math.max(0, Math.floor(cursorParam)) : 0;
   const safeLimit = Number.isFinite(limitParam)
@@ -1408,26 +1715,23 @@ export async function getHindsightEndlessDeck(
     try {
       let sawRateLimit = false;
       const seenMints = new Set<string>();
-      const candidates: DailyPoolCandidate[] = [];
+      const candidateByMint = new Map<string, DailyPoolCandidate>();
 
       const collect = (settled: PromiseSettledResult<HttpResult<any>>) => {
         if (settled.status === 'fulfilled') {
           if (settled.value.ok && settled.value.data) {
-            candidates.push(...extractPoolCandidates(settled.value.data, nowMs, seenMints));
+            for (const cand of extractPoolCandidates(settled.value.data, nowMs, seenMints)) {
+              mergeCandidate(candidateByMint, cand);
+            }
           }
         } else if (settled.reason instanceof RateLimitError) {
           sawRateLimit = true;
         }
       };
 
-      const proResults = await Promise.allSettled([
+      const [trendingSettled, poolsSettled, curatedSettled] = await Promise.allSettled([
         fetchJsonWithBackoff<any>(
           `${cfg.onchainBase}/networks/solana/trending_pools?include=base_token&duration=24h`,
-          cfg.onchainHeaders,
-          httpOpts,
-        ),
-        fetchJsonWithBackoff<any>(
-          `${cfg.onchainBase}/networks/solana/new_pools?include=base_token`,
           cfg.onchainHeaders,
           httpOpts,
         ),
@@ -1436,18 +1740,22 @@ export async function getHindsightEndlessDeck(
           cfg.onchainHeaders,
           httpOpts,
         ),
+        fetchCuratedPoolCandidates(cfg, nowMs, httpOpts),
       ]);
-      proResults.forEach(collect);
+      collect(trendingSettled);
+      collect(poolsSettled);
+      if (curatedSettled.status === 'fulfilled') {
+        for (const cand of curatedSettled.value) {
+          mergeCandidate(candidateByMint, cand);
+        }
+      } else if (curatedSettled.reason instanceof RateLimitError) {
+        sawRateLimit = true;
+      }
 
-      if (candidates.length < 12 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+      if (candidateByMint.size < 12 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
         const gtResults = await Promise.allSettled([
           fetchJsonWithBackoff<any>(
             `${GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=24h`,
-            {},
-            httpOpts,
-          ),
-          fetchJsonWithBackoff<any>(
-            `${GECKOTERMINAL_BASE}/networks/solana/new_pools?include=base_token`,
             {},
             httpOpts,
           ),
@@ -1460,15 +1768,10 @@ export async function getHindsightEndlessDeck(
         gtResults.forEach(collect);
       }
 
-      const selectedCandidates = candidates
-        .slice()
-        .sort((a, b) => {
-          const ha = fnv1aHash(`endless:${dateKey}:${a.mint}`);
-          const hb = fnv1aHash(`endless:${dateKey}:${b.mint}`);
-          if (ha !== hb) return ha - hb;
-          return a.mint.localeCompare(b.mint);
-        })
-        .slice(0, 12);
+      const selectedCandidates = sortTrainCandidates(
+        Array.from(candidateByMint.values()),
+        `endless:${dateKey}`,
+      ).slice(0, 12);
 
       const hourlyRecent: DailyCandleCard[] = [];
       const hourlyEarlier: DailyCandleCard[] = [];
@@ -1490,7 +1793,7 @@ export async function getHindsightEndlessDeck(
           cfg.onchainHeaders,
           httpOpts,
         );
-        if (candles.length < 4 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+        if (candles.length < 12 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
           candles = await fetchPoolOhlcv(
             candidate.poolAddress,
             timeframe,
@@ -1527,7 +1830,7 @@ export async function getHindsightEndlessDeck(
         );
 
         for (const { candidate, hourlyCandles, dailyCandles } of batchRes) {
-          if (hourlyCandles.length >= 30) {
+          if (hourlyCandles.length >= 24) {
             const half = Math.floor(hourlyCandles.length / 2);
             const firstHalf = hourlyCandles.slice(0, half);
             const secondHalf = hourlyCandles.slice(half);
@@ -1549,7 +1852,18 @@ export async function getHindsightEndlessDeck(
             );
             if (cardA) hourlyRecent.push(cardA);
             if (cardB) hourlyEarlier.push(cardB);
-          } else if (hourlyCandles.length >= 4) {
+            if (!cardA && !cardB) {
+              const single = buildCardFromCandles(
+                candidate,
+                hourlyCandles,
+                dateKey,
+                'h0',
+                hourlyRecent.length,
+                'Recent 1h',
+              );
+              if (single) hourlyRecent.push(single);
+            }
+          } else if (hourlyCandles.length >= 12) {
             const single = buildCardFromCandles(
               candidate,
               hourlyCandles,
@@ -1561,7 +1875,7 @@ export async function getHindsightEndlessDeck(
             if (single) hourlyRecent.push(single);
           }
 
-          if (dailyCandles.length >= 20) {
+          if (dailyCandles.length >= 24) {
             const half = Math.floor(dailyCandles.length / 2);
             const firstHalf = dailyCandles.slice(0, half);
             const secondHalf = dailyCandles.slice(half);
@@ -1583,7 +1897,18 @@ export async function getHindsightEndlessDeck(
             );
             if (cardA) dailyRecent.push(cardA);
             if (cardB) dailyEarlier.push(cardB);
-          } else if (dailyCandles.length >= 4) {
+            if (!cardA && !cardB) {
+              const single = buildCardFromCandles(
+                candidate,
+                dailyCandles,
+                dateKey,
+                'd0',
+                dailyRecent.length,
+                '30d History',
+              );
+              if (single) dailyRecent.push(single);
+            }
+          } else if (dailyCandles.length >= 12) {
             const single = buildCardFromCandles(
               candidate,
               dailyCandles,
@@ -1614,7 +1939,9 @@ export async function getHindsightEndlessDeck(
 
       const recentMixed = interleaveCards(hourlyRecent, rotateCards(dailyRecent));
       const earlierMixed = interleaveCards(hourlyEarlier, rotateCards(dailyEarlier));
-      const builtCards = [...recentMixed, ...earlierMixed].slice(0, 40);
+      const builtCards = [...recentMixed, ...earlierMixed]
+        .filter(isTrainableCandleCard)
+        .slice(0, 40);
       if (builtCards.length < 5) {
         if (sawRateLimit) {
           throw new RateLimitError(

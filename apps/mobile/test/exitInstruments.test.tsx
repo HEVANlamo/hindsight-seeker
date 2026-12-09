@@ -57,7 +57,11 @@ describe('ExitHorizonGauge', () => {
     )
 
     expect(topScreen.getByTestId('exit-horizon-gauge')).toBeTruthy()
+    expect(topScreen.getByTestId('exit-horizon-legend')).toBeTruthy()
+    expect(topScreen.getByText('Live Price')).toBeTruthy()
+    expect(topScreen.getByText('Target · Drag bar')).toBeTruthy()
     expect(topScreen.getByTestId('exit-horizon-now-dot')).toBeTruthy()
+    expect(topScreen.getByTestId('exit-horizon-now-halo')).toBeTruthy()
     expect(topScreen.getByTestId('exit-horizon-target-marker')).toBeTruthy()
     expect(topScreen.getByText('24h Low $1.00')).toBeTruthy()
     expect(topScreen.getByText('Now: Top 18%')).toBeTruthy()

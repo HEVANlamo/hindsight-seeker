@@ -3,11 +3,13 @@ import {
   INITIAL_ENDLESS_RUN_STATS,
   type DailyCandleCard,
   type DailyCandleOutcome,
+  type EndlessDeckResponse,
   type EndlessRunStats,
 } from '@tapcheck/shared'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 
 export const ENDLESS_STATS_STORAGE_KEY = '@hindsight/endless-stats-v1'
+export const ENDLESS_DECK_CACHE_PREFIX = '@hindsight/endless-deck:'
 
 export async function loadEndlessStats(): Promise<EndlessRunStats> {
   try {
@@ -86,5 +88,41 @@ export function resetPracticeBankroll(stats: EndlessRunStats): EndlessRunStats {
     currentStreak: 0,
     comboMultiplier: 1,
     practiceBankrollUsd: INITIAL_ENDLESS_RUN_STATS.practiceBankrollUsd,
+  }
+}
+
+export async function loadCachedEndlessDeck(
+  dateKey: string,
+): Promise<EndlessDeckResponse | null> {
+  try {
+    const raw = await AsyncStorage.getItem(`${ENDLESS_DECK_CACHE_PREFIX}${dateKey}`)
+    if (!raw) {
+      return null
+    }
+    const parsed = JSON.parse(raw) as Partial<EndlessDeckResponse> | null
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.deckId !== 'string' ||
+      !Array.isArray(parsed.cards) ||
+      parsed.cards.length === 0 ||
+      typeof parsed.nextCursor !== 'number'
+    ) {
+      return null
+    }
+    return parsed as EndlessDeckResponse
+  } catch {
+    return null
+  }
+}
+
+export async function saveCachedEndlessDeck(
+  data: EndlessDeckResponse,
+  dateKey = new Date().toISOString().slice(0, 10),
+): Promise<void> {
+  try {
+    await AsyncStorage.setItem(`${ENDLESS_DECK_CACHE_PREFIX}${dateKey}`, JSON.stringify(data))
+  } catch {
+    // Ignore storage write errors on constrained devices
   }
 }

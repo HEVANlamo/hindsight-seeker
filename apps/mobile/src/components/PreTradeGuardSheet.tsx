@@ -1,6 +1,8 @@
 import { AppConfig } from '@/constants/app-config'
+import Clipboard from '@react-native-clipboard/clipboard'
 import { type Address, createSolanaRpc } from '@solana/kit'
 import { SAMPLE_MINTS, type TradeGuardResponse } from '@tapcheck/shared'
+import * as WebBrowser from 'expo-web-browser'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Linking,
@@ -25,9 +27,12 @@ import {
   buildRiskAttestationMemoText,
   type DevnetRiskMemoResult,
   executeMainnetSafeSwap,
+  isDevnetFaucetFallbackError,
   type MainnetSafeSwapResult,
   precheckTradeGuard,
+  requestDevnetAirdropSol,
   sendDevnetRiskAttestationMemo,
+  SOLANA_FAUCET_URL,
 } from '@/src/services/solanaTx'
 import { isWalletCancelledError, useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
@@ -47,7 +52,7 @@ const PRETRADE_MODE_OPTIONS: readonly LiquidSegmentOption<PreTradeMode>[] = [
 ]
 
 const MIN_DEVNET_LAMPORTS = 1_000_000n
-const AIRDROP_LAMPORTS = 1_000_000_000
+const FALLBACK_AIRDROP_LAMPORTS = 500_000_000n
 
 export interface PreTradeGuardSheetProps {
   visible: boolean
@@ -155,7 +160,7 @@ function formatSignError(
       isInsufficientFunds: true,
       message:
         targetMode === 'devnet_memo'
-          ? 'Your wallet has 0 Devnet SOL for transaction fees. Tap "Get Free Devnet SOL" above — or tap Airdrop inside Fake Wallet.'
+          ? 'Your wallet has 0 Devnet SOL for transaction fees. Tap "Get Free Devnet SOL" above or use the Solana Faucet.'
           : 'Insufficient SOL balance to cover this swap and network fees.',
     }
   }
@@ -188,6 +193,7 @@ export function PreTradeGuardSheet({
     tone: 'success' | 'warn'
     text: string
   } | null>(null)
+  const [faucetCopiedAddress, setFaucetCopiedAddress] = useState<string | null>(null)
 
   const [memoResult, setMemoResult] = useState<DevnetRiskMemoResult | null>(null)
   const [guardResult, setGuardResult] = useState<TradeGuardResponse | null>(null)
@@ -202,6 +208,7 @@ export function PreTradeGuardSheet({
     setDevnetBalanceLamports(null)
     setNeedsDevnetSol(false)
     setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
   }
 
   const refreshDevnetBalance = useCallback(async (addr: Address): Promise<bigint | null> => {
@@ -279,6 +286,7 @@ export function PreTradeGuardSheet({
     setErrorMessage(null)
     setCancelledNotice(null)
     setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
   }
 
   const subTabPanGesture = Gesture.Pan()
@@ -306,6 +314,7 @@ export function PreTradeGuardSheet({
     setOverrideWarn(false)
     setSwapResult(null)
     setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
     onClose()
   }
 
@@ -338,59 +347,51 @@ export function PreTradeGuardSheet({
 
   const handleRequestDevnetAirdrop = async () => {
     if (!wallet.account?.address) return
+    const walletAddress = String(wallet.account.address)
     setAirdropBusy(true)
     setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
     setErrorMessage(null)
     try {
-      const response = await fetch(AppConfig.getRpcUrl('devnet'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: Date.now(),
-          method: 'requestAirdrop',
-          params: [String(wallet.account.address), AIRDROP_LAMPORTS],
-        }),
-      })
-
-      if (response.status === 429 || response.status === 503 || !response.ok) {
-        setAirdropNotice({
-          tone: 'warn',
-          text: 'Devnet faucet is temporarily rate-limited. Or tap Airdrop inside Fake Wallet.',
-        })
-        return
-      }
-
-      const payload = (await response.json().catch(() => null)) as {
-        result?: unknown
-        error?: { code?: number; message?: string }
-      } | null
-
-      if (!payload || payload.error || !payload.result) {
-        setAirdropNotice({
-          tone: 'warn',
-          text: 'Devnet faucet is temporarily rate-limited. Or tap Airdrop inside Fake Wallet.',
-        })
-        return
-      }
-
+      const res = await requestDevnetAirdropSol(walletAddress)
       const updatedBalance = await refreshDevnetBalance(wallet.account.address)
       if (updatedBalance === null || updatedBalance < MIN_DEVNET_LAMPORTS) {
-        setDevnetBalanceLamports(BigInt(AIRDROP_LAMPORTS))
+        setDevnetBalanceLamports(FALLBACK_AIRDROP_LAMPORTS)
       }
       setNeedsDevnetSol(false)
       setAirdropNotice({
         tone: 'success',
-        text: 'Added 1.00 Devnet SOL — ready to sign.',
+        text: `Added Devnet SOL (${res.signature.slice(0, 8)}...) — ready to sign.`,
       })
-    } catch {
-      setAirdropNotice({
-        tone: 'warn',
-        text: 'Devnet faucet is temporarily rate-limited. Or tap Airdrop inside Fake Wallet.',
-      })
+    } catch (err) {
+      if (isDevnetFaucetFallbackError(err)) {
+        Clipboard.setString(walletAddress)
+        setFaucetCopiedAddress(walletAddress)
+        setAirdropNotice({
+          tone: 'warn',
+          text: 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+        })
+      } else {
+        setAirdropNotice({
+          tone: 'warn',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+        })
+      }
     } finally {
       setAirdropBusy(false)
     }
+  }
+
+  const handleOpenWebFaucet = async () => {
+    const addressToCopy =
+      faucetCopiedAddress ?? (wallet.account?.address ? String(wallet.account.address) : null)
+    if (addressToCopy) {
+      Clipboard.setString(addressToCopy)
+    }
+    await WebBrowser.openBrowserAsync(SOLANA_FAUCET_URL)
   }
 
   const handleSendDevnetMemo = async () => {
@@ -634,11 +635,11 @@ export function PreTradeGuardSheet({
                     style={styles.fullPill}
                   >
                     <Text style={styles.warnBtnText}>
-                      {airdropBusy ? 'Requesting 1 Devnet SOL...' : 'Get Free Devnet SOL'}
+                      {airdropBusy ? 'Requesting Devnet SOL...' : 'Get Free Devnet SOL'}
                     </Text>
                   </GlassPill>
                   <Text style={styles.airdropHint}>
-                    Or tap Airdrop inside Fake Wallet
+                    Requests free Devnet SOL for 0-cost memo attestation.
                   </Text>
                 </View>
               ) : null}
@@ -653,6 +654,7 @@ export function PreTradeGuardSheet({
                   }
                 >
                   <Text
+                    selectable
                     style={
                       airdropNotice.tone === 'success'
                         ? styles.airdropSuccessText
@@ -662,6 +664,19 @@ export function PreTradeGuardSheet({
                     {airdropNotice.text}
                   </Text>
                 </View>
+              ) : null}
+
+              {faucetCopiedAddress ? (
+                <GlassPill
+                  testID="pretrade-open-faucet-btn"
+                  tone="accent"
+                  active
+                  frosted
+                  onPress={() => void handleOpenWebFaucet()}
+                  style={styles.fullPill}
+                >
+                  <Text style={styles.accentBtnText}>Open Solana Faucet (Address Copied)</Text>
+                </GlassPill>
               ) : null}
 
               <View style={styles.codeBox}>

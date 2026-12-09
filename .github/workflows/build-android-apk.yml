@@ -12,10 +12,17 @@ on:
           - 'arm64-v8a,x86_64'
           - 'x86_64'
           - 'arm64-v8a'
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/mobile/**'
+      - 'packages/shared/**'
+      - '.github/workflows/build-android-apk.yml'
 
 jobs:
   build-android-apk:
-    name: Build & Verify Hindsight v4.1.0 APK
+    name: Build & Verify Hindsight v4.2.0 APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -178,15 +185,15 @@ jobs:
           echo "Size (bytes): $SIZE_BYTES"
           echo "SHA-256: $SHA256_HASH"
           {
-            echo "## Hindsight v4.1.0 Android APK"
+            echo "## Hindsight v4.2.0 Android APK"
             echo "- **Size:** \`${SIZE_BYTES}\` bytes"
             echo "- **SHA-256:** \`${SHA256_HASH}\`"
             echo "- **Secret Scan:** \`0 leaked secrets\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload hindsight-v4.1.0-apk artifact
+      - name: Upload hindsight-v4.2.0-apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hindsight-v4.1.0-apk
+          name: hindsight-v4.2.0-apk
           path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

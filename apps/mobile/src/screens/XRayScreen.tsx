@@ -74,6 +74,7 @@ import { triggerRiskHaptic } from '@/src/services/haptics'
 import { pickAndDecodeQrFromGallery } from '@/src/services/qrDecoder'
 import { shareRiskCardPng } from '@/src/services/riskCardShare'
 import { useTapCheckShareIntent } from '@/src/services/shareIntent'
+import { useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
   formatCompactUsd,
   formatPct,
@@ -89,6 +90,7 @@ import {
 import {
   savePinnedWidgetSnapshot,
   snapshotFromTokenAudit,
+  syncAlarmsToWidget,
 } from '@/src/widget/widgetStorage'
 
 export interface XRayScreenProps {
@@ -250,6 +252,43 @@ function AtmosphericLoadingView({ activeMint }: { activeMint: string | null }) {
   )
 }
 
+class OptionalWalletBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true }
+  }
+
+  componentDidCatch(): void {
+    // Standalone test renders may omit TapCheckWalletProvider
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return null
+    }
+    return this.props.children
+  }
+}
+
+function OptionalWalletAddressObserver({
+  onAddressChange,
+}: {
+  onAddressChange: (address: string | null) => void
+}) {
+  const wallet = useTapCheckWallet()
+  const address = wallet.account?.address ? String(wallet.account.address) : null
+
+  useEffect(() => {
+    onAddressChange(address)
+  }, [address, onAddressChange])
+
+  return null
+}
+
 export function XRayScreen({
   initialMint,
   initialMintNonce,
@@ -276,6 +315,7 @@ export function XRayScreen({
   const [scrubbedCandle, setScrubbedCandle] = useState<OhlcvCandle | null>(null)
   const [copiedMint, setCopiedMint] = useState(false)
   const [pinNotice, setPinNotice] = useState<string | null>(null)
+  const [connectedWalletAddress, setConnectedWalletAddress] = useState<string | null>(null)
   const [shareBusy, setShareBusy] = useState(false)
   const [shareNotice, setShareNotice] = useState<string | null>(null)
 
@@ -651,8 +691,22 @@ export function XRayScreen({
     if (!audit) return
     try {
       const snap = snapshotFromTokenAudit(audit)
-      await savePinnedWidgetSnapshot(snap)
+      const saved = await savePinnedWidgetSnapshot(snap)
       setPinNotice(`Pinned ${snap.symbol} (${snap.riskScore ?? '--'}/100) to Home Widget.`)
+      if (connectedWalletAddress && !saved?.activeTargetPriceUsd) {
+        const price = snap.priceUsd
+        void apiClient
+          .listAlerts(connectedWalletAddress)
+          .then((res) =>
+            syncAlarmsToWidget(
+              res.rules,
+              typeof price === 'number' && Number.isFinite(price) && price > 0
+                ? { [snap.mint]: price }
+                : {},
+            ),
+          )
+          .catch(() => undefined)
+      }
     } catch {
       setPinNotice('Could not update home widget snapshot.')
     }
@@ -758,6 +812,9 @@ export function XRayScreen({
 
   return (
     <AmbientBackdrop moodStatus={audit?.riskScore.overallStatus ?? null}>
+      <OptionalWalletBoundary>
+        <OptionalWalletAddressObserver onAddressChange={setConnectedWalletAddress} />
+      </OptionalWalletBoundary>
       <SafeAreaView edges={['top']} testID="xray-screen" style={styles.safeArea}>
         <ScrollView
           contentContainerStyle={[
