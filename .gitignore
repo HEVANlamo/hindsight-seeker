@@ -35,3 +35,8 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 tmp/
+
+# Python ML pipeline
+ml/data/
+ml/__pycache__/
+.venv/

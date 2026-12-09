@@ -13,6 +13,9 @@ import { getMintOnchainStatus } from './rpc';
 
 const DEFAULT_JUPITER_QUOTE_URL = 'https://lite-api.jup.ag/swap/v1/quote';
 const DEFAULT_JUPITER_SWAP_URL = 'https://lite-api.jup.ag/swap/v1/swap';
+const JUPITER_QUOTE_TIMEOUT_MS = 2500;
+const JUPITER_SWAP_TIMEOUT_MS = 5000;
+const MULTI_EXIT_SIZES_USD = [1000, 5000, 25000] as const;
 
 const STABLE_MINTS = new Set<string>([SAMPLE_MINTS.USDC, SAMPLE_MINTS.USDT]);
 
@@ -50,10 +53,14 @@ async function fetchJupiterQuote(
   url.searchParams.set('amount', params.amountAtomic);
   url.searchParams.set('slippageBps', String(params.slippageBps));
 
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), JUPITER_QUOTE_TIMEOUT_MS);
+
   try {
     const res = await fetchFn(url.toString(), {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      signal: controller.signal,
     });
     if (!res.ok) {
       return null;
@@ -65,6 +72,8 @@ async function fetchJupiterQuote(
     return json;
   } catch {
     return null;
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
 
@@ -147,102 +156,46 @@ export async function computeTokenSpreadVsCoingecko(
   };
 }
 
-/**
- * Simulates a $1,000 exit swap (token -> USDC) via Jupiter Quote API to expose
- * real-world exit slippage and dollar loss on thin pools without fabricating metrics.
- */
-export async function computeExitReality1k(
-  mint: string,
-  coingeckoPriceUsd: number | null,
-  decimals: number | null,
-  env: Env,
-  fetchFn: typeof fetch = defaultFetch,
-): Promise<ExitReality> {
-  if (mint === SAMPLE_MINTS.USDC) {
-    return {
-      available: true,
-      tradeSizeUsd: 1000,
-      exit1kUsd: 1000,
-      exitSlippagePct: 0,
-      exitLossUsd: 0,
-      priceImpactPct: 0,
-    };
-  }
+interface ParsedExitQuote {
+  exitUsd: number;
+  lossUsd: number;
+  slippagePct: number;
+  priceImpactPct: number | null;
+}
 
-  if (
-    coingeckoPriceUsd === null ||
-    !Number.isFinite(coingeckoPriceUsd) ||
-    coingeckoPriceUsd <= 0
-  ) {
-    return {
-      available: false,
-      tradeSizeUsd: 1000,
-      exit1kUsd: null,
-      exitSlippagePct: null,
-      exitLossUsd: null,
-      priceImpactPct: null,
-      unavailableReason: 'SPOT_PRICE_UNAVAILABLE',
-    };
-  }
+function buildUnavailableMultiExit(unavailableReason: string): ExitReality {
+  return {
+    available: false,
+    tradeSizeUsd: 1000,
+    exit1kUsd: null,
+    exitSlippagePct: null,
+    exitLossUsd: null,
+    priceImpactPct: null,
+    exit1kSlippagePct: null,
+    exit5kUsd: null,
+    exit5kSlippagePct: null,
+    exit25kUsd: null,
+    exit25kSlippagePct: null,
+    liquidityCliffRatio: null,
+    unavailableReason,
+  };
+}
 
-  const targetDecimals = await resolveDecimals(mint, decimals, env, fetchFn);
-  if (targetDecimals === null) {
-    return {
-      available: false,
-      tradeSizeUsd: 1000,
-      exit1kUsd: null,
-      exitSlippagePct: null,
-      exitLossUsd: null,
-      priceImpactPct: null,
-      unavailableReason: 'DECIMALS_UNAVAILABLE',
-    };
-  }
-
-  const tokensNeeded = 1000 / coingeckoPriceUsd;
-  const amountAtomic = BigInt(
-    Math.max(1, Math.round(tokensNeeded * 10 ** targetDecimals)),
-  ).toString();
-
-  const quote = await fetchJupiterQuote(
-    {
-      inputMint: mint,
-      outputMint: SAMPLE_MINTS.USDC,
-      amountAtomic,
-      slippageBps: 50,
-    },
-    env,
-    fetchFn,
-  );
-
-  if (!quote) {
-    return {
-      available: false,
-      tradeSizeUsd: 1000,
-      exit1kUsd: null,
-      exitSlippagePct: null,
-      exitLossUsd: null,
-      priceImpactPct: null,
-      unavailableReason: 'NO_JUPITER_EXIT_ROUTE',
-    };
-  }
-
-  const actualInputUsd = (Number(quote.inAmount) / 10 ** targetDecimals) * coingeckoPriceUsd;
-  const rawOutUsd = Number(quote.outAmount) / 10 ** 6;
+function parseExitQuote(
+  quote: JupiterQuoteResponse | null,
+  inputDecimals: number,
+  outputDecimals: number,
+  coingeckoPriceUsd: number,
+): ParsedExitQuote | null {
+  if (!quote) return null;
+  const actualInputUsd = (Number(quote.inAmount) / 10 ** inputDecimals) * coingeckoPriceUsd;
+  const rawOutUsd = Number(quote.outAmount) / 10 ** outputDecimals;
   if (!Number.isFinite(actualInputUsd) || actualInputUsd <= 0 || !Number.isFinite(rawOutUsd)) {
-    return {
-      available: false,
-      tradeSizeUsd: 1000,
-      exit1kUsd: null,
-      exitSlippagePct: null,
-      exitLossUsd: null,
-      priceImpactPct: null,
-      unavailableReason: 'INVALID_JUPITER_QUOTE',
-    };
+    return null;
   }
-
-  const exit1kUsd = Number(rawOutUsd.toFixed(2));
-  const exitLossUsd = Number((actualInputUsd - exit1kUsd).toFixed(2));
-  const exitSlippagePct = Number((((actualInputUsd - exit1kUsd) / actualInputUsd) * 100).toFixed(2));
+  const exitUsd = Number(rawOutUsd.toFixed(2));
+  const lossUsd = Number((actualInputUsd - exitUsd).toFixed(2));
+  const slippagePct = Number((((actualInputUsd - exitUsd) / actualInputUsd) * 100).toFixed(2));
   const rawImpact =
     quote.priceImpactPct !== undefined && quote.priceImpactPct !== null
       ? Number(quote.priceImpactPct)
@@ -252,14 +205,108 @@ export async function computeExitReality1k(
       ? Number((Math.abs(rawImpact) * 100).toFixed(2))
       : null;
 
+  return { exitUsd, lossUsd, slippagePct, priceImpactPct };
+}
+
+/**
+ * Simulates $1,000, $5,000, and $25,000 exit swaps (token -> USDC, or USDC -> USDT) in parallel
+ * via Jupiter Quote API to expose multi-tier exit slippage and liquidity cliff ratios.
+ */
+export async function computeExitRealityMultiSize(
+  mint: string,
+  coingeckoPriceUsd: number | null,
+  decimals: number | null,
+  env: Env,
+  fetchFn: typeof fetch = defaultFetch,
+): Promise<ExitReality> {
+  if (
+    coingeckoPriceUsd === null ||
+    !Number.isFinite(coingeckoPriceUsd) ||
+    coingeckoPriceUsd <= 0
+  ) {
+    return buildUnavailableMultiExit('SPOT_PRICE_UNAVAILABLE');
+  }
+
+  const targetDecimals = await resolveDecimals(mint, decimals, env, fetchFn);
+  if (targetDecimals === null) {
+    return buildUnavailableMultiExit('DECIMALS_UNAVAILABLE');
+  }
+
+  const outputMint = mint === SAMPLE_MINTS.USDC ? SAMPLE_MINTS.USDT : SAMPLE_MINTS.USDC;
+  const outputDecimals = 6;
+
+  const quotes = await Promise.all(
+    MULTI_EXIT_SIZES_USD.map((sizeUsd) => {
+      const tokensNeeded = sizeUsd / coingeckoPriceUsd;
+      const rawAtomic = tokensNeeded * 10 ** targetDecimals;
+      if (!Number.isFinite(rawAtomic) || rawAtomic <= 0) {
+        return Promise.resolve(null);
+      }
+      const amountAtomic = BigInt(Math.max(1, Math.round(rawAtomic))).toString();
+      return fetchJupiterQuote(
+        {
+          inputMint: mint,
+          outputMint,
+          amountAtomic,
+          slippageBps: 50,
+        },
+        env,
+        fetchFn,
+      );
+    }),
+  );
+
+  const [quote1k, quote5k, quote25k] = quotes;
+  const parsed1k = parseExitQuote(quote1k, targetDecimals, outputDecimals, coingeckoPriceUsd);
+  const parsed5k = parseExitQuote(quote5k, targetDecimals, outputDecimals, coingeckoPriceUsd);
+  const parsed25k = parseExitQuote(quote25k, targetDecimals, outputDecimals, coingeckoPriceUsd);
+
+  if (!parsed1k) {
+    return {
+      ...buildUnavailableMultiExit(quote1k ? 'INVALID_JUPITER_QUOTE' : 'NO_JUPITER_EXIT_ROUTE'),
+      exit5kUsd: parsed5k?.exitUsd ?? null,
+      exit5kSlippagePct: parsed5k?.slippagePct ?? null,
+      exit25kUsd: parsed25k?.exitUsd ?? null,
+      exit25kSlippagePct: parsed25k?.slippagePct ?? null,
+    };
+  }
+
+  let liquidityCliffRatio: number | null = null;
+  const denom1k = Math.max(0.05, parsed1k.slippagePct);
+  if (parsed25k) {
+    liquidityCliffRatio = Number((Math.max(0, parsed25k.slippagePct) / denom1k).toFixed(2));
+  } else if (parsed5k) {
+    liquidityCliffRatio = Number((Math.max(0, parsed5k.slippagePct) / denom1k).toFixed(2));
+  }
+
   return {
     available: true,
     tradeSizeUsd: 1000,
-    exit1kUsd,
-    exitSlippagePct,
-    exitLossUsd,
-    priceImpactPct,
+    exit1kUsd: parsed1k.exitUsd,
+    exitSlippagePct: parsed1k.slippagePct,
+    exitLossUsd: parsed1k.lossUsd,
+    priceImpactPct: parsed1k.priceImpactPct,
+    exit1kSlippagePct: parsed1k.slippagePct,
+    exit5kUsd: parsed5k?.exitUsd ?? null,
+    exit5kSlippagePct: parsed5k?.slippagePct ?? null,
+    exit25kUsd: parsed25k?.exitUsd ?? null,
+    exit25kSlippagePct: parsed25k?.slippagePct ?? null,
+    liquidityCliffRatio,
   };
+}
+
+/**
+ * Backward-compatible alias delegating to computeExitRealityMultiSize so all existing callers
+ * receive $1k, $5k, and $25k exit reality with liquidityCliffRatio.
+ */
+export async function computeExitReality1k(
+  mint: string,
+  coingeckoPriceUsd: number | null,
+  decimals: number | null,
+  env: Env,
+  fetchFn: typeof fetch = defaultFetch,
+): Promise<ExitReality> {
+  return computeExitRealityMultiSize(mint, coingeckoPriceUsd, decimals, env, fetchFn);
 }
 
 export async function runTradeGuard(
@@ -508,6 +555,8 @@ export async function buildGuardedSwapTransaction(
   }
 
   const swapUrl = env.JUPITER_SWAP_URL?.trim() || DEFAULT_JUPITER_SWAP_URL;
+  const swapController = new AbortController();
+  const swapTimer = globalThis.setTimeout(() => swapController.abort(), JUPITER_SWAP_TIMEOUT_MS);
   let swapRes: Response;
   try {
     swapRes = await fetchFn(swapUrl, {
@@ -522,6 +571,7 @@ export async function buildGuardedSwapTransaction(
         wrapAndUnwrapSol: true,
         dynamicComputeUnitLimit: true,
       }),
+      signal: swapController.signal,
     });
   } catch (err) {
     throw new AppError(
@@ -529,6 +579,8 @@ export async function buildGuardedSwapTransaction(
       'JUPITER_SWAP_UNREACHABLE',
       `Jupiter swap build failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+  } finally {
+    globalThis.clearTimeout(swapTimer);
   }
 
   if (!swapRes.ok) {

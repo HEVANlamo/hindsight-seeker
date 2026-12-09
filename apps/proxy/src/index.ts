@@ -3,6 +3,12 @@ import { cors } from 'hono/cors';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { AppError, RateLimitError, type Env } from './types';
 import { createApiRouter, type RouteDependencies } from './routes/api';
+import { evaluateActiveAlertsAndPush, type AlertEvaluationOptions } from './services/alerts';
+import {
+  gradePendingPredictions,
+  lockScheduledPredictions,
+  type TrackRecordOptions,
+} from './services/trackRecord';
 
 export function createApp(deps: RouteDependencies = {}) {
   const app = new Hono<{ Bindings: Env }>();
@@ -66,5 +72,24 @@ export function createApp(deps: RouteDependencies = {}) {
   return app;
 }
 
+export async function runScheduledMaintenance(
+  env: Env,
+  opts: AlertEvaluationOptions & TrackRecordOptions = {},
+) {
+  const [alerts, graded, locked] = await Promise.allSettled([
+    evaluateActiveAlertsAndPush(env, opts),
+    gradePendingPredictions(env, opts),
+    lockScheduledPredictions(env, opts),
+  ]);
+
+  return { alerts, graded, locked };
+}
+
 const app = createApp();
-export default app;
+
+export default {
+  fetch: app.fetch,
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduledMaintenance(env));
+  },
+};

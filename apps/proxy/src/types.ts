@@ -16,6 +16,9 @@ export interface Env {
   JUPITER_QUOTE_URL?: string;
   JUPITER_SWAP_URL?: string;
   PROXY_VERSION?: string;
+  BIRDEYE_API_KEY?: string;
+  SOLSCAN_API_KEY?: string;
+  CRYPTOPANIC_API_KEY?: string;
 }
 
 export class AppError extends Error {

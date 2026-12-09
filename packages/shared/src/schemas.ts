@@ -322,9 +322,220 @@ export const ExitRealitySchema = z.object({
   exitSlippagePct: z.number().nullable(),
   exitLossUsd: z.number().nullable(),
   priceImpactPct: z.number().nullable(),
+  exit1kSlippagePct: z.number().nullable().optional(),
+  exit5kUsd: z.number().nullable().optional(),
+  exit5kSlippagePct: z.number().nullable().optional(),
+  exit25kUsd: z.number().nullable().optional(),
+  exit25kSlippagePct: z.number().nullable().optional(),
+  liquidityCliffRatio: z.number().nullable().optional(),
   unavailableReason: z.string().optional(),
 });
 export type ExitReality = z.infer<typeof ExitRealitySchema>;
+
+export const MarketRegimeLabelSchema = z.enum(['RISK_ON', 'NEUTRAL', 'RISK_OFF']);
+export type MarketRegimeLabel = z.infer<typeof MarketRegimeLabelSchema>;
+
+export const MarketRegimeSummarySchema = z.object({
+  solPriceUsd: z.number().nullable(),
+  solReturn4hPct: z.number().nullable(),
+  solReturn24hPct: z.number().nullable(),
+  solVolatility24hPct: z.number().nullable(),
+  btcPriceUsd: z.number().nullable(),
+  btcReturn24hPct: z.number().nullable(),
+  btcVolatility24hPct: z.number().nullable(),
+  regimeLabel: MarketRegimeLabelSchema,
+  updatedAt: z.string(),
+});
+export type MarketRegimeSummary = z.infer<typeof MarketRegimeSummarySchema>;
+
+export const RugCheckSummarySchema = z.object({
+  available: z.boolean(),
+  mint: z.string(),
+  rugScore: z.number().nullable(),
+  rugScoreNormalized: z.number().nullable(),
+  lpLockedPct: z.number().nullable(),
+  lpBurned: z.boolean().nullable(),
+  mintAuthorityActive: z.boolean().nullable(),
+  freezeAuthorityActive: z.boolean().nullable(),
+  insiderRiskFlag: z.boolean(),
+  criticalRiskFlag: z.boolean(),
+  topRiskFlags: z.array(z.string()),
+  unavailableReason: z.string().optional(),
+});
+export type RugCheckSummary = z.infer<typeof RugCheckSummarySchema>;
+
+export const DexFlowSummarySchema = z.object({
+  available: z.boolean(),
+  crossPoolLiquidityUsd: z.number().nullable(),
+  buys5m: z.number().nullable(),
+  sells5m: z.number().nullable(),
+  buys1h: z.number().nullable(),
+  sells1h: z.number().nullable(),
+  buys6h: z.number().nullable(),
+  sells6h: z.number().nullable(),
+  buys24h: z.number().nullable(),
+  sells24h: z.number().nullable(),
+  buySellRatio5m: z.number().nullable(),
+  buySellRatio1h: z.number().nullable(),
+  buySellRatio6h: z.number().nullable(),
+  buySellRatio24h: z.number().nullable(),
+  sellAccel5mVs1h: z.number().nullable(),
+  paidBoostCount: z.number(),
+  paidPromotionFlag: z.boolean(),
+  primaryPairAddress: z.string().nullable().optional(),
+  unavailableReason: z.string().optional(),
+});
+export type DexFlowSummary = z.infer<typeof DexFlowSummarySchema>;
+
+export const BirdeyeBoosterSchema = z
+  .object({
+    available: z.boolean(),
+    top10HolderPct: z.number().nullable().optional(),
+    ownerBalancePct: z.number().nullable().optional(),
+    creatorBalancePct: z.number().nullable().optional(),
+    isToken2022: z.boolean().nullable().optional(),
+    transferFeePct: z.number().nullable().optional(),
+    holderCount: z.number().nullable().optional(),
+    uniqueWallet24h: z.number().nullable().optional(),
+    topTraderSellBiasPct: z.number().nullable().optional(),
+    liquidityUsd: z.number().nullable().optional(),
+    unavailableReason: z.string().optional(),
+  })
+  .passthrough();
+export type BirdeyeBooster = z.infer<typeof BirdeyeBoosterSchema>;
+
+export const SolscanBoosterSchema = z
+  .object({
+    available: z.boolean(),
+    whaleTransferCount1h: z.number().nullable().optional(),
+    whaleTransferCount24h: z.number().nullable().optional(),
+    whaleVolumeUsd1h: z.number().nullable().optional(),
+    whaleNetOutflowUsd1h: z.number().nullable().optional(),
+    velocitySpikeRatio: z.number().nullable().optional(),
+    unavailableReason: z.string().optional(),
+  })
+  .passthrough();
+export type SolscanBooster = z.infer<typeof SolscanBoosterSchema>;
+
+export const CryptopanicBoosterSchema = z
+  .object({
+    available: z.boolean(),
+    bearishCount24h: z.number().nullable().optional(),
+    bullishCount24h: z.number().nullable().optional(),
+    totalPosts24h: z.number().nullable().optional(),
+    bearishHeadline: z.string().nullable().optional(),
+    sentimentScore: z.number().nullable().optional(),
+    unavailableReason: z.string().optional(),
+  })
+  .passthrough();
+export type CryptopanicBooster = z.infer<typeof CryptopanicBoosterSchema>;
+
+export const ProBoostersSummarySchema = z.object({
+  birdeye: BirdeyeBoosterSchema,
+  solscan: SolscanBoosterSchema,
+  cryptopanic: CryptopanicBoosterSchema,
+});
+export type ProBoostersSummary = z.infer<typeof ProBoostersSummarySchema>;
+
+export const EnsembleActionSchema = z.enum([
+  'TAKE_PROFIT',
+  'SCALE_OUT',
+  'HOLD',
+  'STOP_LOSS_RISK',
+  'WAIT_NO_EDGE',
+]);
+export type EnsembleAction = z.infer<typeof EnsembleActionSchema>;
+
+export const ConvictionTierSchema = z.enum(['HIGH', 'MEDIUM', 'LOW_NO_EDGE']);
+export type ConvictionTier = z.infer<typeof ConvictionTierSchema>;
+
+export const EnsembleModelBreakdownSchema = z.object({
+  cnnDrop24hPct: z.number(),
+  lgbmDrop24hPct: z.number(),
+  analogDrop24hPct: z.number(),
+  agreementCount: z.number().int().min(0).max(3),
+  agreementLabel: z.string(),
+  convictionTier: ConvictionTierSchema,
+});
+export type EnsembleModelBreakdown = z.infer<typeof EnsembleModelBreakdownSchema>;
+
+export const EnsembleAnalogSummarySchema = z.object({
+  sampleCount: z.number().int().nonnegative(),
+  medianReturn24hPct: z.number(),
+  p25Return24hPct: z.number(),
+  p75Return24hPct: z.number(),
+  dropRatePct: z.number(),
+  medianReturn4hPct: z.number(),
+});
+export type EnsembleAnalogSummary = z.infer<typeof EnsembleAnalogSummarySchema>;
+
+export const EnsembleTakeProfitZoneSchema = z.object({
+  tp1Usd: z.number(),
+  tp2Usd: z.number(),
+  tp1Pct: z.number(),
+  tp2Pct: z.number(),
+});
+export type EnsembleTakeProfitZone = z.infer<typeof EnsembleTakeProfitZoneSchema>;
+
+export const EnsembleStopLossZoneSchema = z.object({
+  slUsd: z.number(),
+  slPct: z.number(),
+});
+export type EnsembleStopLossZone = z.infer<typeof EnsembleStopLossZoneSchema>;
+
+export const EnsembleExitForecastSchema = z.object({
+  available: z.boolean(),
+  mint: z.string(),
+  evaluatedAt: z.string(),
+  currentPriceUsd: z.number().nullable(),
+  dropProb4hPct: z.number().nullable(),
+  dropProb12hPct: z.number().nullable(),
+  dropProb24hPct: z.number().nullable(),
+  upsideProb24hPct: z.number().nullable(),
+  modelBreakdown: EnsembleModelBreakdownSchema.nullable(),
+  analogSummary: EnsembleAnalogSummarySchema.nullable(),
+  action: EnsembleActionSchema,
+  takeProfitZone: EnsembleTakeProfitZoneSchema.nullable(),
+  stopLossZone: EnsembleStopLossZoneSchema.nullable(),
+  plainSummary: z.string(),
+  safetyCapApplied: z.boolean(),
+  safetyCapReason: z.string().optional(),
+  receiptSha256: z.string(),
+  unavailableReason: z.string().optional(),
+});
+export type EnsembleExitForecast = z.infer<typeof EnsembleExitForecastSchema>;
+
+export const TokenCausalSignalSchema = z.object({
+  timestamp: z.number(),
+  action: EnsembleActionSchema,
+  entryPriceUsd: z.number(),
+  outcome24hPct: z.number(),
+  hit: z.boolean(),
+});
+export type TokenCausalSignal = z.infer<typeof TokenCausalSignalSchema>;
+
+export const TokenCausalProofSchema = z.object({
+  available: z.boolean(),
+  evaluatedSignals: z.number().int().nonnegative(),
+  correctSignals: z.number().int().nonnegative(),
+  hitRatePct: z.number().nullable(),
+  recentSignals: z.array(TokenCausalSignalSchema),
+  unavailableReason: z.string().optional(),
+});
+export type TokenCausalProof = z.infer<typeof TokenCausalProofSchema>;
+
+export const PositionPlanSchema = z.object({
+  entryPriceUsd: z.number().positive(),
+  currentPriceUsd: z.number().positive(),
+  unrealizedPnlPct: z.number(),
+  presetLabel: z.string(),
+  recommendation: EnsembleActionSchema,
+  tp1Usd: z.number().nullable(),
+  tp2Usd: z.number().nullable(),
+  slUsd: z.number().nullable(),
+  plainSummary: z.string(),
+});
+export type PositionPlan = z.infer<typeof PositionPlanSchema>;
 
 export const TokenAuditResponseSchema = z.object({
   mint: z.string(),
@@ -364,6 +575,18 @@ export const TokenAuditResponseSchema = z.object({
   }),
   exitReality: ExitRealitySchema,
   riskScore: PocketRiskScoreSchema,
+  ohlcvDaily: z
+    .object({
+      available: z.boolean(),
+      candles: z.array(OhlcvCandleSchema),
+    })
+    .optional(),
+  marketRegime: MarketRegimeSummarySchema.optional(),
+  rugCheck: RugCheckSummarySchema.optional(),
+  dexFlow: DexFlowSummarySchema.optional(),
+  proBoosters: ProBoostersSummarySchema.optional(),
+  ensembleForecast: EnsembleExitForecastSchema.optional(),
+  historicalProof: TokenCausalProofSchema.optional(),
   dataSource: z.enum(['coingecko_pro', 'coingecko_demo', 'geckoterminal_public']),
   cached: z.boolean(),
   fetchedAt: z.string(),
@@ -532,8 +755,81 @@ export const CreateAlertRequestSchema = z.object({
   metric: AlertMetricSchema,
   condition: AlertConditionSchema,
   threshold: z.number().finite(),
+  expoPushToken: z.string().max(200).optional(),
 });
 export type CreateAlertRequest = z.infer<typeof CreateAlertRequestSchema>;
+
+export const RegisterPushTokenRequestSchema = z.object({
+  walletAddress: SolanaAddressSchema,
+  expoPushToken: z.string().min(1).max(200),
+});
+export type RegisterPushTokenRequest = z.infer<typeof RegisterPushTokenRequestSchema>;
+
+export const PredictionGradeStatusSchema = z.enum(['LOCKED', 'PARTIAL', 'GRADED']);
+export type PredictionGradeStatus = z.infer<typeof PredictionGradeStatusSchema>;
+
+export const PredictionHorizonGradeSchema = z.object({
+  grade: z.enum(['HIT', 'MISS', 'NEUTRAL']),
+  realizedPct: z.number(),
+  resolvedPriceUsd: z.number(),
+  gradedAt: z.string(),
+});
+export type PredictionHorizonGrade = z.infer<typeof PredictionHorizonGradeSchema>;
+
+export const PredictionLedgerEntrySchema = z.object({
+  id: z.string(),
+  mint: z.string(),
+  symbol: z.string(),
+  lockedAt: z.string(),
+  entryPriceUsd: z.number(),
+  action: EnsembleActionSchema,
+  dropProb4hPct: z.number(),
+  dropProb24hPct: z.number(),
+  upsideProb24hPct: z.number(),
+  agreementCount: z.number().int().min(0).max(3),
+  convictionTier: ConvictionTierSchema,
+  tp1Usd: z.number().nullable(),
+  slUsd: z.number().nullable(),
+  receiptSha256: z.string(),
+  memoTxSignature: z.string().nullable().optional(),
+  walletAddress: z.string().nullable().optional(),
+  status: PredictionGradeStatusSchema,
+  grade4h: PredictionHorizonGradeSchema.nullable(),
+  grade24h: PredictionHorizonGradeSchema.nullable(),
+});
+export type PredictionLedgerEntry = z.infer<typeof PredictionLedgerEntrySchema>;
+
+export const TrackRecordResponseSchema = z.object({
+  totalLocked: z.number().int().nonnegative(),
+  graded4hCount: z.number().int().nonnegative(),
+  graded24hCount: z.number().int().nonnegative(),
+  hits4h: z.number().int().nonnegative(),
+  hits24h: z.number().int().nonnegative(),
+  winRate4hPct: z.number().nullable(),
+  winRate24hPct: z.number().nullable(),
+  overallWinRatePct: z.number().nullable(),
+  recentEntries: z.array(PredictionLedgerEntrySchema),
+  updatedAt: z.string(),
+});
+export type TrackRecordResponse = z.infer<typeof TrackRecordResponseSchema>;
+
+export const RecordPredictionRequestSchema = z.object({
+  mint: SolanaAddressSchema,
+  symbol: z.string().max(24).optional(),
+  walletAddress: SolanaAddressSchema.optional(),
+  entryPriceUsd: z.number().positive(),
+  action: EnsembleActionSchema,
+  dropProb4hPct: z.number().min(0).max(100),
+  dropProb24hPct: z.number().min(0).max(100),
+  upsideProb24hPct: z.number().min(0).max(100),
+  agreementCount: z.number().int().min(0).max(3),
+  convictionTier: ConvictionTierSchema,
+  tp1Usd: z.number().positive().nullable().optional(),
+  slUsd: z.number().positive().nullable().optional(),
+  receiptSha256: z.string().min(16).max(128).optional(),
+  memoTxSignature: z.string().min(32).max(128).optional(),
+});
+export type RecordPredictionRequest = z.infer<typeof RecordPredictionRequestSchema>;
 
 export const AlertsListResponseSchema = z.object({
   walletAddress: z.string(),

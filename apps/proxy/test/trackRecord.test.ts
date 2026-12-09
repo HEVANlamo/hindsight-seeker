@@ -1,0 +1,552 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import {
+  SAMPLE_MINTS,
+  TrackRecordResponseSchema,
+  type TokenAuditResponse,
+} from '@tapcheck/shared';
+import { createApp, runScheduledMaintenance } from '../src/index';
+import {
+  clearAlertsMemoryStore,
+  createWalletAlert,
+  evaluateActiveAlertsAndPush,
+  registerPushToken,
+} from '../src/services/alerts';
+import { clearMemoryCache } from '../src/services/cache';
+import {
+  clearTrackRecordMemoryStore,
+  getTrackRecord,
+  gradePendingPredictions,
+  lockPrediction,
+  lockScheduledPredictions,
+  recordUserPrediction,
+} from '../src/services/trackRecord';
+import type { Env } from '../src/types';
+import { createMockKv, jsonResponse } from './helpers';
+
+const WALLET_A = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+const WALLET_B = '9XLcx4qeRMef4S1uMTsyv5Uv8SAXpo8aE9d97NDxYRvL';
+const EXPO_TOKEN = 'ExponentPushToken[tapcheck-seeker-test-123]';
+const MOCK_MEMO_SIG =
+  '5xJ7Z8vYk8K3V5pN4qT2R8wM6nL1xB9cD4fG7hJ2kL5mN8pQ3rS6tU9vW2xY5zA8bC1dE4fG7hJ2kL5mN8pQ3';
+
+describe('Track Record Ledger & Auto-Grading', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+    clearAlertsMemoryStore();
+    clearTrackRecordMemoryStore();
+  });
+
+  it('locks predictions with deterministic SHA-256 receipt and grades 4h/24h HIT & MISS against live spot prices', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-01T00:00:00.000Z');
+
+    // Bearish exit signal on JUP at $1.00
+    const bearishLocked = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        entryPriceUsd: 1.0,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 68,
+        dropProb24hPct: 74,
+        upsideProb24hPct: 22,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 1.08,
+        slUsd: 0.94,
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    expect(bearishLocked.status).toBe('LOCKED');
+    expect(bearishLocked.receiptSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(bearishLocked.grade4h).toBeNull();
+    expect(bearishLocked.grade24h).toBeNull();
+
+    // Bullish HOLD signal on BONK at $0.000020
+    const holdLocked = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.BONK,
+        symbol: 'BONK',
+        entryPriceUsd: 0.00002,
+        action: 'HOLD',
+        dropProb4hPct: 28,
+        dropProb24hPct: 32,
+        upsideProb24hPct: 64,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.000023,
+        slUsd: 0.000018,
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    // Neutral WAIT_NO_EDGE signal on SOL (should grade NEUTRAL without inflating win rate)
+    await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        entryPriceUsd: 150,
+        action: 'WAIT_NO_EDGE',
+        dropProb4hPct: 49,
+        dropProb24hPct: 50,
+        upsideProb24hPct: 48,
+        agreementCount: 1,
+        convictionTier: 'LOW_NO_EDGE',
+        tp1Usd: 160,
+        slUsd: 142,
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    // Step forward 4h + 5m: JUP dropped -3% (HIT), BONK dropped -5% (MISS), SOL unchanged (NEUTRAL)
+    const t4h = t0 + 4 * 3600_000 + 300_000;
+    const fetchAt4h: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '0.97', decimals: 6, symbol: 'JUP' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.BONK}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '0.000019', decimals: 5, symbol: 'BONK' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '150.5', decimals: 9, symbol: 'SOL' } } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const grade4hRes = await gradePendingPredictions(env, {
+      fetchFn: fetchAt4h,
+      sleepFn: async () => undefined,
+      nowFn: () => t4h,
+    });
+    expect(grade4hRes.graded4hCount).toBe(3);
+    expect(grade4hRes.graded24hCount).toBe(0);
+
+    const jupAfter4h = grade4hRes.entries.find((e) => e.id === bearishLocked.id);
+    const bonkAfter4h = grade4hRes.entries.find((e) => e.id === holdLocked.id);
+    expect(jupAfter4h?.status).toBe('PARTIAL');
+    expect(jupAfter4h?.grade4h?.grade).toBe('HIT');
+    expect(jupAfter4h?.grade4h?.realizedPct).toBe(-3);
+    expect(bonkAfter4h?.grade4h?.grade).toBe('MISS');
+    expect(bonkAfter4h?.grade4h?.realizedPct).toBe(-5);
+
+    clearMemoryCache();
+
+    // Step forward 24h + 5m: JUP bounced back to +1% (24h MISS), BONK rallied +10% (24h HIT)
+    const t24h = t0 + 24 * 3600_000 + 300_000;
+    const fetchAt24h: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '1.01', decimals: 6, symbol: 'JUP' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.BONK}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '0.000022', decimals: 5, symbol: 'BONK' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '155', decimals: 9, symbol: 'SOL' } } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const grade24hRes = await gradePendingPredictions(env, {
+      fetchFn: fetchAt24h,
+      sleepFn: async () => undefined,
+      nowFn: () => t24h,
+    });
+    expect(grade24hRes.graded24hCount).toBe(3);
+
+    const summary = await getTrackRecord(env, { nowFn: () => t24h, autoSeedIfEmpty: false });
+    expect(TrackRecordResponseSchema.safeParse(summary).success).toBe(true);
+    expect(summary.totalLocked).toBe(3);
+    // WAIT_NO_EDGE is NEUTRAL and excluded from directional win rate denominator
+    expect(summary.graded4hCount).toBe(2);
+    expect(summary.graded24hCount).toBe(2);
+    expect(summary.hits4h).toBe(1);
+    expect(summary.hits24h).toBe(1);
+    expect(summary.winRate4hPct).toBe(50);
+    expect(summary.winRate24hPct).toBe(50);
+    expect(summary.overallWinRatePct).toBe(50);
+  });
+
+  it('records user predictions with Solana Memo tx signature and deduplicates repeat submissions', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+
+    const first = await recordUserPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        walletAddress: WALLET_A,
+        entryPriceUsd: 0.62,
+        action: 'SCALE_OUT',
+        dropProb4hPct: 58,
+        dropProb24hPct: 63,
+        upsideProb24hPct: 29,
+        agreementCount: 2,
+        convictionTier: 'MEDIUM',
+        tp1Usd: 0.67,
+        slUsd: 0.58,
+        memoTxSignature: MOCK_MEMO_SIG,
+      },
+      env,
+    );
+
+    expect(first.ok).toBe(true);
+    expect(first.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(first.entry.walletAddress).toBe(WALLET_A);
+    expect(first.trackRecord.totalLocked).toBe(1);
+
+    const second = await recordUserPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        walletAddress: WALLET_A,
+        entryPriceUsd: 0.62,
+        action: 'SCALE_OUT',
+        dropProb4hPct: 58,
+        dropProb24hPct: 63,
+        upsideProb24hPct: 29,
+        agreementCount: 2,
+        convictionTier: 'MEDIUM',
+        memoTxSignature: MOCK_MEMO_SIG,
+      },
+      env,
+    );
+
+    expect(second.entry.id).toBe(first.entry.id);
+    expect(second.trackRecord.totalLocked).toBe(1);
+  });
+
+  it('lockScheduledPredictions locks JUP/BONK/SOL + top 2 Radar mints and enforces 4h dedup window', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    let nowMs = Date.parse('2026-12-05T12:00:00.000Z');
+    const auditedMints: string[] = [];
+
+    const mockAuditFn = async (mint: string): Promise<TokenAuditResponse> => {
+      auditedMints.push(mint);
+      return {
+        mint,
+        found: true,
+        pooled: true,
+        token: {
+          name: mint.slice(0, 4),
+          symbol: mint === SAMPLE_MINTS.JUP ? 'JUP' : mint === SAMPLE_MINTS.BONK ? 'BONK' : 'SOL',
+          decimals: 6,
+          imageUrl: null,
+          priceUsd: 1.25,
+          fdvUsd: null,
+          marketCapUsd: null,
+          volume24hUsd: 1_000_000,
+          priceChange24hPct: 2.5,
+          coingeckoCoinId: null,
+        },
+        primaryPool: null,
+        pools: [],
+        ohlcvHourly: { available: true, candles: [] },
+        recentTrades: { available: false, trades: [] },
+        topHolders: { available: false, top10Pct: null, holders: null },
+        holdersChart: { available: false, points: null },
+        security: { mintAuthorityActive: false, freezeAuthorityActive: false, gtScore: 85 },
+        jupiterSpread: { available: false, deviationBps: null, jupiterImpliedPriceUsd: null },
+        exitReality: {
+          available: false,
+          tradeSizeUsd: 1000,
+          exit1kUsd: null,
+          exitSlippagePct: null,
+          exitLossUsd: null,
+          priceImpactPct: null,
+        },
+        riskScore: {
+          totalScore: 80,
+          overallStatus: 'SAFE',
+          isPartial: false,
+          availableMaxScore: 100,
+          rawScore: 80,
+          factors: [
+            { id: 'liquidity_depth', label: 'Liquidity', score: 20, maxScore: 25, available: true, status: 'SAFE', rawMetric: '$1M', explanation: 'ok' },
+            { id: 'holder_concentration', label: 'Holders', score: 15, maxScore: 20, available: true, status: 'SAFE', rawMetric: '20%', explanation: 'ok' },
+            { id: 'token_security', label: 'Security', score: 20, maxScore: 20, available: true, status: 'SAFE', rawMetric: 'ok', explanation: 'ok' },
+            { id: 'pool_age_sell_pressure', label: 'Age', score: 15, maxScore: 20, available: true, status: 'SAFE', rawMetric: 'old', explanation: 'ok' },
+            { id: 'market_integrity', label: 'Market', score: 10, maxScore: 15, available: true, status: 'SAFE', rawMetric: 'ok', explanation: 'ok' },
+          ],
+        },
+        ensembleForecast: {
+          available: true,
+          mint,
+          evaluatedAt: new Date(nowMs).toISOString(),
+          currentPriceUsd: 1.25,
+          dropProb4hPct: 35,
+          dropProb12hPct: 40,
+          dropProb24hPct: 38,
+          upsideProb24hPct: 62,
+          modelBreakdown: {
+            cnnDrop24hPct: 36,
+            lgbmDrop24hPct: 39,
+            analogDrop24hPct: 40,
+            agreementCount: 3,
+            agreementLabel: '3/3 signals see steady support',
+            convictionTier: 'HIGH',
+          },
+          analogSummary: {
+            sampleCount: 50,
+            medianReturn24hPct: 4.1,
+            p25Return24hPct: -1.5,
+            p75Return24hPct: 9.2,
+            dropRatePct: 38,
+            medianReturn4hPct: 1.1,
+          },
+          action: 'HOLD',
+          takeProfitZone: { tp1Usd: 1.35, tp2Usd: 1.44, tp1Pct: 8, tp2Pct: 15 },
+          stopLossZone: { slUsd: 1.18, slPct: 5.6 },
+          plainSummary: 'Steady support.',
+          safetyCapApplied: false,
+          receiptSha256: 'a'.repeat(64),
+        },
+        dataSource: 'geckoterminal_public',
+        cached: false,
+        fetchedAt: new Date(nowMs).toISOString(),
+        warnings: [],
+      };
+    };
+
+    const mockRadarFn = async () => ({
+      updatedAt: new Date(nowMs).toISOString(),
+      source: 'geckoterminal' as const,
+      items: [
+        {
+          mint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+          symbol: 'MNGO',
+          name: 'Mango',
+          priceUsd: 0.02,
+          priceChange24hPct: 4,
+          liquidityUsd: 45_000,
+          volume24hUsd: 20_000,
+          poolAgeHours: 500,
+          bucket: 'trending' as const,
+          quickStatus: 'WARN' as const,
+          quickReason: 'Thin liquidity',
+        },
+        {
+          mint: WALLET_B,
+          symbol: 'WIF',
+          name: 'dogwifhat',
+          priceUsd: 2.1,
+          priceChange24hPct: 6,
+          liquidityUsd: 5_000_000,
+          volume24hUsd: 8_000_000,
+          poolAgeHours: 1000,
+          bucket: 'trending' as const,
+          quickStatus: 'SAFE' as const,
+          quickReason: 'Deep liquidity',
+        },
+      ],
+    });
+
+    const firstLock = await lockScheduledPredictions(env, {
+      nowFn: () => nowMs,
+      auditFn: mockAuditFn,
+      radarFn: mockRadarFn,
+    });
+    expect(firstLock.lockedCount).toBe(5);
+    expect(auditedMints).toContain(SAMPLE_MINTS.JUP);
+    expect(auditedMints).toContain(SAMPLE_MINTS.BONK);
+    expect(auditedMints).toContain(SAMPLE_MINTS.SOL);
+    expect(auditedMints).toContain(SAMPLE_MINTS.LONG_TAIL_SAMPLE);
+
+    // 1 hour later (< 4h): should NOT re-lock any of the 5 mints
+    nowMs += 3600_000;
+    const secondLock = await lockScheduledPredictions(env, {
+      nowFn: () => nowMs,
+      auditFn: mockAuditFn,
+      radarFn: mockRadarFn,
+    });
+    expect(secondLock.lockedCount).toBe(0);
+  });
+});
+
+describe('Push Token Registration, Cron Expo Push & API Routes', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+    clearAlertsMemoryStore();
+    clearTrackRecordMemoryStore();
+  });
+
+  it('registers Expo push token, sends push on triggered alert, and enforces 30m cooldown deduplication', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    let nowMs = Date.parse('2026-12-05T15:00:00.000Z');
+    const pushRequests: Array<{ url: string; body: any; headers: Headers }> = [];
+
+    const reg = await registerPushToken(WALLET_A, EXPO_TOKEN, env);
+    expect(reg.ok).toBe(true);
+    expect(await kv.get(`push_token:${WALLET_A}`)).toBe(EXPO_TOKEN);
+
+    await createWalletAlert(
+      {
+        walletAddress: WALLET_A,
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        metric: 'price_usd',
+        condition: 'above',
+        threshold: 0.55,
+      },
+      env,
+    );
+
+    // Also create a rule via createWalletAlert with inline expoPushToken for WALLET_B
+    await createWalletAlert(
+      {
+        walletAddress: WALLET_B,
+        mint: SAMPLE_MINTS.BONK,
+        symbol: 'BONK',
+        metric: 'price_usd',
+        condition: 'below',
+        threshold: 0.00003,
+        expoPushToken: 'ExponentPushToken[wallet-b-token]',
+      },
+      env,
+    );
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/simple/token_price/solana')) {
+        return jsonResponse({
+          [SAMPLE_MINTS.JUP]: { usd: 0.61 }, // triggers >= 0.55
+          [SAMPLE_MINTS.BONK]: { usd: 0.00004 }, // does NOT trigger <= 0.00003
+        });
+      }
+      if (url === 'https://exp.host/--/api/v2/push/send') {
+        pushRequests.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')),
+          headers: new Headers(init?.headers),
+        });
+        return jsonResponse({ data: { status: 'ok', id: 'expo-receipt-1' } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const run1 = await evaluateActiveAlertsAndPush(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(run1.evaluatedRules).toBe(2);
+    expect(run1.triggeredCount).toBe(1);
+    expect(run1.sentPushCount).toBe(1);
+    expect(run1.skippedCooldownCount).toBe(0);
+    expect(pushRequests).toHaveLength(1);
+    expect(pushRequests[0].body.to).toBe(EXPO_TOKEN);
+    expect(pushRequests[0].body.title).toContain('JUP');
+    expect(pushRequests[0].headers.get('Content-Type')).toBe('application/json');
+
+    // 10 minutes later: still within 30m cooldown -> skipped!
+    nowMs += 10 * 60_000;
+    const run2 = await evaluateActiveAlertsAndPush(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(run2.triggeredCount).toBe(0);
+    expect(run2.sentPushCount).toBe(0);
+    expect(run2.skippedCooldownCount).toBe(1);
+    expect(pushRequests).toHaveLength(1);
+
+    // 25 more minutes later (35m total > 30m cooldown): triggers again!
+    nowMs += 25 * 60_000;
+    const run3 = await evaluateActiveAlertsAndPush(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(run3.triggeredCount).toBe(1);
+    expect(run3.sentPushCount).toBe(1);
+    expect(pushRequests).toHaveLength(2);
+  });
+
+  it('serves GET /api/predictions/track-record, POST /api/predictions/record, POST /api/alerts/push-token and runScheduledMaintenance', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const app = createApp({
+      trackRecordOpts: { autoSeedIfEmpty: false },
+    });
+
+    // 1. Register push token via HTTP
+    const pushRes = await app.request(
+      'http://localhost/api/alerts/push-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walletAddress: WALLET_A,
+          expoPushToken: EXPO_TOKEN,
+        }),
+      },
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+    const pushJson = (await pushRes.json()) as { ok: boolean; expoPushToken: string };
+    expect(pushJson.ok).toBe(true);
+    expect(pushJson.expoPushToken).toBe(EXPO_TOKEN);
+
+    // 2. Record prediction with Memo tx signature via HTTP
+    const recRes = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          walletAddress: WALLET_A,
+          entryPriceUsd: 0.75,
+          action: 'TAKE_PROFIT',
+          dropProb4hPct: 64,
+          dropProb24hPct: 71,
+          upsideProb24hPct: 24,
+          agreementCount: 3,
+          convictionTier: 'HIGH',
+          tp1Usd: 0.81,
+          slUsd: 0.70,
+          memoTxSignature: MOCK_MEMO_SIG,
+        }),
+      },
+      env,
+    );
+    expect(recRes.status).toBe(201);
+    const recJson = (await recRes.json()) as {
+      ok: boolean;
+      entry: { memoTxSignature: string };
+      trackRecord: { totalLocked: number };
+    };
+    expect(recJson.ok).toBe(true);
+    expect(recJson.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(recJson.trackRecord.totalLocked).toBe(1);
+
+    // 3. GET /api/predictions/track-record returns valid TrackRecordResponse
+    const getRes = await app.request('http://localhost/api/predictions/track-record', {}, env);
+    expect(getRes.status).toBe(200);
+    const getJson = await getRes.json();
+    const parsed = TrackRecordResponseSchema.safeParse(getJson);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.totalLocked).toBe(1);
+      expect(parsed.data.recentEntries[0].memoTxSignature).toBe(MOCK_MEMO_SIG);
+    }
+
+    // 4. runScheduledMaintenance completes cleanly with Promise.allSettled even when upstream fails
+    const maint = await runScheduledMaintenance(env, {
+      fetchFn: async () => jsonResponse({}, 503),
+      sleepFn: async () => undefined,
+    });
+    expect(maint.alerts.status).toBe('fulfilled');
+    expect(maint.graded.status).toBe('fulfilled');
+    expect(maint.locked.status).toBe('fulfilled');
+  });
+});

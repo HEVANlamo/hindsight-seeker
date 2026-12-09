@@ -1,0 +1,98 @@
+name: Train Exit Timing Ensemble
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_pools:
+        description: 'Number of candidate liquid Solana pools to discover'
+        required: false
+        default: '130'
+        type: string
+      max_kept_pools:
+        description: 'Target number of valid (>=168h) Solana pools to keep'
+        required: false
+        default: '115'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  train-exit-model:
+    name: Fetch Solana OHLCV & Train 3-Model Ensemble
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python ML dependencies (CPU PyTorch + LightGBM + sklearn)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r ml/requirements.txt
+
+      - name: Fetch real Solana OHLCV & multi-source dataset
+        env:
+          COINGECKO_API_KEY: ${{ secrets.COINGECKO_API_KEY }}
+        run: |
+          python ml/fetch_dataset.py \
+            --out "${RUNNER_TEMP}/solana_dataset.npz" \
+            --target-pools "${{ github.event.inputs.target_pools || '130' }}" \
+            --max-kept-pools "${{ github.event.inputs.max_kept_pools || '115' }}" \
+            --min-hours 168
+
+      - name: Train 3-model ensemble, run out-of-sample backtest & export artifacts
+        run: |
+          python ml/train_ensemble.py \
+            --data "${RUNNER_TEMP}/solana_dataset.npz" \
+            --out-json packages/shared/src/model/ensembleArtifacts.json \
+            --out-backtest eval/BACKTEST_REPORT.md \
+            --out-card eval/MODEL_CARD.md
+
+      - name: Verify artifact size (< 1.5 MB uncompressed)
+        run: |
+          SIZE=$(wc -c < packages/shared/src/model/ensembleArtifacts.json)
+          echo "ensembleArtifacts.json size: ${SIZE} bytes"
+          if [ "${SIZE}" -ge 1500000 ]; then
+            echo "ERROR: ensembleArtifacts.json exceeds 1.5 MB limit"
+            exit 1
+          fi
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build @tapcheck/shared
+        run: npm run build:shared
+
+      - name: Run @tapcheck/shared and @tapcheck/proxy tests
+        run: |
+          npm --workspace=@tapcheck/shared test
+          npm --workspace=@tapcheck/proxy test
+
+      - name: Verify no leaked keys
+        run: node scripts/verify_no_leaked_keys.mjs
+
+      - name: Commit updated ensemble artifacts and evaluation reports
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packages/shared/src/model/ensembleArtifacts.json eval/BACKTEST_REPORT.md eval/MODEL_CARD.md
+          if git diff --cached --quiet; then
+            echo "No changes to ensemble artifacts or reports."
+          else
+            git commit -m "chore(ml): retrain 3-model exit ensemble & update eval reports"
+            git push
+          fi

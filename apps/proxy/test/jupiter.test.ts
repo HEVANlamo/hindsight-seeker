@@ -1,7 +1,12 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { SAMPLE_MINTS } from '@tapcheck/shared';
+import { ExitRealitySchema, SAMPLE_MINTS } from '@tapcheck/shared';
 import { clearMemoryCache } from '../src/services/cache';
-import { buildGuardedSwapTransaction, computeExitReality1k, runTradeGuard } from '../src/services/jupiter';
+import {
+  buildGuardedSwapTransaction,
+  computeExitReality1k,
+  computeExitRealityMultiSize,
+  runTradeGuard,
+} from '../src/services/jupiter';
 import { AppError, type Env } from '../src/types';
 import { jsonResponse } from './helpers';
 
@@ -205,8 +210,26 @@ describe('jupiter pre-trade guard & swap service', () => {
     ).rejects.toBeInstanceOf(AppError);
   });
 
-  it('computes $1k exit reality for liquid pool, thin pool, USDC, and missing route', async () => {
-    const usdcExit = await computeExitReality1k(SAMPLE_MINTS.USDC, 1.0, 6, env);
+  it('computes $1k/$5k/$25k exit reality and liquidityCliffRatio for liquid, thin, USDC->USDT, and missing routes', async () => {
+    // USDC -> USDT multi-size quote check
+    const usdcOutUrls: string[] = [];
+    const usdcFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      usdcOutUrls.push(url);
+      const parsed = new URL(url);
+      const amt = Number(parsed.searchParams.get('amount') ?? '0');
+      expect(parsed.searchParams.get('outputMint')).toBe(SAMPLE_MINTS.USDT);
+      return jsonResponse({
+        inputMint: SAMPLE_MINTS.USDC,
+        inAmount: String(amt),
+        outputMint: SAMPLE_MINTS.USDT,
+        outAmount: String(amt),
+        priceImpactPct: '0',
+      });
+    };
+    const usdcExit = await computeExitReality1k(SAMPLE_MINTS.USDC, 1.0, 6, env, usdcFetch);
+    expect(usdcOutUrls).toHaveLength(3);
+    expect(ExitRealitySchema.safeParse(usdcExit).success).toBe(true);
     expect(usdcExit).toEqual({
       available: true,
       tradeSizeUsd: 1000,
@@ -214,22 +237,50 @@ describe('jupiter pre-trade guard & swap service', () => {
       exitSlippagePct: 0,
       exitLossUsd: 0,
       priceImpactPct: 0,
+      exit1kSlippagePct: 0,
+      exit5kUsd: 5000,
+      exit5kSlippagePct: 0,
+      exit25kUsd: 25000,
+      exit25kSlippagePct: 0,
+      liquidityCliffRatio: 0,
     });
 
     const noPrice = await computeExitReality1k(SAMPLE_MINTS.JUP, null, 6, env);
     expect(noPrice.available).toBe(false);
     expect(noPrice.unavailableReason).toBe('SPOT_PRICE_UNAVAILABLE');
 
-    // Deep pool: 5000 JUP @ $0.20 = $1000 -> 998.50 USDC
-    const deepFetch: typeof fetch = async () =>
-      jsonResponse({
+    // Deep pool: $1k -> 998.50 (0.15%), $5k -> 4985.00 (0.30%), $25k -> 24750.00 (1.00%)
+    const deepFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      const amount = parsed.searchParams.get('amount');
+      if (amount === '5000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '5000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '998500000',
+          priceImpactPct: '0.0015',
+        });
+      }
+      if (amount === '25000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '25000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '4985000000',
+          priceImpactPct: '0.003',
+        });
+      }
+      return jsonResponse({
         inputMint: SAMPLE_MINTS.JUP,
-        inAmount: '5000000000',
+        inAmount: '125000000000',
         outputMint: SAMPLE_MINTS.USDC,
-        outAmount: '998500000',
-        priceImpactPct: '0.0015',
+        outAmount: '24750000000',
+        priceImpactPct: '0.01',
       });
+    };
     const deepExit = await computeExitReality1k(SAMPLE_MINTS.JUP, 0.2, 6, env, deepFetch);
+    expect(ExitRealitySchema.safeParse(deepExit).success).toBe(true);
     expect(deepExit).toEqual({
       available: true,
       tradeSizeUsd: 1000,
@@ -237,18 +288,40 @@ describe('jupiter pre-trade guard & swap service', () => {
       exitSlippagePct: 0.15,
       exitLossUsd: 1.5,
       priceImpactPct: 0.15,
+      exit1kSlippagePct: 0.15,
+      exit5kUsd: 4985,
+      exit5kSlippagePct: 0.3,
+      exit25kUsd: 24750,
+      exit25kSlippagePct: 1,
+      liquidityCliffRatio: Number((1 / 0.15).toFixed(2)),
     });
 
-    // Thin pool: 5000 TOKEN @ $0.20 = $1000 -> 780.00 USDC (22% loss)
-    const thinFetch: typeof fetch = async () =>
-      jsonResponse({
-        inputMint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
-        inAmount: '5000000000',
-        outputMint: SAMPLE_MINTS.USDC,
-        outAmount: '780000000',
-        priceImpactPct: '0.185',
-      });
-    const thinExit = await computeExitReality1k(SAMPLE_MINTS.LONG_TAIL_SAMPLE, 0.2, 6, env, thinFetch);
+    // Thin pool with severe liquidity cliff: $1k -> 22% loss, $5k -> 40% loss, $25k unavailable => fallback 5k/1k cliff
+    const thinFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      const amount = parsed.searchParams.get('amount');
+      if (amount === '5000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+          inAmount: '5000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '780000000',
+          priceImpactPct: '0.185',
+        });
+      }
+      if (amount === '25000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+          inAmount: '25000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '3000000000',
+          priceImpactPct: '0.40',
+        });
+      }
+      return jsonResponse({ error: 'insufficient liquidity for 25k' }, 404);
+    };
+    const thinExit = await computeExitRealityMultiSize(SAMPLE_MINTS.LONG_TAIL_SAMPLE, 0.2, 6, env, thinFetch);
+    expect(ExitRealitySchema.safeParse(thinExit).success).toBe(true);
     expect(thinExit).toEqual({
       available: true,
       tradeSizeUsd: 1000,
@@ -256,12 +329,163 @@ describe('jupiter pre-trade guard & swap service', () => {
       exitSlippagePct: 22,
       exitLossUsd: 220,
       priceImpactPct: 18.5,
+      exit1kSlippagePct: 22,
+      exit5kUsd: 3000,
+      exit5kSlippagePct: 40,
+      exit25kUsd: null,
+      exit25kSlippagePct: null,
+      liquidityCliffRatio: Number((40 / 22).toFixed(2)),
     });
 
     const noRouteFetch: typeof fetch = async () => jsonResponse({ error: 'no route' }, 404);
     const noRoute = await computeExitReality1k(SAMPLE_MINTS.JUP, 0.2, 6, env, noRouteFetch);
     expect(noRoute.available).toBe(false);
     expect(noRoute.exit1kUsd).toBeNull();
+    expect(noRoute.exit5kUsd).toBeNull();
+    expect(noRoute.exit25kUsd).toBeNull();
+    expect(noRoute.liquidityCliffRatio).toBeNull();
     expect(noRoute.unavailableReason).toBe('NO_JUPITER_EXIT_ROUTE');
+  });
+
+  it('supports TRUE SELL (tokenMint -> USDC and tokenMint -> SOL) in runTradeGuard & buildGuardedSwapTransaction', async () => {
+    const capturedSwapBodies: Array<Record<string, unknown>> = [];
+    const sellFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+
+      if (url.includes('/swap/v1/quote')) {
+        const parsed = new URL(url);
+        const outMint = parsed.searchParams.get('outputMint');
+        const amount = parsed.searchParams.get('amount');
+        if (outMint === SAMPLE_MINTS.USDC) {
+          if (amount === '1000000000') {
+            // 1000 JUP ($0.20) -> 195 USDC => implied $0.195 (~250 bps) => WARN
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.JUP,
+              inAmount: '1000000000',
+              outputMint: SAMPLE_MINTS.USDC,
+              outAmount: '195000000',
+              priceImpactPct: '0.01',
+            });
+          }
+          // 5000 JUP ($0.20) -> 999 USDC => implied $0.1998 (~10 bps) => SAFE
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.JUP,
+            inAmount: '5000000000',
+            outputMint: SAMPLE_MINTS.USDC,
+            outAmount: '999000000',
+            priceImpactPct: '0.001',
+          });
+        }
+        if (outMint === SAMPLE_MINTS.SOL) {
+          if (amount === '5000000000') {
+            // 5000 JUP ($0.20 = $1000) -> 8 SOL ($800) => implied $0.16 (2000 bps) => BLOCK
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.JUP,
+              inAmount: '5000000000',
+              outputMint: SAMPLE_MINTS.SOL,
+              outAmount: '8000000000',
+              priceImpactPct: '0.02',
+            });
+          }
+          // 500 JUP ($0.20) -> 1 SOL ($100) => implied $0.20 (0 bps) => SAFE
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.JUP,
+            inAmount: '500000000',
+            outputMint: SAMPLE_MINTS.SOL,
+            outAmount: '1000000000',
+            priceImpactPct: '0.002',
+          });
+        }
+      }
+
+      if (url.includes('/swap/v1/swap')) {
+        capturedSwapBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({
+          swapTransaction: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+          lastValidBlockHeight: 312345999,
+        });
+      }
+
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 6, symbol: 'JUP', price_usd: '0.20' } },
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.USDC}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 6, symbol: 'USDC', price_usd: '1.00' } },
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 9, symbol: 'SOL', price_usd: '100.0' } },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const sellUsdcGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '5000000000',
+        slippageBps: 75,
+      },
+      env,
+      { fetchFn: sellFetch },
+    );
+    expect(sellUsdcGuard.available).toBe(true);
+    expect(sellUsdcGuard.allowed).toBe(true);
+    expect(sellUsdcGuard.severity).toBe('SAFE');
+    expect(sellUsdcGuard.deviationBps).toBe(10);
+    expect(sellUsdcGuard.jupiterImpliedPriceUsd).toBeCloseTo(0.1998, 4);
+
+    // TRUE SELL tokenMint -> USDC with 250 bps deviation requires overrideWarn=true
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          amountAtomic: '1000000000',
+          slippageBps: 75,
+        },
+        env,
+        { fetchFn: sellFetch },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'TRADE_GUARD_WARN_CONFIRM_REQUIRED' });
+
+    const sellSolSwap = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.SOL,
+        amountAtomic: '500000000',
+        slippageBps: 100,
+      },
+      env,
+      { fetchFn: sellFetch },
+    );
+    expect(sellSolSwap.guard.severity).toBe('SAFE');
+    expect(sellSolSwap.guard.deviationBps).toBe(0);
+    expect(sellSolSwap.swapTransactionBase64).toBeTruthy();
+    expect(capturedSwapBodies).toHaveLength(1);
+    expect(capturedSwapBodies[0].wrapAndUnwrapSol).toBe(true);
+    expect(capturedSwapBodies[0].userPublicKey).toBe(USER_WALLET);
+
+    // TRUE SELL tokenMint -> SOL with >300 bps deviation blocks swap
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.SOL,
+          amountAtomic: '5000000000',
+          overrideWarn: true,
+        },
+        env,
+        { fetchFn: sellFetch },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
   });
 });

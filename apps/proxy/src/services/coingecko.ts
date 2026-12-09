@@ -4,16 +4,25 @@ import {
   classifyRadarQuickStatus,
   computePocketRiskScore,
   isValidSolanaAddress,
+  runEnsembleExitForecast,
+  runTokenCausalProof,
+  type DexFlowSummary,
+  type EnsembleExitForecast,
   type ExitReality,
   type HolderChartPoint,
   type HolderItem,
+  type MarketRegimeLabel,
+  type MarketRegimeSummary,
   type OhlcvCandle,
   type PoolSummary,
+  type ProBoostersSummary,
   type RadarBucket,
   type RadarResponse,
   type RadarSource,
   type RadarTokenItem,
+  type RugCheckSummary,
   type TokenAuditResponse,
+  type TokenCausalProof,
   type TokenMetadata,
   type TokenSearchItem,
   type TokenSearchResponse,
@@ -32,7 +41,13 @@ import {
   type Env,
 } from '../types';
 import { CACHE_TTLS, cacheGet, cacheGetStale, cacheSet, cacheSetWithStale } from './cache';
+import { fetchBirdeyeBooster } from './birdeye';
+import { fetchCryptoPanicAlerts } from './cryptopanic';
+import { fetchDexScreenerFlow } from './dexscreener';
+import { computeExitRealityMultiSize } from './jupiter';
 import { getMintOnchainStatus, getSolBalance } from './rpc';
+import { fetchRugCheckSummary } from './rugcheck';
+import { fetchSolscanWhaleVelocity } from './solscan';
 
 export const CG_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 export const CG_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
@@ -45,6 +60,7 @@ export interface CoingeckoServiceOptions {
   fetchFn?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
   randomFn?: () => number;
+  nowFn?: () => number;
   spreadLookupFn?: (
     mint: string,
     coingeckoPriceUsd: number | null,
@@ -476,10 +492,11 @@ async function fetchPoolHourlyOhlcv(
   poolAddress: string,
   tokenQuery: string,
   httpOpts: HttpOptions,
+  limit = 168,
 ): Promise<OhlcvCandle[]> {
   try {
     const res = await fetchJsonWithBackoff<any>(
-      `${baseUrl}/networks/solana/pools/${poolAddress}/ohlcv/hour?limit=24${tokenQuery}`,
+      `${baseUrl}/networks/solana/pools/${poolAddress}/ohlcv/hour?limit=${limit}${tokenQuery}`,
       headers,
       httpOpts,
     );
@@ -487,6 +504,276 @@ async function fetchPoolHourlyOhlcv(
   } catch {
     return [];
   }
+}
+
+async function fetchPoolDailyOhlcv(
+  baseUrl: string,
+  headers: Record<string, string>,
+  poolAddress: string,
+  tokenQuery: string,
+  httpOpts: HttpOptions,
+  limit = 90,
+): Promise<OhlcvCandle[]> {
+  try {
+    const res = await fetchJsonWithBackoff<any>(
+      `${baseUrl}/networks/solana/pools/${poolAddress}/ohlcv/day?limit=${limit}${tokenQuery}`,
+      headers,
+      httpOpts,
+    );
+    return res.ok ? parseOhlcvCandles(res.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchTokenDailyOhlcv(
+  mint: string,
+  pools: readonly PoolSummary[],
+  cfg: RequestConfig,
+  httpOpts: HttpOptions,
+): Promise<OhlcvCandle[]> {
+  let bestCandles: OhlcvCandle[] = [];
+
+  for (const pool of pools.slice(0, 2)) {
+    const tokenQuery =
+      pool.quoteTokenAddress === mint && pool.baseTokenAddress !== mint ? '&token=quote' : '';
+
+    let candles = await fetchPoolDailyOhlcv(
+      cfg.onchainBase,
+      cfg.onchainHeaders,
+      pool.address,
+      tokenQuery,
+      httpOpts,
+      90,
+    );
+
+    if (candles.length === 0 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+      candles = await fetchPoolDailyOhlcv(
+        GECKOTERMINAL_BASE,
+        {},
+        pool.address,
+        tokenQuery,
+        httpOpts,
+        90,
+      );
+    }
+
+    if (candles.length > bestCandles.length) {
+      bestCandles = candles;
+    }
+    if (bestCandles.length >= 14) {
+      return bestCandles;
+    }
+  }
+
+  return bestCandles;
+}
+
+export interface MarketRegimeResult extends MarketRegimeSummary {
+  solHourlyCandles: OhlcvCandle[];
+}
+
+function computeHourlyReturnPct(candles: readonly OhlcvCandle[], hoursBack: number): number | null {
+  if (candles.length < 2) return null;
+  const last = candles[candles.length - 1];
+  const refIdx = candles.length - 1 - hoursBack;
+  const ref = refIdx >= 0 ? candles[refIdx] : candles[0];
+  if (!ref || ref.close <= 0 || last.close <= 0) return null;
+  return Number((((last.close - ref.close) / ref.close) * 100).toFixed(2));
+}
+
+function computeHourlyVolatility24hPct(candles: readonly OhlcvCandle[]): number | null {
+  const window = candles.slice(-25);
+  if (window.length < 3) return null;
+  const rets: number[] = [];
+  for (let i = 1; i < window.length; i += 1) {
+    const prev = window[i - 1].close;
+    const curr = window[i].close;
+    if (prev > 0 && curr > 0) {
+      rets.push((curr - prev) / prev);
+    }
+  }
+  if (rets.length < 2) return null;
+  const mean = rets.reduce((acc, r) => acc + r, 0) / rets.length;
+  const variance = rets.reduce((acc, r) => acc + (r - mean) ** 2, 0) / rets.length;
+  const vol24hPct = Math.sqrt(variance) * Math.sqrt(24) * 100;
+  return Number.isFinite(vol24hPct) ? Number(vol24hPct.toFixed(2)) : null;
+}
+
+function classifyMarketRegime(params: {
+  solReturn4hPct: number | null;
+  solReturn24hPct: number | null;
+  solVolatility24hPct: number | null;
+  btcReturn24hPct: number | null;
+}): MarketRegimeLabel {
+  const { solReturn4hPct, solReturn24hPct, solVolatility24hPct, btcReturn24hPct } = params;
+  if (
+    (solReturn24hPct !== null && solReturn24hPct <= -5) ||
+    (btcReturn24hPct !== null && btcReturn24hPct <= -4) ||
+    (solReturn4hPct !== null && solReturn4hPct <= -3) ||
+    (solVolatility24hPct !== null && solVolatility24hPct >= 12)
+  ) {
+    return 'RISK_OFF';
+  }
+  if (
+    solReturn24hPct !== null &&
+    solReturn24hPct >= 3 &&
+    (btcReturn24hPct === null || btcReturn24hPct >= 1) &&
+    (solReturn4hPct === null || solReturn4hPct >= -1)
+  ) {
+    return 'RISK_ON';
+  }
+  return 'NEUTRAL';
+}
+
+/**
+ * Computes SOL + BTC 48h market regime cached 60s in KV, with solHourlyCandles for relative return channel ch5.
+ * Degrades gracefully when SOL or BTC endpoints are unavailable.
+ */
+export async function getMarketRegime(
+  env: Env,
+  opts: CoingeckoServiceOptions = {},
+): Promise<MarketRegimeResult> {
+  const nowMs = opts.nowFn?.() ?? Date.now();
+  const mode = resolveCoingeckoMode(env);
+  const cacheKey = `market_regime:v1:${mode}`;
+  const cached = await cacheGet<MarketRegimeResult>(cacheKey, env.TAPCHECK_KV, nowMs);
+  if (cached) {
+    return cached;
+  }
+
+  const cfg = getRequestConfig(mode, env.COINGECKO_API_KEY);
+  const fetchFn = opts.fetchFn ?? defaultFetch;
+  const sleepFn = opts.sleepFn ?? defaultSleep;
+  const randomFn = opts.randomFn ?? defaultRandom;
+  const httpOpts = { fetchFn, sleepFn, randomFn };
+
+  const fetchSolHourly = async (): Promise<OhlcvCandle[]> => {
+    try {
+      let poolsRes = await fetchJsonWithBackoff<any>(
+        `${cfg.onchainBase}/networks/solana/tokens/${SAMPLE_MINTS.SOL}/pools?page=1`,
+        cfg.onchainHeaders,
+        httpOpts,
+      ).catch(() => ({ ok: false, status: 500, data: null }));
+
+      if ((!poolsRes.ok || !Array.isArray(poolsRes.data?.data)) && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+        poolsRes = await fetchJsonWithBackoff<any>(
+          `${GECKOTERMINAL_BASE}/networks/solana/tokens/${SAMPLE_MINTS.SOL}/pools?page=1`,
+          {},
+          httpOpts,
+        ).catch(() => ({ ok: false, status: 500, data: null }));
+      }
+
+      const rawPools = Array.isArray(poolsRes.data?.data) ? poolsRes.data.data : [];
+      const pools = rawPools
+        .map((p: any) => mapPoolSummary(p, SAMPLE_MINTS.SOL, nowMs))
+        .filter((p: PoolSummary | null): p is PoolSummary => p !== null)
+        .sort((a: PoolSummary, b: PoolSummary) => (b.reserveUsd ?? -1) - (a.reserveUsd ?? -1));
+
+      for (const pool of pools.slice(0, 2)) {
+        const tokenQuery =
+          pool.quoteTokenAddress === SAMPLE_MINTS.SOL && pool.baseTokenAddress !== SAMPLE_MINTS.SOL
+            ? '&token=quote'
+            : '';
+        let candles = await fetchPoolHourlyOhlcv(
+          cfg.onchainBase,
+          cfg.onchainHeaders,
+          pool.address,
+          tokenQuery,
+          httpOpts,
+          48,
+        );
+        if (candles.length === 0 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
+          candles = await fetchPoolHourlyOhlcv(
+            GECKOTERMINAL_BASE,
+            {},
+            pool.address,
+            tokenQuery,
+            httpOpts,
+            48,
+          );
+        }
+        if (candles.length >= 6) {
+          return candles;
+        }
+      }
+
+      // Fallback to standard /coins/solana/market_chart?days=2
+      const solChartRes = await fetchJsonWithBackoff<any>(
+        `${cfg.standardBase}/coins/solana/market_chart?vs_currency=usd&days=2`,
+        cfg.standardHeaders,
+        httpOpts,
+      ).catch(() => ({ ok: false, status: 500, data: null }));
+      if (solChartRes.ok) {
+        return marketChartPricesToHourlyOhlcv(solChartRes.data?.prices);
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  };
+
+  const fetchBtcHourly = async (): Promise<OhlcvCandle[]> => {
+    try {
+      let btcRes = await fetchJsonWithBackoff<any>(
+        `${cfg.standardBase}/coins/bitcoin/market_chart?vs_currency=usd&days=2`,
+        cfg.standardHeaders,
+        httpOpts,
+      ).catch(() => ({ ok: false, status: 500, data: null }));
+
+      if (!btcRes.ok && cfg.standardBase !== CG_PUBLIC_BASE) {
+        btcRes = await fetchJsonWithBackoff<any>(
+          `${CG_PUBLIC_BASE}/coins/bitcoin/market_chart?vs_currency=usd&days=2`,
+          {},
+          httpOpts,
+        ).catch(() => ({ ok: false, status: 500, data: null }));
+      }
+      return btcRes.ok ? marketChartPricesToHourlyOhlcv(btcRes.data?.prices) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const [solSettled, btcSettled] = await Promise.allSettled([fetchSolHourly(), fetchBtcHourly()]);
+  const solHourlyCandles = solSettled.status === 'fulfilled' ? solSettled.value : [];
+  const btcHourlyCandles = btcSettled.status === 'fulfilled' ? btcSettled.value : [];
+
+  const solPriceUsd =
+    solHourlyCandles.length > 0 ? solHourlyCandles[solHourlyCandles.length - 1].close : null;
+  const solReturn4hPct = computeHourlyReturnPct(solHourlyCandles, 4);
+  const solReturn24hPct = computeHourlyReturnPct(solHourlyCandles, 24);
+  const solVolatility24hPct = computeHourlyVolatility24hPct(solHourlyCandles);
+
+  const btcPriceUsd =
+    btcHourlyCandles.length > 0 ? btcHourlyCandles[btcHourlyCandles.length - 1].close : null;
+  const btcReturn24hPct = computeHourlyReturnPct(btcHourlyCandles, 24);
+  const btcVolatility24hPct = computeHourlyVolatility24hPct(btcHourlyCandles);
+
+  const regimeLabel = classifyMarketRegime({
+    solReturn4hPct,
+    solReturn24hPct,
+    solVolatility24hPct,
+    btcReturn24hPct,
+  });
+
+  const result: MarketRegimeResult = {
+    solPriceUsd,
+    solReturn4hPct,
+    solReturn24hPct,
+    solVolatility24hPct,
+    btcPriceUsd,
+    btcReturn24hPct,
+    btcVolatility24hPct,
+    regimeLabel,
+    updatedAt: new Date(nowMs).toISOString(),
+    solHourlyCandles,
+  };
+
+  if (solHourlyCandles.length > 0 || btcHourlyCandles.length > 0) {
+    await cacheSet(cacheKey, result, CACHE_TTLS.MARKET_REGIME_SEC, env.TAPCHECK_KV, nowMs);
+  }
+
+  return result;
 }
 
 async function fetchTokenHourlyOhlcv(
@@ -563,7 +850,7 @@ export async function getTokenAudit(
   const randomFn = opts.randomFn ?? defaultRandom;
   const httpOpts = { fetchFn, sleepFn, randomFn };
 
-  const cacheKey = `token_audit:v3:${mode}:${mint}`;
+  const cacheKey = `token_audit:v5:${mode}:${mint}`;
   const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV);
   if (cachedAudit) {
     return { ...cachedAudit, cached: true };
@@ -671,8 +958,9 @@ export async function getTokenAudit(
     warnings.push('UNPOOLED_MINT: No active DEX pools found for this mint');
   }
 
-  // Pool OHLCV & recent trades (when primaryPool exists)
+  // Pool OHLCV (7d hourly + 90d daily) & recent trades (when primaryPool exists)
   let ohlcvHourly: TokenAuditResponse['ohlcvHourly'] = { available: false, candles: [] };
+  let ohlcvDaily: NonNullable<TokenAuditResponse['ohlcvDaily']> = { available: false, candles: [] };
   let recentTrades: TokenAuditResponse['recentTrades'] = { available: false, trades: [] };
 
   const poolExtrasPromises: Promise<void>[] = [];
@@ -681,6 +969,14 @@ export async function getTokenAudit(
       fetchTokenHourlyOhlcv(mint, pools, tokenMeta, cfg, httpOpts)
         .then((candles) => {
           ohlcvHourly = { available: candles.length > 0, candles };
+        })
+        .catch(() => undefined),
+    );
+
+    poolExtrasPromises.push(
+      fetchTokenDailyOhlcv(mint, pools, cfg, httpOpts)
+        .then((candles) => {
+          ohlcvDaily = { available: candles.length > 0, candles };
         })
         .catch(() => undefined),
     );
@@ -834,6 +1130,12 @@ export async function getTokenAudit(
     exitSlippagePct: null,
     exitLossUsd: null,
     priceImpactPct: null,
+    exit1kSlippagePct: null,
+    exit5kUsd: null,
+    exit5kSlippagePct: null,
+    exit25kUsd: null,
+    exit25kSlippagePct: null,
+    liquidityCliffRatio: null,
     unavailableReason: pooled ? 'JUPITER_UNAVAILABLE' : 'UNPOOLED_MINT',
   };
 
@@ -848,8 +1150,8 @@ export async function getTokenAudit(
     );
   }
 
-  if (pooled && opts.exitRealityLookupFn) {
-    const lookupExitReality = opts.exitRealityLookupFn;
+  if (pooled) {
+    const lookupExitReality = opts.exitRealityLookupFn ?? computeExitRealityMultiSize;
     poolExtrasPromises.push(
       lookupExitReality(
         mint,
@@ -864,6 +1166,96 @@ export async function getTokenAudit(
         .catch(() => undefined),
     );
   }
+
+  let marketRegimeResult: MarketRegimeResult = {
+    solPriceUsd: null,
+    solReturn4hPct: null,
+    solReturn24hPct: null,
+    solVolatility24hPct: null,
+    btcPriceUsd: null,
+    btcReturn24hPct: null,
+    btcVolatility24hPct: null,
+    regimeLabel: 'NEUTRAL',
+    updatedAt: new Date(nowMs).toISOString(),
+    solHourlyCandles: [],
+  };
+
+  let rugCheck: RugCheckSummary = {
+    available: false,
+    mint,
+    rugScore: null,
+    rugScoreNormalized: null,
+    lpLockedPct: null,
+    lpBurned: null,
+    mintAuthorityActive: null,
+    freezeAuthorityActive: null,
+    insiderRiskFlag: false,
+    criticalRiskFlag: false,
+    topRiskFlags: [],
+    unavailableReason: 'UPSTREAM_UNAVAILABLE',
+  };
+
+  let dexFlow: DexFlowSummary = {
+    available: false,
+    crossPoolLiquidityUsd: null,
+    buys5m: null,
+    sells5m: null,
+    buys1h: null,
+    sells1h: null,
+    buys6h: null,
+    sells6h: null,
+    buys24h: null,
+    sells24h: null,
+    buySellRatio5m: null,
+    buySellRatio1h: null,
+    buySellRatio6h: null,
+    buySellRatio24h: null,
+    sellAccel5mVs1h: null,
+    paidBoostCount: 0,
+    paidPromotionFlag: false,
+    primaryPairAddress: null,
+    unavailableReason: 'UPSTREAM_UNAVAILABLE',
+  };
+
+  const proBoosters: ProBoostersSummary = {
+    birdeye: { available: false, unavailableReason: 'API_KEY_NOT_CONFIGURED' },
+    solscan: { available: false, unavailableReason: 'API_KEY_NOT_CONFIGURED' },
+    cryptopanic: { available: false, unavailableReason: 'API_KEY_NOT_CONFIGURED' },
+  };
+
+  const connectorOpts = { fetchFn, nowMs };
+  poolExtrasPromises.push(
+    getMarketRegime(env, { ...opts, nowFn: () => nowMs })
+      .then((res) => {
+        marketRegimeResult = res;
+      })
+      .catch(() => undefined),
+    fetchRugCheckSummary(mint, env, connectorOpts)
+      .then((res) => {
+        rugCheck = res;
+      })
+      .catch(() => undefined),
+    fetchDexScreenerFlow(mint, env, connectorOpts)
+      .then((res) => {
+        dexFlow = res;
+      })
+      .catch(() => undefined),
+    fetchBirdeyeBooster(mint, env, connectorOpts)
+      .then((res) => {
+        proBoosters.birdeye = res;
+      })
+      .catch(() => undefined),
+    fetchSolscanWhaleVelocity(mint, env, connectorOpts)
+      .then((res) => {
+        proBoosters.solscan = res;
+      })
+      .catch(() => undefined),
+    fetchCryptoPanicAlerts(tokenMeta?.symbol ?? '', env, connectorOpts)
+      .then((res) => {
+        proBoosters.cryptopanic = res;
+      })
+      .catch(() => undefined),
+  );
 
   await Promise.all(poolExtrasPromises);
 
@@ -897,6 +1289,64 @@ export async function getTokenAudit(
     priceChange24hPct: tokenMeta?.priceChange24hPct ?? primaryPool?.priceChange24hPct ?? null,
   });
 
+  const marketRegime: MarketRegimeSummary = {
+    solPriceUsd: marketRegimeResult.solPriceUsd,
+    solReturn4hPct: marketRegimeResult.solReturn4hPct,
+    solReturn24hPct: marketRegimeResult.solReturn24hPct,
+    solVolatility24hPct: marketRegimeResult.solVolatility24hPct,
+    btcPriceUsd: marketRegimeResult.btcPriceUsd,
+    btcReturn24hPct: marketRegimeResult.btcReturn24hPct,
+    btcVolatility24hPct: marketRegimeResult.btcVolatility24hPct,
+    regimeLabel: marketRegimeResult.regimeLabel,
+    updatedAt: marketRegimeResult.updatedAt,
+  };
+
+  const effectiveTop10Pct = topHolders.available
+    ? topHolders.top10Pct
+    : (proBoosters.birdeye.top10HolderPct ?? null);
+  const currentPriceUsd = tokenMeta?.priceUsd ?? primaryPool?.priceUsd ?? null;
+  const evaluatedAtIso = new Date(nowMs).toISOString();
+
+  let ensembleForecast: EnsembleExitForecast | undefined;
+  try {
+    ensembleForecast = runEnsembleExitForecast({
+      mint,
+      symbol: tokenMeta?.symbol ?? null,
+      currentPriceUsd,
+      candlesHourly: ohlcvHourly.candles,
+      candlesDaily: ohlcvDaily.candles,
+      solCandlesHourly: marketRegimeResult.solHourlyCandles,
+      marketRegime,
+      rugCheck,
+      dexFlow,
+      proBoosters,
+      exitReality,
+      top10HolderPct: effectiveTop10Pct,
+      poolAgeHours: primaryPool?.poolAgeHours ?? null,
+      evaluatedAt: evaluatedAtIso,
+    });
+  } catch {
+    ensembleForecast = undefined;
+  }
+
+  let historicalProof: TokenCausalProof | undefined;
+  try {
+    historicalProof = runTokenCausalProof(ohlcvHourly.candles, {
+      mint,
+      symbol: tokenMeta?.symbol ?? null,
+      solCandlesHourly: marketRegimeResult.solHourlyCandles,
+      marketRegime,
+      rugCheck,
+      dexFlow,
+      proBoosters,
+      exitReality,
+      top10HolderPct: effectiveTop10Pct,
+      poolAgeHours: primaryPool?.poolAgeHours ?? null,
+    });
+  } catch {
+    historicalProof = undefined;
+  }
+
   const audit: TokenAuditResponse = {
     mint,
     found: true,
@@ -905,6 +1355,7 @@ export async function getTokenAudit(
     primaryPool,
     pools,
     ohlcvHourly,
+    ohlcvDaily,
     recentTrades,
     topHolders,
     holdersChart,
@@ -916,9 +1367,15 @@ export async function getTokenAudit(
     jupiterSpread,
     exitReality,
     riskScore,
+    marketRegime,
+    rugCheck,
+    dexFlow,
+    proBoosters,
+    ...(ensembleForecast ? { ensembleForecast } : {}),
+    ...(historicalProof ? { historicalProof } : {}),
     dataSource: cfg.dataSource,
     cached: false,
-    fetchedAt: new Date(nowMs).toISOString(),
+    fetchedAt: evaluatedAtIso,
     warnings,
   };
 

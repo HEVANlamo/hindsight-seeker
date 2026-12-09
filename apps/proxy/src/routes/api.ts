@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import {
   CreateAlertRequestSchema,
+  RecordPredictionRequestSchema,
+  RegisterPushTokenRequestSchema,
   SeekerVerifyRequestSchema,
   TradeGuardRequestSchema,
   TradeSwapRequestSchema,
@@ -29,7 +31,13 @@ import {
   createWalletAlert,
   deleteWalletAlert,
   listWalletAlerts,
+  registerPushToken,
 } from '../services/alerts';
+import {
+  getTrackRecord,
+  recordUserPrediction,
+  type TrackRecordOptions,
+} from '../services/trackRecord';
 import {
   relaySolanaRpc,
   type RpcCluster,
@@ -48,6 +56,7 @@ export interface RouteDependencies {
   seekerOpts?: SeekerVerifyOptions;
   rpcOpts?: RpcRelayOptions;
   hindsightOpts?: HindsightServiceOptions;
+  trackRecordOpts?: TrackRecordOptions;
 }
 
 async function parseJsonBody(req: Request): Promise<unknown> {
@@ -248,6 +257,46 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const wallet = c.req.query('wallet');
     const deleted = await deleteWalletAlert(id, wallet, c.env ?? ({} as Env));
     return c.json(deleted, 200);
+  });
+
+  api.post('/api/alerts/push-token', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = RegisterPushTokenRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid push token registration payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await registerPushToken(
+      parsed.data.walletAddress,
+      parsed.data.expoPushToken,
+      c.env ?? ({} as Env),
+    );
+    return c.json(result, 200);
+  });
+
+  api.get('/api/predictions/track-record', async (c) => {
+    const record = await getTrackRecord(c.env ?? ({} as Env), {
+      ...deps.coingeckoOpts,
+      ...deps.trackRecordOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    return c.json(record, 200);
+  });
+
+  api.post('/api/predictions/record', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = RecordPredictionRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid prediction record payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await recordUserPrediction(parsed.data, c.env ?? ({} as Env), {
+      ...deps.coingeckoOpts,
+      ...deps.trackRecordOpts,
+    });
+    return c.json(result, 201);
   });
 
   const handleRpcRelay = async (cluster: RpcCluster, req: Request, env: Env, clientIp?: string) => {

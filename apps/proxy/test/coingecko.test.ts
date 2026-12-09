@@ -6,7 +6,7 @@ import {
   WalletShieldResponseSchema,
 } from '@tapcheck/shared';
 import { clearMemoryCache } from '../src/services/cache';
-import { getTokenAudit, getWalletShield, searchSolanaTokens } from '../src/services/coingecko';
+import { getMarketRegime, getTokenAudit, getWalletShield, searchSolanaTokens } from '../src/services/coingecko';
 import { AppError, RateLimitError, type Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
 
@@ -497,7 +497,7 @@ describe('coingecko service', () => {
     expect(audit.found).toBe(true);
     expect(audit.pooled).toBe(true);
     expect(audit.primaryPool?.address).toBe(TEST_POOL);
-    expect(calls.some((u) => u.includes('/pools?page=1'))).toBe(false);
+    expect(calls.some((u) => u.includes(`${SAMPLE_MINTS.JUP}/pools?page=1`))).toBe(false);
   });
 
   it('degrades optional Analyst endpoints cleanly on 429/502 without aborting token audit or wallet shield', async () => {
@@ -721,10 +721,10 @@ describe('coingecko service', () => {
     expect(audit.ohlcvHourly.candles[0].timestamp).toBeLessThan(audit.ohlcvHourly.candles[5].timestamp);
     // Pool 0 used &token=quote on both Pro and GeckoTerminal; Pool 1 did not
     expect(ohlcvCalls).toEqual([
-      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=24&token=quote`,
-      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=24&token=quote`,
-      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=24`,
-      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=24`,
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=168&token=quote`,
+      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_0}/ohlcv/hour?limit=168&token=quote`,
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=168`,
+      `https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_1}/ohlcv/hour?limit=168`,
     ]);
   });
 
@@ -809,7 +809,7 @@ describe('coingecko service', () => {
       { timestamp: 1796540400, open: 0.40, high: 0.48, low: 0.38, close: 0.44, volume: 0 },
       { timestamp: 1796544000, open: 0.55, high: 0.58, low: 0.55, close: 0.58, volume: 0 },
     ]);
-    const chartCall = calls.find((c) => c.url.includes('/market_chart'));
+    const chartCall = calls.find((c) => c.url.includes('/coins/jupiter-exchange-solana/market_chart'));
     expect(chartCall?.url).toBe(
       'https://pro-api.coingecko.com/api/v3/coins/jupiter-exchange-solana/market_chart?vs_currency=usd&days=1',
     );
@@ -1000,5 +1000,230 @@ describe('coingecko service', () => {
     expect(result.items[0].mint).toBe(SAMPLE_MINTS.JUP);
     expect(calls.some((u) => u.includes('pro-api.coingecko.com/api/v3/onchain/search/pools'))).toBe(true);
     expect(calls.some((u) => u.includes('api.geckoterminal.com/api/v2/search/pools'))).toBe(true);
+  });
+});
+
+describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+  });
+
+  it('computes getMarketRegime from SOL 48h OHLCV + BTC 2d chart and caches 60s in KV', async () => {
+    const kv = createMockKv();
+    let nowMs = 1_800_000_000_000;
+    const calls: string[] = [];
+
+    const solPool = 'Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE';
+    const baseTs = Math.floor(nowMs / 1000) - 48 * 3600;
+    // SOL drops -8% over 24h -> RISK_OFF
+    const solOhlcv = Array.from({ length: 48 }, (_, i) => {
+      const close = i < 24 ? 150 : 150 * (1 - ((i - 23) / 24) * 0.08);
+      return [baseTs + i * 3600, close * 1.005, close * 1.01, close * 0.99, close, 1_000_000];
+    });
+    const btcPrices = Array.from({ length: 48 }, (_, i) => {
+      const price = i < 24 ? 95_000 : 95_000 * (1 - ((i - 23) / 24) * 0.05);
+      return [(baseTs + i * 3600) * 1000, price];
+    });
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push(url);
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}/pools`)) {
+        return jsonResponse({
+          data: [
+            {
+              id: `solana_${solPool}`,
+              attributes: {
+                address: solPool,
+                name: 'SOL / USDC',
+                reserve_in_usd: '50000000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes(`/pools/${solPool}/ohlcv/hour?limit=48`)) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: solOhlcv } } });
+      }
+      if (url.includes('/coins/bitcoin/market_chart?vs_currency=usd&days=2')) {
+        return jsonResponse({ prices: btcPrices });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = { TAPCHECK_KV: kv };
+    const first = await getMarketRegime(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+
+    expect(first.regimeLabel).toBe('RISK_OFF');
+    expect(first.solPriceUsd).toBeCloseTo(138, 1);
+    expect(first.solReturn24hPct).toBeLessThan(-5);
+    expect(first.btcPriceUsd).toBeCloseTo(90_250, -1);
+    expect(first.btcReturn24hPct).toBeLessThan(-4);
+    expect(first.solHourlyCandles).toHaveLength(48);
+
+    const callsAfterFirst = calls.length;
+    nowMs += 30_000; // within 60s TTL
+    const second = await getMarketRegime(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(second.regimeLabel).toBe('RISK_OFF');
+    expect(calls.length).toBe(callsAfterFirst);
+
+    nowMs += 35_000; // past 60s TTL
+    await getMarketRegime(env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it('degrades getMarketRegime gracefully when SOL and BTC fail', async () => {
+    const fetchFn: typeof fetch = async () => jsonResponse({ error: 'down' }, 503);
+    const regime = await getMarketRegime({}, { fetchFn, sleepFn: async () => undefined });
+    expect(regime.regimeLabel).toBe('NEUTRAL');
+    expect(regime.solPriceUsd).toBeNull();
+    expect(regime.btcPriceUsd).toBeNull();
+    expect(regime.solHourlyCandles).toEqual([]);
+  });
+
+  it('populates 168h hourly + 90d daily OHLCV, marketRegime, rugCheck, dexFlow, ensembleForecast, and historicalProof with fault isolation', async () => {
+    const kv = createMockKv();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const solPool = 'Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE';
+
+    const hourly120 = Array.from({ length: 120 }, (_, i) => {
+      const c = 0.50 + Math.sin(i / 8) * 0.04;
+      return [nowSec - (120 - i) * 3600, c * 0.99, c * 1.02, c * 0.98, c, 25_000 + i * 100];
+    });
+    const daily30 = Array.from({ length: 30 }, (_, i) => [
+      nowSec - (30 - i) * 86400,
+      0.45,
+      0.55,
+      0.42,
+      0.50,
+      500_000,
+    ]);
+    const solHourly48 = Array.from({ length: 48 }, (_, i) => [
+      nowSec - (48 - i) * 3600,
+      150,
+      152,
+      149,
+      151,
+      2_000_000,
+    ]);
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: { attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.52' } },
+          included: [
+            {
+              id: `solana_${TEST_POOL}`,
+              type: 'pool',
+              attributes: {
+                address: TEST_POOL,
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.52',
+                reserve_in_usd: '2000000',
+                pool_created_at: '2024-02-01T00:00:00Z',
+                transactions: { h1: { buys: 40, sells: 30 } },
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}/pools`)) {
+        return jsonResponse({
+          data: [
+            {
+              id: `solana_${solPool}`,
+              attributes: { address: solPool, name: 'SOL / USDC', reserve_in_usd: '50000000' },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes(`/pools/${TEST_POOL}/ohlcv/hour?limit=168`)) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: hourly120 } } });
+      }
+      if (url.includes(`/pools/${TEST_POOL}/ohlcv/day?limit=90`)) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: daily30 } } });
+      }
+      if (url.includes(`/pools/${solPool}/ohlcv/hour?limit=48`)) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: solHourly48 } } });
+      }
+      if (url.includes('/coins/bitcoin/market_chart')) {
+        return jsonResponse({
+          prices: Array.from({ length: 48 }, (_, i) => [(nowSec - (48 - i) * 3600) * 1000, 96_000]),
+        });
+      }
+      if (url.includes('api.rugcheck.xyz')) {
+        return jsonResponse({
+          score: 150,
+          score_normalised: 15,
+          markets: [{ lp: { lpLockedPct: 95, lpBurned: false } }],
+          risks: [],
+        });
+      }
+      if (url.includes('api.dexscreener.com')) {
+        // Simulate DexScreener outage to verify fault isolation
+        return jsonResponse({ error: 'rate limited' }, 500);
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 91, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes('/trades')) {
+        return jsonResponse({ data: [] });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+
+    const parsed = TokenAuditResponseSchema.safeParse(audit);
+    expect(parsed.success).toBe(true);
+    expect(audit.ohlcvHourly.candles).toHaveLength(120);
+    expect(audit.ohlcvDaily?.available).toBe(true);
+    expect(audit.ohlcvDaily?.candles).toHaveLength(30);
+    expect(audit.marketRegime?.solPriceUsd).toBe(151);
+    expect(audit.rugCheck?.available).toBe(true);
+    expect(audit.rugCheck?.lpLockedPct).toBe(95);
+    expect(audit.dexFlow?.available).toBe(false);
+    expect(audit.proBoosters?.birdeye.available).toBe(false);
+    expect(audit.proBoosters?.birdeye.unavailableReason).toBe('API_KEY_NOT_CONFIGURED');
+    expect(audit.ensembleForecast?.available).toBe(true);
+    expect(audit.ensembleForecast?.receiptSha256).toHaveLength(64);
+    expect(audit.historicalProof?.available).toBe(true);
+    expect(audit.historicalProof?.evaluatedSignals).toBeGreaterThan(0);
   });
 });

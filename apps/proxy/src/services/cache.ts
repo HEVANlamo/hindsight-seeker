@@ -13,6 +13,11 @@ export const CACHE_TTLS = {
   HINDSIGHT_STALE_SEC: 3600,
   HINDSIGHT_SOL_OHLCV_SEC: 300,
   TOKEN_SEARCH_SEC: 300,
+  MARKET_REGIME_SEC: 60,
+  RUGCHECK_SEC: 300,
+  DEXSCREENER_SEC: 30,
+  PRO_BOOSTER_SEC: 60,
+  CRYPTOPANIC_SEC: 120,
   HINDSIGHT_RATE_LIMIT_WINDOW_SEC: 60,
   HINDSIGHT_RATE_LIMIT_MAX_PER_MIN: 60,
 } as const;
@@ -208,5 +213,72 @@ export async function enforceKvIpRateLimit(
     } catch {
       // Non-fatal: isolate memory counter still enforces locally.
     }
+  }
+}
+
+export interface ConnectorOptions {
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  nowMs?: number;
+}
+
+export interface FetchJsonResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  unavailableReason?: string;
+}
+
+export function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Fetches JSON with an AbortController timeout and zero uncaught errors.
+ */
+export async function fetchJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit & { timeoutMs?: number } = {},
+  fetchFn: typeof fetch = (input, reqInit) => globalThis.fetch(input, reqInit),
+): Promise<FetchJsonResult<T>> {
+  const { timeoutMs = 2500, ...reqInit } = init;
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+
+  try {
+    const res = await fetchFn(url, {
+      ...reqInit,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      let unavailableReason = `HTTP_${res.status}`;
+      if (res.status === 429) unavailableReason = 'RATE_LIMITED';
+      else if (res.status === 401 || res.status === 403) unavailableReason = 'AUTH_FAILED';
+      return { ok: false, status: res.status, data: null, unavailableReason };
+    }
+    try {
+      const data = (await res.json()) as T;
+      return { ok: true, status: res.status, data };
+    } catch {
+      return { ok: false, status: res.status, data: null, unavailableReason: 'INVALID_JSON' };
+    }
+  } catch (err) {
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      unavailableReason: isAbort ? 'TIMEOUT' : 'UPSTREAM_UNAVAILABLE',
+    };
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
