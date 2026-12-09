@@ -59,12 +59,21 @@ jobs:
             set -o pipefail
           fi
 
-      - name: Configure 4GB swapfile (OOM protection)
+      - name: Configure swapfile (OOM protection)
         run: |
-          sudo fallocate -l 4G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          free -h
+          swapon --show || true
+          SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+          if [ "${SWAP_MB:-0}" -lt 4096 ]; then
+            SWAP_PATH="/mnt/swapfile-ci"
+            if [ ! -d /mnt ]; then SWAP_PATH="/swapfile-ci"; fi
+            (sudo fallocate -l 4G "$SWAP_PATH" || sudo dd if=/dev/zero of="$SWAP_PATH" bs=1M count=4096 status=none) && \
+            sudo chmod 600 "$SWAP_PATH" && \
+            sudo mkswap "$SWAP_PATH" && \
+            sudo swapon "$SWAP_PATH" || echo "Warning: could not add extra swap; continuing with 3g heap & 2 workers."
+          else
+            echo "Runner already has ${SWAP_MB}MB swap configured."
+          fi
           free -h
 
       - name: Cache native C++ ccache
