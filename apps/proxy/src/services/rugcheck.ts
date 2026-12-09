@@ -128,7 +128,10 @@ export async function fetchRugCheckSummary(
     url,
     {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'TapCheck-Proxy/1.0 (+https://tapcheck.app)',
+      },
       timeoutMs: opts.timeoutMs ?? DEFAULT_RUGCHECK_TIMEOUT_MS,
     },
     opts.fetchFn,
@@ -213,10 +216,23 @@ export async function fetchRugCheckSummary(
     return CRITICAL_RISK_PATTERN.test(text);
   });
 
+  const hasLpLiquidityRisk = risks.some((r) => {
+    const text = `${typeof r.name === 'string' ? r.name : ''} ${typeof r.description === 'string' ? r.description : ''}`;
+    return /(\blp\b|liquidity)/i.test(text);
+  });
+
+  const unlockedLpWithRisk =
+    lpLockedPct !== null &&
+    lpLockedPct < 10 &&
+    lpBurned !== true &&
+    ((rugScoreNormalized !== null && rugScoreNormalized >= 0.25) ||
+      (rugScore !== null && rugScore >= 1000) ||
+      hasLpLiquidityRisk);
+
   const criticalRiskFlag = Boolean(
     dangerKeywordRisk ||
       (rugScore !== null && rugScore >= 2000) ||
-      (lpLockedPct !== null && lpLockedPct < 10 && lpBurned !== true),
+      unlockedLpWithRisk,
   );
 
   const sortedRisks = [...risks].sort((a, b) => {

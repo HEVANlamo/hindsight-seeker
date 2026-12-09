@@ -167,6 +167,7 @@ export interface EnsembleForecastInput {
   exitReality?: ExitReality | null;
   top10HolderPct?: number | null;
   poolAgeHours?: number | null;
+  liquidityUsd?: number | null;
   evaluatedAt?: string;
   artifacts?: EnsembleArtifacts;
 }
@@ -182,6 +183,7 @@ export interface TokenCausalProofBaseInput {
   exitReality?: ExitReality | null;
   top10HolderPct?: number | null;
   poolAgeHours?: number | null;
+  liquidityUsd?: number | null;
   artifacts?: EnsembleArtifacts;
 }
 
@@ -1579,7 +1581,15 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
   let safetyCapReason: string | undefined;
   const rc = input.rugCheck;
   if (rc?.available) {
-    const unlockedLpRisk = rc.lpLockedPct !== null && rc.lpLockedPct < 10 && rc.lpBurned !== true;
+    const effectiveLiquidityUsd = input.liquidityUsd ?? input.dexFlow?.crossPoolLiquidityUsd ?? null;
+    const highRugScore =
+      (rc.rugScoreNormalized !== null && rc.rugScoreNormalized >= 0.25) ||
+      (rc.rugScore !== null && rc.rugScore >= 1000);
+    const unlockedLpRisk =
+      rc.lpLockedPct !== null &&
+      rc.lpLockedPct < 10 &&
+      rc.lpBurned !== true &&
+      (highRugScore || effectiveLiquidityUsd === null || effectiveLiquidityUsd < 500_000);
     const reasons: string[] = [];
     if (rc.criticalRiskFlag) reasons.push('critical token contract risk flag');
     if (rc.insiderRiskFlag) reasons.push('insider supply concentration risk');
@@ -1821,6 +1831,7 @@ export function runTokenCausalProof(
       exitReality: baseInput.exitReality,
       top10HolderPct: baseInput.top10HolderPct,
       poolAgeHours: baseInput.poolAgeHours,
+      liquidityUsd: baseInput.liquidityUsd ?? baseInput.dexFlow?.crossPoolLiquidityUsd ?? null,
       evaluatedAt: new Date(stepCandle.timestamp * 1000).toISOString(),
       artifacts,
     });

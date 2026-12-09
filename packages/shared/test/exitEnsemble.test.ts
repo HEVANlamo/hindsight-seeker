@@ -211,6 +211,55 @@ describe('exitEnsemble pure TS engine', () => {
     expect(capped.receiptSha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('does not falsely safety-cap deep-liquidity CLMM tokens with low rugScore and low lpLockedPct, while still capping thin unlocked pools', () => {
+    const candles = makeHourlySeries(80, 1.5, 0.005);
+    const fixture = makeFixtureArtifacts();
+    fixture.stacker.drop24h.bias = -4;
+    fixture.stacker.drop24h.isoX = [0, 1];
+    fixture.stacker.drop24h.isoY = [0.1, 0.9];
+    fixture.stacker.upside24h.bias = 3;
+
+    const clmmRugCheck: RugCheckSummary = {
+      available: true,
+      mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      rugScore: 101,
+      rugScoreNormalized: 0.07,
+      lpLockedPct: 1.25,
+      lpBurned: false,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      insiderRiskFlag: false,
+      criticalRiskFlag: false,
+      topRiskFlags: ['Mutable metadata'],
+    };
+
+    const deepPoolForecast = runEnsembleExitForecast({
+      mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: clmmRugCheck,
+      liquidityUsd: 10_000_000,
+      artifacts: fixture,
+    });
+    expect(deepPoolForecast.available).toBe(true);
+    expect(deepPoolForecast.safetyCapApplied).toBe(false);
+    expect(deepPoolForecast.safetyCapReason).toBeUndefined();
+
+    const thinPoolForecast = runEnsembleExitForecast({
+      mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: clmmRugCheck,
+      liquidityUsd: 25_000,
+      artifacts: fixture,
+    });
+    expect(thinPoolForecast.available).toBe(true);
+    expect(thinPoolForecast.safetyCapApplied).toBe(true);
+    expect(thinPoolForecast.upsideProb24hPct!).toBeLessThanOrEqual(25);
+    expect(thinPoolForecast.dropProb24hPct!).toBeGreaterThanOrEqual(65);
+    expect(thinPoolForecast.action).not.toBe('HOLD');
+  });
+
   it('computes positionPlan accurately for 1-tap presets (-20%, Even, +50%, 2x, Custom)', () => {
     const candles = makeHourlySeries(80, 1.0, 0.001);
     const forecast = runEnsembleExitForecast({
@@ -265,12 +314,18 @@ describe('exitEnsemble pure TS engine', () => {
       tab: sampleTab,
       lgbmFeats: sampleLgbmFeats,
     };
-    // Warm up JIT once so steady-state runtime reflects real Worker/RN execution
-    inferEnsembleFromFeatures(features, artifacts);
+    // Warm up JIT so steady-state runtime reflects real Worker/RN execution
+    for (let w = 0; w < 3; w += 1) {
+      inferEnsembleFromFeatures(features, artifacts);
+    }
 
+    const runs = 5;
     const t0 = performance.now();
-    const out = inferEnsembleFromFeatures(features, artifacts);
-    const elapsedMs = performance.now() - t0;
+    let out = inferEnsembleFromFeatures(features, artifacts);
+    for (let r = 1; r < runs; r += 1) {
+      out = inferEnsembleFromFeatures(features, artifacts);
+    }
+    const elapsedMs = (performance.now() - t0) / runs;
 
     expect(Math.abs(out.cnnDrop24h - expected.cnnDrop24h)).toBeLessThan(1e-3);
     expect(Math.abs(out.lgbmDrop24h - expected.lgbmDrop24h)).toBeLessThan(1e-3);
@@ -283,12 +338,19 @@ describe('exitEnsemble pure TS engine', () => {
     // Also benchmark full end-to-end runEnsembleExitForecast
     const candles = makeHourlySeries(168, 2.0, 0.002);
     const e2eStart = performance.now();
-    const forecast = runEnsembleExitForecast({
+    let forecast = runEnsembleExitForecast({
       mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
       currentPriceUsd: candles[candles.length - 1].close,
       candlesHourly: candles,
     });
-    const e2eMs = performance.now() - e2eStart;
+    for (let r = 1; r < runs; r += 1) {
+      forecast = runEnsembleExitForecast({
+        mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+        currentPriceUsd: candles[candles.length - 1].close,
+        candlesHourly: candles,
+      });
+    }
+    const e2eMs = (performance.now() - e2eStart) / runs;
     expect(forecast.available).toBe(true);
     expect(e2eMs).toBeLessThan(15);
     expect(forecast.plainSummary).not.toMatch(/\b(CNN|LightGBM|isotonic|logit|tensor|AUC)\b/i);

@@ -10,7 +10,9 @@ import {
 } from './cache';
 
 const DEXSCREENER_TOKENS_BASE = 'https://api.dexscreener.com/latest/dex/tokens';
+const DEXSCREENER_TOKEN_PAIRS_BASE = 'https://api.dexscreener.com/token-pairs/v1/solana';
 const DEFAULT_DEXSCREENER_TIMEOUT_MS = 2500;
+const DEXSCREENER_USER_AGENT = 'TapCheck-Proxy/1.0 (+https://tapcheck.app)';
 
 interface RawDexTxnWindow {
   buys?: unknown;
@@ -92,22 +94,47 @@ export async function fetchDexScreenerFlow(
     return cached;
   }
 
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_DEXSCREENER_TIMEOUT_MS;
+  const headers = {
+    Accept: 'application/json',
+    'User-Agent': DEXSCREENER_USER_AGENT,
+  };
   const url = `${DEXSCREENER_TOKENS_BASE}/${encodeURIComponent(cleanMint)}`;
   const res = await fetchJsonWithTimeout<RawDexScreenerResponse>(
     url,
     {
       method: 'GET',
-      headers: { Accept: 'application/json' },
-      timeoutMs: opts.timeoutMs ?? DEFAULT_DEXSCREENER_TIMEOUT_MS,
+      headers,
+      timeoutMs,
     },
     opts.fetchFn,
   );
 
-  if (!res.ok || !res.data || typeof res.data !== 'object') {
-    return buildUnavailableDexFlow(res.unavailableReason ?? 'UPSTREAM_UNAVAILABLE');
+  let rawPairs: unknown[] = [];
+  if (res.ok && res.data && typeof res.data === 'object') {
+    rawPairs = Array.isArray(res.data.pairs) ? res.data.pairs : [];
+  } else {
+    const fallbackUrl = `${DEXSCREENER_TOKEN_PAIRS_BASE}/${encodeURIComponent(cleanMint)}`;
+    const fallbackRes = await fetchJsonWithTimeout<unknown[] | RawDexScreenerResponse>(
+      fallbackUrl,
+      {
+        method: 'GET',
+        headers,
+        timeoutMs,
+      },
+      opts.fetchFn,
+    );
+    if (!fallbackRes.ok || !fallbackRes.data || typeof fallbackRes.data !== 'object') {
+      return buildUnavailableDexFlow(
+        fallbackRes.unavailableReason ?? res.unavailableReason ?? 'UPSTREAM_UNAVAILABLE',
+      );
+    }
+    rawPairs = Array.isArray(fallbackRes.data)
+      ? fallbackRes.data
+      : Array.isArray(fallbackRes.data.pairs)
+        ? fallbackRes.data.pairs
+        : [];
   }
-
-  const rawPairs = Array.isArray(res.data.pairs) ? res.data.pairs : [];
   const solanaPairs: RawDexScreenerPair[] = [];
   const seenAddresses = new Set<string>();
 

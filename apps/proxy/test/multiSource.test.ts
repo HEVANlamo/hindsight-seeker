@@ -90,13 +90,27 @@ describe('multi-source Phase 1 connectors', () => {
       const unlockedLp = await fetchRugCheckSummary(SAMPLE_MINTS.LONG_TAIL_SAMPLE, {}, {
         fetchFn: async () =>
           jsonResponse({
-            score: 100,
+            score: 1200,
             lpLockedPct: 4.5,
             lpBurned: false,
-            risks: [],
+            risks: [{ name: 'Low LP locked', level: 'warn', score: 1200 }],
           }),
       });
       expect(unlockedLp.criticalRiskFlag).toBe(true);
+
+      clearMemoryCache();
+      const clmmBlueChip = await fetchRugCheckSummary(SAMPLE_MINTS.JUP, {}, {
+        fetchFn: async () =>
+          jsonResponse({
+            score: 101,
+            score_normalised: 7,
+            lpLockedPct: 1.248,
+            lpBurned: false,
+            risks: [{ name: 'Mutable metadata', level: 'warn', score: 100 }],
+          }),
+      });
+      expect(clmmBlueChip.rugScoreNormalized).toBeCloseTo(0.07, 4);
+      expect(clmmBlueChip.criticalRiskFlag).toBe(false);
 
       clearMemoryCache();
       const burnedLp = await fetchRugCheckSummary(SAMPLE_MINTS.LONG_TAIL_SAMPLE, {}, {
@@ -214,6 +228,46 @@ describe('multi-source Phase 1 connectors', () => {
       expect(res.unavailableReason).toBe('NO_SOLANA_PAIRS');
       expect(res.paidBoostCount).toBe(0);
       expect(res.paidPromotionFlag).toBe(false);
+    });
+
+    it('sends User-Agent and falls back to /token-pairs/v1/solana on 429 from /latest/dex/tokens', async () => {
+      const seenUrls: string[] = [];
+      const fallbackFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        seenUrls.push(url);
+        const headers = new Headers(init?.headers);
+        expect(headers.get('User-Agent')).toContain('TapCheck-Proxy');
+
+        if (url.includes('/latest/dex/tokens/')) {
+          return jsonResponse({ error: 'rate limited' }, 429);
+        }
+        if (url.includes(`/token-pairs/v1/solana/${SAMPLE_MINTS.JUP}`)) {
+          return jsonResponse([
+            {
+              chainId: 'solana',
+              pairAddress: 'FallbackJupPool999',
+              liquidity: { usd: 950_000 },
+              volume: { h24: 2_500_000 },
+              txns: {
+                m5: { buys: 40, sells: 60 },
+                h1: { buys: 500, sells: 500 },
+                h6: { buys: 2000, sells: 1800 },
+                h24: { buys: 9000, sells: 8500 },
+              },
+              boosts: { active: 0 },
+            },
+          ]);
+        }
+        return jsonResponse({}, 404);
+      };
+
+      const flow = await fetchDexScreenerFlow(SAMPLE_MINTS.JUP, {}, { fetchFn: fallbackFetch });
+      expect(seenUrls).toHaveLength(2);
+      expect(DexFlowSummarySchema.safeParse(flow).success).toBe(true);
+      expect(flow.available).toBe(true);
+      expect(flow.primaryPairAddress).toBe('FallbackJupPool999');
+      expect(flow.crossPoolLiquidityUsd).toBe(950_000);
+      expect(flow.sellAccel5mVs1h).toBeCloseTo(0.1, 4);
     });
   });
 

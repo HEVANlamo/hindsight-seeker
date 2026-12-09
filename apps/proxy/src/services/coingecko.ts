@@ -850,7 +850,7 @@ export async function getTokenAudit(
   const randomFn = opts.randomFn ?? defaultRandom;
   const httpOpts = { fetchFn, sleepFn, randomFn };
 
-  const cacheKey = `token_audit:v5:${mode}:${mint}`;
+  const cacheKey = `token_audit:v6:${mode}:${mint}`;
   const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV);
   if (cachedAudit) {
     return { ...cachedAudit, cached: true };
@@ -1305,6 +1305,7 @@ export async function getTokenAudit(
     ? topHolders.top10Pct
     : (proBoosters.birdeye.top10HolderPct ?? null);
   const currentPriceUsd = tokenMeta?.priceUsd ?? primaryPool?.priceUsd ?? null;
+  const liquidityUsd = primaryPool?.reserveUsd ?? dexFlow?.crossPoolLiquidityUsd ?? null;
   const evaluatedAtIso = new Date(nowMs).toISOString();
 
   let ensembleForecast: EnsembleExitForecast | undefined;
@@ -1313,6 +1314,7 @@ export async function getTokenAudit(
       mint,
       symbol: tokenMeta?.symbol ?? null,
       currentPriceUsd,
+      liquidityUsd,
       candlesHourly: ohlcvHourly.candles,
       candlesDaily: ohlcvDaily.candles,
       solCandlesHourly: marketRegimeResult.solHourlyCandles,
@@ -1334,6 +1336,7 @@ export async function getTokenAudit(
     historicalProof = runTokenCausalProof(ohlcvHourly.candles, {
       mint,
       symbol: tokenMeta?.symbol ?? null,
+      liquidityUsd,
       solCandlesHourly: marketRegimeResult.solHourlyCandles,
       marketRegime,
       rugCheck,
