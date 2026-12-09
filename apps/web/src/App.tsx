@@ -1,0 +1,88 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArchitectureProofStrip } from './components/ArchitectureProofStrip';
+import { DemoVideoTheater } from './components/DemoVideoTheater';
+import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
+import { LiveSellCheckHero } from './components/LiveSellCheckHero';
+import { ProductWalkthrough } from './components/ProductWalkthrough';
+import { SiteFooter } from './components/SiteFooter';
+import { TopNav } from './components/TopNav';
+
+function normalizeRoute(pathname: string): '/' | '/privacy' | '/terms' {
+  const trimmed = pathname.replace(/\/+$/, '') || '/';
+  if (trimmed === '/privacy') return '/privacy';
+  if (trimmed === '/terms') return '/terms';
+  return '/';
+}
+
+export function App() {
+  const [route, setRoute] = useState<'/' | '/privacy' | '/terms'>(() =>
+    normalizeRoute(typeof window !== 'undefined' ? window.location.pathname : '/'),
+  );
+  const [navNonce, setNavNonce] = useState(0);
+  const pendingHashRef = useRef<string | null>(
+    typeof window !== 'undefined' && window.location.hash ? window.location.hash : null,
+  );
+
+  useEffect(() => {
+    const handlePopState = () => {
+      pendingHashRef.current = window.location.hash || null;
+      setRoute(normalizeRoute(window.location.pathname));
+      setNavNonce((n) => n + 1);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    const targetHash = pendingHashRef.current;
+    pendingHashRef.current = null;
+
+    if (route === '/' && targetHash) {
+      const target = document.querySelector(targetHash);
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [route, navNonce]);
+
+  const navigate = useCallback((path: string, hash?: string) => {
+    const normalized = normalizeRoute(path);
+    const nextUrl = hash ? `${normalized}${hash}` : normalized;
+    if (typeof window !== 'undefined' && window.history?.pushState) {
+      window.history.pushState({}, '', nextUrl);
+    }
+    pendingHashRef.current = hash ?? null;
+    setRoute(normalized);
+    setNavNonce((n) => n + 1);
+  }, []);
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#F5F7FB] text-[#0B1220]">
+      <TopNav currentPath={route} onNavigate={navigate} />
+
+      <div className="flex-1">
+        {route === '/privacy' ? (
+          <PrivacyPolicyPage onBackHome={() => navigate('/')} />
+        ) : route === '/terms' ? (
+          <TermsOfUsePage onBackHome={() => navigate('/')} />
+        ) : (
+          <main>
+            <LiveSellCheckHero />
+            <ProductWalkthrough />
+            <DemoVideoTheater />
+            <ArchitectureProofStrip />
+          </main>
+        )}
+      </div>
+
+      <SiteFooter onNavigate={(path) => navigate(path)} />
+    </div>
+  );
+}
+
+export default App;

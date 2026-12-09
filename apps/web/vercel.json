@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/health",
+      "destination": "https://tapcheck-proxy.tapcheck-proxy.workers.dev/health"
+    },
+    {
+      "source": "/api/:path*",
+      "destination": "https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/:path*"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+  --color-sunlit-canvas: #F5F7FB;
+  --color-sunlit-surface: #FAFBFD;
+  --color-sunlit-track: #E7EDF6;
+  --color-sunlit-border: #DCE5F2;
+  --color-ink-primary: #0B1220;
+  --color-ink-secondary: #4B5565;
+  --color-ink-muted: #64748B;
+  --color-cobalt: #007AFF;
+  --color-cobalt-dark: #0062CC;
+  --color-emerald: #16A34A;
+  --color-emerald-dark: #15803D;
+  --color-dip-sky: #0EA5E9;
+  --color-dip-sky-dark: #0369A1;
+  --color-caution: #D97706;
+  --color-caution-dark: #B45309;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    background-color: #F5F7FB;
+    color: #0B1220;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.03em;
+    color: #0B1220;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  [role="slider"]:focus-visible {
+    outline: 2px solid #007AFF;
+    outline-offset: 2px;
+  }
+}
+
+.sunlit-ambient-hero {
+  background:
+    radial-gradient(62% 52% at 72% 8%, rgba(14, 165, 233, 0.11) 0%, rgba(245, 247, 251, 0) 68%),
+    radial-gradient(46% 40% at 14% 14%, rgba(0, 122, 255, 0.08) 0%, rgba(245, 247, 251, 0) 70%),
+    #F5F7FB;
+}
+
+.sunlit-glass {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid #DCE5F2;
+  box-shadow:
+    0 1px 2px rgba(11, 18, 32, 0.04),
+    0 8px 24px rgba(11, 18, 32, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+.sunlit-glass-instrument {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid #DCE5F2;
+  box-shadow:
+    0 2px 4px rgba(11, 18, 32, 0.04),
+    0 18px 42px rgba(11, 18, 32, 0.075),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.sunlit-nav-glass {
+  background: rgba(245, 247, 251, 0.82);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid rgba(220, 229, 242, 0.9);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
