@@ -51,6 +51,7 @@ export interface DraggableTargetChartProps {
   tp1Usd?: number | null
   tp2Usd?: number | null
   slUsd?: number | null
+  entryPriceUsd?: number | null
   loading?: boolean
   errorMessage?: string | null
   onRetry?: () => void
@@ -125,6 +126,7 @@ export function DraggableTargetChart({
   tp1Usd = null,
   tp2Usd = null,
   slUsd = null,
+  entryPriceUsd = null,
   loading = false,
   errorMessage = null,
   onRetry,
@@ -172,6 +174,7 @@ export function DraggableTargetChart({
     maxBound,
     spotY,
     propTargetY,
+    entryY,
     linePath,
     areaPath,
     lastPoint,
@@ -180,6 +183,7 @@ export function DraggableTargetChart({
     validTp1,
     validTp2,
     validSl,
+    validEntry,
     usableWidth,
   } = useMemo(() => {
     if (!hasCandles || spotPrice <= 0) {
@@ -188,6 +192,7 @@ export function DraggableTargetChart({
         maxBound: 1,
         spotY: CHART_HEIGHT / 2,
         propTargetY: CHART_HEIGHT / 2,
+        entryY: null as number | null,
         linePath: '',
         areaPath: '',
         lastPoint: null as { x: number; y: number } | null,
@@ -196,6 +201,7 @@ export function DraggableTargetChart({
         validTp1: null as number | null,
         validTp2: null as number | null,
         validSl: null as number | null,
+        validEntry: null as number | null,
         usableWidth: Math.max(40, chartWidth - PAD_HORIZONTAL * 2),
       }
     }
@@ -206,19 +212,29 @@ export function DraggableTargetChart({
       typeof tp2Usd === 'number' && Number.isFinite(tp2Usd) && tp2Usd > 0 ? tp2Usd : null
     const nextValidSl =
       typeof slUsd === 'number' && Number.isFinite(slUsd) && slUsd > 0 ? slUsd : null
+    const nextValidEntry =
+      typeof entryPriceUsd === 'number' &&
+      Number.isFinite(entryPriceUsd) &&
+      entryPriceUsd > 0 &&
+      Math.abs(entryPriceUsd - spotPrice) / spotPrice >= 0.01
+        ? entryPriceUsd
+        : null
 
     const clampZone = (p: number) => Math.max(spotPrice * 0.55, Math.min(spotPrice * 1.75, p))
+    const clampEntry = (p: number) => Math.max(spotPrice * 0.45, Math.min(spotPrice * 1.75, p))
     const closes = validCandles.map((c) => c.close)
     const rawMin = Math.min(
       ...closes,
       spotPrice,
       ...(nextValidSl !== null ? [clampZone(nextValidSl)] : []),
+      ...(nextValidEntry !== null ? [clampEntry(nextValidEntry)] : []),
     )
     const rawMax = Math.max(
       ...closes,
       spotPrice,
       ...(nextValidTp1 !== null ? [clampZone(nextValidTp1)] : []),
       ...(nextValidTp2 !== null ? [clampZone(nextValidTp2)] : []),
+      ...(nextValidEntry !== null ? [clampEntry(nextValidEntry)] : []),
     )
     const computedMin = rawMin * 0.85
     const computedMax = rawMax * 1.15
@@ -240,6 +256,8 @@ export function DraggableTargetChart({
       computedMin,
       computedMax,
     )
+    const computedEntryY =
+      nextValidEntry !== null ? priceToPlotY(nextValidEntry, computedMin, computedMax) : null
     const last = points[points.length - 1]
 
     let nextTpZoneRect: { y: number; height: number } | null = null
@@ -266,6 +284,7 @@ export function DraggableTargetChart({
       maxBound: computedMax,
       spotY: computedSpotY,
       propTargetY: computedTargetY,
+      entryY: computedEntryY,
       linePath: lp,
       areaPath: ap,
       lastPoint: last ? { x: last.x, y: last.y } : null,
@@ -274,9 +293,20 @@ export function DraggableTargetChart({
       validTp1: nextValidTp1,
       validTp2: nextValidTp2,
       validSl: nextValidSl,
+      validEntry: nextValidEntry,
       usableWidth: widthAvail,
     }
-  }, [chartWidth, effectiveTarget, hasCandles, slUsd, spotPrice, tp1Usd, tp2Usd, validCandles])
+  }, [
+    chartWidth,
+    effectiveTarget,
+    entryPriceUsd,
+    hasCandles,
+    slUsd,
+    spotPrice,
+    tp1Usd,
+    tp2Usd,
+    validCandles,
+  ])
 
   const targetY = useSharedValue(propTargetY)
   const dragStartY = useSharedValue(propTargetY)
@@ -591,6 +621,19 @@ export function DraggableTargetChart({
               strokeDasharray="4,4"
             />
 
+            {entryY !== null && validEntry !== null ? (
+              <Line
+                testID="chart-entry-line"
+                x1={PAD_HORIZONTAL}
+                y1={entryY}
+                x2={Math.max(PAD_HORIZONTAL + 1, chartWidth - PAD_HORIZONTAL)}
+                y2={entryY}
+                stroke="rgba(99, 102, 241, 0.68)"
+                strokeWidth={1.4}
+                strokeDasharray="5,4"
+              />
+            ) : null}
+
             {areaPath ? <Path d={areaPath} fill="url(#draggableTargetAreaGrad)" /> : null}
             {linePath ? (
               <Path
@@ -644,6 +687,19 @@ export function DraggableTargetChart({
             </View>
           ) : null}
 
+          {entryY !== null && validEntry !== null ? (
+            <View
+              pointerEvents="none"
+              testID="chart-entry-label"
+              style={[
+                styles.entryBadge,
+                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, entryY - 9)) },
+              ]}
+            >
+              <Text style={styles.entryBadgeText}>{`Entry ${formatUsd(validEntry)}`}</Text>
+            </View>
+          ) : null}
+
           {lastPoint ? (
             <Animated.View
               pointerEvents="none"
@@ -691,7 +747,9 @@ export function DraggableTargetChart({
       </GestureDetector>
 
       <View testID="draggable-target-legend" style={styles.legendRow}>
-        <Text style={styles.legendText}>● Live · ○ Target</Text>
+        <Text style={styles.legendText}>
+          {validEntry !== null ? '● Live · ○ Target · ┈ Entry' : '● Live · ○ Target'}
+        </Text>
       </View>
 
       <View style={styles.presetsRow}>
@@ -802,6 +860,22 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '800',
     color: SUNLIT_COLORS.dangerFg,
+  },
+  entryBadge: {
+    position: 'absolute',
+    left: PAD_HORIZONTAL + 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: 1,
+    backgroundColor: 'rgba(238, 242, 255, 0.94)',
+    borderColor: 'rgba(99, 102, 241, 0.42)',
+  },
+  entryBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#4338CA',
+    ...TABULAR_NUMS_STYLE,
   },
   livePulseRing: {
     position: 'absolute',

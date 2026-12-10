@@ -4,6 +4,7 @@ import { DemoVideoTheater } from './components/DemoVideoTheater';
 import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
 import { LiveSellCheckHero } from './components/LiveSellCheckHero';
 import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
+import { PortfolioTriageSection } from './components/PortfolioTriageSection';
 import { ProductWalkthrough } from './components/ProductWalkthrough';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
@@ -84,6 +85,7 @@ export function App() {
         ) : (
           <main>
             <LiveSellCheckHero selectedMint={selectedMint} onSelectMint={setSelectedMint} />
+            <PortfolioTriageSection onSelectMint={handleTrackRecordSelectMint} />
             <LiveTrackRecordSection onSelectMint={handleTrackRecordSelectMint} />
             <ProductWalkthrough />
             <DemoVideoTheater />

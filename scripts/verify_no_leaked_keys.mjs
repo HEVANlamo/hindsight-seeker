@@ -89,7 +89,12 @@ const HEADER_PRO = ['x', 'cg', 'pro', 'api', 'key'].join('-');
 const HEADER_DEMO = ['x', 'cg', 'demo', 'api', 'key'].join('-');
 const HEADER_X_API_KEY = ['x', 'api', 'key'].join('-');
 const ENV_CG_KEY = ['COINGECKO', 'API', 'KEY'].join('_');
+const ENV_CG_PRO_KEY = ['COINGECKO', 'PRO', 'API', 'KEY'].join('_');
+const ENV_CG_DEMO_KEY = ['COINGECKO', 'DEMO', 'API', 'KEY'].join('_');
 const ENV_RPC_URL = ['SOLANA', 'MAINNET', 'RPC', 'URL'].join('_');
+const ENV_HELIUS_RPC_URL = ['HELIUS', 'RPC', 'URL'].join('_');
+const ENV_JUPITER_KEY = ['JUPITER', 'API', 'KEY'].join('_');
+const ENV_JUP_KEY = ['JUP', 'API', 'KEY'].join('_');
 const ENV_BIRDEYE_KEY = ['BIRDEYE', 'API', 'KEY'].join('_');
 const ENV_HELIUS_KEY = ['HELIUS', 'API', 'KEY'].join('_');
 const ENV_SOLSCAN_KEY = ['SOLSCAN', 'API', 'KEY'].join('_');
@@ -99,6 +104,7 @@ const ENV_CF_SHORT_TOKEN = ['CF', 'API', 'TOKEN'].join('_');
 const ENV_CF_KEY = ['CLOUDFLARE', 'API', 'KEY'].join('_');
 const ENV_EXPO_TOKEN = ['EXPO', 'TOKEN'].join('_');
 const ENV_EXPO_ACCESS_TOKEN = ['EXPO', 'ACCESS', 'TOKEN'].join('_');
+const ENV_EAS_TOKEN = ['EAS', 'TOKEN'].join('_');
 
 const PLACEHOLDER_VALUE_RE =
   /^(?:your[_-]|example|placeholder|dummy|mock|fake|test[_-]|changeme|xxx|<[^>]+>|\$\{|ExponentPushToken)/i;
@@ -111,6 +117,22 @@ const PRIVATE_RPC_RULES = [
   {
     name: 'Helius XYZ private RPC URL',
     regex: /rpc\.helius\.xyz[^\s"'`]*(?:api[-_]?key=([A-Za-z0-9_-]{8,})|\/([A-Za-z0-9_-]{12,}))/gi,
+  },
+  {
+    name: 'Helius API URL with embedded key',
+    regex: /api(?:-[a-z]+)?\.helius\.xyz[^\s"'`]*[?&]api[-_]?key=([A-Za-z0-9_-]{8,})/gi,
+  },
+  {
+    name: 'Jupiter API URL with embedded key',
+    regex: /api\.jup\.ag[^\s"'`]*[?&]api[-_]?key=([A-Za-z0-9_-]{8,})/gi,
+  },
+  {
+    name: 'CoinGecko query param API key',
+    regex: /coingecko\.com[^\s"'`]*[?&]x_cg_(?:pro|demo)_api_key=([A-Za-z0-9_-]{12,})/gi,
+  },
+  {
+    name: 'Birdeye query param API key',
+    regex: /birdeye\.so[^\s"'`]*[?&]api[-_]?key=([A-Za-z0-9_-]{12,})/gi,
   },
   {
     name: 'Alchemy private RPC URL',
@@ -150,7 +172,16 @@ const HARDCODED_RPC_ASSIGN_RE = new RegExp(
   'gi',
 );
 
+const HARDCODED_HELIUS_RPC_ASSIGN_RE = new RegExp(
+  `${ENV_HELIUS_RPC_URL}[ \\t]*[:=][ \\t]*['"\`]?(https?:\\/\\/[^\\s'"\`]+)['"\`]?`,
+  'gi',
+);
+
 const THIRD_PARTY_ENV_RULES = [
+  ENV_CG_PRO_KEY,
+  ENV_CG_DEMO_KEY,
+  ENV_JUPITER_KEY,
+  ENV_JUP_KEY,
   ENV_BIRDEYE_KEY,
   ENV_HELIUS_KEY,
   ENV_SOLSCAN_KEY,
@@ -160,6 +191,7 @@ const THIRD_PARTY_ENV_RULES = [
   ENV_CF_KEY,
   ENV_EXPO_TOKEN,
   ENV_EXPO_ACCESS_TOKEN,
+  ENV_EAS_TOKEN,
 ].map((envName) => ({
   envName,
   regex: new RegExp(
@@ -177,6 +209,14 @@ const BIRDEYE_X_API_KEY_RE = new RegExp(
   `birdeye[^\\n]{0,80}${HEADER_X_API_KEY}['"\`]?[ \\t]*[:=][ \\t]*['"\`]([A-Za-z0-9._-]{16,})['"\`]`,
   'gi',
 );
+
+const JUPITER_X_API_KEY_RE = new RegExp(
+  `(?:jup\\.ag|jupiter)[^\\n]{0,80}${HEADER_X_API_KEY}['"\`]?[ \\t]*[:=][ \\t]*['"\`]([A-Za-z0-9._-]{16,})['"\`]`,
+  'gi',
+);
+
+const EXPO_BEARER_TOKEN_RE =
+  /expo\.dev[^\n]{0,80}Authorization['"`]?[ \t]*[:=][ \t]*['"`]Bearer[ \t]+([A-Za-z0-9._-]{20,})['"`]/gi;
 
 const SOLANA_JSON_KEYPAIR_RE =
   /(?:^|[\s:=])\[\s*(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*){63}(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*\]/g;
@@ -258,7 +298,7 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
     }
   }
 
-  // 6. Hardcoded non-public SOLANA_MAINNET_RPC_URL assignments
+  // 6. Hardcoded non-public SOLANA_MAINNET_RPC_URL / HELIUS_RPC_URL assignments
   for (const match of content.matchAll(HARDCODED_RPC_ASSIGN_RE)) {
     const url = match[1] ?? '';
     if (!isPlaceholder(url) && !isPublicSolanaRpc(url)) {
@@ -269,8 +309,18 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
       });
     }
   }
+  for (const match of content.matchAll(HARDCODED_HELIUS_RPC_ASSIGN_RE)) {
+    const url = match[1] ?? '';
+    if (!isPlaceholder(url) && !isPublicSolanaRpc(url)) {
+      findings.push({
+        location,
+        rule: `Non-public ${ENV_HELIUS_RPC_URL} assignment`,
+        sample: url.slice(0, 48),
+      });
+    }
+  }
 
-  // 7. Hardcoded third-party & infra API keys/tokens (Birdeye, Helius, Solscan, CryptoPanic, Cloudflare, Expo)
+  // 7. Hardcoded third-party & infra API keys/tokens (CoinGecko, Jupiter, Birdeye, Helius, Solscan, CryptoPanic, Cloudflare, Expo/EAS)
   for (const rule of THIRD_PARTY_ENV_RULES) {
     for (const match of content.matchAll(rule.regex)) {
       const val = match[1] ?? '';
@@ -284,7 +334,7 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
     }
   }
 
-  // 8. Birdeye / 32-hex x-api-key header literals
+  // 8. Birdeye / Jupiter x-api-key header literals & Expo Bearer tokens
   for (const match of content.matchAll(X_API_KEY_HEX32_RE)) {
     const val = match[1] ?? '';
     if (!isPlaceholder(val)) {
@@ -302,6 +352,26 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
         location,
         rule: `Hardcoded Birdeye ${HEADER_X_API_KEY} header value`,
         sample: `${HEADER_X_API_KEY}: ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(JUPITER_X_API_KEY_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: `Hardcoded Jupiter ${HEADER_X_API_KEY} header value`,
+        sample: `${HEADER_X_API_KEY}: ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(EXPO_BEARER_TOKEN_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded Expo Bearer token',
+        sample: `Bearer ${val.slice(0, 8)}...`,
       });
     }
   }
@@ -341,7 +411,12 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
       { re: new RegExp(HEADER_PRO, 'i'), label: `Forbidden mobile reference to ${HEADER_PRO}` },
       { re: new RegExp(HEADER_DEMO, 'i'), label: `Forbidden mobile reference to ${HEADER_DEMO}` },
       { re: new RegExp(ENV_CG_KEY), label: `Forbidden mobile reference to ${ENV_CG_KEY}` },
+      { re: new RegExp(ENV_CG_PRO_KEY), label: `Forbidden mobile reference to ${ENV_CG_PRO_KEY}` },
+      { re: new RegExp(ENV_CG_DEMO_KEY), label: `Forbidden mobile reference to ${ENV_CG_DEMO_KEY}` },
       { re: new RegExp(ENV_RPC_URL), label: `Forbidden mobile reference to ${ENV_RPC_URL}` },
+      { re: new RegExp(ENV_HELIUS_RPC_URL), label: `Forbidden mobile reference to ${ENV_HELIUS_RPC_URL}` },
+      { re: new RegExp(ENV_JUPITER_KEY), label: `Forbidden mobile reference to ${ENV_JUPITER_KEY}` },
+      { re: new RegExp(ENV_JUP_KEY), label: `Forbidden mobile reference to ${ENV_JUP_KEY}` },
       { re: new RegExp(ENV_BIRDEYE_KEY), label: `Forbidden mobile reference to ${ENV_BIRDEYE_KEY}` },
       { re: new RegExp(ENV_HELIUS_KEY), label: `Forbidden mobile reference to ${ENV_HELIUS_KEY}` },
       { re: new RegExp(ENV_SOLSCAN_KEY), label: `Forbidden mobile reference to ${ENV_SOLSCAN_KEY}` },
@@ -351,6 +426,7 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
       { re: new RegExp(ENV_CF_KEY), label: `Forbidden mobile reference to ${ENV_CF_KEY}` },
       { re: new RegExp(ENV_EXPO_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_TOKEN}` },
       { re: new RegExp(ENV_EXPO_ACCESS_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_ACCESS_TOKEN}` },
+      { re: new RegExp(ENV_EAS_TOKEN), label: `Forbidden mobile reference to ${ENV_EAS_TOKEN}` },
     ];
     for (const check of forbiddenMobileRefs) {
       if (check.re.test(content)) {

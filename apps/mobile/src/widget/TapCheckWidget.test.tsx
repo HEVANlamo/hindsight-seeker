@@ -577,6 +577,7 @@ describe('TapCheckWidget', () => {
     const snap = snapshotFromTokenAudit(v5Audit)
     expect(snap).toMatchObject({
       neuralAction: 'TAKE_PROFIT',
+      actionLabel: 'Take Profit',
       dropProb24hPct: 68,
       agreementCount: 3,
       tp1Usd: 1.62,
@@ -590,6 +591,7 @@ describe('TapCheckWidget', () => {
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
     const texts = textNodes.map((n) => n.props.text)
     expect(texts).toContain('Take Profit')
+    expect(texts).toContain('24h Risk 68%')
     expect(texts).toContain('Target $1.62 · Stop $1.35')
     expect(texts).toContain('3/3 · 68% 24h Risk')
 
@@ -597,6 +599,43 @@ describe('TapCheckWidget', () => {
     expect(svgStr).toContain('stroke-dasharray="4,3"')
     expect(svgStr).toContain('stroke-dasharray="3,3"')
     expect(svgStr).toContain('stroke="#DC2626"')
+
+    const cgNode = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
+    expect(cgNode?.props.clickAction).toBe('OPEN_URI')
+    expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
+  })
+
+  it('renders actionLabel + 24h Risk badge even when neuralAction and agreementCount are omitted, keeping CoinGecko OPEN_URI and fontSize >= 10', async () => {
+    const directSnapshot = await savePinnedWidgetSnapshot({
+      mint: SAMPLE_MINTS.BONK,
+      symbol: 'BONK',
+      name: 'Bonk',
+      priceUsd: 0.000024,
+      priceChange24hPct: -11.4,
+      riskScore: 42,
+      overallStatus: 'DANGER',
+      actionLabel: 'Exit Risk',
+      dropProb24hPct: 74,
+      sparklinePrices: [0.00003, 0.000028, 0.000026, 0.000024],
+      updatedAt: '2026-12-10T09:00:00.000Z',
+    })
+
+    expect(directSnapshot.actionLabel).toBe('Exit Risk')
+    expect(directSnapshot.dropProb24hPct).toBe(74)
+    expect(await getPinnedWidgetSnapshot()).toEqual(directSnapshot)
+
+    const tree = expandElementTree(
+      React.createElement(TapCheckWidget, { snapshot: directSnapshot }),
+    )
+    const textNodes = tree.filter((n) => typeof n.props.text === 'string')
+    const texts = textNodes.map((n) => n.props.text)
+    expect(texts).toContain('Exit Risk')
+    expect(texts).toContain('24h Risk 74%')
+    expect(texts).toContain('74% 24h Risk')
+
+    for (const node of textNodes) {
+      expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
+    }
 
     const cgNode = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
     expect(cgNode?.props.clickAction).toBe('OPEN_URI')

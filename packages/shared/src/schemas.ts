@@ -730,7 +730,13 @@ export const SeekerVerifyResponseSchema = z.object({
 });
 export type SeekerVerifyResponse = z.infer<typeof SeekerVerifyResponseSchema>;
 
-export const AlertMetricSchema = z.enum(['price_usd', 'liquidity_usd', 'risk_score']);
+export const AlertMetricSchema = z.enum([
+  'price_usd',
+  'liquidity_usd',
+  'risk_score',
+  'drop_prob_24h',
+  'drop_prob_4h',
+]);
 export type AlertMetric = z.infer<typeof AlertMetricSchema>;
 
 export const AlertConditionSchema = z.enum(['above', 'below']);
@@ -857,3 +863,115 @@ export const TokenSearchResponseSchema = z.object({
   stale: z.boolean().optional(),
 });
 export type TokenSearchResponse = z.infer<typeof TokenSearchResponseSchema>;
+
+export const ExitLadderTrancheIdSchema = z.enum(['NOW', 'TARGET_1', 'TARGET_2']);
+export type ExitLadderTrancheId = z.infer<typeof ExitLadderTrancheIdSchema>;
+
+export const ExitLadderTrancheSchema = z.object({
+  id: ExitLadderTrancheIdSchema,
+  label: z.string(),
+  targetPriceUsd: z.number().positive(),
+  priceDeltaPct: z.number(),
+  sellPct: z.number().min(0).max(100),
+  grossUsd: z.number().nonnegative().nullable(),
+  estimatedSlippagePct: z.number().min(0).max(100).nullable(),
+  netReceiveUsd: z.number().nonnegative().nullable(),
+  rationale: z.string(),
+});
+export type ExitLadderTranche = z.infer<typeof ExitLadderTrancheSchema>;
+
+export const ExitClipSplitSchema = z.object({
+  recommendedClips: z.number().int().min(2).max(20),
+  clipSizeUsd: z.number().positive(),
+  singleShotSlippagePct: z.number().min(0).max(100),
+  perClipSlippagePct: z.number().min(0).max(100),
+  estimatedSlippageSavedUsd: z.number().nonnegative(),
+  clipAdvice: z.string(),
+});
+export type ExitClipSplit = z.infer<typeof ExitClipSplitSchema>;
+
+export const ExitLadderPlanSchema = z.object({
+  available: z.boolean(),
+  currentPriceUsd: z.number().positive(),
+  entryPriceUsd: z.number().positive(),
+  positionUsd: z.number().positive().nullable(),
+  unrealizedPnlPct: z.number(),
+  recommendation: EnsembleActionSchema,
+  initialsRecoverySellPct: z.number().min(1).max(95).nullable(),
+  initialsRecoverySellUsd: z.number().nonnegative().nullable(),
+  remainingRunnerUsd: z.number().nonnegative().nullable(),
+  roundTripWarning: z.string().nullable(),
+  stopFloorUsd: z.number().positive().nullable(),
+  totalPlannedSellPct: z.number().min(0).max(100),
+  moonbagPct: z.number().min(0).max(100),
+  moonbagUsd: z.number().nonnegative().nullable(),
+  totalGrossUsd: z.number().nonnegative().nullable(),
+  totalEstimatedSlippagePct: z.number().min(0).max(100).nullable(),
+  totalNetReceiveUsd: z.number().nonnegative().nullable(),
+  tranches: z.array(ExitLadderTrancheSchema).length(3),
+  clipSplit: ExitClipSplitSchema.nullable(),
+  plainSummary: z.string(),
+});
+export type ExitLadderPlan = z.infer<typeof ExitLadderPlanSchema>;
+
+export const PortfolioTriageBucketSchema = z.enum([
+  'EXIT_NOW',
+  'TRIM_PROFIT',
+  'WATCH_RISK',
+  'HOLD',
+]);
+export type PortfolioTriageBucket = z.infer<typeof PortfolioTriageBucketSchema>;
+
+export const PortfolioTriageItemSchema = z.object({
+  mint: z.string(),
+  symbol: z.string(),
+  name: z.string().nullable(),
+  balanceUi: z.number().nonnegative(),
+  valueUsd: z.number().nonnegative(),
+  priceUsd: z.number().positive().nullable(),
+  triageBucket: PortfolioTriageBucketSchema,
+  urgencyScore: z.number().int().min(0).max(100),
+  action: EnsembleActionSchema.nullable(),
+  dropProb24hPct: z.number().min(0).max(100).nullable(),
+  dropProb4hPct: z.number().min(0).max(100).nullable(),
+  estimatedSlippagePct: z.number().min(0).max(100).nullable(),
+  estimatedNetExitUsd: z.number().nonnegative(),
+  liquidityUsd: z.number().nonnegative().nullable(),
+  rugCritical: z.boolean(),
+  reason: z.string(),
+});
+export type PortfolioTriageItem = z.infer<typeof PortfolioTriageItemSchema>;
+
+export const PortfolioTriageResponseSchema = z.object({
+  items: z.array(PortfolioTriageItemSchema),
+  totalValueUsd: z.number().nonnegative(),
+  atRiskValueUsd: z.number().nonnegative(),
+  estimatedTotalNetExitUsd: z.number().nonnegative(),
+  urgentCount: z.number().int().nonnegative(),
+  headline: z.string(),
+  evaluatedAt: z.string(),
+});
+export type PortfolioTriageResponse = z.infer<typeof PortfolioTriageResponseSchema>;
+
+export const TriggerOrderSideSchema = z.enum(['TAKE_PROFIT', 'STOP_LOSS', 'LIMIT_SELL']);
+export type TriggerOrderSide = z.infer<typeof TriggerOrderSideSchema>;
+
+export const TriggerOrderPreviewSchema = z.object({
+  mint: z.string().min(1),
+  symbol: z.string().min(1).max(24),
+  outputMint: z.string().min(1),
+  outputSymbol: z.string().min(1).max(24),
+  side: TriggerOrderSideSchema,
+  sellPct: z.number().min(0).max(100),
+  triggerPriceUsd: z.number().positive(),
+  currentPriceUsd: z.number().positive(),
+  priceDeltaPct: z.number(),
+  estimatedGrossUsd: z.number().nonnegative().nullable(),
+  estimatedNetUsd: z.number().nonnegative().nullable(),
+  makingAmountAtomic: z.string().regex(/^[1-9][0-9]*$/).nullable().optional(),
+  takingAmountAtomic: z.string().regex(/^[1-9][0-9]*$/).nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+  provider: z.enum(['jupiter_trigger', 'alert_only']),
+  note: z.string(),
+});
+export type TriggerOrderPreview = z.infer<typeof TriggerOrderPreviewSchema>;

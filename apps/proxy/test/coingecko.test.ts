@@ -1103,8 +1103,22 @@ describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
     const solPool = 'Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE';
 
     const hourly120 = Array.from({ length: 120 }, (_, i) => {
-      const c = Number((0.50 * Math.exp(Math.sin(i / 7) * 0.32)).toFixed(6));
-      return [nowSec - (120 - i) * 3600, c * 0.99, c * 1.02, c * 0.98, c, 25_000 + i * 100];
+      const phase =
+        i < 55
+          ? 0.5
+          : i < 72
+            ? 0.5 * Math.pow(1.045, i - 55)
+            : 0.5 * Math.pow(1.045, 17) * Math.pow(0.985, i - 72);
+      const c = Number(phase.toFixed(6));
+      const isBlowoff = i >= 65 && i <= 75;
+      return [
+        nowSec - (120 - i) * 3600,
+        c * (isBlowoff ? 0.96 : 0.995),
+        c * (isBlowoff ? 1.09 : 1.015),
+        c * (isBlowoff ? 0.95 : 0.99),
+        c,
+        isBlowoff ? 180_000 : 25_000 + i * 100,
+      ];
     });
     const daily30 = Array.from({ length: 30 }, (_, i) => [
       nowSec - (30 - i) * 86400,

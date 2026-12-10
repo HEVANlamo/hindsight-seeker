@@ -22,6 +22,7 @@ export interface TapCheckWidgetSnapshot {
   overallStatus: OverallRiskStatus | null
   exitBadge?: ExitTimingShortBadge | null
   neuralAction?: EnsembleAction | null
+  actionLabel?: string | null
   dropProb24hPct?: number | null
   agreementCount?: number | null
   tp1Usd?: number | null
@@ -39,6 +40,8 @@ export interface TapCheckWidgetSnapshot {
   activeAlertsCount?: number | null
   updatedAt: string
 }
+
+export type PinnedWidgetSnapshot = TapCheckWidgetSnapshot
 
 export interface TapCheckWidgetProps {
   snapshot: TapCheckWidgetSnapshot | null
@@ -183,6 +186,52 @@ function getNeuralActionPalette(action: EnsembleAction): {
         spark: '#5B6475',
       }
   }
+}
+
+function getActionLabelPalette(label: string): {
+  label: string
+  bg: HexColor
+  border: HexColor
+  text: HexColor
+  spark: HexColor
+} {
+  const normalized = label.trim().toLowerCase()
+  if (normalized === 'take profit') {
+    return getNeuralActionPalette('TAKE_PROFIT')
+  }
+  if (normalized === 'trim') {
+    return getNeuralActionPalette('SCALE_OUT')
+  }
+  if (normalized === 'exit risk') {
+    return getNeuralActionPalette('STOP_LOSS_RISK')
+  }
+  if (normalized === 'hold') {
+    return getNeuralActionPalette('HOLD')
+  }
+  if (normalized === 'wait') {
+    return getNeuralActionPalette('WAIT_NO_EDGE')
+  }
+  return {
+    label: label.trim(),
+    bg: '#EFF6FF',
+    border: '#BFDBFE',
+    text: '#1D4ED8',
+    spark: '#007AFF',
+  }
+}
+
+function getRiskPillPalette(dropProb24hPct: number): {
+  bg: HexColor
+  border: HexColor
+  text: HexColor
+} {
+  if (dropProb24hPct >= 60) {
+    return { bg: '#FFE4E6', border: '#FDA4AF', text: '#B91C1C' }
+  }
+  if (dropProb24hPct >= 45) {
+    return { bg: '#FEF3C7', border: '#FCD34D', text: '#B45309' }
+  }
+  return { bg: '#DCFCE7', border: '#86EFAC', text: '#15803D' }
 }
 
 function getStatusColors(status: OverallRiskStatus | null): {
@@ -338,6 +387,20 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
   const exitBadgePalette = exitBadge ? getExitBadgePalette(exitBadge) : null
   const neuralAction = snapshot?.neuralAction ?? null
   const neuralPalette = neuralAction ? getNeuralActionPalette(neuralAction) : null
+  const explicitActionLabel =
+    typeof snapshot?.actionLabel === 'string' && snapshot.actionLabel.trim().length > 0
+      ? snapshot.actionLabel.trim()
+      : null
+  const resolvedActionPalette =
+    neuralPalette ?? (explicitActionLabel ? getActionLabelPalette(explicitActionLabel) : null)
+  const resolvedActionLabel = explicitActionLabel ?? resolvedActionPalette?.label ?? null
+
+  const dropProb24hRounded =
+    typeof snapshot?.dropProb24hPct === 'number' && Number.isFinite(snapshot.dropProb24hPct)
+      ? Math.max(0, Math.min(100, Math.round(snapshot.dropProb24hPct)))
+      : null
+  const riskPalette =
+    dropProb24hRounded !== null ? getRiskPillPalette(dropProb24hRounded) : null
 
   const activeTargetPriceUsd =
     typeof snapshot?.activeTargetPriceUsd === 'number' &&
@@ -382,8 +445,8 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
     }
   }
 
-  const badgePalette = neuralPalette
-    ? neuralPalette
+  const badgePalette = resolvedActionPalette
+    ? resolvedActionPalette
     : targetBadgePalette
       ? targetBadgePalette
       : missedUsd !== null && missedUsd !== 0
@@ -392,8 +455,8 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
           ? exitBadgePalette
           : statusPalette
 
-  const badgeText = neuralPalette
-    ? neuralPalette.label
+  const badgeText = resolvedActionLabel
+    ? resolvedActionLabel
     : targetBadgeText
       ? targetBadgeText
       : missedUsd !== null && missedUsd !== 0
@@ -439,8 +502,8 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         : `Best ${endlessBest}`
       : null
 
-  const sparklineStroke: HexColor = neuralPalette
-    ? neuralPalette.spark
+  const sparklineStroke: HexColor = resolvedActionPalette
+    ? resolvedActionPalette.spark
     : exitBadgePalette
       ? exitBadgePalette.spark
       : snapshot?.overallStatus === 'SAFE' ||
@@ -462,7 +525,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
     : null
 
   const neuralTargetSubtitle =
-    neuralAction && (tpRailUsd !== null || slRailUsd !== null)
+    (neuralAction || explicitActionLabel) && (tpRailUsd !== null || slRailUsd !== null)
       ? tpRailUsd !== null && slRailUsd !== null
         ? `Target ${formatPriceUsd(tpRailUsd)} · Stop ${formatPriceUsd(slRailUsd)}`
         : tpRailUsd !== null
@@ -473,12 +536,11 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
   const subtitleText = snapshot?.tagline ?? neuralTargetSubtitle ?? snapshot?.name ?? '24h Forecast'
 
   const agreementFooterText =
-    neuralPalette &&
+    resolvedActionPalette &&
     typeof snapshot?.agreementCount === 'number' &&
     Number.isFinite(snapshot.agreementCount) &&
-    typeof snapshot?.dropProb24hPct === 'number' &&
-    Number.isFinite(snapshot.dropProb24hPct)
-      ? `${Math.round(snapshot.agreementCount)}/3 · ${Math.round(snapshot.dropProb24hPct)}% 24h Risk`
+    dropProb24hRounded !== null
+      ? `${Math.round(snapshot.agreementCount)}/3 · ${dropProb24hRounded}% 24h Risk`
       : null
 
   const mainClickProps = snapshot?.mint
@@ -542,27 +604,61 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         </FlexWidget>
 
         <FlexWidget
-          {...badgeClickProps}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            backgroundColor: badgePalette.bg,
-            borderColor: badgePalette.border,
-            borderWidth: 1,
-            borderRadius: 10,
-            paddingHorizontal: 9,
-            paddingVertical: 4,
+            flexGap: 4,
           }}
         >
-          <TextWidget
-            text={badgeText}
-            maxLines={1}
+          {dropProb24hRounded !== null && riskPalette ? (
+            <FlexWidget
+              {...mainClickProps}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                backgroundColor: riskPalette.bg,
+                borderColor: riskPalette.border,
+                borderWidth: 1,
+                borderRadius: 10,
+                paddingHorizontal: 7,
+                paddingVertical: 4,
+              }}
+            >
+              <TextWidget
+                text={`24h Risk ${dropProb24hRounded}%`}
+                maxLines={1}
+                style={{
+                  fontSize: 10,
+                  fontWeight: '700',
+                  color: riskPalette.text,
+                }}
+              />
+            </FlexWidget>
+          ) : null}
+
+          <FlexWidget
+            {...badgeClickProps}
             style={{
-              fontSize: 11,
-              fontWeight: '700',
-              color: badgePalette.text,
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: badgePalette.bg,
+              borderColor: badgePalette.border,
+              borderWidth: 1,
+              borderRadius: 10,
+              paddingHorizontal: 9,
+              paddingVertical: 4,
             }}
-          />
+          >
+            <TextWidget
+              text={badgeText}
+              maxLines={1}
+              style={{
+                fontSize: 11,
+                fontWeight: '700',
+                color: badgePalette.text,
+              }}
+            />
+          </FlexWidget>
         </FlexWidget>
       </FlexWidget>
 
@@ -649,14 +745,24 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
               color: '#007AFF',
             }}
           />
-        ) : agreementFooterText && neuralPalette ? (
+        ) : agreementFooterText && resolvedActionPalette ? (
           <TextWidget
             text={agreementFooterText}
             maxLines={1}
             style={{
               fontSize: 10,
               fontWeight: '700',
-              color: neuralPalette.text,
+              color: resolvedActionPalette.text,
+            }}
+          />
+        ) : dropProb24hRounded !== null && riskPalette ? (
+          <TextWidget
+            text={`${dropProb24hRounded}% 24h Risk`}
+            maxLines={1}
+            style={{
+              fontSize: 10,
+              fontWeight: '700',
+              color: riskPalette.text,
             }}
           />
         ) : exitChip ? (

@@ -2,10 +2,6 @@ import {
   RISK_THRESHOLDS,
   SAMPLE_MINTS,
   isValidSolanaAddress,
-  type AlertMetric,
-  type AlertRule,
-  type AlertsListResponse,
-  type CreateAlertRequest,
   type TokenAuditResponse,
 } from '@tapcheck/shared';
 import { AppError, resolveCoingeckoMode, type Env } from '../types';
@@ -19,11 +15,50 @@ import {
 } from './coingecko';
 import { getWalletEntitlementTier } from './seeker';
 
+export type ProxyAlertMetric =
+  | 'price_usd'
+  | 'liquidity_usd'
+  | 'risk_score'
+  | 'drop_prob_24h'
+  | 'drop_prob_4h';
+
+export type ProxyAlertCondition = 'above' | 'below';
+
+export interface ProxyAlertRule {
+  id: string;
+  walletAddress: string;
+  mint: string;
+  symbol?: string;
+  metric: ProxyAlertMetric;
+  condition: ProxyAlertCondition;
+  threshold: number;
+  active: boolean;
+  createdAt: string;
+  lastTriggeredAt?: string | null;
+}
+
+export interface ProxyCreateAlertRequest {
+  walletAddress: string;
+  mint: string;
+  symbol?: string;
+  metric: ProxyAlertMetric;
+  condition: ProxyAlertCondition;
+  threshold: number;
+  expoPushToken?: string;
+}
+
+export interface ProxyAlertsListResponse {
+  walletAddress: string;
+  tier: 'SEEKER_PRO' | 'FREE';
+  maxRules: number | null;
+  rules: ProxyAlertRule[];
+}
+
 export const EXPO_PUSH_SEND_URL = 'https://exp.host/--/api/v2/push/send';
 export const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 const ACTIVE_WALLETS_KV_KEY = 'alerts:active_wallets';
 
-const memAlertsByWallet = new Map<string, AlertRule[]>();
+const memAlertsByWallet = new Map<string, ProxyAlertRule[]>();
 const memAlertIndex = new Map<string, string>();
 const memPushTokensByWallet = new Map<string, string>();
 const memActiveWallets = new Set<string>();
@@ -31,6 +66,7 @@ const memActiveWallets = new Set<string>();
 export interface AlertEvaluationOptions extends CoingeckoServiceOptions {
   nowFn?: () => number;
   expoPushUrl?: string;
+  getTokenAuditFn?: typeof getTokenAudit;
 }
 
 export interface AlertEvaluationSummary {
@@ -52,11 +88,17 @@ function pushTokenKey(walletAddress: string): string {
   return `push_token:${walletAddress}`;
 }
 
-const VALID_ALERT_METRICS = new Set<AlertMetric>(['price_usd', 'liquidity_usd', 'risk_score']);
+export const VALID_ALERT_METRICS = new Set<ProxyAlertMetric>([
+  'price_usd',
+  'liquidity_usd',
+  'risk_score',
+  'drop_prob_24h',
+  'drop_prob_4h',
+]);
 
-function isValidAlertRule(value: unknown): value is AlertRule {
+function isValidAlertRule(value: unknown): value is ProxyAlertRule {
   if (!value || typeof value !== 'object') return false;
-  const r = value as Partial<AlertRule>;
+  const r = value as Partial<ProxyAlertRule>;
   return (
     typeof r.id === 'string' &&
     r.id.trim().length > 0 &&
@@ -65,7 +107,7 @@ function isValidAlertRule(value: unknown): value is AlertRule {
     typeof r.mint === 'string' &&
     isValidSolanaAddress(r.mint) &&
     typeof r.metric === 'string' &&
-    VALID_ALERT_METRICS.has(r.metric as AlertMetric) &&
+    VALID_ALERT_METRICS.has(r.metric as ProxyAlertMetric) &&
     (r.condition === 'above' || r.condition === 'below') &&
     typeof r.threshold === 'number' &&
     Number.isFinite(r.threshold) &&
@@ -73,7 +115,7 @@ function isValidAlertRule(value: unknown): value is AlertRule {
   );
 }
 
-async function readWalletAlerts(walletAddress: string, kv?: KVNamespace): Promise<AlertRule[]> {
+async function readWalletAlerts(walletAddress: string, kv?: KVNamespace): Promise<ProxyAlertRule[]> {
   const key = `alerts:${walletAddress}`;
   if (kv) {
     const kvVal = await kv.get<unknown[]>(key, 'json').catch(() => null);
@@ -94,7 +136,7 @@ async function readWalletAlerts(walletAddress: string, kv?: KVNamespace): Promis
 
 async function writeWalletAlerts(
   walletAddress: string,
-  rules: AlertRule[],
+  rules: ProxyAlertRule[],
   kv?: KVNamespace,
 ): Promise<void> {
   const key = `alerts:${walletAddress}`;
@@ -194,7 +236,7 @@ export async function registerPushToken(
 export async function listWalletAlerts(
   walletAddress: string,
   env: Env,
-): Promise<AlertsListResponse> {
+): Promise<ProxyAlertsListResponse> {
   if (!isValidSolanaAddress(walletAddress)) {
     throw new AppError(400, 'INVALID_ADDRESS', 'Invalid Solana wallet address');
   }
@@ -213,9 +255,9 @@ export async function listWalletAlerts(
 }
 
 export async function createWalletAlert(
-  req: CreateAlertRequest,
+  req: ProxyCreateAlertRequest,
   env: Env,
-): Promise<{ rule: AlertRule; list: AlertsListResponse }> {
+): Promise<{ rule: ProxyAlertRule; list: ProxyAlertsListResponse }> {
   const [tier, existing] = await Promise.all([
     getWalletEntitlementTier(req.walletAddress, env),
     readWalletAlerts(req.walletAddress, env.TAPCHECK_KV),
@@ -233,7 +275,7 @@ export async function createWalletAlert(
     );
   }
 
-  const rule: AlertRule = {
+  const rule: ProxyAlertRule = {
     id: crypto.randomUUID(),
     walletAddress: req.walletAddress,
     mint: req.mint,
@@ -326,18 +368,21 @@ function formatPriceUsd(value: number): string {
   return `$${value.toPrecision(4)}`;
 }
 
-function formatMetricValue(metric: AlertMetric, value: number): string {
+function formatMetricValue(metric: ProxyAlertMetric, value: number): string {
   if (metric === 'price_usd') {
     return formatPriceUsd(value);
   }
   if (metric === 'liquidity_usd') {
     return `$${Math.round(value).toLocaleString('en-US')}`;
   }
+  if (metric === 'drop_prob_24h' || metric === 'drop_prob_4h') {
+    return `${Math.round(value)}%`;
+  }
   return `${Math.round(value)}/100`;
 }
 
 export function formatAlertNotification(
-  rule: Pick<AlertRule, 'mint' | 'symbol' | 'metric' | 'condition' | 'threshold'>,
+  rule: Pick<ProxyAlertRule, 'mint' | 'symbol' | 'metric' | 'condition' | 'threshold'>,
   currentVal: number,
 ): { title: string; body: string } {
   const label = rule.symbol?.trim() || rule.mint.slice(0, 6);
@@ -367,6 +412,20 @@ export function formatAlertNotification(
     return {
       title: `${label} liquidity ${rule.condition} ${thresholdStr}`,
       body: `Pool depth is ${currentStr} (${rule.condition} ${thresholdStr}). Check exit slippage.`,
+    };
+  }
+
+  if (rule.metric === 'drop_prob_24h' || rule.metric === 'drop_prob_4h') {
+    const horizon = rule.metric === 'drop_prob_4h' ? '4h' : '24h';
+    if (rule.condition === 'above') {
+      return {
+        title: `${label} ${horizon} drop risk hit ${currentStr}`,
+        body: `${label} ${horizon} drop risk hit ${currentStr} — open Hindsight to trim`,
+      };
+    }
+    return {
+      title: `${label} ${horizon} drop risk cooled to ${currentStr}`,
+      body: `${label} ${horizon} drop risk fell to ${currentStr} (below ${thresholdStr}) — open Hindsight to review`,
     };
   }
 
@@ -467,7 +526,8 @@ export async function evaluateActiveAlertsAndPush(
     };
   }
 
-  const walletRulesMap = new Map<string, AlertRule[]>();
+  const auditFn = opts.getTokenAuditFn ?? getTokenAudit;
+  const walletRulesMap = new Map<string, ProxyAlertRule[]>();
   const priceMints = new Set<string>();
   const auditMints = new Set<string>();
   let evaluatedRules = 0;
@@ -510,7 +570,7 @@ export async function evaluateActiveAlertsAndPush(
     const settledAudits = await Promise.allSettled(
       Array.from(auditMints).map(async (mint) => ({
         mint,
-        audit: await getTokenAudit(mint, env, opts),
+        audit: await auditFn(mint, env, opts),
       })),
     );
     for (const res of settledAudits) {
@@ -539,6 +599,12 @@ export async function evaluateActiveAlertsAndPush(
         currentVal = auditByMint.get(rule.mint)?.primaryPool?.reserveUsd ?? null;
       } else if (rule.metric === 'risk_score') {
         currentVal = auditByMint.get(rule.mint)?.riskScore?.totalScore ?? null;
+      } else if (rule.metric === 'drop_prob_24h') {
+        const forecast = auditByMint.get(rule.mint)?.ensembleForecast;
+        currentVal = forecast?.available ? (forecast.dropProb24hPct ?? null) : null;
+      } else if (rule.metric === 'drop_prob_4h') {
+        const forecast = auditByMint.get(rule.mint)?.ensembleForecast;
+        currentVal = forecast?.available ? (forecast.dropProb4hPct ?? null) : null;
       }
 
       if (currentVal === null || !Number.isFinite(currentVal)) {
@@ -578,7 +644,10 @@ export async function evaluateActiveAlertsAndPush(
         title,
         body,
         data: {
-          type: 'PRICE_ALERT',
+          type:
+            rule.metric === 'drop_prob_24h' || rule.metric === 'drop_prob_4h'
+              ? 'MODEL_RISK_ALERT'
+              : 'PRICE_ALERT',
           ruleId: rule.id,
           mint: rule.mint,
           symbol: rule.symbol ?? null,

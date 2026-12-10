@@ -57,6 +57,30 @@ const CONDITION_OPTIONS: readonly LiquidSegmentOption<AlertCondition>[] = [
   { value: 'above', label: 'Above', testID: 'watch-cond-above' },
 ]
 
+export type WatchAlertMetric = AlertMetric | 'drop_prob_24h' | 'drop_prob_4h'
+
+const METRIC_OPTIONS: readonly LiquidSegmentOption<WatchAlertMetric>[] = [
+  { value: 'price_usd', label: 'Price', testID: 'watch-metric-price' },
+  { value: 'drop_prob_24h', label: '24h Risk', testID: 'watch-metric-drop24h' },
+  { value: 'drop_prob_4h', label: '4h Crash', testID: 'watch-metric-drop4h' },
+]
+
+const RISK_THRESHOLD_PRESETS = [55, 65, 75] as const
+
+function isRiskMetric(metric: string): metric is 'drop_prob_24h' | 'drop_prob_4h' {
+  return metric === 'drop_prob_24h' || metric === 'drop_prob_4h'
+}
+
+function formatRiskRuleLabel(
+  metric: 'drop_prob_24h' | 'drop_prob_4h',
+  condition: AlertCondition,
+  threshold: number,
+): string {
+  const horizon = metric === 'drop_prob_4h' ? '4h' : '24h'
+  const op = condition === 'below' ? '<=' : '>='
+  return `${horizon} Risk ${op} ${Math.round(threshold)}%`
+}
+
 export interface WatchPrefillAlert {
   mint: string
   symbol: string
@@ -143,6 +167,8 @@ export function WatchScreen({
   const [alertsError, setAlertsError] = useState<string | null>(null)
 
   const [priceByMint, setPriceByMint] = useState<Record<string, number>>({})
+  const [dropProb24hByMint, setDropProb24hByMint] = useState<Record<string, number>>({})
+  const [dropProb4hByMint, setDropProb4hByMint] = useState<Record<string, number>>({})
   const [riskByMint, setRiskByMint] = useState<Record<string, number>>({})
   const [decimalsByMint, setDecimalsByMint] = useState<Record<string, number | null>>({})
   const priceByMintRef = useRef<Record<string, number>>({})
@@ -156,7 +182,7 @@ export function WatchScreen({
   const [qrScannerOpen, setQrScannerOpen] = useState(false)
   const [formMint, setFormMint] = useState<string>(SAMPLE_MINTS.JUP)
   const [formSymbol, setFormSymbol] = useState<string>('JUP')
-  const [formMetric, setFormMetric] = useState<AlertMetric>('price_usd')
+  const [formMetric, setFormMetric] = useState<WatchAlertMetric>('price_usd')
   const [formCondition, setFormCondition] = useState<AlertCondition>('above')
   const [formThreshold, setFormThreshold] = useState<string>('')
   const [createBusy, setCreateBusy] = useState(false)
@@ -193,17 +219,35 @@ export function WatchScreen({
     priceByMintRef.current = priceByMint
   }, [priceByMint])
 
+  const applyAuditSnapshot = useCallback((mint: string, audit: TokenAuditResponse | null | undefined) => {
+    if (!audit) return
+    setRiskByMint((prev) => ({ ...prev, [mint]: audit.riskScore.totalScore }))
+    setDecimalsByMint((prev) => ({ ...prev, [mint]: audit.token?.decimals ?? null }))
+    const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null
+    if (forecast) {
+      if (typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)) {
+        const drop24 = forecast.dropProb24hPct
+        setDropProb24hByMint((prev) => ({ ...prev, [mint]: drop24 }))
+      }
+      if (typeof forecast.dropProb4hPct === 'number' && Number.isFinite(forecast.dropProb4hPct)) {
+        const drop4 = forecast.dropProb4hPct
+        setDropProb4hByMint((prev) => ({ ...prev, [mint]: drop4 }))
+      }
+    }
+  }, [])
+
   const hydrateMintPrice = useCallback(async (mint: string): Promise<number | null> => {
     if (!isValidSolanaAddress(mint)) {
       return null
     }
     const cached = await getCachedTokenAudit(mint).catch(() => null)
     const cachedPrice = extractSpotPrice(cached?.audit)
-    if (cached?.audit && cachedPrice !== null) {
-      priceByMintRef.current = { ...priceByMintRef.current, [mint]: cachedPrice }
-      setPriceByMint((prev) => ({ ...prev, [mint]: cachedPrice }))
-      setRiskByMint((prev) => ({ ...prev, [mint]: cached.audit.riskScore.totalScore }))
-      setDecimalsByMint((prev) => ({ ...prev, [mint]: cached.audit.token?.decimals ?? null }))
+    if (cached?.audit) {
+      applyAuditSnapshot(mint, cached.audit)
+      if (cachedPrice !== null) {
+        priceByMintRef.current = { ...priceByMintRef.current, [mint]: cachedPrice }
+        setPriceByMint((prev) => ({ ...prev, [mint]: cachedPrice }))
+      }
     }
 
     try {
@@ -213,14 +257,13 @@ export function WatchScreen({
         priceByMintRef.current = { ...priceByMintRef.current, [mint]: freshPrice }
         setPriceByMint((prev) => ({ ...prev, [mint]: freshPrice }))
       }
-      setRiskByMint((prev) => ({ ...prev, [mint]: fresh.riskScore.totalScore }))
-      setDecimalsByMint((prev) => ({ ...prev, [mint]: fresh.token?.decimals ?? null }))
+      applyAuditSnapshot(mint, fresh)
       void saveCachedTokenAudit(fresh)
       return freshPrice ?? cachedPrice
     } catch {
       return cachedPrice
     }
-  }, [])
+  }, [applyAuditSnapshot])
 
   const refreshAlerts = useCallback(
     async (targetWallet: string) => {
@@ -328,28 +371,54 @@ export function WatchScreen({
   // Foreground Live Alarm Evaluator: fire one local notification per threshold crossing
   useEffect(() => {
     for (const rule of rules) {
-      if (rule.metric !== 'price_usd' || (rule as { active?: boolean }).active === false) {
+      if ((rule as { active?: boolean }).active === false) {
         continue
       }
-      const livePrice = priceByMint[rule.mint]
-      if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+      const metric = rule.metric as string
+      if (metric === 'price_usd') {
+        const livePrice = priceByMint[rule.mint]
+        if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+          continue
+        }
+        const isHit =
+          rule.condition === 'above' ? livePrice >= rule.threshold : livePrice <= rule.threshold
+        const triggerKey = `${rule.id}:${rule.threshold}`
+        if (isHit && !triggeredAlertKeysRef.current.has(triggerKey)) {
+          triggeredAlertKeysRef.current.add(triggerKey)
+          const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
+          void triggerLocalAlertNotification({
+            mint: rule.mint,
+            symbol: rule.symbol ?? ticker,
+            title: `${ticker} Alert Triggered`,
+            body: `${ticker} crossed ${formatUsd(rule.threshold)}.`,
+          })
+        }
         continue
       }
-      const isHit =
-        rule.condition === 'above' ? livePrice >= rule.threshold : livePrice <= rule.threshold
-      const triggerKey = `${rule.id}:${rule.threshold}`
-      if (isHit && !triggeredAlertKeysRef.current.has(triggerKey)) {
-        triggeredAlertKeysRef.current.add(triggerKey)
-        const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
-        void triggerLocalAlertNotification({
-          mint: rule.mint,
-          symbol: rule.symbol ?? ticker,
-          title: `${ticker} Alert Triggered`,
-          body: `${ticker} crossed ${formatUsd(rule.threshold)}.`,
-        })
+
+      if (isRiskMetric(metric)) {
+        const liveRisk =
+          metric === 'drop_prob_4h' ? dropProb4hByMint[rule.mint] : dropProb24hByMint[rule.mint]
+        if (typeof liveRisk !== 'number' || !Number.isFinite(liveRisk)) {
+          continue
+        }
+        const isHit =
+          rule.condition === 'below' ? liveRisk <= rule.threshold : liveRisk >= rule.threshold
+        const triggerKey = `${rule.id}:${metric}:${rule.threshold}`
+        if (isHit && !triggeredAlertKeysRef.current.has(triggerKey)) {
+          triggeredAlertKeysRef.current.add(triggerKey)
+          const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
+          const horizon = metric === 'drop_prob_4h' ? '4h' : '24h'
+          void triggerLocalAlertNotification({
+            mint: rule.mint,
+            symbol: rule.symbol ?? ticker,
+            title: `${ticker} ${horizon} Risk Spike`,
+            body: `${ticker} ${horizon} drop risk reached ${Math.round(liveRisk)}% (alert ${Math.round(rule.threshold)}%).`,
+          })
+        }
       }
     }
-  }, [priceByMint, rules])
+  }, [dropProb24hByMint, dropProb4hByMint, priceByMint, rules])
 
   // Debounced live coin search inside Custom Target sheet
   useEffect(() => {
@@ -452,11 +521,17 @@ export function WatchScreen({
   const handleCreateAlert = async () => {
     const extracted = extractSolanaMintFromInput(formMint) ?? formMint.trim()
     const threshold = Number(formThreshold.trim())
+    const riskMode = isRiskMetric(formMetric)
     if (!isValidSolanaAddress(extracted)) {
       setFormError('Enter a valid Solana token mint address.')
       return
     }
-    if (!Number.isFinite(threshold) || threshold <= 0) {
+    if (riskMode) {
+      if (!Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
+        setFormError('Enter a risk threshold between 1 and 100%.')
+        return
+      }
+    } else if (!Number.isFinite(threshold) || threshold <= 0) {
       setFormError('Enter a positive USD target price.')
       return
     }
@@ -469,8 +544,8 @@ export function WatchScreen({
         walletAddress: activeWallet,
         mint: extracted,
         symbol: formSymbol.trim() || undefined,
-        metric: formMetric,
-        condition: formCondition,
+        metric: formMetric as AlertMetric,
+        condition: riskMode ? 'above' : formCondition,
         threshold,
         ...(expoPushToken ? { expoPushToken } : {}),
       })
@@ -522,6 +597,26 @@ export function WatchScreen({
     const sym = rule?.symbol ?? 'JUP'
     const ticker = formatTicker(sym)
     const ruleCondition: AlertCondition = rule?.condition ?? 'above'
+    const ruleMetric = (rule?.metric ?? 'price_usd') as string
+    if (isRiskMetric(ruleMetric) && rule) {
+      const horizon = ruleMetric === 'drop_prob_4h' ? '4h' : '24h'
+      const liveRisk =
+        ruleMetric === 'drop_prob_4h' ? dropProb4hByMint[mint] : dropProb24hByMint[mint]
+      const nowRiskLabel =
+        typeof liveRisk === 'number' && Number.isFinite(liveRisk)
+          ? `${Math.round(liveRisk)}%`
+          : '--'
+      await triggerLocalAlertNotification({
+        mint,
+        symbol: sym,
+        title: `[Test] ${ticker} ${horizon} Risk Alert`,
+        body: `Test preview · Fires when ${ticker} ${horizon} drop risk reaches ${Math.round(rule.threshold)}% (Now ${nowRiskLabel}).`,
+        delaySeconds: 1,
+      })
+      setPushNotice(`Test alert sent for ${ticker}.`)
+      return
+    }
+
     const targetLabel = rule ? formatUsd(rule.threshold) : '$0.52'
     const livePrice = priceByMint[mint] ?? null
     const nowLabel = livePrice !== null ? formatUsd(livePrice) : '--'
@@ -542,6 +637,7 @@ export function WatchScreen({
     setRemoteSearchBusy(false)
     setFormMint(SAMPLE_MINTS.JUP)
     setFormSymbol('JUP')
+    setFormMetric('price_usd')
     setFormCondition('above')
     setFormThreshold(jupPrice ? String(Number((jupPrice * 1.1).toFixed(4))) : '')
     setFormError(null)
@@ -579,11 +675,13 @@ export function WatchScreen({
     if (coin.priceUsd && coin.priceUsd > 0) {
       priceByMintRef.current = { ...priceByMintRef.current, [coin.mint]: coin.priceUsd }
       setPriceByMint((prev) => ({ ...prev, [coin.mint]: coin.priceUsd! }))
-      setFormThreshold(String(Number((coin.priceUsd * mult).toPrecision(5))))
+      if (formMetric === 'price_usd') {
+        setFormThreshold(String(Number((coin.priceUsd * mult).toPrecision(5))))
+      }
       return
     }
     void hydrateMintPrice(coin.mint).then((fetchedPrice) => {
-      if (fetchedPrice && fetchedPrice > 0) {
+      if (formMetric === 'price_usd' && fetchedPrice && fetchedPrice > 0) {
         setFormThreshold(String(Number((fetchedPrice * mult).toPrecision(5))))
       }
     })
@@ -592,6 +690,28 @@ export function WatchScreen({
   const normalizedFormMint = extractSolanaMintFromInput(formMint) ?? formMint.trim()
   const selectedCoinLivePrice =
     isValidSolanaAddress(normalizedFormMint) ? (priceByMint[normalizedFormMint] ?? null) : null
+
+  const handleMetricChange = (nextMetric: WatchAlertMetric) => {
+    setFormMetric(nextMetric)
+    setFormError(null)
+    if (isRiskMetric(nextMetric)) {
+      setFormCondition('above')
+      setFormThreshold(nextMetric === 'drop_prob_4h' ? '55' : '65')
+      return
+    }
+    const mult = formCondition === 'above' ? 1.1 : 0.92
+    if (selectedCoinLivePrice && selectedCoinLivePrice > 0) {
+      setFormThreshold(String(Number((selectedCoinLivePrice * mult).toPrecision(5))))
+    } else {
+      setFormThreshold('')
+    }
+  }
+
+  const applyRiskPreset = (pct: number) => {
+    setFormCondition('above')
+    setFormThreshold(String(pct))
+    setFormError(null)
+  }
 
   const applyTargetPreset = (multiplier: number, condition: AlertCondition) => {
     setFormCondition(condition)
@@ -647,19 +767,37 @@ export function WatchScreen({
   const triggeredCount = useMemo(
     () =>
       rules.filter((rule) => {
-        const livePrice = priceByMint[rule.mint] ?? null
-        return (
-          rule.metric === 'price_usd' &&
-          (rule as { active?: boolean }).active !== false &&
-          livePrice !== null &&
-          Number.isFinite(livePrice) &&
-          livePrice > 0 &&
-          (rule.condition === 'above'
-            ? livePrice >= rule.threshold
-            : livePrice <= rule.threshold)
-        )
+        if ((rule as { active?: boolean }).active === false) {
+          return false
+        }
+        const metric = rule.metric as string
+        if (metric === 'price_usd') {
+          const livePrice = priceByMint[rule.mint] ?? null
+          return (
+            livePrice !== null &&
+            Number.isFinite(livePrice) &&
+            livePrice > 0 &&
+            (rule.condition === 'above'
+              ? livePrice >= rule.threshold
+              : livePrice <= rule.threshold)
+          )
+        }
+        if (isRiskMetric(metric)) {
+          const liveRisk =
+            metric === 'drop_prob_4h'
+              ? (dropProb4hByMint[rule.mint] ?? null)
+              : (dropProb24hByMint[rule.mint] ?? null)
+          return (
+            liveRisk !== null &&
+            Number.isFinite(liveRisk) &&
+            (rule.condition === 'below'
+              ? liveRisk <= rule.threshold
+              : liveRisk >= rule.threshold)
+          )
+        }
+        return false
       }).length,
-    [priceByMint, rules],
+    [dropProb24hByMint, dropProb4hByMint, priceByMint, rules],
   )
 
   return (
@@ -792,8 +930,220 @@ export function WatchScreen({
               <View style={styles.rulesList}>
                 {rules.map((rule) => {
                   const livePrice = priceByMint[rule.mint] ?? null
+                  const ruleMetric = rule.metric as string
+
+                  if (isRiskMetric(ruleMetric)) {
+                    const horizon = ruleMetric === 'drop_prob_4h' ? '4h' : '24h'
+                    const liveRisk =
+                      ruleMetric === 'drop_prob_4h'
+                        ? (dropProb4hByMint[rule.mint] ?? null)
+                        : (dropProb24hByMint[rule.mint] ?? null)
+                    const hasLiveRisk = liveRisk !== null && Number.isFinite(liveRisk)
+                    const isRiskHit =
+                      (rule as { active?: boolean }).active !== false &&
+                      hasLiveRisk &&
+                      (rule.condition === 'below'
+                        ? liveRisk <= rule.threshold
+                        : liveRisk >= rule.threshold)
+                    const isRiskClose =
+                      !isRiskHit && hasLiveRisk && Math.abs(rule.threshold - liveRisk) <= 5
+                    const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
+                    const ruleLabel = formatRiskRuleLabel(ruleMetric, rule.condition, rule.threshold)
+                    const progressPct = hasLiveRisk
+                      ? Math.max(4, Math.min(100, Math.round(liveRisk)))
+                      : 0
+                    const distanceLabel = isRiskHit
+                      ? 'Risk Threshold Hit'
+                      : hasLiveRisk
+                        ? `${Math.max(0, Math.round(rule.threshold - liveRisk))}% below trigger`
+                        : 'Model check pending'
+
+                    return (
+                      <View key={rule.id} style={styles.ruleCardWrap}>
+                        <GlassCard testID={`watch-rule-${rule.id}`} style={styles.riskRuleCard}>
+                          <View style={styles.riskRuleTopRow}>
+                            <View style={styles.riskRuleIdentity}>
+                              <Text style={styles.riskRuleTicker}>{ticker}</Text>
+                              <View
+                                testID={`watch-risk-rule-label-${rule.id}`}
+                                style={[
+                                  styles.riskRuleBadge,
+                                  {
+                                    backgroundColor: isRiskHit
+                                      ? SUNLIT_COLORS.dangerBg
+                                      : SUNLIT_COLORS.warnBg,
+                                    borderColor: isRiskHit
+                                      ? 'rgba(220, 38, 38, 0.30)'
+                                      : 'rgba(217, 119, 6, 0.30)',
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.riskRuleBadgeText,
+                                    TABULAR_NUMS_STYLE,
+                                    {
+                                      color: isRiskHit
+                                        ? SUNLIT_COLORS.dangerFg
+                                        : SUNLIT_COLORS.warnFg,
+                                    },
+                                  ]}
+                                >
+                                  {ruleLabel}
+                                </Text>
+                              </View>
+                              {isRiskHit ? (
+                                <View
+                                  testID={`watch-triggered-${rule.id}`}
+                                  style={styles.riskTriggeredBadge}
+                                >
+                                  <Text style={styles.riskTriggeredText}>RISK SPIKE</Text>
+                                </View>
+                              ) : null}
+                            </View>
+
+                            <View style={styles.riskRuleActions}>
+                              <SpringPressable
+                                testID={`watch-guard-${rule.id}`}
+                                haptic={false}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Trade Guard for ${ticker}`}
+                                onPress={() => {
+                                  setGuardTarget({
+                                    mint: rule.mint,
+                                    symbol: rule.symbol || shortenAddress(rule.mint, 4),
+                                  })
+                                  setGuardSheetOpen(true)
+                                }}
+                                style={styles.riskActionGuardPill}
+                              >
+                                <Text style={styles.riskActionGuardText}>Trade Guard</Text>
+                              </SpringPressable>
+
+                              <SpringPressable
+                                testID={`watch-test-push-${rule.id}`}
+                                haptic={false}
+                                accessibilityRole="button"
+                                accessibilityLabel="Send test preview notification"
+                                hitSlop={4}
+                                onPress={() => void handleTestPush(rule)}
+                                style={styles.riskActionTestPill}
+                              >
+                                <Ionicons
+                                  name="notifications-outline"
+                                  size={13}
+                                  color={SUNLIT_COLORS.textPrimary}
+                                />
+                                <Text style={styles.riskActionTestText}>Test</Text>
+                              </SpringPressable>
+
+                              <SpringPressable
+                                testID={`watch-delete-${rule.id}`}
+                                haptic={false}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Delete alert for ${ticker}`}
+                                hitSlop={6}
+                                onPress={() => void handleDeleteAlert(rule.id)}
+                                style={styles.riskDeleteBtn}
+                              >
+                                <Ionicons
+                                  name="trash-outline"
+                                  size={16}
+                                  color={SUNLIT_COLORS.dangerFg}
+                                />
+                              </SpringPressable>
+                            </View>
+                          </View>
+
+                          <View style={styles.riskTrackWrap}>
+                            <View style={styles.riskTrackBase}>
+                              <View
+                                style={[
+                                  styles.riskTrackFill,
+                                  {
+                                    width: `${progressPct}%`,
+                                    backgroundColor: isRiskHit
+                                      ? SUNLIT_COLORS.danger
+                                      : SUNLIT_COLORS.warn,
+                                  },
+                                ]}
+                              />
+                            </View>
+                            <View style={styles.riskMetricsRow}>
+                              <Text style={[styles.riskNowText, TABULAR_NUMS_STYLE]}>
+                                {hasLiveRisk
+                                  ? `Now ${horizon} Risk ${Math.round(liveRisk)}%`
+                                  : `${horizon} Risk monitoring`}
+                              </Text>
+                              <Text style={[styles.riskTriggerText, TABULAR_NUMS_STYLE]}>
+                                {livePrice !== null ? `Spot ${formatUsd(livePrice)}` : ruleLabel}
+                              </Text>
+                            </View>
+                          </View>
+                        </GlassCard>
+
+                        <View style={styles.ruleActionBar}>
+                          <View
+                            testID={`watch-distance-${rule.id}`}
+                            style={[
+                              styles.distancePill,
+                              {
+                                backgroundColor:
+                                  isRiskHit || isRiskClose
+                                    ? SUNLIT_COLORS.dangerBg
+                                    : SUNLIT_COLORS.recessedTrack,
+                                borderColor:
+                                  isRiskHit || isRiskClose
+                                    ? 'rgba(220, 38, 38, 0.28)'
+                                    : SUNLIT_COLORS.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.distancePillText,
+                                {
+                                  color:
+                                    isRiskHit || isRiskClose
+                                      ? SUNLIT_COLORS.dangerFg
+                                      : SUNLIT_COLORS.textSecondary,
+                                },
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {distanceLabel}
+                            </Text>
+                          </View>
+
+                          {isRiskHit || isRiskClose ? (
+                            <SpringPressable
+                              testID={`watch-sell-now-${rule.id}`}
+                              haptic
+                              accessibilityRole="button"
+                              accessibilityLabel={`Sell Now for ${rule.symbol || rule.mint}`}
+                              onPress={() => {
+                                setGuardTarget({
+                                  mint: rule.mint,
+                                  symbol: rule.symbol || shortenAddress(rule.mint, 4),
+                                })
+                                setGuardSheetOpen(true)
+                              }}
+                              style={[
+                                styles.sellNowBtn,
+                                { backgroundColor: SUNLIT_COLORS.danger },
+                              ]}
+                            >
+                              <Ionicons name="flash" size={13} color="#FFFFFF" />
+                              <Text style={styles.sellNowBtnText}>Sell</Text>
+                            </SpringPressable>
+                          ) : null}
+                        </View>
+                      </View>
+                    )
+                  }
+
                   const isHit =
-                    rule.metric === 'price_usd' &&
+                    ruleMetric === 'price_usd' &&
                     (rule as { active?: boolean }).active !== false &&
                     livePrice !== null &&
                     Number.isFinite(livePrice) &&
@@ -802,7 +1152,7 @@ export function WatchScreen({
                       ? livePrice >= rule.threshold
                       : livePrice <= rule.threshold)
 
-                  const isPriceRule = rule.metric === 'price_usd'
+                  const isPriceRule = ruleMetric === 'price_usd'
                   const hasLivePrice =
                     isPriceRule &&
                     livePrice !== null &&
@@ -922,7 +1272,7 @@ export function WatchScreen({
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
           title="New Alert"
-          subtitle="Price target or stop"
+          subtitle="Price target or drop risk alert"
           testID="watch-create-alert-sheet"
         >
           <ScrollView
@@ -930,6 +1280,15 @@ export function WatchScreen({
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.sheetForm}
           >
+            <LiquidSegmentedControl
+              testID="watch-metric-segmented"
+              accessibilityLabel="Alert trigger metric"
+              options={METRIC_OPTIONS}
+              value={formMetric}
+              onChange={handleMetricChange}
+              height={38}
+            />
+
             <View style={styles.searchBarRow}>
               <TextInput
                 testID="watch-coin-search-input"
@@ -1019,66 +1378,120 @@ export function WatchScreen({
                 />
               </View>
               <View style={styles.col}>
-                <Text style={styles.fieldLabel}>Price (USD)</Text>
+                <Text style={styles.fieldLabel}>
+                  {formMetric === 'drop_prob_24h'
+                    ? '24h Drop Risk (%)'
+                    : formMetric === 'drop_prob_4h'
+                      ? '4h Crash Risk (%)'
+                      : 'Price (USD)'}
+                </Text>
                 <TextInput
                   testID="watch-alert-threshold-input"
                   value={formThreshold}
                   onChangeText={setFormThreshold}
                   keyboardType="decimal-pad"
-                  placeholder="1.50"
+                  placeholder={
+                    formMetric === 'drop_prob_4h'
+                      ? '55'
+                      : formMetric === 'drop_prob_24h'
+                        ? '65'
+                        : '1.50'
+                  }
                   placeholderTextColor={SUNLIT_COLORS.textMuted}
                   style={styles.textInput}
                 />
               </View>
             </View>
 
-            <View style={styles.presetRow}>
-              <GlassPill
-                testID="watch-preset-plus10"
-                tone="safe"
-                frosted
-                onPress={() => applyTargetPreset(1.1, 'above')}
-                style={styles.presetPill}
-              >
-                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
-                  {selectedCoinLivePrice
-                    ? `+10% · ${formatUsd(selectedCoinLivePrice * 1.1)}`
-                    : '+10%'}
-                </Text>
-              </GlassPill>
-              <GlassPill
-                testID="watch-preset-plus25"
-                tone="safe"
-                frosted
-                onPress={() => applyTargetPreset(1.25, 'above')}
-                style={styles.presetPill}
-              >
-                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
-                  {selectedCoinLivePrice
-                    ? `+25% · ${formatUsd(selectedCoinLivePrice * 1.25)}`
-                    : '+25%'}
-                </Text>
-              </GlassPill>
-              <GlassPill
-                testID="watch-preset-dip8"
-                tone="accent"
-                frosted
-                onPress={() => applyTargetPreset(0.92, 'below')}
-                style={styles.presetPill}
-              >
-                <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.accent }]}>
-                  {selectedCoinLivePrice
-                    ? `-8% Stop · ${formatUsd(selectedCoinLivePrice * 0.92)}`
-                    : '-8% Stop'}
-                </Text>
-              </GlassPill>
-            </View>
+            {isRiskMetric(formMetric) ? (
+              <>
+                <View style={styles.presetRow}>
+                  {RISK_THRESHOLD_PRESETS.map((pct) => {
+                    const activePreset = Number(formThreshold.trim()) === pct
+                    return (
+                      <GlassPill
+                        key={pct}
+                        testID={`watch-risk-preset-${pct}`}
+                        tone={pct >= 75 ? 'danger' : 'warn'}
+                        active={activePreset}
+                        frosted
+                        onPress={() => applyRiskPreset(pct)}
+                        style={styles.presetPill}
+                      >
+                        <Text
+                          style={[
+                            styles.presetPillText,
+                            {
+                              color:
+                                pct >= 75 ? SUNLIT_COLORS.dangerFg : SUNLIT_COLORS.warnFg,
+                            },
+                          ]}
+                        >
+                          {`${pct}% Risk`}
+                        </Text>
+                      </GlassPill>
+                    )
+                  })}
+                </View>
 
-            <LiquidSegmentedControl
-              options={CONDITION_OPTIONS}
-              value={formCondition}
-              onChange={setFormCondition}
-            />
+                <View testID="watch-risk-condition-banner" style={styles.riskConditionBanner}>
+                  <Ionicons name="shield-checkmark-outline" size={14} color={SUNLIT_COLORS.warnFg} />
+                  <Text style={[styles.riskConditionBannerText, TABULAR_NUMS_STYLE]}>
+                    {`Push alert when ${formMetric === 'drop_prob_4h' ? '4h Crash' : '24h Drop'} Risk >= ${formThreshold.trim() || '--'}%`}
+                  </Text>
+                </View>
+              </>
+            ) : (
+              <>
+                <View style={styles.presetRow}>
+                  <GlassPill
+                    testID="watch-preset-plus10"
+                    tone="safe"
+                    frosted
+                    onPress={() => applyTargetPreset(1.1, 'above')}
+                    style={styles.presetPill}
+                  >
+                    <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
+                      {selectedCoinLivePrice
+                        ? `+10% · ${formatUsd(selectedCoinLivePrice * 1.1)}`
+                        : '+10%'}
+                    </Text>
+                  </GlassPill>
+                  <GlassPill
+                    testID="watch-preset-plus25"
+                    tone="safe"
+                    frosted
+                    onPress={() => applyTargetPreset(1.25, 'above')}
+                    style={styles.presetPill}
+                  >
+                    <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.safeFg }]}>
+                      {selectedCoinLivePrice
+                        ? `+25% · ${formatUsd(selectedCoinLivePrice * 1.25)}`
+                        : '+25%'}
+                    </Text>
+                  </GlassPill>
+                  <GlassPill
+                    testID="watch-preset-dip8"
+                    tone="accent"
+                    frosted
+                    onPress={() => applyTargetPreset(0.92, 'below')}
+                    style={styles.presetPill}
+                  >
+                    <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.accent }]}>
+                      {selectedCoinLivePrice
+                        ? `-8% Stop · ${formatUsd(selectedCoinLivePrice * 0.92)}`
+                        : '-8% Stop'}
+                    </Text>
+                  </GlassPill>
+                </View>
+
+                <LiquidSegmentedControl
+                  options={CONDITION_OPTIONS}
+                  value={formCondition}
+                  onChange={setFormCondition}
+                />
+              </>
+            )}
 
             <Text style={styles.fieldLabel}>Token Mint</Text>
             <TextInput
@@ -1508,5 +1921,147 @@ const styles = StyleSheet.create({
   col: {
     flex: 1,
     gap: 6,
+  },
+  riskConditionBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(217, 119, 6, 0.28)',
+    backgroundColor: SUNLIT_COLORS.warnBg,
+  },
+  riskConditionBannerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.warnFg,
+  },
+  riskRuleCard: {
+    padding: 14,
+    gap: 12,
+  },
+  riskRuleTopRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  riskRuleIdentity: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  riskRuleTicker: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  riskRuleBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+  },
+  riskRuleBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  riskTriggeredBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.danger,
+    borderWidth: 1,
+    borderColor: '#B91C1C',
+  },
+  riskTriggeredText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+    color: '#FFFFFF',
+  },
+  riskRuleActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  riskActionGuardPill: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(0, 122, 255, 0.28)',
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  riskActionGuardText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+  },
+  riskActionTestPill: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  riskActionTestText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  riskDeleteBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  riskTrackWrap: {
+    gap: 7,
+  },
+  riskTrackBase: {
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+    overflow: 'hidden',
+  },
+  riskTrackFill: {
+    height: 5,
+    borderRadius: 999,
+  },
+  riskMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  riskNowText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+  },
+  riskTriggerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
   },
 })

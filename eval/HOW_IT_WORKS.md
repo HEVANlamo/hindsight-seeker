@@ -49,10 +49,10 @@ Every prediction starts from the exact same 48-hour sequence (`48 × 6`) and `36
 We benchmarked **10 architectures** (including Logistic Regression, LightGBM, XGBoost, Baseline 1D-CNN, Multi-Scale Dilated 1D-CNN, and Conv1d+GRU) on **174,582 real hourly Solana states** across **94 pools** with strict **24-hour purge gaps** between Train, Validation, and Test so future candles can never leak backward:
 
 1. **1D-CNN + ResMLP (Chart Pattern Reader):** Convolves directly across the 48 hourly candles (`kernel=5` then `kernel=3`) so it reacts to multi-hour chart shapes (exhaustion wicks, steady staircases, volume climax) rather than isolated numbers.
-2. **LightGBM + XGBoost (Structured Rule Trees):** Gradient-boosted decision trees excel at sharp real-world thresholds (like RSI + liquidity cliff + SOL drawdown combinations). Benchmarking **XGBoost (`hist`)** alongside LightGBM revealed that XGBoost is substantially stronger at spotting **4-hour crashes** (`0.7840` vs `0.7672` ROC-AUC), so our production stacker blends XGBoost (`49.1%` weight) with LightGBM and 1D-CNN on `drop4h` while keeping LightGBM + 1D-CNN + Analogs on the 12h/24h horizons.
-3. **Historical Analog k-NN (Empirical Memory):** Stores 1,600 real historical market states from Train and retrieves the `100` closest matches right now. It gives traders concrete historical context (*"In the 100 closest past setups, median 24h return was `-2.1%` and `58%` dropped at least `-5%`"*) and acts as an independent vote for high-conviction `3/3` alerts (**65.90% real precision** vs **31.34%** base rate).
+2. **LightGBM + XGBoost (Structured Rule Trees):** Gradient-boosted decision trees excel at sharp real-world thresholds (like RSI + liquidity cliff + SOL drawdown combinations). Benchmarking **XGBoost (`hist`)** alongside LightGBM revealed complementary split advantages, so Round 3 applies causal OOF linear tree folding across `drop4h`, `drop12h`, `drop24h`, and `optSl24h` inside `lgbm.heads.*` alongside 1D-CNN and Historical Analogs.
+3. **Historical Analog k-NN (Empirical Memory):** Stores 1,600 real historical market states from Train and retrieves the `100` closest matches right now. It gives traders concrete historical context (*"In the 100 closest past setups, median 24h return was `-2.1%` and `58%` dropped at least `-5%`"*) and acts as an independent vote for high-conviction `3/3` alerts (**65.96% real precision** across `2,039` signals vs **31.34%** base rate).
 
-*(We also tested a **Multi-Scale Dilated 1D-CNN** and a **Conv1d + GRU Hybrid**. Both improved standalone sequence scores, and Conv1d+GRU won Validation mean AUC, but on the untouched Test split it degraded 24h drop calibration — `0.0452` vs `0.0359` ECE — and lowered after-slippage PnL. Following our strict non-regression rule, we kept the cleaner `1D-CNN + LightGBM + XGBoost (drop4h) + Analog` bundle.)*
+*(We also tested a **Multi-Scale Dilated 1D-CNN** and a **Conv1d + GRU Hybrid**. Both improved standalone sequence scores, and Conv1d+GRU won Validation mean AUC, but on the untouched Test split it degraded 24h drop calibration — `0.0452` vs `0.0309` ECE — and lowered after-slippage PnL. Following our strict non-regression rule, we kept the cleaner `1D-CNN + LightGBM + XGBoost (multi-head folded) + Analog` bundle.)*
 
 ---
 
@@ -107,4 +107,5 @@ Full ablation numbers are in [`eval/BACKTEST_REPORT.md`](./BACKTEST_REPORT.md) (
 | LightGBM (Standalone) | 0.7672 | **0.6937** | 0.7853 | **0.0334** | **+0.2283%** | **+0.0248** |
 | **XGBoost (`hist`, Standalone)** | **0.7840** | 0.6936 | **0.7883** | 0.0336 | +0.2107% | +0.0229 |
 | Round 1 3-Model Ensemble | 0.7655 | 0.6908 | 0.7814 | 0.0359 | +0.1941% | +0.0212 |
-| **Round 2 Deployed Ensemble (CNN + LGBM + XGB + Analog)** | **0.7757** | **0.6908** | **0.7823** | **0.0359** | **+0.1968%** | **+0.0215** |
+| Round 2 Ensemble (XGB on `drop4h` only) | 0.7757 | 0.6908 | 0.7823 | 0.0359 | +0.1968% | +0.0215 |
+| **Round 3 Deployed Ensemble (Multi-Head LGBM+XGB + CNN + Analog)** | **0.7781** | **0.6932** | **0.7855** | **0.0309** | **+0.2056%** | **+0.0225** |

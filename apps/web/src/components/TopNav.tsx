@@ -11,6 +11,7 @@ const APP_VERSION_LABEL = 'v5.0.0';
 
 const NAV_LINKS = [
   { label: 'Live Check', hash: '#live-sell-check' },
+  { label: 'Portfolio Radar', hash: '#portfolio-triage' },
   { label: 'Track Record', hash: '#track-record' },
   { label: 'Mobile App', hash: '#inside' },
   { label: 'Demo', hash: '#demo' },
@@ -74,7 +75,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           </span>
         </a>
 
-        <nav aria-label="Primary" className="hidden items-center gap-7 md:flex">
+        <nav aria-label="Primary" className="hidden items-center gap-6 md:flex">
           {NAV_LINKS.map((link) => (
             <a
               key={link.hash}

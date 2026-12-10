@@ -6,8 +6,20 @@ import { ArchitectureProofStrip } from '../components/ArchitectureProofStrip';
 import { DeviceScreenshotFrame } from '../components/DeviceScreenshotFrame';
 import { LiveSellCheckHero } from '../components/LiveSellCheckHero';
 import { LiveTrackRecordSection } from '../components/LiveTrackRecordSection';
+import { PortfolioTriageSection } from '../components/PortfolioTriageSection';
 import { ProductWalkthrough } from '../components/ProductWalkthrough';
-import type { TokenAuditResponse, TrackRecordResponse } from '../lib/exitSignal';
+import { TopNav } from '../components/TopNav';
+import {
+  buildExitBlinkUrl,
+  computeExitLadderPlan,
+  interpolateExitSlippagePct,
+  isValidWalletOrSkrInput,
+  sortTriageHoldings,
+  type PortfolioTriageHolding,
+  type TokenAuditResponse,
+  type TrackRecordResponse,
+  type WalletTriageResponse,
+} from '../lib/exitSignal';
 import { COINGECKO_API_URL, formatUsd } from '../lib/tokens';
 
 const BANNED_AI_SLOP_RE =
@@ -679,6 +691,373 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(screen.queryByTestId('paid-boost-badge')).not.toBeInTheDocument();
     expect(document.body.textContent ?? '').not.toMatch(/rate-limited/i);
   });
+
+  it('switches position size ($1k/$5k/$25k), computes House-Money Exit Ladder + clip-split savings, and copies Solana Exit Blink URL', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const thinAudit = buildMockAudit({
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 988.0,
+        exitSlippagePct: 1.2,
+        exitLossUsd: 12.0,
+        priceImpactPct: 0.4,
+        exit1kSlippagePct: 1.2,
+        exit5kUsd: 4725.0,
+        exit5kSlippagePct: 5.5,
+        exit25kUsd: 20500.0,
+        exit25kSlippagePct: 18.0,
+        liquidityCliffRatio: 4.58,
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(thinAudit), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+
+    render(<LiveSellCheckHero />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+
+    // Switch entry to 2x -> triggers House-Money pull-initials + round-trip callout
+    fireEvent.click(screen.getByRole('button', { name: '2x' }));
+    const ladderCard = screen.getByTestId('exit-ladder-card');
+    expect(ladderCard).toHaveTextContent('Exit Ladder & House Money');
+    expect(screen.getByTestId('house-money-callout')).toHaveTextContent(/Pull initials: Sell 50%/i);
+    expect(screen.getByTestId('round-trip-warning')).toHaveTextContent(/round-trip risk/i);
+
+    // 3 tranches render Now / Target 1 / Target 2
+    const tranches = screen.getByTestId('exit-ladder-tranches');
+    expect(within(tranches).getByTestId('ladder-tranche-now')).toHaveTextContent('Now');
+    expect(within(tranches).getByTestId('ladder-tranche-target_1')).toHaveTextContent('Target 1');
+    expect(within(tranches).getByTestId('ladder-tranche-target_2')).toHaveTextContent('Target 2');
+
+    // At $1k, clip-split is not shown; switching to $5k or $25k triggers Clip-Split Savings
+    expect(screen.queryByTestId('clip-split-callout')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '$5k' }));
+    expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Clip-Split Savings/i);
+    expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Split into 5 clips/i);
+
+    fireEvent.click(screen.getByRole('button', { name: '$25k' }));
+    expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Split into 12 clips/i);
+    expect(screen.getByTestId('house-money-callout')).toHaveTextContent('$12,500.00');
+
+    // Copy Exit Blink URL
+    const blinkBtn = screen.getByTestId('copy-exit-blink-btn');
+    fireEvent.click(blinkBtn);
+    await waitFor(() => {
+      expect(blinkBtn).toHaveTextContent('Copied Blink URL');
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/So11111111111111111111111111111111111111112',
+    );
+    expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
+  });
+});
+
+function buildMockTriageResponse(
+  overrides: Partial<WalletTriageResponse> = {},
+): WalletTriageResponse {
+  const holdings: PortfolioTriageHolding[] = [
+    {
+      mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+      symbol: 'BONK',
+      name: 'Bonk',
+      imageUrl: null,
+      amount: 100_000_000,
+      priceUsd: 0.00002,
+      valueUsd: 2000,
+      estimatedNetExitUsd: 1960,
+      exitSlippagePct: 2.0,
+      urgency: 'HOLD',
+      urgencyScore: 12,
+      suggestedSellPct: 0,
+      action: 'HOLD',
+      actionLabel: 'Hold',
+      dropProb4hPct: 18.0,
+      dropProb24hPct: 28.0,
+      upsideProb24hPct: 62.0,
+      safetyCapApplied: false,
+      riskScore: 15,
+      tp1Usd: 0.000023,
+      slUsd: 0.000018,
+      reason: 'Low near-term drop risk with healthy exit liquidity.',
+      auditAvailable: true,
+      blinkUrl: '/api/actions/sell/DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+    },
+    {
+      mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
+      symbol: 'WIF',
+      name: 'dogwifhat',
+      imageUrl: null,
+      amount: 1200,
+      priceUsd: 1.5,
+      valueUsd: 1800,
+      estimatedNetExitUsd: 1710,
+      exitSlippagePct: 5.0,
+      urgency: 'TRIM_PROFIT',
+      urgencyScore: 68,
+      suggestedSellPct: 50,
+      action: 'TAKE_PROFIT',
+      actionLabel: 'Take Profit',
+      dropProb4hPct: 41.0,
+      dropProb24hPct: 68.0,
+      upsideProb24hPct: 24.0,
+      safetyCapApplied: false,
+      riskScore: 42,
+      tp1Usd: 1.65,
+      slUsd: 1.38,
+      reason: '24h drop risk 68% · 5.0% exit slippage',
+      auditAvailable: true,
+      blinkUrl: '/api/actions/sell/EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
+    },
+    {
+      mint: '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
+      symbol: 'POPCAT',
+      name: 'Popcat',
+      imageUrl: null,
+      amount: 3000,
+      priceUsd: 0.5,
+      valueUsd: 1500,
+      estimatedNetExitUsd: 1320,
+      exitSlippagePct: 12.0,
+      urgency: 'EXIT_NOW',
+      urgencyScore: 94,
+      suggestedSellPct: 100,
+      action: 'STOP_LOSS_RISK',
+      actionLabel: 'Exit Risk',
+      dropProb4hPct: 62.0,
+      dropProb24hPct: 77.0,
+      upsideProb24hPct: 14.0,
+      safetyCapApplied: true,
+      riskScore: 79,
+      tp1Usd: 0.54,
+      slUsd: 0.45,
+      reason: '4h drop risk 62% · 12.0% exit slippage',
+      auditAvailable: true,
+      blinkUrl: '/api/actions/sell/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
+    },
+    {
+      mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      symbol: 'JUP',
+      name: 'Jupiter',
+      imageUrl: null,
+      amount: 1000,
+      priceUsd: 0.9,
+      valueUsd: 900,
+      estimatedNetExitUsd: 891,
+      exitSlippagePct: 1.0,
+      urgency: 'TRIM_PROFIT',
+      urgencyScore: 58,
+      suggestedSellPct: 25,
+      action: 'SCALE_OUT',
+      actionLabel: 'Trim',
+      dropProb4hPct: 38.0,
+      dropProb24hPct: 56.0,
+      upsideProb24hPct: 36.0,
+      safetyCapApplied: false,
+      riskScore: 22,
+      tp1Usd: 0.98,
+      slUsd: 0.84,
+      reason: '24h drop risk 56%',
+      auditAvailable: true,
+      blinkUrl: '/api/actions/sell/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+    },
+  ];
+
+  return {
+    walletAddress: '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY',
+    resolvedFromSkr: 'toly.skr',
+    totalValueUsd: 6200,
+    atRiskValueUsd: 4200,
+    estimatedTotalNetExitUsd: 5881,
+    urgentCount: 3,
+    headline: '3 positions flagged for exit or trim ($4,200 at risk) — POPCAT is highest urgency.',
+    holdings,
+    warnings: [],
+    updatedAt: '2026-12-10T16:00:00.000Z',
+    cached: false,
+    ...overrides,
+  };
+}
+
+describe('PortfolioTriageSection (Wallet & .skr Portfolio Radar)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('scans a .skr domain or wallet preset, ranks Exit Risk -> Take Profit -> Trim -> Hold, copies Blink, and selects mint for Hero', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(buildMockTriageResponse()), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const onSelectMint = vi.fn();
+
+    render(<PortfolioTriageSection onSelectMint={onSelectMint} />);
+
+    expect(screen.getByTestId('portfolio-empty-prompt')).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('portfolio-preset-toly-skr'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('triage-total-value')).toHaveTextContent('$6,200.00');
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/wallet/toly.skr/triage',
+      expect.any(Object),
+    );
+    expect(screen.getByTestId('triage-at-risk-value')).toHaveTextContent('$4,200.00');
+    expect(screen.getByTestId('triage-net-exit-value')).toHaveTextContent('$5,881.00');
+    expect(screen.getByTestId('triage-positions-count')).toHaveTextContent('4');
+    expect(screen.getByTestId('triage-headline')).toHaveTextContent(
+      /POPCAT is highest urgency/i,
+    );
+
+    // Verify ranking order: POPCAT (Exit Risk) -> WIF (Take Profit) -> JUP (Trim) -> BONK (Hold)
+    const list = screen.getByTestId('triage-holdings-list');
+    const articles = within(list).getAllByRole('article');
+    expect(articles.map((el) => el.getAttribute('data-testid'))).toEqual([
+      'triage-holding-POPCAT',
+      'triage-holding-WIF',
+      'triage-holding-JUP',
+      'triage-holding-BONK',
+    ]);
+    expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Exit Risk');
+    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take Profit');
+    expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Trim');
+    expect(screen.getByTestId('triage-urgency-BONK')).toHaveTextContent('Hold');
+
+    // Click Copy Blink on POPCAT
+    fireEvent.click(screen.getByTestId('triage-copy-blink-POPCAT'));
+    await waitFor(() => {
+      expect(screen.getByTestId('triage-copy-blink-POPCAT')).toHaveTextContent('Copied Blink URL');
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
+    );
+
+    // Click POPCAT to jump into Hero Forecast Chart
+    fireEvent.click(within(screen.getByTestId('triage-holding-POPCAT')).getByRole('button', { name: 'POPCAT' }));
+    expect(onSelectMint).toHaveBeenCalledWith('7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr');
+
+    expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
+  });
+
+  it('validates invalid wallet input and recovers cleanly on offline error + retry', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ message: 'RPC timeout' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(buildMockTriageResponse({ holdings: [], totalValueUsd: 0, atRiskValueUsd: 0, estimatedTotalNetExitUsd: 0, urgentCount: 0, headline: 'No non-stable token positions above $5 found in this wallet.' })), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<PortfolioTriageSection />);
+
+    const input = screen.getByTestId('portfolio-wallet-input');
+    fireEvent.change(input, { target: { value: 'not-a-wallet' } });
+    fireEvent.click(screen.getByTestId('portfolio-scan-submit'));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/valid Solana wallet address or \.skr/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY' } });
+    fireEvent.click(screen.getByTestId('portfolio-scan-submit'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('portfolio-triage-error')).toHaveTextContent(/RPC timeout/i);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry scan/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('triage-positions-count')).toHaveTextContent('0');
+    });
+  });
+});
+
+describe('Exit Ladder & Triage deterministic helpers', () => {
+  it('interpolates Jupiter slippage, triggers clip-split on liquidity cliffs, validates wallets/.skr, and builds Blink URLs', () => {
+    const mockAudit = buildMockAudit({
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 990,
+        exitSlippagePct: 1.0,
+        exitLossUsd: 10,
+        priceImpactPct: 0.2,
+        exit1kSlippagePct: 1.0,
+        exit5kUsd: 4750,
+        exit5kSlippagePct: 5.0,
+        exit25kUsd: 21000,
+        exit25kSlippagePct: 16.0,
+        liquidityCliffRatio: 5.0,
+      },
+    });
+
+    expect(interpolateExitSlippagePct(1000, mockAudit.exitReality)).toBe(1.0);
+    expect(interpolateExitSlippagePct(3000, mockAudit.exitReality)).toBe(3.0);
+    expect(interpolateExitSlippagePct(5000, mockAudit.exitReality)).toBe(5.0);
+
+    const plan = computeExitLadderPlan({
+      currentPriceUsd: 2.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 5000,
+      forecast: mockAudit.ensembleForecast,
+      exitReality: mockAudit.exitReality,
+    });
+
+    expect(plan.available).toBe(true);
+    expect(plan.initialsRecoverySellPct).toBe(50);
+    expect(plan.initialsRecoverySellUsd).toBe(2500);
+    expect(plan.remainingRunnerUsd).toBe(2500);
+    expect(plan.roundTripWarning).toMatch(/50% now to recover initial capital/i);
+    expect(plan.clipSplit).not.toBeNull();
+    expect(plan.clipSplit?.recommendedClips).toBe(5);
+    expect(plan.clipSplit?.estimatedSlippageSavedUsd).toBe(200);
+
+    expect(isValidWalletOrSkrInput('toly.skr')).toBe(true);
+    expect(isValidWalletOrSkrInput('86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY')).toBe(true);
+    expect(isValidWalletOrSkrInput('bad..skr')).toBe(false);
+    expect(buildExitBlinkUrl('So11111111111111111111111111111111111111112')).toBe(
+      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/So11111111111111111111111111111111111111112',
+    );
+
+    const sorted = sortTriageHoldings(buildMockTriageResponse().holdings);
+    expect(sorted.map((h) => h.symbol)).toEqual(['POPCAT', 'WIF', 'JUP', 'BONK']);
+  });
 });
 
 describe('LiveTrackRecordSection', () => {
@@ -734,10 +1113,19 @@ describe('LiveTrackRecordSection', () => {
   });
 });
 
-describe('ProductWalkthrough (Solana Seeker 3-Tab App)', () => {
-  it('showcases Check, Track Record, and Alerts without removed features or AI-slop copy', () => {
-    render(<ProductWalkthrough />);
+describe('ProductWalkthrough & TopNav (Solana Seeker 3-Tab App + Portfolio Radar)', () => {
+  it('showcases Check, Track Record, Alerts, Auto-TP Limit Orders, Model-Risk Alerts, Solana Blinks, and Portfolio Radar anchor', () => {
+    render(
+      <>
+        <TopNav currentPath="/" onNavigate={vi.fn()} />
+        <ProductWalkthrough />
+      </>,
+    );
 
+    expect(screen.getAllByRole('link', { name: 'Portfolio Radar' })[0]).toHaveAttribute(
+      'href',
+      '/#portfolio-triage',
+    );
     expect(screen.getByRole('heading', { name: /1\. Check/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /2\. Track Record/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /3\. Alerts/i })).toBeInTheDocument();
@@ -747,6 +1135,9 @@ describe('ProductWalkthrough (Solana Seeker 3-Tab App)', () => {
     expect(screen.getByTestId('v5-preview-label-alerts')).toHaveTextContent('Illustrative UI Preview');
 
     const text = document.body.textContent ?? '';
+    expect(text).toMatch(/Auto-TP Limit Orders/i);
+    expect(text).toMatch(/Model-Risk Alerts/i);
+    expect(text).toMatch(/Solana Blinks/i);
     expect(text).not.toMatch(/Past Exits|Wallet Mirror|Blind Candlestick|Daily 5/i);
     expect(text).not.toMatch(BANNED_AI_SLOP_RE);
   });
@@ -949,10 +1340,10 @@ describe('ArchitectureProofStrip plain-language flow, out-of-sample metrics & li
     expect(pipeline).toHaveTextContent(/Historical Analogs/i);
 
     const strip = screen.getByTestId('backtest-metrics-strip');
-    expect(strip).toHaveTextContent('0.7757');
-    expect(strip).toHaveTextContent('0.7823');
-    expect(strip).toHaveTextContent('65.90%');
-    expect(strip).toHaveTextContent('+0.20%');
+    expect(strip).toHaveTextContent('0.7781');
+    expect(strip).toHaveTextContent('0.7855');
+    expect(strip).toHaveTextContent('65.96%');
+    expect(strip).toHaveTextContent('+0.21%');
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
 
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
@@ -1111,10 +1502,10 @@ describe('ArchitectureProofStrip plain-language flow, out-of-sample metrics & li
     await new Promise((r) => setTimeout(r, 20));
 
     const strip = screen.getByTestId('backtest-metrics-strip');
-    expect(strip).toHaveTextContent('0.7757');
-    expect(strip).toHaveTextContent('0.7823');
-    expect(strip).toHaveTextContent('65.90%');
-    expect(strip).toHaveTextContent('+0.20%');
+    expect(strip).toHaveTextContent('0.7781');
+    expect(strip).toHaveTextContent('0.7855');
+    expect(strip).toHaveTextContent('65.96%');
+    expect(strip).toHaveTextContent('+0.21%');
   });
 });
 

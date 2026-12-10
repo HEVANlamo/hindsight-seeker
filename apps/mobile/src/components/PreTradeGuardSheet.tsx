@@ -34,6 +34,17 @@ import {
   sendDevnetRiskAttestationMemo,
   SOLANA_FAUCET_URL,
 } from '@/src/services/solanaTx'
+import {
+  type ActiveTriggerOrder,
+  cancelAndSignTriggerOrder,
+  type CancelTriggerExecutionResult,
+  computeTriggerExpiryUnixSec,
+  createAndSignTriggerOrder,
+  fetchActiveTriggerOrders,
+  formatAtomicAmountUi,
+  type TriggerExecutionResult,
+  type TriggerOrderExpiryPreset,
+} from '@/src/services/triggerOrders'
 import { isWalletCancelledError, useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
   formatUsd,
@@ -44,11 +55,12 @@ import {
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
 
-export type PreTradeMode = 'mainnet_swap' | 'devnet_memo'
+export type PreTradeMode = 'mainnet_swap' | 'auto_tp' | 'devnet_memo'
 export type SellOutputChoice = 'USDC' | 'SOL'
 
 const PRETRADE_MODE_OPTIONS: readonly LiquidSegmentOption<PreTradeMode>[] = [
   { value: 'mainnet_swap', label: 'Sell', testID: 'tab-mainnet-swap' },
+  { value: 'auto_tp', label: 'Auto TP', testID: 'tab-auto-tp' },
   { value: 'devnet_memo', label: 'Devnet Test', testID: 'tab-devnet-memo' },
 ]
 
@@ -61,6 +73,29 @@ const SELL_SIZE_PRESETS = [
   { pct: 1, label: '100%', testID: 'sell-size-100' },
 ] as const
 
+const AUTO_TP_SIZE_PRESETS = [
+  { pct: 0.25, label: '25%', testID: 'auto-tp-size-25' },
+  { pct: 0.5, label: '50%', testID: 'auto-tp-size-50' },
+  { pct: 1, label: '100%', testID: 'auto-tp-size-100' },
+] as const
+
+const AUTO_TP_TARGET_PRESETS = [
+  { pct: 10, label: '+10%', testID: 'auto-tp-preset-10' },
+  { pct: 25, label: '+25%', testID: 'auto-tp-preset-25' },
+  { pct: 50, label: '+50%', testID: 'auto-tp-preset-50' },
+] as const
+
+const AUTO_TP_EXPIRY_PRESETS: readonly {
+  value: TriggerOrderExpiryPreset
+  label: string
+  longLabel: string
+  testID: string
+}[] = [
+  { value: '24h', label: '24h', longLabel: '24 hours', testID: 'auto-tp-expiry-24h' },
+  { value: '7d', label: '7d', longLabel: '7 days', testID: 'auto-tp-expiry-7d' },
+  { value: '30d', label: '30d', longLabel: '30 days', testID: 'auto-tp-expiry-30d' },
+]
+
 export interface PreTradeGuardSheetProps {
   visible: boolean
   mint: string
@@ -68,6 +103,7 @@ export interface PreTradeGuardSheetProps {
   riskScore: number
   decimals?: number | null
   priceUsd?: number | null
+  suggestedTargetUsd?: number | null
   onClose: () => void
 }
 
@@ -96,6 +132,51 @@ function computeDefaultSellAmountInput(
     return formatTokenQuantityInput(100 / priceUsd, tokenDecimals)
   }
   return mint === SAMPLE_MINTS.SOL ? '0.5' : '100'
+}
+
+function formatTargetUsdInput(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) {
+    return ''
+  }
+  const decimals = price >= 100 ? 2 : price >= 1 ? 4 : price >= 0.01 ? 5 : 6
+  const fixed = price.toFixed(decimals)
+  if (price >= 1 && fixed.includes('.')) {
+    const trimmed = fixed.replace(/0+$/, '').replace(/\.$/, '')
+    return trimmed.includes('.') && trimmed.split('.')[1].length === 1 ? `${trimmed}0` : trimmed
+  }
+  return fixed.replace(/\.?0+$/, '') || fixed
+}
+
+function computeDefaultTargetPriceInput(
+  priceUsd?: number | null,
+  suggestedTargetUsd?: number | null,
+): string {
+  if (
+    typeof suggestedTargetUsd === 'number' &&
+    Number.isFinite(suggestedTargetUsd) &&
+    suggestedTargetUsd > 0 &&
+    (typeof priceUsd !== 'number' || !Number.isFinite(priceUsd) || priceUsd <= 0 || suggestedTargetUsd > priceUsd)
+  ) {
+    return formatTargetUsdInput(suggestedTargetUsd)
+  }
+  if (typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0) {
+    return formatTargetUsdInput(priceUsd * 1.15)
+  }
+  return ''
+}
+
+function parsePositiveUsdInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[$,\s]/g, '')
+  if (!cleaned) return null
+  const num = Number(cleaned)
+  return Number.isFinite(num) && num > 0 ? num : null
+}
+
+function formatTriggerOutputLabel(mint: string): string {
+  if (mint === SAMPLE_MINTS.USDC) return 'USDC'
+  if (mint === SAMPLE_MINTS.SOL) return 'SOL'
+  if (mint === SAMPLE_MINTS.USDT) return 'USDT'
+  return shortenAddress(mint)
 }
 
 export function parseTokenAmountToAtomic(raw: string, tokenDecimals: number): string | null {
@@ -212,7 +293,9 @@ function formatSignError(
       message:
         targetMode === 'devnet_memo'
           ? 'Your wallet has 0 Devnet SOL for transaction fees. Tap "Get Free Devnet SOL" above or use the Solana Faucet.'
-          : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
+          : targetMode === 'auto_tp'
+            ? `Insufficient ${symbol} or SOL balance to create and fund this limit order.`
+            : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
     }
   }
   const cleaned = stripSolanaDecoderHint(rawMessage)
@@ -229,6 +312,7 @@ export function PreTradeGuardSheet({
   riskScore,
   decimals,
   priceUsd,
+  suggestedTargetUsd,
   onClose,
 }: PreTradeGuardSheetProps) {
   const wallet = useTapCheckWallet()
@@ -241,6 +325,10 @@ export function PreTradeGuardSheet({
   const [amountInput, setAmountInput] = useState(() =>
     computeDefaultSellAmountInput(mint, sellDecimals, priceUsd),
   )
+  const [targetPriceInput, setTargetPriceInput] = useState(() =>
+    computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd),
+  )
+  const [expiryPreset, setExpiryPreset] = useState<TriggerOrderExpiryPreset>('7d')
   const [tokenBalance, setTokenBalance] = useState<number | null>(null)
   const [tokenBalanceLoading, setTokenBalanceLoading] = useState(false)
   const [quoteSizeNote, setQuoteSizeNote] = useState<string | null>(null)
@@ -264,7 +352,15 @@ export function PreTradeGuardSheet({
   const [overrideWarn, setOverrideWarn] = useState(false)
   const [swapResult, setSwapResult] = useState<MainnetSafeSwapResult | null>(null)
 
+  const [triggerResult, setTriggerResult] = useState<TriggerExecutionResult | null>(null)
+  const [cancelResult, setCancelResult] = useState<CancelTriggerExecutionResult | null>(null)
+  const [activeOrders, setActiveOrders] = useState<ActiveTriggerOrder[]>([])
+  const [activeOrdersLoading, setActiveOrdersLoading] = useState(false)
+  const [activeOrdersNote, setActiveOrdersNote] = useState<string | null>(null)
+  const [cancellingOrderKey, setCancellingOrderKey] = useState<string | null>(null)
+
   const balanceReqIdRef = useRef(0)
+  const ordersReqIdRef = useRef(0)
 
   const walletAddress = wallet.account?.address
   const walletAddressKey = walletAddress ? String(walletAddress) : null
@@ -276,6 +372,10 @@ export function PreTradeGuardSheet({
     setAirdropNotice(null)
     setFaucetCopiedAddress(null)
     setTokenBalance(null)
+    setActiveOrders([])
+    setActiveOrdersNote(null)
+    setTriggerResult(null)
+    setCancelResult(null)
   }
 
   const [prevMintKey, setPrevMintKey] = useState<string>(mint)
@@ -283,11 +383,14 @@ export function PreTradeGuardSheet({
     setPrevMintKey(mint)
     setSellOutputChoice(mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC')
     setAmountInput(computeDefaultSellAmountInput(mint, sellDecimals, priceUsd))
+    setTargetPriceInput(computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd))
     setTokenBalance(null)
     setQuoteSizeNote(null)
     setGuardResult(null)
     setOverrideWarn(false)
     setSwapResult(null)
+    setTriggerResult(null)
+    setCancelResult(null)
     setMemoResult(null)
     setErrorMessage(null)
     setCancelledNotice(null)
@@ -407,6 +510,65 @@ export function PreTradeGuardSheet({
     }
   }, [mint, visible, wallet.connected, walletAddressKey])
 
+  const refreshActiveTriggerOrders = useCallback(async (addr: string) => {
+    const reqId = ++ordersReqIdRef.current
+    setActiveOrdersLoading(true)
+    setActiveOrdersNote(null)
+    try {
+      const res = await fetchActiveTriggerOrders(addr)
+      if (reqId !== ordersReqIdRef.current) return
+      setActiveOrders(res.orders)
+      if (!res.available) {
+        setActiveOrdersNote(res.reason ?? 'Unable to load open orders right now.')
+      }
+    } catch {
+      if (reqId === ordersReqIdRef.current) {
+        setActiveOrders([])
+        setActiveOrdersNote('Unable to load open orders right now.')
+      }
+    } finally {
+      if (reqId === ordersReqIdRef.current) {
+        setActiveOrdersLoading(false)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!visible || !wallet.connected || !walletAddressKey || mode !== 'auto_tp') {
+      return
+    }
+    const reqId = ++ordersReqIdRef.current
+    let cancelled = false
+
+    void Promise.resolve().then(async () => {
+      if (cancelled || reqId !== ordersReqIdRef.current) return
+      setActiveOrdersLoading(true)
+      setActiveOrdersNote(null)
+      try {
+        const res = await fetchActiveTriggerOrders(walletAddressKey)
+        if (cancelled || reqId !== ordersReqIdRef.current) return
+        setActiveOrders(res.orders)
+        if (!res.available) {
+          setActiveOrdersNote(res.reason ?? 'Unable to load open orders right now.')
+        }
+      } catch {
+        if (!cancelled && reqId === ordersReqIdRef.current) {
+          setActiveOrders([])
+          setActiveOrdersNote('Unable to load open orders right now.')
+        }
+      } finally {
+        if (!cancelled && reqId === ordersReqIdRef.current) {
+          setActiveOrdersLoading(false)
+        }
+      }
+    })
+
+    return () => {
+      cancelled = true
+      ordersReqIdRef.current += 1
+    }
+  }, [mode, visible, wallet.connected, walletAddressKey])
+
   const clusterLabel = wallet.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet'
 
   const previewMemo = useMemo(
@@ -428,6 +590,7 @@ export function PreTradeGuardSheet({
     setSellOutputChoice(nextOutput)
     setGuardResult(null)
     setOverrideWarn(false)
+    setTriggerResult(null)
     setErrorMessage(null)
   }
 
@@ -435,6 +598,7 @@ export function PreTradeGuardSheet({
     setErrorMessage(null)
     setGuardResult(null)
     setOverrideWarn(false)
+    setTriggerResult(null)
 
     if (tokenBalance !== null && tokenBalance > 0) {
       const sized = pct >= 1 ? tokenBalance : tokenBalance * pct
@@ -466,10 +630,12 @@ export function PreTradeGuardSheet({
         const swipeLeft =
           event.translationX < 0 ||
           (Math.abs(event.translationX) < 8 && event.velocityX < 0)
-        if (swipeLeft && mode === 'mainnet_swap') {
-          switchMode('devnet_memo')
-        } else if (!swipeLeft && mode === 'devnet_memo') {
-          switchMode('mainnet_swap')
+        if (swipeLeft) {
+          if (mode === 'mainnet_swap') switchMode('auto_tp')
+          else if (mode === 'auto_tp') switchMode('devnet_memo')
+        } else {
+          if (mode === 'devnet_memo') switchMode('auto_tp')
+          else if (mode === 'auto_tp') switchMode('mainnet_swap')
         }
       }
     })
@@ -481,6 +647,8 @@ export function PreTradeGuardSheet({
     setGuardResult(null)
     setOverrideWarn(false)
     setSwapResult(null)
+    setTriggerResult(null)
+    setCancelResult(null)
     setAirdropNotice(null)
     setFaucetCopiedAddress(null)
     setQuoteSizeNote(null)
@@ -703,6 +871,130 @@ export function PreTradeGuardSheet({
     }
   }
 
+  const parsedTargetPriceUsd = useMemo(
+    () => parsePositiveUsdInput(targetPriceInput),
+    [targetPriceInput],
+  )
+
+  const autoTpSpotUsd = effectiveUnitPriceUsd
+  const isTargetBelowOrEqualSpot =
+    parsedTargetPriceUsd !== null &&
+    autoTpSpotUsd !== null &&
+    parsedTargetPriceUsd <= autoTpSpotUsd
+
+  const targetGainPct =
+    parsedTargetPriceUsd !== null && autoTpSpotUsd !== null && autoTpSpotUsd > 0
+      ? ((parsedTargetPriceUsd - autoTpSpotUsd) / autoTpSpotUsd) * 100
+      : null
+
+  const estimatedAutoTpProceedsUsd =
+    enteredQuantity !== null && parsedTargetPriceUsd !== null
+      ? enteredQuantity * parsedTargetPriceUsd
+      : null
+
+  const selectedExpiryOption =
+    AUTO_TP_EXPIRY_PRESETS.find((item) => item.value === expiryPreset) ?? AUTO_TP_EXPIRY_PRESETS[1]
+
+  const canSubmitAutoTp =
+    Boolean(wallet.account) &&
+    Boolean(amountAtomic) &&
+    parsedTargetPriceUsd !== null &&
+    !isTargetBelowOrEqualSpot &&
+    !busy
+
+  const handleApplyTargetPreset = (pct: number) => {
+    setErrorMessage(null)
+    setTriggerResult(null)
+    if (autoTpSpotUsd === null || autoTpSpotUsd <= 0) return
+    setTargetPriceInput(formatTargetUsdInput(autoTpSpotUsd * (1 + pct / 100)))
+  }
+
+  const handleCreateAutoTpOrder = async () => {
+    if (!wallet.account) {
+      setErrorMessage('Connect a wallet first.')
+      return
+    }
+    if (!amountAtomic) {
+      setErrorMessage(`Enter a valid ${symbol} amount greater than 0.`)
+      return
+    }
+    if (parsedTargetPriceUsd === null) {
+      setErrorMessage('Enter a valid target price in USD.')
+      return
+    }
+    if (isTargetBelowOrEqualSpot && autoTpSpotUsd !== null) {
+      setErrorMessage(
+        `Target price must be above current spot (${formatUsd(autoTpSpotUsd)}). Jupiter limit orders fill when market reaches or exceeds your target price.`,
+      )
+      return
+    }
+
+    setBusy(true)
+    setErrorMessage(null)
+    setCancelledNotice(null)
+    setTriggerResult(null)
+    setCancelResult(null)
+    try {
+      if (wallet.cluster !== 'mainnet-beta') {
+        wallet.setCluster('mainnet-beta')
+      }
+      const res = await createAndSignTriggerOrder({
+        maker: String(wallet.account.address),
+        inputMint: mint,
+        outputMint,
+        makingAmountAtomic: amountAtomic,
+        targetPriceUsd: parsedTargetPriceUsd,
+        inputDecimals: sellDecimals,
+        currentPriceUsd: autoTpSpotUsd ?? undefined,
+        expiredAt: computeTriggerExpiryUnixSec(expiryPreset),
+        signAndSendTransactionBytes: wallet.signAndSendTransactionBytes,
+      })
+      setTriggerResult(res)
+      void triggerSuccessHaptic()
+      void refreshActiveTriggerOrders(String(wallet.account.address))
+    } catch (err) {
+      if (isWalletCancelledError(err)) {
+        setCancelledNotice('Limit order cancelled. No funds moved.')
+      } else {
+        setErrorMessage(formatSignError(err, 'auto_tp', symbol).message)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCancelAutoTpOrder = async (orderKey: string) => {
+    if (!wallet.account) {
+      setErrorMessage('Connect a wallet first.')
+      return
+    }
+    setCancellingOrderKey(orderKey)
+    setErrorMessage(null)
+    setCancelledNotice(null)
+    setCancelResult(null)
+    try {
+      if (wallet.cluster !== 'mainnet-beta') {
+        wallet.setCluster('mainnet-beta')
+      }
+      const res = await cancelAndSignTriggerOrder({
+        maker: String(wallet.account.address),
+        order: orderKey,
+        signAndSendTransactionBytes: wallet.signAndSendTransactionBytes,
+      })
+      setCancelResult(res)
+      void triggerSuccessHaptic()
+      void refreshActiveTriggerOrders(String(wallet.account.address))
+    } catch (err) {
+      if (isWalletCancelledError(err)) {
+        setCancelledNotice('Cancel request dismissed.')
+      } else {
+        setErrorMessage(formatSignError(err, 'auto_tp', symbol).message)
+      }
+    } finally {
+      setCancellingOrderKey(null)
+    }
+  }
+
   const showDevnetAirdropCta =
     wallet.connected &&
     ((devnetBalanceLamports !== null && devnetBalanceLamports < MIN_DEVNET_LAMPORTS) ||
@@ -734,12 +1026,26 @@ export function PreTradeGuardSheet({
         ? 'MWA'
         : 'Wallet'
 
+  const sheetTitle =
+    mode === 'devnet_memo'
+      ? 'Devnet Test'
+      : mode === 'auto_tp'
+        ? `Auto TP · ${symbol}`
+        : `Sell ${symbol}`
+
+  const sheetSubtitle =
+    mode === 'devnet_memo'
+      ? 'Solana Devnet memo'
+      : mode === 'auto_tp'
+        ? `Jupiter Limit · ${outputLabel} · Mainnet`
+        : `Jupiter · ${outputLabel} · Mainnet`
+
   return (
     <InteractiveLiquidSheet
       visible={visible}
       onClose={handleClose}
-      title={mode === 'devnet_memo' ? 'Devnet Test' : `Sell ${symbol}`}
-      subtitle={mode === 'devnet_memo' ? 'Solana Devnet memo' : `Jupiter · ${outputLabel} · Mainnet`}
+      title={sheetTitle}
+      subtitle={sheetSubtitle}
       testID="pretrade-guard-sheet"
       maxHeightRatio={0.9}
       contentStyle={styles.sheetBody}
@@ -920,6 +1226,373 @@ export function PreTradeGuardSheet({
                   >
                     <Text style={styles.linkText}>View on Solscan</Text>
                   </SpringPressable>
+                </View>
+              ) : null}
+            </GlassCard>
+          ) : mode === 'auto_tp' ? (
+            <GlassCard testID="auto-tp-panel" style={styles.panel}>
+              <View style={styles.panelTitleRow}>
+                <Text style={styles.panelTitle}>Auto TP · {symbol}</Text>
+                <View style={styles.routeTag}>
+                  <Text style={styles.routeTagText}>Jupiter Limit</Text>
+                </View>
+              </View>
+
+              <Text style={styles.panelDesc}>
+                Signs a Jupiter on-chain limit order via your wallet — executes automatically if price hits target while you sleep.
+              </Text>
+
+              <View style={styles.outputRow}>
+                <Text style={styles.inputLabel}>Receive</Text>
+                <View style={styles.outputPills}>
+                  <GlassPill
+                    testID="auto-tp-output-usdc"
+                    tone={outputLabel === 'USDC' ? 'accent' : 'neutral'}
+                    active={outputLabel === 'USDC'}
+                    disabled={isInputUsdc || busy}
+                    onPress={() => handleSelectOutputChoice('USDC')}
+                    style={styles.compactTogglePill}
+                  >
+                    <Text
+                      style={
+                        outputLabel === 'USDC'
+                          ? styles.accentToggleText
+                          : styles.secondaryBtnText
+                      }
+                    >
+                      USDC
+                    </Text>
+                  </GlassPill>
+                  <GlassPill
+                    testID="auto-tp-output-sol"
+                    tone={outputLabel === 'SOL' ? 'accent' : 'neutral'}
+                    active={outputLabel === 'SOL'}
+                    disabled={isInputSol || busy}
+                    onPress={() => handleSelectOutputChoice('SOL')}
+                    style={styles.compactTogglePill}
+                  >
+                    <Text
+                      style={
+                        outputLabel === 'SOL'
+                          ? styles.accentToggleText
+                          : styles.secondaryBtnText
+                      }
+                    >
+                      SOL
+                    </Text>
+                  </GlassPill>
+                </View>
+              </View>
+
+              <View style={styles.balanceRow}>
+                <Text style={styles.balanceHintText}>
+                  {wallet.connected
+                    ? tokenBalanceLoading
+                      ? 'Checking balance...'
+                      : tokenBalance !== null
+                        ? `Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${autoTpSpotUsd !== null ? ` (~${formatUsd(tokenBalance * autoTpSpotUsd)})` : ''}`
+                        : `Balance unavailable (${symbol})`
+                    : `Amount (${symbol})`}
+                </Text>
+              </View>
+
+              <View style={styles.sizePresetRow}>
+                {AUTO_TP_SIZE_PRESETS.map((preset) => {
+                  const presetMatches =
+                    tokenBalance !== null &&
+                    tokenBalance > 0 &&
+                    amountInput.trim() ===
+                      formatTokenQuantityInput(
+                        preset.pct >= 1 ? tokenBalance : tokenBalance * preset.pct,
+                        sellDecimals,
+                      )
+                  return (
+                    <GlassPill
+                      key={preset.testID}
+                      testID={preset.testID}
+                      tone={presetMatches ? 'accent' : 'neutral'}
+                      active={presetMatches}
+                      disabled={busy}
+                      onPress={() => handleApplySellPreset(preset.pct)}
+                      style={styles.sizePresetPill}
+                    >
+                      <Text
+                        style={[
+                          styles.sizePresetText,
+                          presetMatches ? styles.sizePresetTextActive : undefined,
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </GlassPill>
+                  )
+                })}
+              </View>
+
+              {quoteSizeNote ? (
+                <Text style={styles.quoteNoteText}>{quoteSizeNote}</Text>
+              ) : null}
+
+              <View style={styles.inputRow}>
+                <Text style={styles.inputLabel}>Sell ({symbol})</Text>
+                <TextInput
+                  testID="auto-tp-amount-input"
+                  value={amountInput}
+                  onChangeText={(val) => {
+                    setAmountInput(val)
+                    setQuoteSizeNote(null)
+                    setTriggerResult(null)
+                    setErrorMessage(null)
+                  }}
+                  keyboardType="decimal-pad"
+                  placeholder="100"
+                  placeholderTextColor={SUNLIT_COLORS.textMuted}
+                  style={styles.amountInput}
+                />
+              </View>
+
+              <View style={styles.balanceRow}>
+                <Text style={styles.inputLabel}>Target Price (USD)</Text>
+                {autoTpSpotUsd !== null ? (
+                  <Text style={styles.balanceHintText}>
+                    Spot: {formatUsd(autoTpSpotUsd)}
+                  </Text>
+                ) : null}
+              </View>
+
+              <View style={styles.sizePresetRow}>
+                {AUTO_TP_TARGET_PRESETS.map((preset) => {
+                  const presetTarget =
+                    autoTpSpotUsd !== null
+                      ? formatTargetUsdInput(autoTpSpotUsd * (1 + preset.pct / 100))
+                      : null
+                  const presetMatches =
+                    presetTarget !== null && targetPriceInput.trim() === presetTarget
+                  return (
+                    <GlassPill
+                      key={preset.testID}
+                      testID={preset.testID}
+                      tone={presetMatches ? 'accent' : 'neutral'}
+                      active={presetMatches}
+                      disabled={busy || autoTpSpotUsd === null}
+                      onPress={() => handleApplyTargetPreset(preset.pct)}
+                      style={styles.sizePresetPill}
+                    >
+                      <Text
+                        style={[
+                          styles.sizePresetText,
+                          presetMatches ? styles.sizePresetTextActive : undefined,
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </GlassPill>
+                  )
+                })}
+              </View>
+
+              <View style={styles.inputRow}>
+                <Text style={styles.inputLabel}>Trigger ($)</Text>
+                <TextInput
+                  testID="auto-tp-target-input"
+                  value={targetPriceInput}
+                  onChangeText={(val) => {
+                    setTargetPriceInput(val)
+                    setTriggerResult(null)
+                    setErrorMessage(null)
+                  }}
+                  keyboardType="decimal-pad"
+                  placeholder="0.00"
+                  placeholderTextColor={SUNLIT_COLORS.textMuted}
+                  style={styles.amountInput}
+                />
+              </View>
+
+              {isTargetBelowOrEqualSpot && autoTpSpotUsd !== null ? (
+                <View testID="auto-tp-target-warning" style={styles.noticeBanner}>
+                  <Text style={styles.noticeText}>
+                    Target price must be above current spot ({formatUsd(autoTpSpotUsd)}). Jupiter limit orders fill when market reaches or exceeds your target price.
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={styles.outputRow}>
+                <Text style={styles.inputLabel}>Expiry</Text>
+                <View style={styles.outputPills}>
+                  {AUTO_TP_EXPIRY_PRESETS.map((opt) => {
+                    const active = expiryPreset === opt.value
+                    return (
+                      <GlassPill
+                        key={opt.testID}
+                        testID={opt.testID}
+                        tone={active ? 'accent' : 'neutral'}
+                        active={active}
+                        disabled={busy}
+                        onPress={() => {
+                          setExpiryPreset(opt.value)
+                          setTriggerResult(null)
+                        }}
+                        style={styles.expiryPill}
+                      >
+                        <Text
+                          style={
+                            active ? styles.accentToggleText : styles.secondaryBtnText
+                          }
+                        >
+                          {opt.label}
+                        </Text>
+                      </GlassPill>
+                    )
+                  })}
+                </View>
+              </View>
+
+              <View testID="auto-tp-preview-card" style={styles.previewCard}>
+                <View style={styles.guardKvRow}>
+                  <Text style={styles.guardKvLabel}>Order Type</Text>
+                  <Text style={styles.guardKvValue}>Non-custodial on-chain limit</Text>
+                </View>
+                <View style={styles.guardKvRow}>
+                  <Text style={styles.guardKvLabel}>Trigger Target</Text>
+                  <Text style={styles.guardKvValue}>
+                    {parsedTargetPriceUsd !== null
+                      ? `${formatUsd(parsedTargetPriceUsd)}${targetGainPct !== null ? ` (${targetGainPct >= 0 ? '+' : ''}${targetGainPct.toFixed(1)}%)` : ''}`
+                      : '--'}
+                  </Text>
+                </View>
+                <View style={styles.guardKvRow}>
+                  <Text style={styles.guardKvLabel}>Est. Proceeds</Text>
+                  <Text testID="auto-tp-estimated-proceeds" style={styles.guardKvValue}>
+                    {estimatedAutoTpProceedsUsd !== null
+                      ? `~${formatUsd(estimatedAutoTpProceedsUsd)} (${outputLabel})`
+                      : '--'}
+                  </Text>
+                </View>
+                <View style={styles.guardKvRow}>
+                  <Text style={styles.guardKvLabel}>Expires</Text>
+                  <Text style={styles.guardKvValue}>{selectedExpiryOption.longLabel}</Text>
+                </View>
+              </View>
+
+              <GlassPill
+                testID="create-auto-tp-button"
+                tone="accent"
+                active
+                disabled={!canSubmitAutoTp}
+                onPress={() => void handleCreateAutoTpOrder()}
+                style={styles.fullPill}
+              >
+                <Text style={styles.accentBtnText}>
+                  {busy ? 'Signing Limit Order...' : `Set Auto TP for ${symbol}`}
+                </Text>
+              </GlassPill>
+
+              {triggerResult ? (
+                <View testID="auto-tp-success" style={styles.successBox}>
+                  <Text style={styles.successTitle}>Auto TP Order Active on Mainnet</Text>
+                  <Text selectable style={styles.monoText} numberOfLines={1}>
+                    Sig: {triggerResult.signature}
+                  </Text>
+                  {triggerResult.order ? (
+                    <Text selectable style={styles.monoText} numberOfLines={1}>
+                      Order: {triggerResult.order}
+                    </Text>
+                  ) : null}
+                  <SpringPressable
+                    accessibilityRole="link"
+                    testID="auto-tp-solscan-link"
+                    onPress={() =>
+                      void Linking.openURL(triggerResult.explorerUrl).catch(() => undefined)
+                    }
+                    style={styles.linkBtn}
+                  >
+                    <Text style={styles.linkText}>View on Solscan</Text>
+                  </SpringPressable>
+                </View>
+              ) : null}
+
+              {cancelResult ? (
+                <View testID="auto-tp-cancel-success" style={styles.successBox}>
+                  <Text style={styles.successTitle}>Limit Order Cancelled</Text>
+                  <Text selectable style={styles.monoText} numberOfLines={1}>
+                    Sig: {cancelResult.signature}
+                  </Text>
+                  <SpringPressable
+                    accessibilityRole="link"
+                    testID="auto-tp-cancel-solscan-link"
+                    onPress={() =>
+                      void Linking.openURL(cancelResult.explorerUrl).catch(() => undefined)
+                    }
+                    style={styles.linkBtn}
+                  >
+                    <Text style={styles.linkText}>View on Solscan</Text>
+                  </SpringPressable>
+                </View>
+              ) : null}
+
+              {wallet.connected ? (
+                <View testID="auto-tp-open-orders" style={styles.openOrdersCard}>
+                  <View style={styles.panelTitleRow}>
+                    <Text style={styles.openOrdersTitle}>Active Limit Orders</Text>
+                    {activeOrdersLoading ? (
+                      <Text style={styles.balanceHintText}>Loading...</Text>
+                    ) : null}
+                  </View>
+
+                  {activeOrdersNote ? (
+                    <Text style={styles.quoteNoteText}>{activeOrdersNote}</Text>
+                  ) : activeOrders.length === 0 && !activeOrdersLoading ? (
+                    <Text style={styles.quoteNoteText}>
+                      No active on-chain limit orders for this wallet.
+                    </Text>
+                  ) : (
+                    activeOrders.map((ord) => {
+                      const isCancelling = cancellingOrderKey === ord.orderKey
+                      const inLabel =
+                        ord.inputMint === mint ? symbol : formatTriggerOutputLabel(ord.inputMint)
+                      const outLabel = formatTriggerOutputLabel(ord.outputMint)
+                      const inDecimalsForOrder = ord.inputMint === mint ? sellDecimals : ord.inputMint === SAMPLE_MINTS.SOL ? 9 : 6
+                      const outDecimalsForOrder = ord.outputMint === SAMPLE_MINTS.SOL ? 9 : 6
+                      const formattedIn = formatAtomicAmountUi(
+                        ord.makingAmountAtomic,
+                        inDecimalsForOrder,
+                      )
+                      const formattedOut = formatAtomicAmountUi(
+                        ord.takingAmountAtomic,
+                        outDecimalsForOrder,
+                      )
+                      return (
+                        <View
+                          key={ord.orderKey}
+                          testID={`auto-tp-order-row-${ord.orderKey}`}
+                          style={styles.openOrderRow}
+                        >
+                          <View style={styles.openOrderInfo}>
+                            <Text style={styles.openOrderPrimary}>
+                              {formattedIn} {inLabel} -&gt; {formattedOut} {outLabel}
+                            </Text>
+                            <Text style={styles.openOrderMeta} numberOfLines={1}>
+                              Order {shortenAddress(ord.orderKey)}
+                              {ord.expiresAtIso
+                                ? ` · Exp ${ord.expiresAtIso.slice(0, 10)}`
+                                : ''}
+                            </Text>
+                          </View>
+                          <GlassPill
+                            testID={`auto-tp-cancel-${ord.orderKey}`}
+                            tone="danger"
+                            disabled={Boolean(cancellingOrderKey) || busy}
+                            onPress={() => void handleCancelAutoTpOrder(ord.orderKey)}
+                            style={styles.cancelOrderPill}
+                          >
+                            <Text style={styles.dangerBtnText}>
+                              {isCancelling ? '...' : 'Cancel'}
+                            </Text>
+                          </GlassPill>
+                        </View>
+                      )
+                    })
+                  )}
                 </View>
               ) : null}
             </GlassCard>
@@ -1556,5 +2229,62 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: SUNLIT_COLORS.accent,
     textDecorationLine: 'underline',
+  },
+  expiryPill: {
+    minWidth: 54,
+    minHeight: 36,
+    paddingHorizontal: 12,
+  },
+  previewCard: {
+    backgroundColor: SUNLIT_COLORS.surface,
+    borderColor: SUNLIT_COLORS.border,
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    padding: 12,
+    gap: 6,
+  },
+  openOrdersCard: {
+    backgroundColor: SUNLIT_COLORS.surface,
+    borderColor: SUNLIT_COLORS.border,
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    padding: 12,
+    gap: 8,
+  },
+  openOrdersTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  openOrderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: SUNLIT_COLORS.hairline,
+  },
+  openOrderInfo: {
+    flex: 1,
+    gap: 2,
+  },
+  openOrderPrimary: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  openOrderMeta: {
+    fontSize: 11,
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  cancelOrderPill: {
+    minWidth: 68,
+    minHeight: 34,
+    paddingHorizontal: 12,
   },
 })

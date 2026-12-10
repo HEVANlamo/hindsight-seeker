@@ -28,13 +28,13 @@ const FEATURE_PILLARS: readonly FeaturePillar[] = [
     id: 'forecast',
     tabKey: 'forecast',
     screenshotSrc: '/media/01-sell-check.png',
-    title: '1. Check — Targets & Safe Sell',
+    title: '1. Check — Targets, Ladder & Safe Sell',
     summary:
-      'Share any Solana token link or mint into Hindsight to inspect 24h Risk, Target and Stop zones, entry P&L split, net Jupiter receive, and direct Jupiter swap execution.',
+      'Share any Solana token link or mint into Hindsight to inspect 24h Risk, Target and Stop zones, House-Money exit ladders, Auto-TP Limit Orders, and guarded Jupiter execution.',
     details: [
       'Android Share Intent & QR scanner open straight to the token check',
-      'Entry presets (-20%, Even, +50%, 2x, Custom) calculate exact sell sizing',
-      'Mainnet Jupiter swap (Token to USDC or SOL) with 25% / 50% / 100% sizing and 300 bps spread guard',
+      'Entry presets (-20%, Even, +50%, 2x, Custom) & size tiers ($1k/$5k/$25k) calculate clip-split savings',
+      'Auto-TP Limit Orders on Jupiter Trigger plus 1-click Solana Blinks to sell from X or Telegram',
     ],
     screenshotAlt: 'Hindsight Tab 1 Check screen with Target and Stop zones and Jupiter sell controls',
   },
@@ -48,7 +48,7 @@ const FEATURE_PILLARS: readonly FeaturePillar[] = [
     details: [
       'Live win rate, graded count, and active tokens with All / Graded / Pending filters',
       'Solana Memo lock records an immutable receipt verifiable on Solscan',
-      'Tap any ledger row to reopen that token in Tab 1',
+      'Tap any ledger row or Portfolio Radar holding to reopen that token in Tab 1',
     ],
     screenshotAlt: 'Hindsight Tab 2 Track Record ledger showing SHA-256 receipts and HIT/MISS grades',
   },
@@ -56,11 +56,11 @@ const FEATURE_PILLARS: readonly FeaturePillar[] = [
     id: 'alerts',
     tabKey: 'alerts',
     screenshotSrc: '/media/04-widget-alarms.png',
-    title: '3. Alerts — Push Targets & Widget',
+    title: '3. Alerts — Model-Risk Alerts & Widget',
     summary:
-      'Turn any Target or Stop level into a background push alert checked every 5 minutes, and pin the live target rail to your Android Seeker home-screen widget.',
+      'Turn any Target, Stop, or 4h/24h Model-Risk threshold into a background push alert checked every 5 minutes, and pin the live target rail to your Android Seeker home-screen widget.',
     details: [
-      'Push alerts synced directly from your Tab 1 Target and Stop levels',
+      'Model-Risk Alerts fire when 4h or 24h drop odds spike alongside Target and Stop price triggers',
       'Android Seeker home widget displays live sparkline, spot price, and target line',
       'Mobile Wallet Adapter, Seeker Genesis Token (SGT) SIWS, and Mainnet/Devnet toggle',
     ],
@@ -334,8 +334,15 @@ export function ProductWalkthrough() {
             Built for Solana Seeker.
           </h2>
           <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
-            Three focused tabs — Check, Track Record, and Alerts — designed for fast one-handed
-            decisions.
+            Three focused tabs — Check, Track Record, and Alerts — paired with Auto-TP Limit
+            Orders, Model-Risk Alerts, Solana Blinks, and{' '}
+            <a
+              href="#portfolio-triage"
+              className="font-semibold text-[#0062CC] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
+            >
+              Portfolio Radar
+            </a>{' '}
+            for fast one-handed decisions.
           </p>
         </div>
 

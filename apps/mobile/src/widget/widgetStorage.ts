@@ -10,7 +10,13 @@ import {
 } from '@tapcheck/shared'
 import React from 'react'
 import { requestWidgetUpdate } from 'react-native-android-widget'
-import { TapCheckWidget, type TapCheckWidgetSnapshot } from './TapCheckWidget'
+import {
+  type PinnedWidgetSnapshot,
+  TapCheckWidget,
+  type TapCheckWidgetSnapshot,
+} from './TapCheckWidget'
+
+export type { PinnedWidgetSnapshot, TapCheckWidgetSnapshot }
 
 export const TAPCHECK_WIDGET_NAME = 'TapCheckWidget'
 export const WIDGET_SNAPSHOT_STORAGE_KEY = 'tapcheck:widget:pinned_snapshot:v1'
@@ -47,6 +53,23 @@ const VALID_NEURAL_ACTIONS = new Set<EnsembleAction>([
   'WAIT_NO_EDGE',
 ])
 
+function mapEnsembleActionToLabel(action: EnsembleAction | null): string | null {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return 'Take Profit'
+    case 'SCALE_OUT':
+      return 'Trim'
+    case 'STOP_LOSS_RISK':
+      return 'Exit Risk'
+    case 'HOLD':
+      return 'Hold'
+    case 'WAIT_NO_EDGE':
+      return 'Wait'
+    default:
+      return null
+  }
+}
+
 export function sanitizeSparklinePrices(prices: unknown): number[] | undefined {
   if (!Array.isArray(prices)) {
     return undefined
@@ -77,6 +100,7 @@ export function snapshotFromTokenAudit(audit: TokenAuditResponse): TapCheckWidge
 
   const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null
   const neuralAction = forecast ? forecast.action : null
+  const actionLabel = mapEnsembleActionToLabel(neuralAction)
   const dropProb24hPct =
     forecast &&
     typeof forecast.dropProb24hPct === 'number' &&
@@ -115,6 +139,7 @@ export function snapshotFromTokenAudit(audit: TokenAuditResponse): TapCheckWidge
     overallStatus: audit.riskScore.overallStatus,
     exitBadge: exitSignal.shortBadge,
     neuralAction,
+    actionLabel,
     dropProb24hPct,
     agreementCount,
     tp1Usd,
@@ -190,6 +215,10 @@ export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot 
           : null,
       exitBadge: parsedBadge,
       neuralAction: parsedNeuralAction,
+      actionLabel:
+        typeof parsed.actionLabel === 'string' && parsed.actionLabel.trim().length > 0
+          ? parsed.actionLabel.trim()
+          : mapEnsembleActionToLabel(parsedNeuralAction),
       dropProb24hPct:
         typeof parsed.dropProb24hPct === 'number' && Number.isFinite(parsed.dropProb24hPct)
           ? parsed.dropProb24hPct
@@ -315,13 +344,20 @@ export async function savePinnedWidgetSnapshot(
     }
   }
 
+  const normalizedNeuralAction =
+    typeof snapshot.neuralAction === 'string' && VALID_NEURAL_ACTIONS.has(snapshot.neuralAction)
+      ? snapshot.neuralAction
+      : null
+  const normalizedActionLabel =
+    typeof snapshot.actionLabel === 'string' && snapshot.actionLabel.trim().length > 0
+      ? snapshot.actionLabel.trim()
+      : mapEnsembleActionToLabel(normalizedNeuralAction)
+
   const normalized: TapCheckWidgetSnapshot = {
     ...snapshot,
     exitBadge: snapshot.exitBadge ?? null,
-    neuralAction:
-      typeof snapshot.neuralAction === 'string' && VALID_NEURAL_ACTIONS.has(snapshot.neuralAction)
-        ? snapshot.neuralAction
-        : null,
+    neuralAction: normalizedNeuralAction,
+    actionLabel: normalizedActionLabel,
     dropProb24hPct:
       typeof snapshot.dropProb24hPct === 'number' && Number.isFinite(snapshot.dropProb24hPct)
         ? snapshot.dropProb24hPct

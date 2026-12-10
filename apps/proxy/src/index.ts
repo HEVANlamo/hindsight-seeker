@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { AppError, RateLimitError, type Env } from './types';
 import { createApiRouter, type RouteDependencies } from './routes/api';
+import { createTriggerRouter, type TriggerRouteDependencies } from './routes/triggerRoutes';
 import { evaluateActiveAlertsAndPush, type AlertEvaluationOptions } from './services/alerts';
 import {
   gradePendingPredictions,
@@ -10,7 +11,7 @@ import {
   type TrackRecordOptions,
 } from './services/trackRecord';
 
-export function createApp(deps: RouteDependencies = {}) {
+export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {}) {
   const app = new Hono<{ Bindings: Env }>();
 
   app.use(
@@ -24,6 +25,10 @@ export function createApp(deps: RouteDependencies = {}) {
   );
 
   app.route('/', createApiRouter(deps));
+  const triggerOpts =
+    deps.triggerOpts ??
+    (deps.coingeckoOpts?.fetchFn ? { fetchFn: deps.coingeckoOpts.fetchFn } : undefined);
+  app.route('/', createTriggerRouter(triggerOpts));
 
   app.notFound((c) => {
     return c.json(

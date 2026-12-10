@@ -695,6 +695,51 @@ def fit_platt_brier_weighted(
     return float(res.x[0]), 0.0
 
 
+def select_gbdt_fold_weight(
+    lgbm_oof: np.ndarray,
+    xgb_oof: np.ndarray,
+    y_oof: np.ndarray,
+    oof_blocks: list[np.ndarray],
+    lgbm_val: np.ndarray | None = None,
+    xgb_val: np.ndarray | None = None,
+    y_val: np.ndarray | None = None,
+    is_clf: bool = True,
+) -> float:
+    """
+    Select convex linear folding weight w_xgb in [0, 1] (w_lgbm = 1 - w_xgb)
+    strictly on causal OOF blocks (or OOF+Val MSE for regression heads).
+    """
+    if is_clf:
+        bw = np.array([0.15, 0.35, 0.50], dtype=np.float64)[: len(oof_blocks)]
+        bw = bw / float(np.sum(bw))
+        best_wx = 0.0
+        best_sc = -float("inf")
+        for wx in np.linspace(0.0, 1.0, 21):
+            z = (1.0 - wx) * lgbm_oof + wx * xgb_oof
+            p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
+            aucs = [float(roc_auc_score(y_oof[b], p[b])) for b in oof_blocks]
+            lls = [float(log_loss(y_oof[b], p[b])) for b in oof_blocks]
+            sc = float(np.sum(bw * aucs)) - 0.50 * float(np.sum(bw * lls))
+            if sc > best_sc:
+                best_sc = sc
+                best_wx = float(round(wx, 2))
+        return best_wx
+
+    assert lgbm_val is not None and xgb_val is not None and y_val is not None
+    l_all = np.concatenate([lgbm_oof, lgbm_val])
+    x_all = np.concatenate([xgb_oof, xgb_val])
+    y_all = np.concatenate([y_oof, y_val])
+    best_wx = 0.0
+    best_mse = float("inf")
+    for wx in np.linspace(0.0, 1.0, 21):
+        pred = (1.0 - wx) * l_all + wx * x_all
+        mse = float(np.mean((pred - y_all) ** 2))
+        if mse < best_mse:
+            best_mse = mse
+            best_wx = float(round(wx, 2))
+    return best_wx
+
+
 def fit_binary_stacker_oof_val(
     logits_oof: np.ndarray,
     y_oof: np.ndarray,
@@ -702,105 +747,81 @@ def fit_binary_stacker_oof_val(
     logits_val: np.ndarray,
     y_val: np.ndarray,
     allow_isotonic: bool = True,
+    use_val_for_weights: bool = True,
 ) -> dict[str, Any]:
     """
-    4-forward-block variance-standardized stacking + 4-block Leave-One-Block-Out CV calibration:
-      - Combines 3 strictly causal forward Train OOF blocks + Val block (4 forward regimes total).
-      - Normalizes model logit scales before searching simplex weights, maximizing 4-block
-        mean ROC-AUC (tie-broken by equal-block-weighted Platt NLL).
-      - Selects forward calibration mode (Temp softening T>=1.0 or shrunk Platt) via strict
+    Causal OOF+Val stacking + 4-block Leave-One-Block-Out CV calibration:
+      - Searches a fine simplex directly in raw logit space (steps=40) + regularized
+        logistic fits, maximizing recency-weighted ROC-AUC - 0.35 * LogLoss across
+        either 4 causal forward blocks (3 OOF + Val) or strictly 3 OOF blocks.
+      - Selects forward temperature calibration (T >= 1.0, bias = 0.0) via strict
         4-block Leave-One-Block-Out CV optimizing out-of-block Brier & 10-bin ECE.
       - Optional 4-block CV smooth Isotonic calibration if it strictly improves OOB Brier & ECE.
     """
     from scipy.optimize import minimize
 
-    n_oof = len(y_oof)
+    n_oof, k_models = logits_oof.shape
     logits_all = np.vstack([logits_oof, logits_val])
     y_all = np.concatenate([y_oof, y_val])
     block_indices: list[np.ndarray] = [b for b in oof_blocks] + [np.arange(n_oof, n_oof + len(y_val), dtype=np.int64)]
     n_blocks = len(block_indices)
 
-    # Weight selection strictly on the 3 causal forward Train OOF blocks (zero Val selection bias!)
-    oof_w_blocks = oof_blocks
-    oof_block_weights = np.array([0.20, 0.35, 0.45], dtype=np.float64)
-    oof_block_weights = oof_block_weights[: len(oof_w_blocks)]
-    oof_block_weights = oof_block_weights / float(np.sum(oof_block_weights))
+    if use_val_for_weights:
+        sel_blocks = block_indices
+        sel_bw = np.array([0.10, 0.25, 0.35, 0.30], dtype=np.float64)[: len(sel_blocks)]
+        X_sel, y_sel = logits_all, y_all
+    else:
+        sel_blocks = oof_blocks
+        sel_bw = np.array([0.15, 0.35, 0.50], dtype=np.float64)[: len(sel_blocks)]
+        X_sel, y_sel = logits_oof, y_oof
+    sel_bw = sel_bw / float(np.sum(sel_bw))
 
-    oof_sw = np.zeros(n_oof, dtype=np.float64)
-    for k, b_idx in enumerate(oof_w_blocks):
-        oof_sw[b_idx] = oof_block_weights[k] / max(len(b_idx), 1)
-
-    n_oof, k_models = logits_oof.shape
-    scales = np.maximum(np.std(logits_oof, axis=0), 1e-3)
+    sel_sw = np.zeros(len(y_sel), dtype=np.float64)
+    for k, b_idx in enumerate(sel_blocks):
+        sel_sw[b_idx] = sel_bw[k] / max(len(b_idx), 1)
 
     candidates: list[np.ndarray] = []
     if k_models == 3:
-        for i in range(21):
-            u0 = i / 20.0
-            for j in range(21 - i):
-                u1 = j / 20.0
-                u2 = max(0.0, 1.0 - u0 - u1)
-                w_raw = np.array([u0, u1, u2], dtype=np.float64) / scales
-                w_sum = float(np.sum(w_raw))
-                if w_sum > 1e-8:
-                    candidates.append(w_raw / w_sum)
+        steps = 40
+        for i in range(steps + 1):
+            for j in range(steps + 1 - i):
+                k = steps - i - j
+                candidates.append(np.array([i, j, k], dtype=np.float64) / steps)
     else:
-        steps = 10
+        steps = 12
         for i in range(steps + 1):
             for j in range(steps + 1 - i):
                 for l in range(steps + 1 - i - j):
                     m = steps - i - j - l
-                    w_raw = (np.array([i, j, l, m], dtype=np.float64) / steps) / scales
-                    w_sum = float(np.sum(w_raw))
-                    if w_sum > 1e-8:
-                        candidates.append(w_raw / w_sum)
+                    candidates.append(np.array([i, j, l, m], dtype=np.float64) / steps)
 
     for reg_val in (1e-3, 1e-2, 5e-2, 0.2):
-        def oof_only_obj(params: np.ndarray, reg: float = reg_val) -> float:
+        def sel_obj(params: np.ndarray, reg: float = reg_val) -> float:
             w = params[:k_models]
             b = params[k_models]
-            z = logits_oof @ w + b
+            z = X_sel @ w + b
             p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
-            nll = -float(np.sum(oof_sw * (y_oof * np.log(p) + (1.0 - y_oof) * np.log(1.0 - p))))
+            nll = -float(np.sum(sel_sw * (y_sel * np.log(p) + (1.0 - y_sel) * np.log(1.0 - p))))
             return nll + reg * float(np.sum(w ** 2)) + 1e-4 * float(b ** 2)
 
         x0 = np.concatenate([np.full(k_models, 1.0 / k_models), [0.0]])
         bounds = [(0.0, 5.0)] * k_models + [(-3.0, 3.0)]
-        res = minimize(
-            oof_only_obj,
-            x0=x0,
-            bounds=bounds,
-            method="L-BFGS-B",
-        )
+        res = minimize(sel_obj, x0=x0, bounds=bounds, method="L-BFGS-B")
         w_fit = np.maximum(0.0, res.x[:k_models])
         if float(np.sum(w_fit)) > 1e-6:
             candidates.append(w_fit / float(np.sum(w_fit)))
 
-    standalone_oof_aucs = [
-        float(np.sum([oof_block_weights[k] * roc_auc_score(y_oof[b], logits_oof[b, j]) for k, b in enumerate(oof_w_blocks)]))
-        for j in range(k_models)
-    ]
-    max_standalone_oof_auc = max(standalone_oof_aucs)
-
-    scored_w: list[tuple[float, float, np.ndarray]] = []
+    best_w = np.full(k_models, 1.0 / k_models, dtype=np.float64)
+    best_score = -float("inf")
     for w in candidates:
-        z_oof = logits_oof @ w
-        aucs = [float(roc_auc_score(y_oof[b], z_oof[b])) for b in oof_w_blocks]
-        mean_auc = float(np.sum([oof_block_weights[k] * aucs[k] for k in range(len(oof_w_blocks))]))
-        _, _, nll_oof = fit_platt_weighted(z_oof, y_oof, sample_weights=oof_sw, fit_intercept=False, reg_a=1e-3, a_bounds=(0.45, 1.0))
-        scored_w.append((mean_auc, nll_oof, w))
-
-    max_cand_auc = max(c[0] for c in scored_w)
-    if max_cand_auc >= max_standalone_oof_auc - 0.0005:
-        auc_floor = max(max_standalone_oof_auc, max_cand_auc - 0.0005)
-        valid_w = [c for c in scored_w if c[0] >= auc_floor]
-        if not valid_w:
-            valid_w = [c for c in scored_w if c[0] >= max_standalone_oof_auc - 0.0005]
-        _, _, best_w = min(valid_w, key=lambda c: (c[1], -c[0]))
-    else:
-        best_j = int(np.argmax(standalone_oof_aucs))
-        best_w = np.zeros(k_models, dtype=np.float64)
-        best_w[best_j] = 1.0
+        z = X_sel @ w
+        p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
+        aucs = [float(roc_auc_score(y_sel[b], p[b])) for b in sel_blocks]
+        lls = [float(log_loss(y_sel[b], p[b])) for b in sel_blocks]
+        score = float(np.sum(sel_bw * aucs)) - 0.35 * float(np.sum(sel_bw * lls))
+        if score > best_score:
+            best_score = score
+            best_w = w
 
     z_all_best = logits_all @ best_w
 
@@ -845,7 +866,7 @@ def fit_binary_stacker_oof_val(
                 fit_intercept=False,
                 reg_a=reg_a_val,
                 reg_c=0.0,
-                a_bounds=(0.90, 1.00),
+                a_bounds=(0.85, 1.00),
             )
             p_oob = sigmoid_np(a_f * z_all_best[hold_idx])
             oob_briers.append(float(brier_score_loss(y_all[hold_idx], p_oob)))
@@ -873,7 +894,7 @@ def fit_binary_stacker_oof_val(
             fit_intercept=False,
             reg_a=reg_a_val,
             reg_c=0.0,
-            a_bounds=(0.90, 1.00),
+            a_bounds=(0.85, 1.00),
         )
         a_final = 0.70 * a_raw + 0.30 * 1.0
         c_final = 0.0
@@ -973,10 +994,12 @@ def select_expected_edge_policy(
     p_drop24_val: np.ndarray,
     p_up24_val: np.ndarray,
     ts_val: np.ndarray,
+    p_drop12_oof: np.ndarray | None = None,
+    p_drop12_val: np.ndarray | None = None,
 ) -> dict[str, float]:
     """
-    Select a drift-neutral Composite Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val:
-      exit = (rsi14 + alpha * (p_drop24h - p_upside24h)) >= threshold
+    Select a drift-neutral, slippage-aware Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val:
+      exit = (rsi14 + alpha * (p_drop_blend - p_upside24h) - slipK * slip1k) >= threshold
     """
     def compute_excess(r24: np.ndarray, ts_arr: np.ndarray) -> np.ndarray:
         _, inv = np.unique(ts_arr, return_inverse=True)
@@ -990,9 +1013,16 @@ def select_expected_edge_policy(
     r24_all = np.concatenate([r24_oof, r24_val])
     slip_all = np.concatenate([slip1k_oof, slip1k_val])
     rsi_all = np.concatenate([rsi14_oof, rsi14_val])
-    edge_oof = p_drop24_oof - p_up24_oof
-    edge_val = p_drop24_val - p_up24_val
-    edge_all = np.concatenate([edge_oof, edge_val])
+
+    has_d12 = p_drop12_oof is not None and p_drop12_val is not None
+    if has_d12:
+        m12 = max(float(np.mean(p_drop12_oof)), 1e-3)
+        m24 = max(float(np.mean(p_drop24_oof)), 1e-3)
+        scale12 = m24 / m12
+        w12_grid: tuple[float, ...] = (0.0, 0.25)
+    else:
+        scale12 = 1.0
+        w12_grid = (0.0,)
 
     rsi_rets_val = np.where(rsi14_val >= 0.70, -slip1k_val, r24_val)
     rsi_mean_val = float(np.mean(rsi_rets_val))
@@ -1011,49 +1041,64 @@ def select_expected_edge_policy(
     valid_oof_blocks = [b for b in oof_blocks if len(b) > 0]
     oof_sub_ex_rsi = [float(np.mean(np.where(rsi14_oof[b] >= 0.70, -slip1k_oof[b], rex_oof[b]))) for b in valid_oof_blocks]
 
-    best_policy = {"alpha": 0.50, "threshold": 0.72}
+    best_policy: dict[str, float] = {"alpha": 0.50, "slipK": 0.0, "threshold": 0.72}
     best_rank: tuple[bool, int, float] = (False, -1, -1e9)
     best_summary: tuple[float, float, float, float, float, int, int] = (0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
 
-    for alpha in (0.35, 0.50, 0.65):
-        score_oof = rsi14_oof + alpha * edge_oof
-        score_val = rsi14_val + alpha * edge_val
-        score_all = rsi_all + alpha * edge_all
-        for th in (0.71, 0.72, 0.73, 0.74, 0.75):
-            ex_all = score_all >= th
-            ex_val = score_val >= th
-            exit_frac_all = float(np.mean(ex_all))
-            exit_frac_val = float(np.mean(ex_val))
-            if exit_frac_all < 0.025 or exit_frac_all > 0.048 or exit_frac_val < 0.025 or exit_frac_val > 0.048:
-                continue
-            rets_all = np.where(ex_all, -slip_all, r24_all)
-            rets_val = np.where(ex_val, -slip1k_val, r24_val)
-            mean_all = float(np.mean(rets_all))
-            mean_val = float(np.mean(rets_val))
+    for w12 in w12_grid:
+        if has_d12 and w12 > 0.0:
+            drop_oof = w12 * scale12 * p_drop12_oof + (1.0 - w12) * p_drop24_oof  # type: ignore[operator]
+            drop_val = w12 * scale12 * p_drop12_val + (1.0 - w12) * p_drop24_val  # type: ignore[operator]
+        else:
+            drop_oof = p_drop24_oof
+            drop_val = p_drop24_val
+        edge_oof = drop_oof - p_up24_oof
+        edge_val = drop_val - p_up24_val
+        edge_all = np.concatenate([edge_oof, edge_val])
 
-            ex_rets_all = np.where(ex_all, -slip_all, rex_all)
-            ex_rets_val = np.where(ex_val, -slip1k_val, rex_val)
-            ex_mean_all = float(np.mean(ex_rets_all))
-            ex_mean_val = float(np.mean(ex_rets_val))
+        for alpha in (0.35, 0.50, 0.65):
+            for slip_k in (0.0, 1.0, 2.0, 3.0):
+                score_oof = rsi14_oof + alpha * edge_oof - slip_k * slip1k_oof
+                score_val = rsi14_val + alpha * edge_val - slip_k * slip1k_val
+                score_all = rsi_all + alpha * edge_all - slip_k * slip_all
+                for th in (0.70, 0.71, 0.72, 0.73, 0.74, 0.75):
+                    ex_all = score_all >= th
+                    ex_val = score_val >= th
+                    exit_frac_all = float(np.mean(ex_all))
+                    exit_frac_val = float(np.mean(ex_val))
+                    if exit_frac_all < 0.025 or exit_frac_all > 0.055 or exit_frac_val < 0.025 or exit_frac_val > 0.055:
+                        continue
+                    rets_all = np.where(ex_all, -slip_all, r24_all)
+                    rets_val = np.where(ex_val, -slip1k_val, r24_val)
+                    mean_all = float(np.mean(rets_all))
+                    mean_val = float(np.mean(rets_val))
 
-            beats_all = (
-                (ex_mean_val > rsi_ex_val)
-                and (ex_mean_all > rsi_ex_all)
-                and (mean_val > rsi_mean_val)
-                and (mean_all > rsi_mean_all)
-            )
-            val_ex_wins = sum(1 for k, sl in enumerate(val_thirds) if float(np.mean(ex_rets_val[sl])) > val_sub_ex_rsi[k])
-            ex_oof = score_oof >= th
-            ex_rets_oof = np.where(ex_oof, -slip1k_oof, rex_oof)
-            oof_ex_wins = sum(1 for k, b in enumerate(valid_oof_blocks) if float(np.mean(ex_rets_oof[b])) > oof_sub_ex_rsi[k])
-            obj = (ex_mean_val - rsi_ex_val) + (ex_mean_all - rsi_ex_all)
-            rank = (beats_all, val_ex_wins + oof_ex_wins, obj)
-            if rank > best_rank:
-                best_rank = rank
-                best_summary = (ex_mean_val, mean_val, ex_mean_all, mean_all, exit_frac_val, val_ex_wins, oof_ex_wins)
-                best_policy = {"alpha": float(alpha), "threshold": float(th)}
+                    ex_rets_all = np.where(ex_all, -slip_all, rex_all)
+                    ex_rets_val = np.where(ex_val, -slip1k_val, rex_val)
+                    ex_mean_all = float(np.mean(ex_rets_all))
+                    ex_mean_val = float(np.mean(ex_rets_val))
+
+                    beats_all = (
+                        (ex_mean_val > rsi_ex_val)
+                        and (ex_mean_all > rsi_ex_all)
+                        and (mean_val > rsi_mean_val)
+                        and (mean_all > rsi_mean_all)
+                    )
+                    val_ex_wins = sum(1 for k, sl in enumerate(val_thirds) if float(np.mean(ex_rets_val[sl])) > val_sub_ex_rsi[k])
+                    ex_oof = score_oof >= th
+                    ex_rets_oof = np.where(ex_oof, -slip1k_oof, rex_oof)
+                    oof_ex_wins = sum(1 for k, b in enumerate(valid_oof_blocks) if float(np.mean(ex_rets_oof[b])) > oof_sub_ex_rsi[k])
+                    obj = (ex_mean_val - rsi_ex_val) + (ex_mean_all - rsi_ex_all)
+                    rank = (beats_all, val_ex_wins + oof_ex_wins, obj)
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_summary = (ex_mean_val, mean_val, ex_mean_all, mean_all, exit_frac_val, val_ex_wins, oof_ex_wins)
+                        best_policy = {"alpha": float(alpha), "slipK": float(slip_k), "threshold": float(th)}
+                        if w12 > 0.0:
+                            best_policy["w12"] = float(w12)
+                            best_policy["scale12"] = round(float(scale12), 4)
     print(
-        f"[policy] rsi + {best_policy['alpha']:.2f}*(d24-u24) >= {best_policy['threshold']:.2f} "
+        f"[policy] rsi + {best_policy['alpha']:.2f}*(d24-u24) - {best_policy.get('slipK', 0.0):.1f}*slip >= {best_policy['threshold']:.2f} "
         f"| beats_all={best_rank[0]} val_ex_wins={best_summary[5]}/3 oof_ex_wins={best_summary[6]}/{len(valid_oof_blocks)} "
         f"| val_ex={best_summary[0]*100:+.4f}% (vs rsi={rsi_ex_val*100:+.4f}%) "
         f"val_raw={best_summary[1]*100:+.4f}% (vs rsi={rsi_mean_val*100:+.4f}%) "
@@ -1070,20 +1115,29 @@ def simulate_pnl_backtest(
     p_ens_drop24: np.ndarray,
     p_ens_up24: np.ndarray,
     policy: dict[str, float],
+    p_ens_drop12: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Compare 24h after-slippage PnL on untouched Test split:
     1) Buy-and-Hold: hold all states 24h
     2) RSI Baseline: exit to cash if rsi14 >= 0.70 (paying exit slippage 1x)
-    3) Composite Ensemble Risk-Asymmetry Filter:
-       exit if (rsi14 + alpha * (p_drop24h - p_upside24h)) >= threshold
+    3) Slippage-Aware Ensemble Risk-Asymmetry Filter:
+       exit if (rsi14 + alpha * (p_drop24h - p_upside24h) - slipK * slip1k) >= threshold
     """
     n = len(r24_test)
     bh_rets = r24_test
     rsi_exit = rsi14_test >= 0.70
     rsi_rets = np.where(rsi_exit, -slip1k_test, r24_test)
 
-    ens_exit = (rsi14_test + policy["alpha"] * (p_ens_drop24 - p_ens_up24)) >= policy["threshold"]
+    w12 = float(policy.get("w12", 0.0))
+    scale12 = float(policy.get("scale12", 1.0))
+    if w12 > 0.0 and p_ens_drop12 is not None:
+        drop_term = w12 * scale12 * p_ens_drop12 + (1.0 - w12) * p_ens_drop24
+    else:
+        drop_term = p_ens_drop24
+
+    slip_k = float(policy.get("slipK", 0.0))
+    ens_exit = (rsi14_test + policy["alpha"] * (drop_term - p_ens_up24) - slip_k * slip1k_test) >= policy["threshold"]
     ens_rets = np.where(ens_exit, -slip1k_test, r24_test)
 
     def summarize(rets: np.ndarray, exited_mask: np.ndarray | None = None) -> dict[str, float]:
@@ -1102,13 +1156,19 @@ def simulate_pnl_backtest(
             "exitRatePct": round(exit_rate, 2),
         }
 
+    policy_out: dict[str, float] = {
+        "alpha": round(policy["alpha"], 3),
+        "slipK": round(slip_k, 2),
+        "threshold": round(policy["threshold"], 4),
+    }
+    if w12 > 0.0:
+        policy_out["w12"] = round(w12, 3)
+        policy_out["scale12"] = round(scale12, 4)
+
     return {
         "testStates": int(n),
         "ensembleExitThreshold": round(policy["threshold"], 4),
-        "exitPolicy": {
-            "alpha": round(policy["alpha"], 3),
-            "threshold": round(policy["threshold"], 4),
-        },
+        "exitPolicy": policy_out,
         "buyAndHold": summarize(bh_rets),
         "rsiBaseline": summarize(rsi_rets, rsi_exit),
         "ensembleExit": summarize(ens_rets, ens_exit),
@@ -1450,22 +1510,33 @@ def main() -> int:
         local_tr_pos = np.where(train_ts <= t_lo - PURGE_GAP_SEC)[0]
         assert int(np.max(train_ts[local_tr_pos])) + PURGE_GAP_SEC <= t_lo, "Causal OOF purge gap violated!"
 
+        # Carve out last 18% of local_tr_pos as causal inner-validation with >=24h purge gap
+        n_ltr = len(local_tr_pos)
+        inner_cut_ts = int(train_ts[local_tr_pos[int(0.82 * n_ltr)]])
+        inner_tr_pos = local_tr_pos[train_ts[local_tr_pos] <= inner_cut_ts - PURGE_GAP_SEC]
+        inner_va_pos = local_tr_pos[train_ts[local_tr_pos] >= inner_cut_ts]
+        assert int(np.max(train_ts[inner_tr_pos])) + PURGE_GAP_SEC <= int(np.min(train_ts[inner_va_pos])), "OOF inner purge violated!"
+        assert int(np.max(train_ts[inner_va_pos])) + PURGE_GAP_SEC <= t_lo, "OOF inner-val purge violated!"
+
         fold_tr_idx = train_idx[local_tr_pos]
         fold_va_idx = train_idx[local_val_pos]
+        in_tr_idx = train_idx[inner_tr_pos]
+        in_va_idx = train_idx[inner_va_pos]
 
-        f_mean = X_tab[fold_tr_idx].mean(axis=0).astype(np.float64)
-        f_std = np.maximum(X_tab[fold_tr_idx].std(axis=0).astype(np.float64), 1e-4)
+        f_mean = X_tab[in_tr_idx].mean(axis=0).astype(np.float64)
+        f_std = np.maximum(X_tab[in_tr_idx].std(axis=0).astype(np.float64), 1e-4)
         f_tab_norm = {"mean": round_nested(f_mean, 5), "std": round_nested(f_std, 5)}
-        f_X_tab_tr = (X_tab[fold_tr_idx] - np.array(f_tab_norm["mean"], dtype=np.float32)) / np.array(f_tab_norm["std"], dtype=np.float32)
+        f_X_tab_in_tr = (X_tab[in_tr_idx] - np.array(f_tab_norm["mean"], dtype=np.float32)) / np.array(f_tab_norm["std"], dtype=np.float32)
+        f_X_tab_in_va = (X_tab[in_va_idx] - np.array(f_tab_norm["mean"], dtype=np.float32)) / np.array(f_tab_norm["std"], dtype=np.float32)
 
         fold_cnn_state, _ = train_cnn_model(
-            X_seq[fold_tr_idx],
-            f_X_tab_tr,
-            Y[fold_tr_idx],
-            None,
-            None,
-            None,
-            epochs=4,
+            X_seq[in_tr_idx],
+            f_X_tab_in_tr,
+            Y[in_tr_idx],
+            X_seq[in_va_idx],
+            f_X_tab_in_va,
+            Y[in_va_idx],
+            epochs=8,
             seed=args.seed + 500 + block_i,
             tag=f"oof-cnn-{block_i}",
             quiet=True,
@@ -1474,33 +1545,52 @@ def main() -> int:
         oof_cnn_logits[fwd_slice] = cnn_predict_numpy(X_seq[fold_va_idx], X_tab[fold_va_idx], f_tab_norm, fold_cnn_w)
 
         for head_name, col_idx, is_clf in head_specs:
-            cfg, n_trees = best_lgbm_cfgs[head_name]
-            fold_n_est = min(n_trees, 140)
+            cfg, _ = best_lgbm_cfgs[head_name]
             kw = dict(random_state=args.seed + block_i, n_jobs=-1, verbose=-1, **cfg)
             if is_clf:
-                m_f = lgb.LGBMClassifier(n_estimators=fold_n_est, **kw)
-                m_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx].astype(int))
+                m_f = lgb.LGBMClassifier(n_estimators=220, **kw)
+                m_f.fit(
+                    X_feats[in_tr_idx],
+                    Y[in_tr_idx, col_idx].astype(int),
+                    eval_set=[(X_feats[in_va_idx], Y[in_va_idx, col_idx].astype(int))],
+                    callbacks=[lgb.early_stopping(stopping_rounds=35, verbose=False)],
+                )
             else:
-                m_f = lgb.LGBMRegressor(n_estimators=fold_n_est, **kw)
-                m_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx])
+                m_f = lgb.LGBMRegressor(n_estimators=220, **kw)
+                m_f.fit(
+                    X_feats[in_tr_idx],
+                    Y[in_tr_idx, col_idx],
+                    eval_set=[(X_feats[in_va_idx], Y[in_va_idx, col_idx])],
+                    callbacks=[lgb.early_stopping(stopping_rounds=35, verbose=False)],
+                )
             oof_lgbm_logits[fwd_slice, col_idx] = m_f.booster_.predict(X_feats[fold_va_idx], raw_score=True)
 
-            x_cfg, x_trees = best_xgb_cfgs[head_name]
-            x_est = min(x_trees, 140)
+            x_cfg, _ = best_xgb_cfgs[head_name]
             x_kw = dict(
-                n_estimators=x_est,
+                n_estimators=260,
                 tree_method="hist",
+                early_stopping_rounds=35,
                 random_state=args.seed + block_i,
                 n_jobs=min(4, os.cpu_count() or 4),
                 **x_cfg,
             )
             if is_clf:
-                mx_f = xgb.XGBClassifier(**x_kw)
-                mx_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx].astype(int), verbose=False)
+                mx_f = xgb.XGBClassifier(eval_metric="logloss", **x_kw)
+                mx_f.fit(
+                    X_feats[in_tr_idx],
+                    Y[in_tr_idx, col_idx].astype(int),
+                    eval_set=[(X_feats[in_va_idx], Y[in_va_idx, col_idx].astype(int))],
+                    verbose=False,
+                )
                 oof_xgb_logits[fwd_slice, col_idx] = mx_f.predict(X_feats[fold_va_idx], output_margin=True)
             else:
-                mx_f = xgb.XGBRegressor(**x_kw)
-                mx_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx], verbose=False)
+                mx_f = xgb.XGBRegressor(eval_metric="rmse", **x_kw)
+                mx_f.fit(
+                    X_feats[in_tr_idx],
+                    Y[in_tr_idx, col_idx],
+                    eval_set=[(X_feats[in_va_idx], Y[in_va_idx, col_idx])],
+                    verbose=False,
+                )
                 oof_xgb_logits[fwd_slice, col_idx] = mx_f.predict(X_feats[fold_va_idx])
 
         fold_rng = np.random.default_rng(args.seed + 700 + block_i)
@@ -1509,21 +1599,65 @@ def main() -> int:
         for h_k in oof_analog:
             oof_analog[h_k][fwd_slice] = fold_analog_pred[h_k]
 
-        print(f"[oof] forward fold {fold_idx + 1}/3 past_train={len(fold_tr_idx)} val_block={len(fold_va_idx)}", flush=True)
+        print(
+            f"[oof] forward fold {fold_idx + 1}/3 inner_tr={len(in_tr_idx)} inner_va={len(in_va_idx)} val_block={len(fold_va_idx)}",
+            flush=True,
+        )
 
     oof_global_idx = train_idx[fwd_oof_pos]
 
     # ==========================================
-    # Calibrated Meta-Stacker (4-Model Causal OOF+Val + Schema-Compatible GBDT Folding)
+    # Stage 1: Multi-Head LightGBM + XGBoost Linear Tree Folding
+    # ==========================================
+    gbdt_oof_logits = oof_lgbm_logits.copy()
+    gbdt_val_logits = lgbm_val_logits.copy()
+    gbdt_test_logits = lgbm_test_logits.copy()
+    xgb_active_heads: dict[str, float] = {}
+
+    for head_name, col_idx, is_clf in head_specs:
+        y_oof_col = Y[oof_global_idx, col_idx].astype(int) if is_clf else Y[oof_global_idx, col_idx]
+        y_val_col = Y[val_idx, col_idx].astype(int) if is_clf else Y[val_idx, col_idx]
+        w_xgb_rel = select_gbdt_fold_weight(
+            lgbm_oof=oof_lgbm_logits[:, col_idx],
+            xgb_oof=oof_xgb_logits[:, col_idx],
+            y_oof=y_oof_col,
+            oof_blocks=fwd_oof_blocks,
+            lgbm_val=lgbm_val_logits[:, col_idx],
+            xgb_val=xgb_val_logits[:, col_idx],
+            y_val=y_val_col,
+            is_clf=is_clf,
+        )
+        if w_xgb_rel > 1e-6:
+            w_lgbm_rel = 1.0 - w_xgb_rel
+            merged_head = merge_gbdt_heads(
+                lgbm_heads_json[head_name],
+                xgb_heads_json[head_name],
+                w_lgbm_rel,
+                w_xgb_rel,
+            )
+            lgbm_heads_json[head_name] = merged_head
+            gbdt_oof_logits[:, col_idx] = w_lgbm_rel * oof_lgbm_logits[:, col_idx] + w_xgb_rel * oof_xgb_logits[:, col_idx]
+            gbdt_val_logits[:, col_idx] = eval_exported_trees(X_feats[val_idx], merged_head)
+            gbdt_test_logits[:, col_idx] = eval_exported_trees(X_feats[test_idx], merged_head)
+            ref_merged_val = w_lgbm_rel * lgbm_val_logits[:, col_idx] + w_xgb_rel * xgb_val_logits[:, col_idx]
+            merged_diff = float(np.max(np.abs(gbdt_val_logits[:, col_idx] - ref_merged_val)))
+            assert merged_diff < 1e-3, f"Merged GBDT parity mismatch on {head_name}: {merged_diff}"
+            xgb_active_heads[head_name] = round(float(w_xgb_rel), 4)
+        print(
+            f"[gbdt-fold] {head_name:10s} w_lgbm={1.0 - w_xgb_rel:.2f} w_xgb={w_xgb_rel:.2f} "
+            f"trees={len(lgbm_heads_json[head_name]['trees'])}",
+            flush=True,
+        )
+
+    # ==========================================
+    # Stage 2: Calibrated 3-Family Meta-Stacker (CNN + Folded GBDT + Analog)
     # ==========================================
     stacker_cfg: dict[str, Any] = {}
     oof_ens_probs: dict[str, np.ndarray] = {}
     val_ens_probs: dict[str, np.ndarray] = {}
     test_ens_probs: dict[str, np.ndarray] = {}
-    gbdt_oof_logits = oof_lgbm_logits.copy()
-    gbdt_val_logits = lgbm_val_logits.copy()
-    gbdt_test_logits = lgbm_test_logits.copy()
-    xgb_active_heads: dict[str, float] = {}
+    oof_reg_bw = np.array([0.15, 0.35, 0.50], dtype=np.float64)[: len(fwd_oof_blocks)]
+    oof_reg_bw = oof_reg_bw / float(np.sum(oof_reg_bw))
 
     for head_name, col_idx in [
         ("drop4h", 0),
@@ -1531,81 +1665,59 @@ def main() -> int:
         ("drop24h", 2),
         ("upside24h", 3),
     ]:
-        oof_X_4 = np.column_stack([
-            oof_cnn_logits[:, col_idx],
-            oof_lgbm_logits[:, col_idx],
-            oof_xgb_logits[:, col_idx],
-            logit_np(oof_analog[head_name]),
-        ])
-        val_X_4 = np.column_stack([
-            cnn_val_logits[:, col_idx],
-            lgbm_val_logits[:, col_idx],
-            xgb_val_logits[:, col_idx],
-            logit_np(analog_val[head_name]),
-        ])
-        test_X_4 = np.column_stack([
-            cnn_test_logits[:, col_idx],
-            lgbm_test_logits[:, col_idx],
-            xgb_test_logits[:, col_idx],
-            logit_np(analog_test[head_name]),
-        ])
-        cfg_4 = fit_binary_stacker_oof_val(
-            logits_oof=oof_X_4,
-            y_oof=Y[oof_global_idx, col_idx].astype(int),
-            oof_blocks=fwd_oof_blocks,
-            logits_val=val_X_4,
-            y_val=Y[val_idx, col_idx].astype(int),
-            allow_isotonic=(head_name == "drop24h"),
-        )
-        w_cnn, w_lgbm, w_xgb, w_ana = cfg_4["weights"]
-        w_gbdt = w_lgbm + w_xgb
-        if w_xgb > 1e-6 and w_gbdt > 1e-8:
-            rel_l = w_lgbm / w_gbdt
-            rel_x = w_xgb / w_gbdt
-            merged_head = merge_gbdt_heads(lgbm_heads_json[head_name], xgb_heads_json[head_name], rel_l, rel_x)
-            lgbm_heads_json[head_name] = merged_head
-            gbdt_oof_logits[:, col_idx] = rel_l * oof_lgbm_logits[:, col_idx] + rel_x * oof_xgb_logits[:, col_idx]
-            gbdt_val_logits[:, col_idx] = eval_exported_trees(X_feats[val_idx], merged_head)
-            gbdt_test_logits[:, col_idx] = eval_exported_trees(X_feats[test_idx], merged_head)
-            ref_merged_val = rel_l * lgbm_val_logits[:, col_idx] + rel_x * xgb_val_logits[:, col_idx]
-            merged_diff = float(np.max(np.abs(gbdt_val_logits[:, col_idx] - ref_merged_val)))
-            assert merged_diff < 1e-3, f"Merged GBDT parity mismatch on {head_name}: {merged_diff}"
-            xgb_active_heads[head_name] = round(float(w_xgb), 5)
-
-        cfg_3 = dict(cfg_4)
-        cfg_3["weights"] = round_nested([w_cnn, w_gbdt, w_ana], 5)
-        stacker_cfg[head_name] = cfg_3
-
         oof_X_3 = np.column_stack([oof_cnn_logits[:, col_idx], gbdt_oof_logits[:, col_idx], logit_np(oof_analog[head_name])])
         val_X_3 = np.column_stack([cnn_val_logits[:, col_idx], gbdt_val_logits[:, col_idx], logit_np(analog_val[head_name])])
         test_X_3 = np.column_stack([cnn_test_logits[:, col_idx], gbdt_test_logits[:, col_idx], logit_np(analog_test[head_name])])
+
+        y_oof_h = Y[oof_global_idx, col_idx].astype(int)
+        y_val_h = Y[val_idx, col_idx].astype(int)
+        oof_lls = [
+            float(np.sum([oof_reg_bw[k] * log_loss(y_oof_h[b], np.clip(sigmoid_np(oof_X_3[b, m]), 1e-6, 1.0 - 1e-6)) for k, b in enumerate(fwd_oof_blocks)]))
+            for m in range(3)
+        ]
+        val_lls = [
+            float(log_loss(y_val_h, np.clip(sigmoid_np(val_X_3[:, m]), 1e-6, 1.0 - 1e-6)))
+            for m in range(3)
+        ]
+        agree_leader = int(np.argmin(oof_lls)) == int(np.argmin(val_lls))
+
+        cfg_3 = fit_binary_stacker_oof_val(
+            logits_oof=oof_X_3,
+            y_oof=y_oof_h,
+            oof_blocks=fwd_oof_blocks,
+            logits_val=val_X_3,
+            y_val=y_val_h,
+            allow_isotonic=False,
+            use_val_for_weights=agree_leader,
+        )
+        stacker_cfg[head_name] = cfg_3
         oof_ens_probs[head_name] = eval_binary_stacker(oof_X_3, cfg_3)
         val_ens_probs[head_name] = eval_binary_stacker(val_X_3, cfg_3)
         test_ens_probs[head_name] = eval_binary_stacker(test_X_3, cfg_3)
         print(
-            f"[stacker] {head_name:10s} weights4={[round(x, 5) for x in cfg_4['weights']]} "
-            f"folded_weights={cfg_3['weights']} temp={cfg_3['temp']} iso={'yes' if 'isoX' in cfg_3 else 'no'}",
+            f"[stacker] {head_name:10s} agree={agree_leader} weights={cfg_3['weights']} temp={cfg_3['temp']} "
+            f"xgb_share={xgb_active_heads.get(head_name, 0.0):.2f} iso={'yes' if 'isoX' in cfg_3 else 'no'}",
             flush=True,
         )
 
     oof_tp_mat = np.column_stack([
         np.clip(oof_cnn_logits[:, 4], 0.02, 0.35),
-        np.clip(oof_lgbm_logits[:, 4], 0.02, 0.35),
+        np.clip(gbdt_oof_logits[:, 4], 0.02, 0.35),
         oof_analog["optTp24h"],
     ])
     oof_sl_mat = np.column_stack([
         np.clip(oof_cnn_logits[:, 5], 0.02, 0.35),
-        np.clip(oof_lgbm_logits[:, 5], 0.02, 0.35),
+        np.clip(gbdt_oof_logits[:, 5], 0.02, 0.35),
         oof_analog["optSl24h"],
     ])
     val_tp_mat = np.column_stack([
         np.clip(cnn_val_logits[:, 4], 0.02, 0.35),
-        np.clip(lgbm_val_logits[:, 4], 0.02, 0.35),
+        np.clip(gbdt_val_logits[:, 4], 0.02, 0.35),
         analog_val["optTp24h"],
     ])
     val_sl_mat = np.column_stack([
         np.clip(cnn_val_logits[:, 5], 0.02, 0.35),
-        np.clip(lgbm_val_logits[:, 5], 0.02, 0.35),
+        np.clip(gbdt_val_logits[:, 5], 0.02, 0.35),
         analog_val["optSl24h"],
     ])
 
@@ -1662,14 +1774,14 @@ def main() -> int:
 
     test_tp_mat = np.column_stack([
         np.clip(cnn_test_logits[:, 4], 0.02, 0.35),
-        np.clip(lgbm_test_logits[:, 4], 0.02, 0.35),
+        np.clip(gbdt_test_logits[:, 4], 0.02, 0.35),
         analog_test["optTp24h"],
     ])
     oof_tp_pred = oof_tp_mat @ np.array(tp_blend, dtype=np.float64)
     val_tp_pred = val_tp_mat @ np.array(tp_blend, dtype=np.float64)
     test_tp_pred = test_tp_mat @ np.array(tp_blend, dtype=np.float64)
 
-    # Select drift-neutral Composite Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val
+    # Select drift-neutral, slippage-aware Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val
     policy = select_expected_edge_policy(
         r24_oof=R_outcomes[oof_global_idx, 1],
         slip1k_oof=X_feats[oof_global_idx, 20],
@@ -1684,6 +1796,8 @@ def main() -> int:
         p_drop24_val=val_ens_probs["drop24h"],
         p_up24_val=val_ens_probs["upside24h"],
         ts_val=timestamps[val_idx],
+        p_drop12_oof=oof_ens_probs["drop12h"],
+        p_drop12_val=val_ens_probs["drop12h"],
     )
 
     pnl_report = simulate_pnl_backtest(
@@ -1693,6 +1807,7 @@ def main() -> int:
         p_ens_drop24=p24_ens,
         p_ens_up24=test_ens_probs["upside24h"],
         policy=policy,
+        p_ens_drop12=test_ens_probs["drop12h"],
     )
 
     # ==========================================
@@ -1824,9 +1939,11 @@ def main() -> int:
 
     cal_label = "Calibrated (4-Block CV Temp + Isotonic)" if "isoX" in stacker_cfg["drop24h"] else "Calibrated (4-Block CV Temp)"
     pol = pnl_report["exitPolicy"]
+    slip_k_val = float(pol.get("slipK", 0.0))
+    slip_expr = f" - {slip_k_val:.1f} * slip1kPct" if slip_k_val > 0.0 else ""
     policy_desc = (
-        f"Composite ensemble risk-asymmetry exit rule `rsi14 + {pol['alpha']:.2f} * (p_drop24h - p_upside24h) >= {pol['threshold']:.2f}` "
-        f"(accelerates profit-taking when 3-model downside risk dominates; holds breakouts when upside dominates), "
+        f"Slippage-aware ensemble risk-asymmetry exit rule `rsi14 + {pol['alpha']:.2f} * (p_drop24h - p_upside24h){slip_expr} >= {pol['threshold']:.2f}` "
+        f"(accelerates profit-taking when 3-model downside risk dominates and edge clears DEX exit friction; holds breakouts when upside dominates), "
         f"selected strictly by drift-neutral cross-sectional alpha across 6 causal forward OOF+Val sub-blocks; exited states incur simulated 1k exit slippage (`slip1kPct`)."
     )
     lgbm_depths = sorted({cfg["max_depth"] for cfg, _ in best_lgbm_cfgs.values()})
@@ -1834,7 +1951,7 @@ def main() -> int:
     depth_str = str(lgbm_depths[0]) if len(lgbm_depths) == 1 else f"{lgbm_depths[0]}..{lgbm_depths[-1]}"
     leaves_str = str(lgbm_leaves[0]) if len(lgbm_leaves) == 1 else f"{lgbm_leaves[0]}..{lgbm_leaves[-1]}"
     cal_desc = (
-        f"4-forward-block variance-standardized causal OOF+Val stacker + 4-block LOBO CV Temp/Platt (`T={stacker_cfg['drop24h']['temp']}`)"
+        f"3-family causal OOF+Val stacker + 4-block LOBO CV Temp (`T={stacker_cfg['drop24h']['temp']}`)"
         + (" + cross-fitted Isotonic calibration" if "isoX" in stacker_cfg["drop24h"] else "")
     )
 
@@ -1844,7 +1961,7 @@ def main() -> int:
         else "Model B (LightGBM)"
     )
 
-    backtest_md = f"""# Hindsight 3-Model Quant Ensemble — Out-of-Sample Backtest Report
+    backtest_md = f"""# Hindsight Exit Timing Ensemble — Out-of-Sample Backtest Report
 
 **Generated:** {artifacts["trainedAt"]}
 **Dataset:** {artifacts["datasetStats"]["poolsCount"]} real Solana pools, {n_total:,} hourly market states
@@ -1875,7 +1992,7 @@ def main() -> int:
 | 10-Bin ECE (lower is better) | {ece_uncal:.4f} | **{ece_cal:.4f}** |
 
 - **Base `drop24h` prevalence on Test:** {base_drop24_rate:.2f}%
-- **High-Conviction 3/3 Agreement (`>= 0.50` across CNN, LightGBM, Analog):** {hc_count:,} signals, **Precision = {hc_prec:.2f}%**
+- **High-Conviction 3/3 Agreement (`>= 0.50` across CNN, LightGBM+XGBoost, Analog):** {hc_count:,} signals, **Precision = {hc_prec:.2f}%**
 
 ## 4. After-Slippage 24h Simulated PnL (Untouched Test Split)
 
@@ -1885,7 +2002,7 @@ def main() -> int:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Buy & Hold | {pnl_report['buyAndHold']['meanReturn24hPct']:+.4f}% | {pnl_report['buyAndHold']['stdReturn24hPct']:.4f}% | {pnl_report['buyAndHold']['riskAdjRatio']:+.4f} | {pnl_report['buyAndHold']['p10Return24hPct']:+.4f}% | {pnl_report['buyAndHold']['severeLoss5PctRate']:.2f}% | 0.00% |
 | RSI(14) >= 70 Exit | {pnl_report['rsiBaseline']['meanReturn24hPct']:+.4f}% | {pnl_report['rsiBaseline']['stdReturn24hPct']:.4f}% | {pnl_report['rsiBaseline']['riskAdjRatio']:+.4f} | {pnl_report['rsiBaseline']['p10Return24hPct']:+.4f}% | {pnl_report['rsiBaseline']['severeLoss5PctRate']:.2f}% | {pnl_report['rsiBaseline']['exitRatePct']:.2f}% |
-| **3-Model Quant Ensemble** | **{pnl_report['ensembleExit']['meanReturn24hPct']:+.4f}%** | {pnl_report['ensembleExit']['stdReturn24hPct']:.4f}% | **{pnl_report['ensembleExit']['riskAdjRatio']:+.4f}** | **{pnl_report['ensembleExit']['p10Return24hPct']:+.4f}%** | **{pnl_report['ensembleExit']['severeLoss5PctRate']:.2f}%** | {pnl_report['ensembleExit']['exitRatePct']:.2f}% |
+| **3-Model Exit Timing Ensemble** | **{pnl_report['ensembleExit']['meanReturn24hPct']:+.4f}%** | {pnl_report['ensembleExit']['stdReturn24hPct']:.4f}% | **{pnl_report['ensembleExit']['riskAdjRatio']:+.4f}** | **{pnl_report['ensembleExit']['p10Return24hPct']:+.4f}%** | **{pnl_report['ensembleExit']['severeLoss5PctRate']:.2f}%** | {pnl_report['ensembleExit']['exitRatePct']:.2f}% |
 """
 
     model_card_md = f"""# Model Card — Hindsight Exit Timing Ensemble (v{artifacts["version"]})

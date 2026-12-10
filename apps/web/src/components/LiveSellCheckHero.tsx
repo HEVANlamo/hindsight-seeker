@@ -1,9 +1,12 @@
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   ChevronDown,
+  Copy,
   Download,
   GripHorizontal,
+  Layers,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -21,7 +24,9 @@ import {
 } from 'react';
 import { mediaManifest } from '../config/mediaManifest';
 import {
+  buildExitBlinkUrl,
   buildSmoothChartPaths,
+  computeExitLadderPlan,
   computeExitTimingSignal,
   computePositionPlan,
   type EnsembleAction,
@@ -81,6 +86,12 @@ const POSITION_PRESETS: readonly PositionPreset[] = [
   { id: 'plus50', label: '+50%', divisor: 1.5 },
   { id: 'twox', label: '2x', divisor: 2.0 },
   { id: 'custom', label: 'Custom', divisor: 1.0 },
+] as const;
+
+const POSITION_SIZE_PRESETS = [
+  { id: '1k', label: '$1k', usd: 1000 },
+  { id: '5k', label: '$5k', usd: 5000 },
+  { id: '25k', label: '$25k', usd: 25000 },
 ] as const;
 
 function verdictStyle(verdict: ExitTimingVerdict): {
@@ -212,7 +223,9 @@ export function LiveSellCheckHero({
   const [breakdownOpen, setBreakdownOpen] = useState<boolean>(false);
 
   const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
+  const [positionSizeUsd, setPositionSizeUsd] = useState<number>(1000);
   const [customEntryInput, setCustomEntryInput] = useState<string>('');
+  const [blinkCopied, setBlinkCopied] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<TokenSearchItem[]>([]);
@@ -223,6 +236,19 @@ export function LiveSellCheckHero({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingRef = useRef<boolean>(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const blinkCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setBlinkCopied(false);
+  }, [selectedMint]);
+
+  useEffect(() => {
+    return () => {
+      if (blinkCopyTimerRef.current !== null) {
+        window.clearTimeout(blinkCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
@@ -597,7 +623,7 @@ export function LiveSellCheckHero({
     setActivePresetId(preset.id);
   };
 
-  const currentPositionPlan = useMemo(() => {
+  const resolvedEntryPrice = useMemo(() => {
     if (!spotPrice) return null;
     const preset = POSITION_PRESETS.find((p) => p.id === positionPresetId) ?? POSITION_PRESETS[1];
     let entryPrice = spotPrice / preset.divisor;
@@ -607,8 +633,43 @@ export function LiveSellCheckHero({
         entryPrice = parsed;
       }
     }
-    return computePositionPlan(audit?.ensembleForecast, spotPrice, entryPrice, preset.label);
-  }, [spotPrice, positionPresetId, customEntryInput, audit?.ensembleForecast]);
+    return entryPrice;
+  }, [spotPrice, positionPresetId, customEntryInput]);
+
+  const currentPositionPlan = useMemo(() => {
+    if (!spotPrice || !resolvedEntryPrice) return null;
+    const preset = POSITION_PRESETS.find((p) => p.id === positionPresetId) ?? POSITION_PRESETS[1];
+    return computePositionPlan(audit?.ensembleForecast, spotPrice, resolvedEntryPrice, preset.label);
+  }, [spotPrice, resolvedEntryPrice, positionPresetId, audit?.ensembleForecast]);
+
+  const exitLadder = useMemo(() => {
+    if (!spotPrice || !resolvedEntryPrice) return null;
+    return computeExitLadderPlan({
+      currentPriceUsd: spotPrice,
+      entryPriceUsd: resolvedEntryPrice,
+      positionUsd: positionSizeUsd,
+      forecast: audit?.ensembleForecast,
+      exitReality: audit?.exitReality,
+    });
+  }, [spotPrice, resolvedEntryPrice, positionSizeUsd, audit?.ensembleForecast, audit?.exitReality]);
+
+  const handleCopyExitBlink = useCallback(async () => {
+    const blinkUrl = buildExitBlinkUrl(selectedMint);
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(blinkUrl);
+      } catch {
+        // Ignore clipboard write restrictions while still showing visual confirmation.
+      }
+    }
+    setBlinkCopied(true);
+    if (blinkCopyTimerRef.current !== null) {
+      window.clearTimeout(blinkCopyTimerRef.current);
+    }
+    blinkCopyTimerRef.current = window.setTimeout(() => {
+      setBlinkCopied(false);
+    }, 2000);
+  }, [selectedMint]);
 
   const change24h = audit?.token?.priceChange24hPct ?? audit?.primaryPool?.priceChange24hPct ?? null;
   const vStyle = verdictStyle(signal.verdict);
@@ -726,6 +787,20 @@ export function LiveSellCheckHero({
             >
               <Download className="h-4 w-4" aria-hidden="true" />
               <span>Download APK</span>
+            </a>
+
+            <a
+              href="#portfolio-triage"
+              onClick={(e) => {
+                e.preventDefault();
+                const el = document.querySelector('#portfolio-triage');
+                if (el && typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className="inline-flex items-center justify-center rounded-full border border-[#DCE5F2] bg-white px-5 py-3 text-sm font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
+            >
+              Portfolio Radar
             </a>
 
             <a
@@ -1468,31 +1543,56 @@ export function LiveSellCheckHero({
                   </span>
                 </div>
 
-                {/* Clean Entry Bar */}
+                {/* Clean Entry & Position Size Bar + Exit Ladder */}
                 <div
                   data-testid="position-plan-card"
                   className="mt-4 border-t border-[#E6ECF5] pt-3.5"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#0B1220]">Entry</span>
-                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Entry preset">
-                      {POSITION_PRESETS.map((preset) => {
-                        const active = positionPresetId === preset.id;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => setPositionPresetId(preset.id)}
-                            className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                              active
-                                ? 'bg-[#007AFF] text-white'
-                                : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                            }`}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-[#0B1220]">Entry</span>
+                      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Entry preset">
+                        {POSITION_PRESETS.map((preset) => {
+                          const active = positionPresetId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => setPositionPresetId(preset.id)}
+                              className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#007AFF] text-white'
+                                  : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-[#0B1220]">Size</span>
+                      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Position size">
+                        {POSITION_SIZE_PRESETS.map((sizePreset) => {
+                          const active = positionSizeUsd === sizePreset.usd;
+                          return (
+                            <button
+                              key={sizePreset.id}
+                              type="button"
+                              onClick={() => setPositionSizeUsd(sizePreset.usd)}
+                              className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#0B1220] text-white'
+                                  : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                              }`}
+                            >
+                              {sizePreset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
 
@@ -1540,6 +1640,126 @@ export function LiveSellCheckHero({
                           {currentPositionPlan.suggestedSellLabel}
                         </span>
                       </div>
+                    </div>
+                  )}
+
+                  {exitLadder && (
+                    <div
+                      data-testid="exit-ladder-card"
+                      className="mt-3 rounded-xl border border-[#DCE5F2] bg-[#FAFBFD] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B1220]">
+                            <Layers className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
+                            <span>Exit Ladder & House Money</span>
+                          </span>
+                          <span className="tabular-nums rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[10px] font-bold text-[#0369A1]">
+                            {exitLadder.moonbagPct.toFixed(0)}% runner
+                          </span>
+                          {exitLadder.stopFloorUsd !== null && (
+                            <span className="tabular-nums rounded-full bg-[#FFE4E6] px-2 py-0.5 text-[10px] font-bold text-[#B91C1C]">
+                              Stop {formatUsd(exitLadder.stopFloorUsd)}
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid="copy-exit-blink-btn"
+                          onClick={() => void handleCopyExitBlink()}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#DCE5F2] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0B1220] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+                        >
+                          {blinkCopied ? (
+                            <>
+                              <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
+                              <span>Copied Blink URL</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                              <span>Copy Exit Blink</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {(exitLadder.initialsRecoverySellPct !== null || exitLadder.roundTripWarning) && (
+                        <div
+                          data-testid="house-money-callout"
+                          className="mt-2.5 rounded-lg border border-[#16A34A]/25 bg-[#DCFCE7]/55 px-2.5 py-2 text-[11px] text-[#0B1220]"
+                        >
+                          {exitLadder.initialsRecoverySellPct !== null && (
+                            <div className="tabular-nums font-semibold text-[#15803D]">
+                              Pull initials: Sell {exitLadder.initialsRecoverySellPct.toFixed(0)}% (
+                              {formatUsd(exitLadder.initialsRecoverySellUsd)}) · Keep{' '}
+                              {formatUsd(exitLadder.remainingRunnerUsd)} runner
+                            </div>
+                          )}
+                          {exitLadder.roundTripWarning && (
+                            <p
+                              data-testid="round-trip-warning"
+                              className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]"
+                            >
+                              {exitLadder.roundTripWarning}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      <div
+                        data-testid="exit-ladder-tranches"
+                        className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3"
+                      >
+                        {exitLadder.tranches.map((tranche) => (
+                          <div
+                            key={tranche.id}
+                            data-testid={`ladder-tranche-${tranche.id.toLowerCase()}`}
+                            className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-[11px] tabular-nums"
+                          >
+                            <div className="flex items-center justify-between font-bold text-[#0B1220]">
+                              <span>{tranche.label}</span>
+                              <span className="text-[#007AFF]">{tranche.sellPct}%</span>
+                            </div>
+                            <div className="mt-1 font-semibold text-[#0B1220]">
+                              {formatUsd(tranche.targetPriceUsd)}{' '}
+                              <span className="text-[10px] font-medium text-[#64748B]">
+                                ({tranche.id === 'NOW' ? 'Spot' : formatPct(tranche.priceDeltaPct)})
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-[#64748B]">
+                              {tranche.netReceiveUsd !== null && tranche.estimatedSlippagePct !== null
+                                ? `Net ${formatUsd(tranche.netReceiveUsd)} · ${tranche.estimatedSlippagePct.toFixed(2)}% slip`
+                                : tranche.grossUsd !== null
+                                  ? `Est. ${formatUsd(tranche.grossUsd)}`
+                                  : 'Quote pending'}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {exitLadder.clipSplit && (
+                        <div
+                          data-testid="clip-split-callout"
+                          className="mt-2.5 rounded-lg border border-[#D97706]/30 bg-[#FEF3C7]/60 px-2.5 py-2 text-[11px] text-[#0B1220]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#B45309]">
+                            <span>Clip-Split Savings</span>
+                            {exitLadder.clipSplit.estimatedSlippageSavedUsd >= 1 && (
+                              <span className="tabular-nums">
+                                Save ~{formatUsd(exitLadder.clipSplit.estimatedSlippageSavedUsd)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]">
+                            {exitLadder.clipSplit.clipAdvice}
+                          </p>
+                          <div className="tabular-nums mt-0.5 text-[10px] font-medium text-[#64748B]">
+                            Single-shot {exitLadder.clipSplit.singleShotSlippagePct.toFixed(1)}% vs
+                            Per-clip {exitLadder.clipSplit.perClipSlippagePct.toFixed(1)}% slip
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

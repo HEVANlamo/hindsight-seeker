@@ -1,0 +1,549 @@
+import {
+  SAMPLE_MINTS,
+  isValidSolanaAddress,
+  type EnsembleAction,
+  type TokenAuditResponse,
+} from '@tapcheck/shared';
+import { AppError, type Env } from '../types';
+import { fetchBatchSpotPrices } from './alerts';
+import { cacheGet, cacheSet } from './cache';
+import { getTokenAudit, getWalletShield, type CoingeckoServiceOptions } from './coingecko';
+import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
+import { getSolBalance, getWalletSplHoldingsRpc } from './rpc';
+import {
+  looksLikeSkrDomain,
+  resolveSkrDomainToWallet,
+  type SkrCustomResolverFn,
+} from './skrDomain';
+
+export type TriageUrgency = 'EXIT_NOW' | 'TRIM_PROFIT' | 'WATCH_RISK' | 'HOLD';
+
+export interface PortfolioTriageHolding {
+  mint: string;
+  symbol: string;
+  name: string | null;
+  imageUrl: string | null;
+  amount: number;
+  priceUsd: number | null;
+  valueUsd: number | null;
+  estimatedNetExitUsd: number | null;
+  exitSlippagePct: number | null;
+  urgency: TriageUrgency;
+  urgencyScore: number;
+  suggestedSellPct: number;
+  action: EnsembleAction | null;
+  actionLabel: string;
+  dropProb4hPct: number | null;
+  dropProb24hPct: number | null;
+  upsideProb24hPct: number | null;
+  safetyCapApplied: boolean;
+  riskScore: number | null;
+  tp1Usd: number | null;
+  slUsd: number | null;
+  reason: string;
+  auditAvailable: boolean;
+  blinkUrl: string;
+}
+
+export interface WalletTriageResponse {
+  walletAddress: string;
+  resolvedFromSkr: string | null;
+  totalValueUsd: number;
+  atRiskValueUsd: number;
+  estimatedTotalNetExitUsd: number;
+  urgentCount: number;
+  headline: string;
+  holdings: PortfolioTriageHolding[];
+  warnings: string[];
+  updatedAt: string;
+  cached: boolean;
+}
+
+export interface TriageServiceOptions extends CoingeckoServiceOptions {
+  resolveSkrDomainFn?: SkrCustomResolverFn;
+  nowFn?: () => number;
+  getWalletShieldFn?: typeof getWalletShield;
+  getTokenAuditFn?: typeof getTokenAudit;
+  getWalletSplHoldingsFn?: typeof getWalletSplHoldingsRpc;
+  getSolBalanceFn?: typeof getSolBalance;
+  fetchBatchSpotPricesFn?: typeof fetchBatchSpotPrices;
+}
+
+const TRIAGE_CACHE_TTL_SEC = 60;
+const DUST_VALUE_USD_THRESHOLD = 5;
+const MAX_TRIAGE_HOLDINGS = 6;
+const AUDIT_CONCURRENCY = 3;
+
+const STABLE_MINTS = new Set<string>([SAMPLE_MINTS.USDC, SAMPLE_MINTS.USDT]);
+const STABLE_SYMBOLS = new Set<string>(['USDC', 'USDT']);
+
+const URGENCY_RANK: Record<TriageUrgency, number> = {
+  EXIT_NOW: 3,
+  TRIM_PROFIT: 2,
+  WATCH_RISK: 1,
+  HOLD: 0,
+};
+
+interface CandidateHolding {
+  mint: string;
+  symbol: string | null;
+  name: string | null;
+  imageUrl: string | null;
+  amount: number;
+  priceUsd: number | null;
+  valueUsd: number | null;
+}
+
+function roundUsd(value: number): number {
+  return Number(value.toFixed(2));
+}
+
+function mapActionToLabel(action: EnsembleAction | null | undefined): string {
+  switch (action) {
+    case 'STOP_LOSS_RISK':
+      return 'Exit Risk';
+    case 'TAKE_PROFIT':
+      return 'Take Profit';
+    case 'SCALE_OUT':
+      return 'Trim';
+    case 'HOLD':
+      return 'Hold';
+    case 'WAIT_NO_EDGE':
+      return 'Wait';
+    default:
+      return 'Check';
+  }
+}
+
+function selectExitSlippagePct(audit: TokenAuditResponse, valueUsd: number | null): number | null {
+  const er = audit.exitReality;
+  if (!er?.available) return null;
+  if (valueUsd !== null && valueUsd >= 15_000 && typeof er.exit25kSlippagePct === 'number') {
+    return er.exit25kSlippagePct;
+  }
+  if (valueUsd !== null && valueUsd >= 3_500 && typeof er.exit5kSlippagePct === 'number') {
+    return er.exit5kSlippagePct;
+  }
+  if (typeof er.exit1kSlippagePct === 'number') {
+    return er.exit1kSlippagePct;
+  }
+  return er.exitSlippagePct ?? null;
+}
+
+function classifyHolding(
+  candidate: CandidateHolding,
+  audit: TokenAuditResponse,
+): PortfolioTriageHolding {
+  const symbol = audit.token?.symbol?.trim() || candidate.symbol?.trim() || candidate.mint.slice(0, 6);
+  const name = audit.token?.name ?? candidate.name ?? null;
+  const imageUrl = audit.token?.imageUrl ?? candidate.imageUrl ?? null;
+  const priceUsd = candidate.priceUsd ?? audit.token?.priceUsd ?? audit.primaryPool?.priceUsd ?? null;
+  const valueUsd =
+    candidate.valueUsd !== null
+      ? roundUsd(candidate.valueUsd)
+      : priceUsd !== null && priceUsd > 0
+        ? roundUsd(candidate.amount * priceUsd)
+        : null;
+
+  const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null;
+  const dropProb4hPct = forecast?.dropProb4hPct ?? null;
+  const dropProb24hPct = forecast?.dropProb24hPct ?? null;
+  const upsideProb24hPct = forecast?.upsideProb24hPct ?? null;
+  const action = forecast?.action ?? null;
+  const safetyCapApplied = forecast?.safetyCapApplied ?? false;
+  const criticalRug = audit.rugCheck?.criticalRiskFlag ?? false;
+
+  const exitSlippagePct = selectExitSlippagePct(audit, valueUsd);
+  const clampedSlippage = exitSlippagePct !== null ? Math.min(99, Math.max(0, exitSlippagePct)) : 0;
+  const estimatedNetExitUsd =
+    valueUsd !== null ? roundUsd(valueUsd * (1 - clampedSlippage / 100)) : null;
+
+  let urgency: TriageUrgency = 'HOLD';
+  let suggestedSellPct = 0;
+
+  if (
+    action === 'STOP_LOSS_RISK' ||
+    safetyCapApplied ||
+    criticalRug ||
+    (dropProb4hPct !== null && dropProb4hPct >= 55) ||
+    (exitSlippagePct !== null && exitSlippagePct >= 10)
+  ) {
+    urgency = 'EXIT_NOW';
+    suggestedSellPct = 100;
+  } else if (
+    action === 'TAKE_PROFIT' ||
+    action === 'SCALE_OUT' ||
+    (dropProb24hPct !== null && dropProb24hPct >= 58)
+  ) {
+    urgency = 'TRIM_PROFIT';
+    suggestedSellPct = action === 'TAKE_PROFIT' ? 50 : 25;
+  } else if (
+    (dropProb24hPct !== null && dropProb24hPct >= 45) ||
+    (dropProb4hPct !== null && dropProb4hPct >= 40) ||
+    (exitSlippagePct !== null && exitSlippagePct >= 3) ||
+    audit.riskScore.overallStatus === 'DANGER'
+  ) {
+    urgency = 'WATCH_RISK';
+    suggestedSellPct = 25;
+  }
+
+  const tierBase = URGENCY_RANK[urgency] * 25;
+  const rawRiskSignal =
+    (dropProb4hPct ?? 0) * 0.4 +
+    (dropProb24hPct ?? 0) * 0.25 +
+    Math.min(25, Math.max(0, exitSlippagePct ?? 0) * 1.5) +
+    (safetyCapApplied || criticalRug ? 15 : 0);
+  const urgencyScore = Math.min(100, Math.round(tierBase + Math.min(25, rawRiskSignal * 0.25)));
+
+  const reasonParts: string[] = [];
+  if (safetyCapApplied && forecast?.safetyCapReason) {
+    reasonParts.push(forecast.safetyCapReason);
+  } else if (criticalRug) {
+    reasonParts.push('RugCheck flagged critical contract risk');
+  }
+  if (dropProb4hPct !== null && dropProb4hPct >= 40) {
+    reasonParts.push(`4h drop risk ${Math.round(dropProb4hPct)}%`);
+  }
+  if (dropProb24hPct !== null && dropProb24hPct >= 45) {
+    reasonParts.push(`24h drop risk ${Math.round(dropProb24hPct)}%`);
+  }
+  if (exitSlippagePct !== null && exitSlippagePct >= 3) {
+    reasonParts.push(`${exitSlippagePct.toFixed(1)}% exit slippage`);
+  }
+  if (reasonParts.length === 0) {
+    reasonParts.push(
+      forecast?.plainSummary ||
+        (urgency === 'HOLD'
+          ? 'Low near-term drop risk with healthy exit liquidity.'
+          : 'Elevated volatility — monitor exit liquidity.'),
+    );
+  }
+
+  return {
+    mint: candidate.mint,
+    symbol,
+    name,
+    imageUrl,
+    amount: candidate.amount,
+    priceUsd,
+    valueUsd,
+    estimatedNetExitUsd,
+    exitSlippagePct,
+    urgency,
+    urgencyScore,
+    suggestedSellPct,
+    action,
+    actionLabel: mapActionToLabel(action),
+    dropProb4hPct,
+    dropProb24hPct,
+    upsideProb24hPct,
+    safetyCapApplied,
+    riskScore: audit.riskScore?.totalScore ?? null,
+    tp1Usd: forecast?.takeProfitZone?.tp1Usd ?? null,
+    slUsd: forecast?.stopLossZone?.slUsd ?? null,
+    reason: reasonParts.join(' · '),
+    auditAvailable: true,
+    blinkUrl: `/api/actions/sell/${candidate.mint}`,
+  };
+}
+
+function buildDegradedHolding(candidate: CandidateHolding): PortfolioTriageHolding {
+  const symbol = candidate.symbol?.trim() || candidate.mint.slice(0, 6);
+  const valueUsd =
+    candidate.valueUsd !== null
+      ? roundUsd(candidate.valueUsd)
+      : candidate.priceUsd !== null && candidate.priceUsd > 0
+        ? roundUsd(candidate.amount * candidate.priceUsd)
+        : null;
+
+  return {
+    mint: candidate.mint,
+    symbol,
+    name: candidate.name,
+    imageUrl: candidate.imageUrl,
+    amount: candidate.amount,
+    priceUsd: candidate.priceUsd,
+    valueUsd,
+    estimatedNetExitUsd: valueUsd,
+    exitSlippagePct: null,
+    urgency: 'WATCH_RISK',
+    urgencyScore: 15,
+    suggestedSellPct: 0,
+    action: null,
+    actionLabel: 'Check',
+    dropProb4hPct: null,
+    dropProb24hPct: null,
+    upsideProb24hPct: null,
+    safetyCapApplied: false,
+    riskScore: null,
+    tp1Usd: null,
+    slUsd: null,
+    reason: 'Live audit temporarily unavailable — open token to retry.',
+    auditAvailable: false,
+    blinkUrl: `/api/actions/sell/${candidate.mint}`,
+  };
+}
+
+function formatHeadline(holdings: PortfolioTriageHolding[], atRiskValueUsd: number): string {
+  if (holdings.length === 0) {
+    return 'No non-stable token positions above $5 found in this wallet.';
+  }
+  const urgent = holdings.filter(
+    (h) => h.urgency === 'EXIT_NOW' || h.urgency === 'TRIM_PROFIT',
+  );
+  if (urgent.length === 0) {
+    return `${holdings.length} position${holdings.length === 1 ? '' : 's'} checked — no urgent exit risk detected.`;
+  }
+  const top = urgent[0];
+  const riskUsdText = atRiskValueUsd > 0 ? ` ($${Math.round(atRiskValueUsd).toLocaleString('en-US')} at risk)` : '';
+  return `${urgent.length} position${urgent.length === 1 ? '' : 's'} flagged for exit or trim${riskUsdText} — ${top.symbol} is highest urgency.`;
+}
+
+function isStableHolding(mint: string, symbol: string | null): boolean {
+  if (STABLE_MINTS.has(mint)) return true;
+  if (symbol && STABLE_SYMBOLS.has(symbol.trim().toUpperCase())) return true;
+  return false;
+}
+
+export async function getWalletTriage(
+  rawAddr: string,
+  env: Env,
+  opts: TriageServiceOptions = {},
+): Promise<WalletTriageResponse> {
+  const trimmed = typeof rawAddr === 'string' ? rawAddr.trim() : '';
+  let walletAddress = trimmed;
+  let resolvedFromSkr: string | null = null;
+
+  if (looksLikeSkrDomain(trimmed)) {
+    const resolved = await resolveSkrDomainToWallet(trimmed, env, opts.resolveSkrDomainFn);
+    walletAddress = resolved.address;
+    resolvedFromSkr = resolved.displayName;
+  } else if (!isValidSolanaAddress(trimmed)) {
+    throw new AppError(
+      400,
+      'INVALID_WALLET',
+      'Wallet parameter must be a valid Solana Base58 address or .skr domain',
+    );
+  }
+
+  const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+  const cacheKey = `wallet_triage:${walletAddress}`;
+  const cached = await cacheGet<WalletTriageResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
+  if (cached) {
+    return {
+      ...cached,
+      resolvedFromSkr,
+      cached: true,
+    };
+  }
+
+  const fetchFn = opts.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+  const getShieldFn = opts.getWalletShieldFn ?? getWalletShield;
+  const getAuditFn = opts.getTokenAuditFn ?? getTokenAudit;
+  const getSplFn = opts.getWalletSplHoldingsFn ?? getWalletSplHoldingsRpc;
+  const getSolFn = opts.getSolBalanceFn ?? getSolBalance;
+  const getBatchPricesFn = opts.fetchBatchSpotPricesFn ?? fetchBatchSpotPrices;
+
+  const warnings: string[] = [];
+  let shield: Awaited<ReturnType<typeof getWalletShield>> | null = null;
+  try {
+    shield = await getShieldFn(walletAddress, env, opts);
+    if (shield.warnings.length > 0) {
+      warnings.push(...shield.warnings);
+    }
+  } catch (err) {
+    warnings.push(
+      `WALLET_SHIELD_UNAVAILABLE: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const candidates: CandidateHolding[] = [];
+
+  if (shield?.balances.available && Array.isArray(shield.balances.items) && shield.balances.items.length > 0) {
+    for (const item of shield.balances.items) {
+      if (!item.mint || item.amount <= 0) continue;
+      if (isStableHolding(item.mint, item.symbol)) continue;
+      candidates.push({
+        mint: item.mint,
+        symbol: item.symbol,
+        name: item.name,
+        imageUrl: item.imageUrl ?? null,
+        amount: item.amount,
+        priceUsd: item.priceUsd,
+        valueUsd: item.valueUsd,
+      });
+    }
+
+    const hasSol = candidates.some((c) => c.mint === SAMPLE_MINTS.SOL);
+    if (!hasSol && shield.solBalance !== null && shield.solBalance > 0) {
+      let solPrice: number | null = null;
+      try {
+        const prices = await getBatchPricesFn([SAMPLE_MINTS.SOL], env, opts);
+        solPrice = prices.get(SAMPLE_MINTS.SOL) ?? null;
+      } catch {
+        // Price will be resolved during token audit if available
+      }
+      candidates.push({
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        name: 'Solana',
+        imageUrl: null,
+        amount: shield.solBalance,
+        priceUsd: solPrice,
+        valueUsd: solPrice !== null ? shield.solBalance * solPrice : null,
+      });
+    }
+  } else {
+    let splHoldings: Array<{ mint: string; amount: number; decimals: number }> = [];
+    let rpcFailed = false;
+    try {
+      splHoldings = await getSplFn(walletAddress, env, fetchFn);
+    } catch (err) {
+      rpcFailed = true;
+      warnings.push(
+        `RPC_HOLDINGS_UNAVAILABLE: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    let solBalance = shield?.solBalance ?? null;
+    if (solBalance === null) {
+      try {
+        solBalance = await getSolFn(walletAddress, env, fetchFn);
+      } catch (err) {
+        if (!rpcFailed) {
+          warnings.push(
+            `SOL_BALANCE_UNAVAILABLE: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
+    const nonStableSpl = splHoldings.filter(
+      (h) => h.amount > 0 && !isStableHolding(h.mint, null),
+    );
+    const mintsToPrice = nonStableSpl.map((h) => h.mint);
+    if (solBalance !== null && solBalance > 0 && !mintsToPrice.includes(SAMPLE_MINTS.SOL)) {
+      mintsToPrice.push(SAMPLE_MINTS.SOL);
+    }
+
+    const priceMap =
+      mintsToPrice.length > 0
+        ? await getBatchPricesFn(mintsToPrice, env, opts).catch(() => new Map<string, number>())
+        : new Map<string, number>();
+
+    for (const h of nonStableSpl) {
+      const priceUsd = priceMap.get(h.mint) ?? null;
+      candidates.push({
+        mint: h.mint,
+        symbol: null,
+        name: null,
+        imageUrl: null,
+        amount: h.amount,
+        priceUsd,
+        valueUsd: priceUsd !== null ? h.amount * priceUsd : null,
+      });
+    }
+
+    if (
+      solBalance !== null &&
+      solBalance > 0 &&
+      !candidates.some((c) => c.mint === SAMPLE_MINTS.SOL)
+    ) {
+      const solPrice = priceMap.get(SAMPLE_MINTS.SOL) ?? null;
+      candidates.push({
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        name: 'Solana',
+        imageUrl: null,
+        amount: solBalance,
+        priceUsd: solPrice,
+        valueUsd: solPrice !== null ? solBalance * solPrice : null,
+      });
+    }
+  }
+
+  // Filter out dust (< $5 when priced) and select top 6 by USD value
+  const filtered = candidates.filter((c) => {
+    const val = c.valueUsd ?? (c.priceUsd !== null ? c.amount * c.priceUsd : null);
+    if (val !== null && val < DUST_VALUE_USD_THRESHOLD) {
+      return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    const valA = a.valueUsd ?? (a.priceUsd !== null ? a.amount * a.priceUsd : null);
+    const valB = b.valueUsd ?? (b.priceUsd !== null ? b.amount * b.priceUsd : null);
+    if (valA !== null && valB !== null) return valB - valA;
+    if (valA !== null) return -1;
+    if (valB !== null) return 1;
+    return b.amount - a.amount;
+  });
+
+  const selected = filtered.slice(0, MAX_TRIAGE_HOLDINGS);
+  const holdings: PortfolioTriageHolding[] = [];
+
+  for (let i = 0; i < selected.length; i += AUDIT_CONCURRENCY) {
+    const chunk = selected.slice(i, i + AUDIT_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      chunk.map((candidate) =>
+        getAuditFn(candidate.mint, env, {
+          spreadLookupFn: computeTokenSpreadVsCoingecko,
+          exitRealityLookupFn: computeExitReality1k,
+          ...opts,
+        }),
+      ),
+    );
+
+    for (let j = 0; j < chunk.length; j += 1) {
+      const candidate = chunk[j];
+      const res = settled[j];
+      if (res.status === 'fulfilled') {
+        holdings.push(classifyHolding(candidate, res.value));
+      } else {
+        const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+        warnings.push(`AUDIT_PARTIAL_FAILURE (${candidate.symbol ?? candidate.mint}): ${msg}`);
+        holdings.push(buildDegradedHolding(candidate));
+      }
+    }
+  }
+
+  holdings.sort((a, b) => {
+    const rankDiff = URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency];
+    if (rankDiff !== 0) return rankDiff;
+    const scoreDiff = b.urgencyScore - a.urgencyScore;
+    if (scoreDiff !== 0) return scoreDiff;
+    return (b.valueUsd ?? 0) - (a.valueUsd ?? 0);
+  });
+
+  const totalValueUsd = roundUsd(
+    holdings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0),
+  );
+  const estimatedTotalNetExitUsd = roundUsd(
+    holdings.reduce((sum, h) => sum + (h.estimatedNetExitUsd ?? h.valueUsd ?? 0), 0),
+  );
+  const urgentHoldings = holdings.filter(
+    (h) => h.urgency === 'EXIT_NOW' || h.urgency === 'TRIM_PROFIT',
+  );
+  const urgentCount = urgentHoldings.length;
+  const atRiskValueUsd = roundUsd(
+    urgentHoldings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0),
+  );
+
+  const response: WalletTriageResponse = {
+    walletAddress,
+    resolvedFromSkr,
+    totalValueUsd,
+    atRiskValueUsd,
+    estimatedTotalNetExitUsd,
+    urgentCount,
+    headline: formatHeadline(holdings, atRiskValueUsd),
+    holdings,
+    warnings: Array.from(new Set(warnings)),
+    updatedAt: new Date(nowMs).toISOString(),
+    cached: false,
+  };
+
+  await cacheSet(cacheKey, response, TRIAGE_CACHE_TTL_SEC, env.TAPCHECK_KV, nowMs);
+  return response;
+}

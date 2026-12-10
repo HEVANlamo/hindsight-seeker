@@ -19,6 +19,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -63,6 +64,9 @@ import {
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
 import { savePinnedWidgetSnapshot, snapshotFromTokenAudit } from '@/src/widget/widgetStorage'
+import { computeExitLadderPlan } from '@/src/utils/exitPlanMath'
+
+const BLINK_SELL_BASE_URL = 'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell'
 
 interface QuickCoinOption {
   mint: string
@@ -352,6 +356,8 @@ export function ForecastScreen({
   const [manualTarget, setManualTarget] = useState<{ mint: string; priceUsd: number } | null>(null)
   const [positionPreset, setPositionPreset] = useState<PositionPresetId>('even')
   const [customEntryText, setCustomEntryText] = useState<string>('')
+  const [ladderPositionUsd, setLadderPositionUsd] = useState<1000 | 5000>(1000)
+  const [ladderExpanded, setLadderExpanded] = useState<boolean>(true)
   const [analogsExpanded, setAnalogsExpanded] = useState<boolean>(false)
 
   const [walletSheetOpen, setWalletSheetOpen] = useState<boolean>(false)
@@ -622,28 +628,77 @@ export function ForecastScreen({
   const effectiveTargetPrice =
     manualTarget && manualTarget.mint === selectedMint ? manualTarget.priceUsd : defaultTargetPrice
 
+  const { activeEntryPriceUsd, activeEntryLabel } = useMemo(() => {
+    if (!spotPrice || spotPrice <= 0) {
+      return { activeEntryPriceUsd: null as number | null, activeEntryLabel: 'Even' }
+    }
+    if (positionPreset === 'minus20') {
+      return { activeEntryPriceUsd: spotPrice / 0.8, activeEntryLabel: '-20%' }
+    }
+    if (positionPreset === 'plus50') {
+      return { activeEntryPriceUsd: spotPrice / 1.5, activeEntryLabel: '+50%' }
+    }
+    if (positionPreset === '2x') {
+      return { activeEntryPriceUsd: spotPrice / 2, activeEntryLabel: '2x' }
+    }
+    if (positionPreset === 'custom') {
+      const parsed = Number(customEntryText.trim())
+      return {
+        activeEntryPriceUsd: Number.isFinite(parsed) && parsed > 0 ? parsed : spotPrice,
+        activeEntryLabel: 'Custom',
+      }
+    }
+    return { activeEntryPriceUsd: spotPrice, activeEntryLabel: 'Even' }
+  }, [customEntryText, positionPreset, spotPrice])
+
   const resolvedPositionPlan = useMemo(() => {
+    if (!forecast || !spotPrice || spotPrice <= 0 || activeEntryPriceUsd === null) {
+      return null
+    }
+    return positionPlan(forecast, spotPrice, activeEntryPriceUsd, activeEntryLabel)
+  }, [activeEntryLabel, activeEntryPriceUsd, forecast, spotPrice])
+
+  const exitLadderPlan = useMemo(() => {
     if (!forecast || !spotPrice || spotPrice <= 0) {
       return null
     }
-    let entryUsd = spotPrice
-    let label = 'Even'
-    if (positionPreset === 'minus20') {
-      entryUsd = spotPrice / 0.8
-      label = '-20%'
-    } else if (positionPreset === 'plus50') {
-      entryUsd = spotPrice / 1.5
-      label = '+50%'
-    } else if (positionPreset === '2x') {
-      entryUsd = spotPrice / 2
-      label = '2x'
-    } else if (positionPreset === 'custom') {
-      const parsed = Number(customEntryText.trim())
-      entryUsd = Number.isFinite(parsed) && parsed > 0 ? parsed : spotPrice
-      label = 'Custom'
+    return computeExitLadderPlan({
+      currentPriceUsd: spotPrice,
+      entryPriceUsd: activeEntryPriceUsd ?? spotPrice,
+      positionUsd: ladderPositionUsd,
+      forecast,
+      exitReality: activeAudit?.exitReality ?? null,
+    })
+  }, [activeAudit?.exitReality, activeEntryPriceUsd, forecast, ladderPositionUsd, spotPrice])
+
+  const handleShareBlink = async () => {
+    if (!activeAudit) {
+      return
     }
-    return positionPlan(forecast, spotPrice, entryUsd, label)
-  }, [customEntryText, forecast, positionPreset, spotPrice])
+    const blinkUrl = `${BLINK_SELL_BASE_URL}/${encodeURIComponent(selectedMint)}`
+    const ticker = formatTicker(symbol)
+    const actionLabel = getActionMeta(forecast?.action ?? 'WAIT_NO_EDGE').label
+    const dropText =
+      forecast?.dropProb24hPct !== null && forecast?.dropProb24hPct !== undefined
+        ? ` (${Math.round(forecast.dropProb24hPct)}% 24h drop risk)`
+        : ''
+    const levelsLine =
+      tp1Usd !== null && slUsd !== null
+        ? `Target ${formatUsd(tp1Usd)} · Stop ${formatUsd(slUsd)}\n`
+        : ''
+    const message = `${ticker} — ${actionLabel}${dropText}\n${levelsLine}Sell via Solana Blink: ${blinkUrl}`
+
+    void triggerSelectionHaptic()
+    try {
+      await Share.share({
+        title: `${ticker} Exit Blink`,
+        message,
+        url: blinkUrl,
+      })
+    } catch {
+      // User dismissed share sheet or share unavailable
+    }
+  }
 
   const handleSetTpSlAlert = () => {
     if (!activeAudit || !spotPrice || !effectiveTargetPrice) {
@@ -756,33 +811,47 @@ export function ForecastScreen({
               ) : null}
             </View>
 
-            <GlassPill
-              testID="forecast-wallet-pill"
-              tone={verification?.verified ? 'safe' : wallet.connected ? 'accent' : 'neutral'}
-              active={wallet.connected}
-              onPress={() => setWalletSheetOpen(true)}
-              style={styles.walletPill}
-            >
-              <Ionicons
-                name={wallet.connected ? 'wallet' : 'wallet-outline'}
-                size={14}
-                color={
-                  verification?.verified
-                    ? SUNLIT_COLORS.safeFg
-                    : wallet.connected
-                      ? SUNLIT_COLORS.accent
-                      : SUNLIT_COLORS.textPrimary
-                }
-              />
-              <Text style={styles.walletPillText} numberOfLines={1}>
-                {walletLabel}
-              </Text>
-              {verification?.verified ? (
-                <View testID="forecast-sgt-badge" style={styles.sgtMiniBadge}>
-                  <Text style={styles.sgtMiniText}>SGT</Text>
-                </View>
+            <View style={styles.headerActions}>
+              {activeAudit ? (
+                <GlassPill
+                  testID="forecast-share-blink-btn"
+                  tone="accent"
+                  onPress={() => void handleShareBlink()}
+                  style={styles.shareBlinkPill}
+                >
+                  <Ionicons name="share-outline" size={14} color={SUNLIT_COLORS.accent} />
+                  <Text style={styles.shareBlinkText}>Share Blink</Text>
+                </GlassPill>
               ) : null}
-            </GlassPill>
+
+              <GlassPill
+                testID="forecast-wallet-pill"
+                tone={verification?.verified ? 'safe' : wallet.connected ? 'accent' : 'neutral'}
+                active={wallet.connected}
+                onPress={() => setWalletSheetOpen(true)}
+                style={styles.walletPill}
+              >
+                <Ionicons
+                  name={wallet.connected ? 'wallet' : 'wallet-outline'}
+                  size={14}
+                  color={
+                    verification?.verified
+                      ? SUNLIT_COLORS.safeFg
+                      : wallet.connected
+                        ? SUNLIT_COLORS.accent
+                        : SUNLIT_COLORS.textPrimary
+                  }
+                />
+                <Text style={styles.walletPillText} numberOfLines={1}>
+                  {walletLabel}
+                </Text>
+                {verification?.verified ? (
+                  <View testID="forecast-sgt-badge" style={styles.sgtMiniBadge}>
+                    <Text style={styles.sgtMiniText}>SGT</Text>
+                  </View>
+                ) : null}
+              </GlassPill>
+            </View>
           </View>
 
           {/* Quick Token Strip */}
@@ -1094,6 +1163,7 @@ export function ForecastScreen({
                   tp1Usd={forecast?.takeProfitZone?.tp1Usd ?? null}
                   tp2Usd={forecast?.takeProfitZone?.tp2Usd ?? null}
                   slUsd={forecast?.stopLossZone?.slUsd ?? null}
+                  entryPriceUsd={activeEntryPriceUsd}
                   onTargetPriceChange={(nextPrice) =>
                     setManualTarget({ mint: selectedMint, priceUsd: nextPrice })
                   }
@@ -1192,6 +1262,194 @@ export function ForecastScreen({
                     <Text testID="forecast-position-summary" style={styles.positionSummary}>
                       {formatPositionPlanLine(resolvedPositionPlan)}
                     </Text>
+                  ) : null}
+                </GlassCard>
+              ) : null}
+
+              {/* Calm Exit Ladder & House-Money Protection */}
+              {exitLadderPlan ? (
+                <GlassCard testID="forecast-exit-ladder" style={styles.ladderCard}>
+                  <View style={styles.ladderHeaderRow}>
+                    <SpringPressable
+                      testID="exit-ladder-toggle"
+                      haptic={false}
+                      onPress={() => setLadderExpanded((prev) => !prev)}
+                      style={styles.ladderTitleBtn}
+                    >
+                      <Text style={styles.ladderTitle}>Exit Ladder</Text>
+                      <Ionicons
+                        name={ladderExpanded ? 'chevron-up' : 'chevron-down'}
+                        size={15}
+                        color={SUNLIT_COLORS.textSecondary}
+                      />
+                    </SpringPressable>
+
+                    <View style={styles.ladderSizeGroup}>
+                      <SpringPressable
+                        testID="ladder-size-1k"
+                        haptic={false}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: ladderPositionUsd === 1000 }}
+                        onPress={() => {
+                          setLadderPositionUsd(1000)
+                          void triggerSelectionHaptic()
+                        }}
+                        style={[
+                          styles.ladderSizeChip,
+                          ladderPositionUsd === 1000 ? styles.ladderSizeChipActive : undefined,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.ladderSizeText,
+                            ladderPositionUsd === 1000 ? styles.ladderSizeTextActive : undefined,
+                          ]}
+                        >
+                          $1k
+                        </Text>
+                      </SpringPressable>
+                      <SpringPressable
+                        testID="ladder-size-5k"
+                        haptic={false}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: ladderPositionUsd === 5000 }}
+                        onPress={() => {
+                          setLadderPositionUsd(5000)
+                          void triggerSelectionHaptic()
+                        }}
+                        style={[
+                          styles.ladderSizeChip,
+                          ladderPositionUsd === 5000 ? styles.ladderSizeChipActive : undefined,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.ladderSizeText,
+                            ladderPositionUsd === 5000 ? styles.ladderSizeTextActive : undefined,
+                          ]}
+                        >
+                          $5k
+                        </Text>
+                      </SpringPressable>
+                    </View>
+                  </View>
+
+                  {ladderExpanded ? (
+                    <View style={styles.ladderBody}>
+                      {exitLadderPlan.houseMoney.headline ? (
+                        <View testID="exit-ladder-house-money" style={styles.houseMoneyBanner}>
+                          <Text style={styles.houseMoneyText}>
+                            {exitLadderPlan.houseMoney.headline}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {exitLadderPlan.roundTripAlert.active &&
+                      exitLadderPlan.roundTripAlert.message ? (
+                        <View
+                          testID="exit-ladder-roundtrip-alert"
+                          style={[
+                            styles.roundTripBanner,
+                            exitLadderPlan.roundTripAlert.severity === 'danger'
+                              ? styles.roundTripBannerDanger
+                              : styles.roundTripBannerWarn,
+                          ]}
+                        >
+                          <Ionicons
+                            name="alert-circle"
+                            size={14}
+                            color={
+                              exitLadderPlan.roundTripAlert.severity === 'danger'
+                                ? SUNLIT_COLORS.dangerFg
+                                : SUNLIT_COLORS.warnFg
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.roundTripText,
+                              {
+                                color:
+                                  exitLadderPlan.roundTripAlert.severity === 'danger'
+                                    ? SUNLIT_COLORS.dangerFg
+                                    : SUNLIT_COLORS.warnFg,
+                              },
+                            ]}
+                          >
+                            {exitLadderPlan.roundTripAlert.message}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      <View style={styles.ladderRowsList}>
+                        {exitLadderPlan.tranches.map((tranche) => {
+                          const canSnap = tranche.id !== 'now'
+                          return (
+                            <SpringPressable
+                              key={tranche.id}
+                              testID={`exit-ladder-row-${tranche.id}`}
+                              haptic={false}
+                              disabled={!canSnap}
+                              onPress={() => {
+                                if (canSnap && tranche.priceUsd > 0) {
+                                  setManualTarget({ mint: selectedMint, priceUsd: tranche.priceUsd })
+                                  void triggerSelectionHaptic()
+                                }
+                              }}
+                              style={styles.ladderRow}
+                            >
+                              <Text style={styles.ladderRowLabel}>{tranche.label}</Text>
+                              <Text style={styles.ladderRowPrice}>{formatUsd(tranche.priceUsd)}</Text>
+                              <View style={styles.ladderPctPill}>
+                                <Text style={styles.ladderPctText}>{`${tranche.sellPct}%`}</Text>
+                              </View>
+                              <Text style={styles.ladderRowNet}>
+                                {`Est. $${Math.round(tranche.netUsd).toLocaleString('en-US')}`}
+                              </Text>
+                            </SpringPressable>
+                          )
+                        })}
+
+                        <SpringPressable
+                          testID="exit-ladder-row-stop"
+                          haptic={false}
+                          onPress={() => {
+                            if (exitLadderPlan.stopPriceUsd > 0) {
+                              setManualTarget({
+                                mint: selectedMint,
+                                priceUsd: exitLadderPlan.stopPriceUsd,
+                              })
+                              void triggerSelectionHaptic()
+                            }
+                          }}
+                          style={[styles.ladderRow, styles.ladderRowLast]}
+                        >
+                          <Text style={[styles.ladderRowLabel, { color: SUNLIT_COLORS.dangerFg }]}>
+                            Stop
+                          </Text>
+                          <Text style={styles.ladderRowPrice}>
+                            {formatUsd(exitLadderPlan.stopPriceUsd)}
+                          </Text>
+                          <View style={[styles.ladderPctPill, styles.ladderStopPill]}>
+                            <Text style={[styles.ladderPctText, { color: SUNLIT_COLORS.dangerFg }]}>
+                              Floor
+                            </Text>
+                          </View>
+                          <Text style={styles.ladderRowNet}>
+                            {`Est. $${Math.round(exitLadderPlan.stopNetUsd).toLocaleString('en-US')}`}
+                          </Text>
+                        </SpringPressable>
+                      </View>
+
+                      {exitLadderPlan.clipSplit.recommended &&
+                      exitLadderPlan.clipSplit.message ? (
+                        <View testID="exit-ladder-clip-split" style={styles.clipSplitBanner}>
+                          <Ionicons name="layers-outline" size={14} color={SUNLIT_COLORS.warnFg} />
+                          <Text style={styles.clipSplitText}>
+                            {exitLadderPlan.clipSplit.message}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
                   ) : null}
                 </GlassCard>
               ) : null}
@@ -1622,6 +1880,7 @@ export function ForecastScreen({
             riskScore={activeAudit.riskScore.totalScore}
             decimals={activeAudit.token?.decimals ?? null}
             priceUsd={spotPrice}
+            suggestedTargetUsd={effectiveTargetPrice}
             onClose={() => setGuardSheetOpen(false)}
           />
         ) : null}
@@ -1661,6 +1920,22 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: 4,
     backgroundColor: SUNLIT_COLORS.accent,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  shareBlinkPill: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    gap: 5,
+  },
+  shareBlinkText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
   },
   walletPill: {
     minHeight: 34,
@@ -2008,6 +2283,173 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     lineHeight: 17,
     color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  ladderCard: {
+    gap: 10,
+  },
+  ladderHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  ladderTitleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  ladderTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  ladderSizeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  ladderSizeChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+  },
+  ladderSizeChipActive: {
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    borderColor: 'rgba(0, 122, 255, 0.36)',
+  },
+  ladderSizeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  ladderSizeTextActive: {
+    color: SUNLIT_COLORS.accent,
+  },
+  ladderBody: {
+    gap: 8,
+  },
+  houseMoneyBanner: {
+    borderRadius: 10,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(22, 163, 74, 0.28)',
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  houseMoneyText: {
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 16,
+    color: SUNLIT_COLORS.safeFg,
+    ...TABULAR_NUMS_STYLE,
+  },
+  roundTripBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 10,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  roundTripBannerWarn: {
+    backgroundColor: SUNLIT_COLORS.warnBg,
+    borderColor: 'rgba(217, 119, 6, 0.30)',
+  },
+  roundTripBannerDanger: {
+    backgroundColor: SUNLIT_COLORS.dangerBg,
+    borderColor: 'rgba(220, 38, 38, 0.30)',
+  },
+  roundTripText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 15,
+    ...TABULAR_NUMS_STYLE,
+  },
+  ladderRowsList: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+    overflow: 'hidden',
+  },
+  ladderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: SUNLIT_COLORS.hairline,
+  },
+  ladderRowLast: {
+    borderBottomWidth: 0,
+  },
+  ladderRowLabel: {
+    width: 58,
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  ladderRowPrice: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  ladderPctPill: {
+    minWidth: 44,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    alignItems: 'center',
+  },
+  ladderStopPill: {
+    backgroundColor: SUNLIT_COLORS.dangerBg,
+  },
+  ladderPctText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+    ...TABULAR_NUMS_STYLE,
+  },
+  ladderRowNet: {
+    minWidth: 74,
+    textAlign: 'right',
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  clipSplitBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 10,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(217, 119, 6, 0.28)',
+    backgroundColor: SUNLIT_COLORS.warnBg,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  clipSplitText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 15,
+    color: SUNLIT_COLORS.warnFg,
     ...TABULAR_NUMS_STYLE,
   },
   marketDataCard: {

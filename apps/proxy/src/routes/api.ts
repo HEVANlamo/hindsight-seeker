@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import {
-  CreateAlertRequestSchema,
   RecordPredictionRequestSchema,
   RegisterPushTokenRequestSchema,
   SeekerVerifyRequestSchema,
   TradeGuardRequestSchema,
   TradeSwapRequestSchema,
   getDefaultEnsembleArtifacts,
+  isValidSolanaAddress,
   type HealthResponse,
 } from '@tapcheck/shared';
 import { AppError, resolveCoingeckoMode, type Env } from '../types';
@@ -29,10 +29,14 @@ import {
   type SeekerVerifyOptions,
 } from '../services/seeker';
 import {
+  VALID_ALERT_METRICS,
   createWalletAlert,
   deleteWalletAlert,
   listWalletAlerts,
   registerPushToken,
+  type ProxyAlertCondition,
+  type ProxyAlertMetric,
+  type ProxyCreateAlertRequest,
 } from '../services/alerts';
 import {
   getTrackRecord,
@@ -51,6 +55,14 @@ import {
   getHindsightMirror,
   type HindsightServiceOptions,
 } from '../services/hindsight';
+import { getWalletTriage, type TriageServiceOptions } from '../services/triage';
+import {
+  SOLANA_ACTION_HEADERS,
+  buildActionsJson,
+  buildSellActionTransaction,
+  getSellActionMetadata,
+  type BlinksServiceOptions,
+} from '../services/blinks';
 
 export interface RouteDependencies {
   coingeckoOpts?: CoingeckoServiceOptions;
@@ -58,7 +70,113 @@ export interface RouteDependencies {
   rpcOpts?: RpcRelayOptions;
   hindsightOpts?: HindsightServiceOptions;
   trackRecordOpts?: TrackRecordOptions;
+  triageOpts?: TriageServiceOptions;
+  blinksOpts?: BlinksServiceOptions;
 }
+
+interface ValidationIssue {
+  path: string[];
+  message: string;
+}
+
+const ProxyCreateAlertRequestSchema = {
+  safeParse(
+    raw: unknown,
+  ):
+    | { success: true; data: ProxyCreateAlertRequest }
+    | { success: false; error: { issues: ValidationIssue[] } } {
+    const issues: ValidationIssue[] = [];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return {
+        success: false,
+        error: { issues: [{ path: [], message: 'Alert payload must be a JSON object' }] },
+      };
+    }
+    const obj = raw as Record<string, unknown>;
+
+    const walletAddress =
+      typeof obj.walletAddress === 'string' ? obj.walletAddress.trim() : '';
+    if (!isValidSolanaAddress(walletAddress)) {
+      issues.push({
+        path: ['walletAddress'],
+        message: 'Invalid Solana Base58 public key (expected 32 bytes)',
+      });
+    }
+
+    const mint = typeof obj.mint === 'string' ? obj.mint.trim() : '';
+    if (!isValidSolanaAddress(mint)) {
+      issues.push({
+        path: ['mint'],
+        message: 'Invalid Solana Base58 public key (expected 32 bytes)',
+      });
+    }
+
+    let symbol: string | undefined;
+    if (obj.symbol !== undefined) {
+      if (typeof obj.symbol !== 'string' || obj.symbol.length > 24) {
+        issues.push({ path: ['symbol'], message: 'symbol must be a string up to 24 chars' });
+      } else {
+        symbol = obj.symbol;
+      }
+    }
+
+    const metric = typeof obj.metric === 'string' ? obj.metric : '';
+    if (!VALID_ALERT_METRICS.has(metric as ProxyAlertMetric)) {
+      issues.push({
+        path: ['metric'],
+        message:
+          'metric must be one of price_usd, liquidity_usd, risk_score, drop_prob_24h, drop_prob_4h',
+      });
+    }
+
+    const condition = obj.condition;
+    if (condition !== 'above' && condition !== 'below') {
+      issues.push({ path: ['condition'], message: 'condition must be "above" or "below"' });
+    }
+
+    const threshold = obj.threshold;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold)) {
+      issues.push({ path: ['threshold'], message: 'threshold must be a finite number' });
+    } else if (
+      (metric === 'drop_prob_24h' || metric === 'drop_prob_4h') &&
+      (threshold < 0 || threshold > 100)
+    ) {
+      issues.push({
+        path: ['threshold'],
+        message: 'Probability alert threshold must be between 0 and 100',
+      });
+    }
+
+    let expoPushToken: string | undefined;
+    if (obj.expoPushToken !== undefined) {
+      if (typeof obj.expoPushToken !== 'string' || obj.expoPushToken.length > 200) {
+        issues.push({
+          path: ['expoPushToken'],
+          message: 'expoPushToken must be a string up to 200 chars',
+        });
+      } else {
+        expoPushToken = obj.expoPushToken;
+      }
+    }
+
+    if (issues.length > 0) {
+      return { success: false, error: { issues } };
+    }
+
+    return {
+      success: true,
+      data: {
+        walletAddress,
+        mint,
+        ...(symbol !== undefined ? { symbol } : {}),
+        metric: metric as ProxyAlertMetric,
+        condition: condition as ProxyAlertCondition,
+        threshold: threshold as number,
+        ...(expoPushToken !== undefined ? { expoPushToken } : {}),
+      },
+    };
+  },
+};
 
 async function parseJsonBody(req: Request): Promise<unknown> {
   try {
@@ -244,6 +362,74 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     return c.json(shield, 200);
   });
 
+  api.get('/api/wallet/:addr/triage', async (c) => {
+    const addr = c.req.param('addr').trim();
+    const triage = await getWalletTriage(addr, c.env ?? ({} as Env), {
+      ...deps.coingeckoOpts,
+      resolveSkrDomainFn: deps.hindsightOpts?.resolveSkrDomainFn,
+      ...deps.triageOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    return c.json(triage, 200);
+  });
+
+  const applyActionHeaders = async (
+    c: {
+      header: (name: string, value: string) => void;
+      body: (data: null, status: 204) => Response;
+      req: { method: string };
+      res: Response;
+    },
+    next: () => Promise<void>,
+  ) => {
+    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+      c.header(key, val);
+    }
+    if (c.req.method === 'OPTIONS') {
+      return c.body(null, 204);
+    }
+    await next();
+    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+      c.res.headers.set(key, val);
+    }
+  };
+
+  api.use('/actions.json', applyActionHeaders);
+  api.use('/api/actions/*', applyActionHeaders);
+
+  api.get('/actions.json', (c) => {
+    c.header('Cache-Control', 'public, max-age=300');
+    return c.json(buildActionsJson(), 200);
+  });
+
+  api.get('/api/actions/sell/:mint', async (c) => {
+    const mint = c.req.param('mint').trim();
+    const action = await getSellActionMetadata(mint, c.env ?? ({} as Env), {
+      ...deps.coingeckoOpts,
+      ...deps.blinksOpts,
+    });
+    return c.json(action, 200);
+  });
+
+  api.post('/api/actions/sell/:mint', async (c) => {
+    const mint = c.req.param('mint').trim();
+    const raw = await parseJsonBody(c.req.raw);
+    const result = await buildSellActionTransaction(
+      {
+        mint,
+        body: raw,
+        pct: c.req.query('pct'),
+        output: c.req.query('output'),
+      },
+      c.env ?? ({} as Env),
+      {
+        ...deps.coingeckoOpts,
+        ...deps.blinksOpts,
+      },
+    );
+    return c.json(result, 200);
+  });
+
   api.post('/api/trade/guard', async (c) => {
     const raw = await parseJsonBody(c.req.raw);
     const parsed = TradeGuardRequestSchema.safeParse(raw);
@@ -300,7 +486,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
 
   api.post('/api/alerts', async (c) => {
     const raw = await parseJsonBody(c.req.raw);
-    const parsed = CreateAlertRequestSchema.safeParse(raw);
+    const parsed = ProxyCreateAlertRequestSchema.safeParse(raw);
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid alert creation payload', {
         issues: parsed.error.issues,

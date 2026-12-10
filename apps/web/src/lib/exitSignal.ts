@@ -776,3 +776,749 @@ export function buildSmoothChartPaths(
 
   return { linePath: line, areaPath: area };
 }
+
+export const BLINK_API_ORIGIN = 'https://tapcheck-proxy.tapcheck-proxy.workers.dev';
+
+const SKR_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.skr$/i;
+
+export function buildExitBlinkUrl(mint: string): string {
+  return `${BLINK_API_ORIGIN}/api/actions/sell/${encodeURIComponent(mint.trim())}`;
+}
+
+export function isValidWalletOrSkrInput(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return isValidSolanaMint(trimmed) || SKR_DOMAIN_RE.test(trimmed);
+}
+
+export type TriageUrgency = 'EXIT_NOW' | 'TRIM_PROFIT' | 'WATCH_RISK' | 'HOLD';
+
+export interface PortfolioTriageHolding {
+  mint: string;
+  symbol: string;
+  name: string | null;
+  imageUrl: string | null;
+  amount: number;
+  priceUsd: number | null;
+  valueUsd: number | null;
+  estimatedNetExitUsd: number | null;
+  exitSlippagePct: number | null;
+  urgency: TriageUrgency;
+  urgencyScore: number;
+  suggestedSellPct: number;
+  action: EnsembleAction | null;
+  actionLabel: string;
+  dropProb4hPct: number | null;
+  dropProb24hPct: number | null;
+  upsideProb24hPct: number | null;
+  safetyCapApplied: boolean;
+  riskScore: number | null;
+  tp1Usd: number | null;
+  slUsd: number | null;
+  reason: string;
+  auditAvailable: boolean;
+  blinkUrl: string;
+}
+
+export interface WalletTriageResponse {
+  walletAddress: string;
+  resolvedFromSkr: string | null;
+  totalValueUsd: number;
+  atRiskValueUsd: number;
+  estimatedTotalNetExitUsd: number;
+  urgentCount: number;
+  headline: string;
+  holdings: PortfolioTriageHolding[];
+  warnings: string[];
+  updatedAt: string;
+  cached: boolean;
+}
+
+export function formatTriageUrgencyLabel(
+  urgency: TriageUrgency,
+  action?: EnsembleAction | null,
+): string {
+  switch (urgency) {
+    case 'EXIT_NOW':
+      return 'Exit Risk';
+    case 'TRIM_PROFIT':
+      return action === 'TAKE_PROFIT' ? 'Take Profit' : 'Trim';
+    case 'WATCH_RISK':
+      return 'Watch';
+    case 'HOLD':
+    default:
+      return 'Hold';
+  }
+}
+
+function getTriageTierWeight(holding: PortfolioTriageHolding): number {
+  if (holding.urgency === 'EXIT_NOW') return 4;
+  if (holding.urgency === 'TRIM_PROFIT') {
+    return holding.action === 'TAKE_PROFIT' ? 3 : 2;
+  }
+  if (holding.urgency === 'WATCH_RISK') return 1;
+  return 0;
+}
+
+export function sortTriageHoldings(
+  holdings: readonly PortfolioTriageHolding[],
+): PortfolioTriageHolding[] {
+  return [...holdings].sort((a, b) => {
+    const tierDiff = getTriageTierWeight(b) - getTriageTierWeight(a);
+    if (tierDiff !== 0) return tierDiff;
+    if (b.urgencyScore !== a.urgencyScore) return b.urgencyScore - a.urgencyScore;
+    return (b.valueUsd ?? 0) - (a.valueUsd ?? 0);
+  });
+}
+
+export type ExitLadderTrancheId = 'NOW' | 'TARGET_1' | 'TARGET_2';
+
+export interface ExitLadderTranche {
+  id: ExitLadderTrancheId;
+  label: string;
+  targetPriceUsd: number;
+  priceDeltaPct: number;
+  sellPct: number;
+  grossUsd: number | null;
+  estimatedSlippagePct: number | null;
+  netReceiveUsd: number | null;
+  rationale: string;
+}
+
+export interface ExitClipSplit {
+  recommendedClips: number;
+  clipSizeUsd: number;
+  singleShotSlippagePct: number;
+  perClipSlippagePct: number;
+  estimatedSlippageSavedUsd: number;
+  clipAdvice: string;
+}
+
+export interface ExitLadderPlan {
+  available: boolean;
+  currentPriceUsd: number;
+  entryPriceUsd: number;
+  positionUsd: number | null;
+  unrealizedPnlPct: number;
+  recommendation: EnsembleAction;
+  initialsRecoverySellPct: number | null;
+  initialsRecoverySellUsd: number | null;
+  remainingRunnerUsd: number | null;
+  roundTripWarning: string | null;
+  stopFloorUsd: number | null;
+  totalPlannedSellPct: number;
+  moonbagPct: number;
+  moonbagUsd: number | null;
+  totalGrossUsd: number | null;
+  totalEstimatedSlippagePct: number | null;
+  totalNetReceiveUsd: number | null;
+  tranches: ExitLadderTranche[];
+  clipSplit: ExitClipSplit | null;
+  plainSummary: string;
+}
+
+export interface ExitLadderInput {
+  currentPriceUsd: number;
+  entryPriceUsd: number;
+  positionUsd?: number | null;
+  forecast?: EnsembleExitForecast | null;
+  exitReality?: ExitReality | null;
+}
+
+interface SlippageAnchors {
+  s1k: number;
+  s5k: number | null;
+  s25k: number | null;
+}
+
+function clampValue(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+function round1(value: number): number {
+  return Number(value.toFixed(1));
+}
+
+function formatLadderAmount(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0';
+  if (amount >= 1000) {
+    return `$${Math.round(amount).toLocaleString('en-US')}`;
+  }
+  return `$${amount.toFixed(0)}`;
+}
+
+function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAnchors | null {
+  if (!exitReality || !exitReality.available) {
+    return null;
+  }
+
+  let s1k: number | null = null;
+  if (
+    typeof exitReality.exit1kSlippagePct === 'number' &&
+    Number.isFinite(exitReality.exit1kSlippagePct)
+  ) {
+    s1k = clampValue(Math.abs(exitReality.exit1kSlippagePct), 0, 99);
+  } else if (
+    typeof exitReality.exitSlippagePct === 'number' &&
+    Number.isFinite(exitReality.exitSlippagePct)
+  ) {
+    s1k = clampValue(Math.abs(exitReality.exitSlippagePct), 0, 99);
+  } else if (
+    typeof exitReality.exit1kUsd === 'number' &&
+    Number.isFinite(exitReality.exit1kUsd)
+  ) {
+    s1k = clampValue(Math.max(0, ((1000 - exitReality.exit1kUsd) / 1000) * 100), 0, 99);
+  } else if (
+    typeof exitReality.priceImpactPct === 'number' &&
+    Number.isFinite(exitReality.priceImpactPct)
+  ) {
+    s1k = clampValue(Math.abs(exitReality.priceImpactPct), 0, 99);
+  }
+
+  if (s1k === null) {
+    return null;
+  }
+
+  let s5k: number | null = null;
+  if (
+    typeof exitReality.exit5kSlippagePct === 'number' &&
+    Number.isFinite(exitReality.exit5kSlippagePct)
+  ) {
+    s5k = clampValue(Math.abs(exitReality.exit5kSlippagePct), 0, 99);
+  } else if (
+    typeof exitReality.exit5kUsd === 'number' &&
+    Number.isFinite(exitReality.exit5kUsd)
+  ) {
+    s5k = clampValue(Math.max(0, ((5000 - exitReality.exit5kUsd) / 5000) * 100), 0, 99);
+  } else if (
+    typeof exitReality.liquidityCliffRatio === 'number' &&
+    Number.isFinite(exitReality.liquidityCliffRatio) &&
+    exitReality.liquidityCliffRatio > 0
+  ) {
+    s5k = clampValue(s1k * Math.max(1, exitReality.liquidityCliffRatio), s1k, 99);
+  }
+
+  if (s5k !== null) {
+    s5k = Math.max(s1k, s5k);
+  }
+
+  let s25k: number | null = null;
+  if (
+    typeof exitReality.exit25kSlippagePct === 'number' &&
+    Number.isFinite(exitReality.exit25kSlippagePct)
+  ) {
+    s25k = clampValue(Math.abs(exitReality.exit25kSlippagePct), 0, 99);
+  } else if (
+    typeof exitReality.exit25kUsd === 'number' &&
+    Number.isFinite(exitReality.exit25kUsd)
+  ) {
+    s25k = clampValue(Math.max(0, ((25000 - exitReality.exit25kUsd) / 25000) * 100), 0, 99);
+  }
+
+  if (s25k !== null) {
+    s25k = Math.max(s5k ?? s1k, s25k);
+  }
+
+  return { s1k, s5k, s25k };
+}
+
+function scaleAmmFromAnchor(
+  tradeSizeUsd: number,
+  anchorSizeUsd: number,
+  anchorSlipPct: number,
+): number {
+  const safeAnchorPct = clampValue(anchorSlipPct, 0, 99);
+  if (safeAnchorPct <= 0) {
+    return 0;
+  }
+  const f = safeAnchorPct / 100;
+  const effectiveDepth = Math.max(100, (anchorSizeUsd * (1 - f)) / f);
+  const slipPct = (tradeSizeUsd / (effectiveDepth + tradeSizeUsd)) * 100;
+  return clampValue(slipPct, 0, 99);
+}
+
+function lerp(x: number, x0: number, y0: number, x1: number, y1: number): number {
+  if (x1 <= x0) return y1;
+  const t = clampValue((x - x0) / (x1 - x0), 0, 1);
+  return y0 + t * (y1 - y0);
+}
+
+/**
+ * Interpolates expected Jupiter exit slippage % for any USD trade size using live $1k / $5k / $25k tiers,
+ * falling back to constant-product AMM scaling beyond available anchors.
+ */
+export function interpolateExitSlippagePct(
+  tradeSizeUsd: number,
+  exitReality?: ExitReality | null,
+): number | null {
+  const anchors = extractSlippageAnchors(exitReality);
+  if (!anchors) {
+    return null;
+  }
+
+  if (!Number.isFinite(tradeSizeUsd) || tradeSizeUsd <= 0) {
+    return 0;
+  }
+
+  const { s1k, s5k, s25k } = anchors;
+  let rawSlipPct: number;
+
+  if (tradeSizeUsd <= 1000) {
+    rawSlipPct = lerp(tradeSizeUsd, 0, 0, 1000, s1k);
+  } else if (tradeSizeUsd <= 5000) {
+    if (s5k !== null) {
+      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 5000, s5k);
+    } else if (s25k !== null) {
+      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 25000, s25k);
+    } else {
+      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
+    }
+  } else if (tradeSizeUsd <= 25000) {
+    if (s5k !== null && s25k !== null) {
+      rawSlipPct = lerp(tradeSizeUsd, 5000, s5k, 25000, s25k);
+    } else if (s5k !== null) {
+      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 5000, s5k);
+    } else if (s25k !== null) {
+      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 25000, s25k);
+    } else {
+      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
+    }
+  } else if (s25k !== null) {
+    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 25000, s25k);
+  } else if (s5k !== null) {
+    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 5000, s5k);
+  } else {
+    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
+  }
+
+  return round2(clampValue(rawSlipPct, 0, 99));
+}
+
+/**
+ * Resolves the $5k vs $1k slippage jump multiplier when available.
+ */
+export function resolveLiquidityCliffRatio(exitReality?: ExitReality | null): number | null {
+  if (!exitReality || !exitReality.available) {
+    return null;
+  }
+  if (
+    typeof exitReality.liquidityCliffRatio === 'number' &&
+    Number.isFinite(exitReality.liquidityCliffRatio) &&
+    exitReality.liquidityCliffRatio > 0
+  ) {
+    return round2(exitReality.liquidityCliffRatio);
+  }
+  const anchors = extractSlippageAnchors(exitReality);
+  if (anchors && anchors.s5k !== null) {
+    return round2(anchors.s5k / Math.max(0.05, anchors.s1k));
+  }
+  return null;
+}
+
+function buildClipSplitRecommendation(
+  positionUsd: number | null,
+  exitReality?: ExitReality | null,
+): ExitClipSplit | null {
+  if (positionUsd === null || positionUsd < 1500) {
+    return null;
+  }
+
+  const singleShotSlippagePct = interpolateExitSlippagePct(positionUsd, exitReality);
+  if (singleShotSlippagePct === null) {
+    return null;
+  }
+
+  const cliffRatio = resolveLiquidityCliffRatio(exitReality);
+  const hitsLiquidityCliff = cliffRatio !== null && cliffRatio >= 2.0;
+  const highSingleShotSlip = singleShotSlippagePct >= 2.0;
+
+  if (!hitsLiquidityCliff && !highSingleShotSlip) {
+    return null;
+  }
+
+  const recommendedClips = clampValue(Math.round(positionUsd / 1000), 2, 12);
+  const clipSizeUsd = round2(positionUsd / recommendedClips);
+  const perClipSlippagePct = interpolateExitSlippagePct(clipSizeUsd, exitReality) ?? 0;
+  const estimatedSlippageSavedUsd = round2(
+    Math.max(0, positionUsd * ((singleShotSlippagePct - perClipSlippagePct) / 100)),
+  );
+
+  const clipAdvice =
+    estimatedSlippageSavedUsd >= 1
+      ? `Split into ${recommendedClips} clips (~${formatLadderAmount(clipSizeUsd)} each) to avoid ${singleShotSlippagePct.toFixed(1)}% single-shot slippage and save ~${formatLadderAmount(estimatedSlippageSavedUsd)}.`
+      : `Split into ${recommendedClips} clips (~${formatLadderAmount(clipSizeUsd)} each) near the $1k depth tier to reduce market impact from ${singleShotSlippagePct.toFixed(1)}% to ~${perClipSlippagePct.toFixed(1)}%.`;
+
+  return {
+    recommendedClips,
+    clipSizeUsd,
+    singleShotSlippagePct,
+    perClipSlippagePct,
+    estimatedSlippageSavedUsd,
+    clipAdvice,
+  };
+}
+
+function deriveLadderRecommendation(
+  forecast: EnsembleExitForecast,
+  unrealizedPnlPct: number,
+): EnsembleAction {
+  if (forecast.safetyCapApplied) {
+    return forecast.action;
+  }
+  let recommendation = forecast.action;
+  const drop24 = forecast.dropProb24hPct ?? 50;
+
+  if (unrealizedPnlPct >= 100) {
+    if (drop24 >= 45 || forecast.action === 'SCALE_OUT' || forecast.action === 'TAKE_PROFIT') {
+      recommendation = 'TAKE_PROFIT';
+    } else if (forecast.action === 'WAIT_NO_EDGE') {
+      recommendation = 'SCALE_OUT';
+    }
+  } else if (unrealizedPnlPct >= 50) {
+    if (drop24 >= 48 || forecast.action === 'SCALE_OUT') {
+      recommendation = 'TAKE_PROFIT';
+    } else if (forecast.action === 'WAIT_NO_EDGE') {
+      recommendation = 'SCALE_OUT';
+    }
+  } else if (unrealizedPnlPct <= -15 && drop24 >= 55) {
+    recommendation = 'STOP_LOSS_RISK';
+  }
+
+  return recommendation;
+}
+
+function buildTranche(
+  id: ExitLadderTrancheId,
+  label: string,
+  targetPriceUsd: number,
+  currentPriceUsd: number,
+  sellPct: number,
+  positionUsd: number | null,
+  exitReality: ExitReality | null | undefined,
+  rationale: string,
+): ExitLadderTranche {
+  const clampedSellPct = round2(clampValue(sellPct, 0, 100));
+  const priceDeltaPct = round2(((targetPriceUsd - currentPriceUsd) / currentPriceUsd) * 100);
+  const grossUsd =
+    positionUsd !== null
+      ? round2(
+          Math.max(0, positionUsd * (clampedSellPct / 100) * (targetPriceUsd / currentPriceUsd)),
+        )
+      : null;
+
+  let estimatedSlippagePct: number | null = null;
+  let netReceiveUsd: number | null = null;
+  if (grossUsd !== null) {
+    if (grossUsd === 0) {
+      estimatedSlippagePct = exitReality?.available ? 0 : null;
+      netReceiveUsd = exitReality?.available ? 0 : null;
+    } else {
+      estimatedSlippagePct = interpolateExitSlippagePct(grossUsd, exitReality);
+      netReceiveUsd =
+        estimatedSlippagePct !== null
+          ? round2(Math.max(0, grossUsd * (1 - estimatedSlippagePct / 100)))
+          : null;
+    }
+  }
+
+  return {
+    id,
+    label,
+    targetPriceUsd,
+    priceDeltaPct,
+    sellPct: clampedSellPct,
+    grossUsd,
+    estimatedSlippagePct,
+    netReceiveUsd,
+    rationale,
+  };
+}
+
+/**
+ * Computes a House-Money Exit Ladder, Jupiter slippage clip-splitter, and 3-tranche profit/risk plan.
+ */
+export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
+  const safeCurrent = isPositiveFinite(input.currentPriceUsd) ? input.currentPriceUsd : 1;
+  const safeEntry = isPositiveFinite(input.entryPriceUsd) ? input.entryPriceUsd : safeCurrent;
+  const safePositionUsd = isPositiveFinite(input.positionUsd) ? round2(input.positionUsd) : null;
+  const { forecast, exitReality } = input;
+
+  const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
+  const initialsRecoverySellPct =
+    safeCurrent > safeEntry * 1.15
+      ? round2(clampValue((safeEntry / safeCurrent) * 100, 1, 95))
+      : null;
+  const initialsRecoverySellUsd =
+    safePositionUsd !== null && initialsRecoverySellPct !== null
+      ? round2(safePositionUsd * (initialsRecoverySellPct / 100))
+      : null;
+  const remainingRunnerUsd =
+    safePositionUsd !== null && initialsRecoverySellUsd !== null
+      ? round2(Math.max(0, safePositionUsd - initialsRecoverySellUsd))
+      : null;
+
+  const drop24 = forecast?.dropProb24hPct ?? 0;
+  let roundTripWarning: string | null = null;
+  if (
+    unrealizedPnlPct >= 30 &&
+    (drop24 >= 45 || Boolean(forecast?.safetyCapApplied))
+  ) {
+    const gainText = `+${Math.round(unrealizedPnlPct)}%`;
+    if (forecast?.safetyCapApplied) {
+      roundTripWarning = `Up ${gainText} with a safety warning active (${forecast.safetyCapReason ?? 'contract/liquidity risk'}). Pull principal or exit before liquidity thins.`;
+    } else if (initialsRecoverySellPct !== null) {
+      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Sell ${initialsRecoverySellPct.toFixed(0)}% now to recover initial capital and eliminate round-trip risk.`;
+    } else {
+      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Lock in partial profits to avoid round-tripping the gain.`;
+    }
+  }
+
+  const clipSplit = buildClipSplitRecommendation(safePositionUsd, exitReality);
+
+  if (!forecast || !forecast.available) {
+    const fallbackTp1 = safeCurrent * 1.1;
+    const fallbackTp2 = safeCurrent * 1.2;
+    const tranches: ExitLadderTranche[] = [
+      buildTranche(
+        'NOW',
+        'Now',
+        safeCurrent,
+        safeCurrent,
+        0,
+        safePositionUsd,
+        exitReality,
+        'Waiting for 48h price history before sizing an immediate trim.',
+      ),
+      buildTranche(
+        'TARGET_1',
+        'Target 1',
+        fallbackTp1,
+        safeCurrent,
+        0,
+        safePositionUsd,
+        exitReality,
+        'Preliminary +10% target while signal history loads.',
+      ),
+      buildTranche(
+        'TARGET_2',
+        'Target 2',
+        fallbackTp2,
+        safeCurrent,
+        0,
+        safePositionUsd,
+        exitReality,
+        'Preliminary +20% stretch target while signal history loads.',
+      ),
+    ];
+
+    return {
+      available: false,
+      currentPriceUsd: safeCurrent,
+      entryPriceUsd: safeEntry,
+      positionUsd: safePositionUsd,
+      unrealizedPnlPct,
+      recommendation: 'WAIT_NO_EDGE',
+      initialsRecoverySellPct,
+      initialsRecoverySellUsd,
+      remainingRunnerUsd,
+      roundTripWarning,
+      stopFloorUsd: null,
+      totalPlannedSellPct: 0,
+      moonbagPct: 100,
+      moonbagUsd: safePositionUsd,
+      totalGrossUsd: safePositionUsd !== null ? 0 : null,
+      totalEstimatedSlippagePct: exitReality?.available ? 0 : null,
+      totalNetReceiveUsd: safePositionUsd !== null && exitReality?.available ? 0 : null,
+      tranches,
+      clipSplit,
+      plainSummary:
+        initialsRecoverySellPct !== null
+          ? `Up +${unrealizedPnlPct.toFixed(0)}% · Sell ${initialsRecoverySellPct.toFixed(0)}% to recover initials · Needs 48h history for full targets.`
+          : 'Needs 48h of hourly price history for exit ladder targets.',
+    };
+  }
+
+  const recommendation = deriveLadderRecommendation(forecast, unrealizedPnlPct);
+  const tp1Pct = forecast.takeProfitZone?.tp1Pct ?? 10;
+  const tp2Pct = forecast.takeProfitZone?.tp2Pct ?? round1(tp1Pct * 1.75);
+  const slPct = forecast.stopLossZone?.slPct ?? 8;
+
+  const tp1Usd = safeCurrent * (1 + tp1Pct / 100);
+  const tp2Usd = safeCurrent * (1 + tp2Pct / 100);
+  let stopFloorUsd = safeCurrent * (1 - slPct / 100);
+
+  if (!forecast.safetyCapApplied) {
+    if (unrealizedPnlPct >= 100) {
+      const profitFloor = Math.min(safeEntry * 1.25, safeCurrent * 0.985);
+      stopFloorUsd = Math.max(stopFloorUsd, profitFloor);
+    } else if (unrealizedPnlPct >= 50) {
+      const profitFloor = safeEntry * 1.15;
+      if (profitFloor < safeCurrent) {
+        stopFloorUsd = Math.max(stopFloorUsd, profitFloor);
+      }
+    } else if (unrealizedPnlPct >= 20) {
+      const breakevenFloor = safeEntry * 1.02;
+      if (breakevenFloor < safeCurrent) {
+        stopFloorUsd = Math.max(stopFloorUsd, breakevenFloor);
+      }
+    }
+  }
+
+  let nowPct: number;
+  let t1Pct: number;
+  let t2Pct: number;
+  let nowRationale: string;
+  let t1Rationale: string;
+  let t2Rationale: string;
+
+  if (forecast.safetyCapApplied) {
+    if (recommendation === 'STOP_LOSS_RISK') {
+      nowPct = 100;
+      t1Pct = 0;
+      t2Pct = 0;
+      nowRationale = `Safety cap (${forecast.safetyCapReason ?? 'critical risk'}): exit full position now.`;
+      t1Rationale = 'No upside hold recommended while safety cap is active.';
+      t2Rationale = 'No runner recommended under critical contract or LP risk.';
+    } else {
+      nowPct = 75;
+      t1Pct = 15;
+      t2Pct = 0;
+      nowRationale = `Safety cap (${forecast.safetyCapReason ?? 'elevated risk'}): lock out 75% immediately.`;
+      t1Rationale = 'Unload remaining 15% on any bounce into Target 1.';
+      t2Rationale = 'Keep exposure capped; avoid holding a large runner.';
+    }
+  } else if (recommendation === 'STOP_LOSS_RISK') {
+    if (unrealizedPnlPct <= -15) {
+      nowPct = 75;
+      t1Pct = 25;
+      t2Pct = 0;
+      nowRationale = `High short-term drop risk (${Math.round(drop24)}% 24h): cut 75% now to protect capital.`;
+      t1Rationale = 'Exit remaining 25% on bounce toward Target 1 or if stop floor breaks.';
+      t2Rationale = 'No Target 2 allocation while downside risk dominates.';
+    } else {
+      nowPct = 60;
+      t1Pct = 25;
+      t2Pct = 0;
+      nowRationale = `Downside risk elevated (${Math.round(drop24)}% 24h): reduce 60% now.`;
+      t1Rationale = 'Exit 25% into resistance at Target 1; guard stop floor on remainder.';
+      t2Rationale = 'Hold only 15% residual until trend stabilizes.';
+    }
+  } else if (initialsRecoverySellPct !== null) {
+    if (recommendation === 'TAKE_PROFIT') {
+      nowPct = clampValue(Math.round(initialsRecoverySellPct), 35, 55);
+      t1Pct = 20;
+      t2Pct = 15;
+      nowRationale = `Sell ${nowPct}% now to pull initial capital (${initialsRecoverySellPct.toFixed(0)}% exact breakeven clip) into safety.`;
+      t1Rationale = `Scale 20% at Target 1 (+${tp1Pct.toFixed(1)}%) to bank house-money gains.`;
+      t2Rationale = `Take 15% at Target 2 (+${tp2Pct.toFixed(1)}%) while leaving a ${100 - nowPct - t1Pct - t2Pct}% runner.`;
+    } else if (recommendation === 'SCALE_OUT') {
+      nowPct = clampValue(Math.round(initialsRecoverySellPct * 0.7), 20, 45);
+      t1Pct = 25;
+      t2Pct = 15;
+      nowRationale = `Trim ${nowPct}% now toward your ${initialsRecoverySellPct.toFixed(0)}% initials-recovery mark.`;
+      t1Rationale = `Sell 25% at Target 1 (+${tp1Pct.toFixed(1)}%) to finish locking principal + profit.`;
+      t2Rationale = `Take 15% at Target 2 (+${tp2Pct.toFixed(1)}%) and ride a ${100 - nowPct - t1Pct - t2Pct}% house-money runner.`;
+    } else if (unrealizedPnlPct >= 100) {
+      nowPct = Math.min(25, Math.round(initialsRecoverySellPct));
+      t1Pct = 30;
+      t2Pct = 25;
+      nowRationale = `Up +${unrealizedPnlPct.toFixed(0)}%: skim ${nowPct}% now toward principal recovery while trend holds.`;
+      t1Rationale = `Sell 30% at Target 1 (+${tp1Pct.toFixed(1)}%) into strength.`;
+      t2Rationale = `Sell 25% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving ${100 - nowPct - t1Pct - t2Pct}% free-roll runner.`;
+    } else {
+      nowPct = 0;
+      t1Pct = 40;
+      t2Pct = 30;
+      nowRationale = `Hold current spot; protect gains with trailing stop at ${formatUsd(stopFloorUsd)}.`;
+      t1Rationale = `Recover initials + profit by selling 40% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Scale 30% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping a 30% runner.`;
+    }
+  } else {
+    if (recommendation === 'TAKE_PROFIT') {
+      nowPct = 40;
+      t1Pct = 30;
+      t2Pct = 20;
+      nowRationale = `Bearish signal (${Math.round(drop24)}% 24h drop odds): take 40% off now.`;
+      t1Rationale = `Sell 30% into Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 10% runner.`;
+    } else if (recommendation === 'SCALE_OUT') {
+      nowPct = 30;
+      t1Pct = 30;
+      t2Pct = 20;
+      nowRationale = 'Trim 30% now to reduce downside exposure.';
+      t1Rationale = `Scale 30% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Scale 20% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving 20% runner.`;
+    } else {
+      nowPct = 0;
+      t1Pct = 45;
+      t2Pct = 35;
+      nowRationale = `Hold spot; respect stop floor at ${formatUsd(stopFloorUsd)}.`;
+      t1Rationale = `Take 45% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Take 35% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving 20% runner.`;
+    }
+  }
+
+  const tranches: ExitLadderTranche[] = [
+    buildTranche('NOW', 'Now', safeCurrent, safeCurrent, nowPct, safePositionUsd, exitReality, nowRationale),
+    buildTranche('TARGET_1', 'Target 1', tp1Usd, safeCurrent, t1Pct, safePositionUsd, exitReality, t1Rationale),
+    buildTranche('TARGET_2', 'Target 2', tp2Usd, safeCurrent, t2Pct, safePositionUsd, exitReality, t2Rationale),
+  ];
+
+  const totalPlannedSellPct = round2(clampValue(nowPct + t1Pct + t2Pct, 0, 100));
+  const moonbagPct = round2(Math.max(0, 100 - totalPlannedSellPct));
+  const moonbagUsd =
+    safePositionUsd !== null ? round2(safePositionUsd * (moonbagPct / 100)) : null;
+
+  let totalGrossUsd: number | null = null;
+  let totalNetReceiveUsd: number | null = null;
+  let totalEstimatedSlippagePct: number | null = null;
+
+  if (safePositionUsd !== null) {
+    totalGrossUsd = round2(tranches.reduce((acc, t) => acc + (t.grossUsd ?? 0), 0));
+    if (exitReality?.available) {
+      totalNetReceiveUsd = round2(tranches.reduce((acc, t) => acc + (t.netReceiveUsd ?? 0), 0));
+      totalEstimatedSlippagePct =
+        totalGrossUsd > 0
+          ? round2(clampValue(((totalGrossUsd - totalNetReceiveUsd) / totalGrossUsd) * 100, 0, 99))
+          : 0;
+    }
+  }
+
+  const stopStr = formatUsd(stopFloorUsd);
+  const tp1Str = formatUsd(tp1Usd);
+  let plainSummary: string;
+  if (forecast.safetyCapApplied) {
+    plainSummary = `Safety cap: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, stop floor ${stopStr}.`;
+  } else if (initialsRecoverySellPct !== null) {
+    plainSummary = `House-money plan: sell ${nowPct}% now (${initialsRecoverySellPct.toFixed(0)}% recovers initials), ${t1Pct}% at ${tp1Str}, keep ${moonbagPct.toFixed(0)}% runner · Stop ${stopStr}.`;
+  } else if (nowPct > 0) {
+    plainSummary = `Exit ladder: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, ${t2Pct}% at ${formatUsd(tp2Usd)} · Stop ${stopStr}.`;
+  } else {
+    plainSummary = `Exit ladder: hold spot, scale ${t1Pct}% at ${tp1Str} and ${t2Pct}% at ${formatUsd(tp2Usd)} · Stop ${stopStr}.`;
+  }
+
+  return {
+    available: true,
+    currentPriceUsd: safeCurrent,
+    entryPriceUsd: safeEntry,
+    positionUsd: safePositionUsd,
+    unrealizedPnlPct,
+    recommendation,
+    initialsRecoverySellPct,
+    initialsRecoverySellUsd,
+    remainingRunnerUsd,
+    roundTripWarning,
+    stopFloorUsd,
+    totalPlannedSellPct,
+    moonbagPct,
+    moonbagUsd,
+    totalGrossUsd,
+    totalEstimatedSlippagePct,
+    totalNetReceiveUsd,
+    tranches,
+    clipSplit,
+    plainSummary,
+  };
+}

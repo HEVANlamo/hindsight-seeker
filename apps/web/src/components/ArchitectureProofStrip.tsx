@@ -23,7 +23,7 @@ interface ProofItem {
 
 const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
   version: '1.0.0',
-  trainedAt: '2026-12-10T15:48:35.830729+00:00',
+  trainedAt: '2026-12-10T17:53:52.862814+00:00',
   datasetStats: {
     poolsCount: 94,
     samplesTotal: 174582,
@@ -34,18 +34,18 @@ const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
   },
   testMetrics: {
     auc: {
-      drop4h: { cnn: 0.7438, lgbm: 0.7794, analog: 0.7179, ensemble: 0.7757 },
-      drop12h: { cnn: 0.7139, lgbm: 0.7188, analog: 0.6924, ensemble: 0.719 },
-      drop24h: { cnn: 0.6745, lgbm: 0.6937, analog: 0.6618, ensemble: 0.6908 },
-      upside24h: { cnn: 0.7581, lgbm: 0.7853, analog: 0.7557, ensemble: 0.7823 },
+      drop4h: { cnn: 0.7438, lgbm: 0.7804, analog: 0.7179, ensemble: 0.7781 },
+      drop12h: { cnn: 0.7139, lgbm: 0.722, analog: 0.6924, ensemble: 0.7217 },
+      drop24h: { cnn: 0.6745, lgbm: 0.6939, analog: 0.6618, ensemble: 0.6932 },
+      upside24h: { cnn: 0.7581, lgbm: 0.7853, analog: 0.7557, ensemble: 0.7855 },
     },
-    brierUncalibrated: 0.1929,
-    brierCalibrated: 0.1925,
-    eceUncalibrated: 0.0412,
-    eceCalibrated: 0.0359,
+    brierUncalibrated: 0.1925,
+    brierCalibrated: 0.1921,
+    eceUncalibrated: 0.0346,
+    eceCalibrated: 0.0309,
     baseDrop24hPct: 31.34,
-    highConviction3of3Count: 2079,
-    highConviction3of3PrecisionPct: 65.9,
+    highConviction3of3Count: 2039,
+    highConviction3of3PrecisionPct: 65.96,
     pnlBacktest: {
       testStates: 25783,
       ensembleExitThreshold: 0.71,
@@ -66,12 +66,12 @@ const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
         exitRatePct: 3.27,
       },
       ensembleExit: {
-        meanReturn24hPct: 0.1968,
-        stdReturn24hPct: 9.1611,
-        riskAdjRatio: 0.0215,
-        p10Return24hPct: -7.5108,
-        severeLoss5PctRate: 15.46,
-        exitRatePct: 4.27,
+        meanReturn24hPct: 0.2056,
+        stdReturn24hPct: 9.1536,
+        riskAdjRatio: 0.0225,
+        p10Return24hPct: -7.5078,
+        severeLoss5PctRate: 15.41,
+        exitRatePct: 5.24,
       },
     },
   },
@@ -129,10 +129,10 @@ const PIPELINE_STAGES: readonly PipelineStage[] = [
   },
   {
     step: '3. Actionable Exit Plan',
-    title: 'Clear action, target & stop',
+    title: 'Clear action, ladder & execution',
     summary:
-      'Converts those probabilities into 24h Risk, Target, Stop, and a direct Take Profit, Trim, Hold, Exit Risk, or Wait call with a SHA-256 receipt.',
-    detail: 'Direct Jupiter swap execution',
+      'Converts those probabilities into 24h Risk, Target, Stop, House-Money exit ladders, Auto-TP Limit Orders, and shareable Solana Blinks with a SHA-256 receipt.',
+    detail: 'Jupiter swaps, Trigger orders & Blinks',
   },
 ];
 
@@ -177,6 +177,13 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     path: '/api/radar/solana',
     description:
       'CoinGecko Pro Solana trending & new pool radar feeding live discovery.',
+  },
+  {
+    id: 'blink-sol',
+    label: '/api/actions/sell/SOL',
+    path: '/api/actions/sell/So11111111111111111111111111111111111111112',
+    description:
+      'Solana Actions (Blink) metadata for 1-click guarded 25% / 50% / 100% Jupiter sells.',
   },
 ];
 
