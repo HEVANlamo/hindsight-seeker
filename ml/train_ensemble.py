@@ -25,6 +25,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import xgboost as xgb
 from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch.utils.data import DataLoader, TensorDataset
@@ -188,6 +189,75 @@ def flatten_lgbm_tree(node: dict[str, Any]) -> list[list[float | int]]:
 
     dfs(node)
     return nodes
+
+
+def flatten_xgb_tree(node: dict[str, Any]) -> list[list[float | int]]:
+    """Flatten an XGBoost JSON tree into [[feat, thresh, left, right], ...] compatible with <= traversal."""
+    nodes: list[list[float | int]] = []
+
+    def dfs(cur: dict[str, Any]) -> int:
+        idx = len(nodes)
+        if "leaf" in cur:
+            nodes.append([-1, round(float(cur["leaf"]), 6), -1, -1])
+            return idx
+        split_str = str(cur["split"])
+        feat = int(split_str[1:]) if split_str.startswith("f") else int(split_str)
+        thresh = float(np.nextafter(np.float32(cur["split_condition"]), np.float32(-np.inf)))
+        nodes.append([feat, thresh, -1, -1])
+        children = {c["nodeid"]: c for c in cur["children"]}
+        left_idx = dfs(children[cur["yes"]])
+        right_idx = dfs(children[cur["no"]])
+        nodes[idx][2] = left_idx
+        nodes[idx][3] = right_idx
+        return idx
+
+    dfs(node)
+    return nodes
+
+
+def parse_xgb_base_score(booster: xgb.Booster, is_clf: bool) -> float:
+    cfg = json.loads(booster.save_config())
+    bs_raw = cfg["learner"]["learner_model_param"]["base_score"]
+    bs_val = float(json.loads(bs_raw)[0]) if bs_raw.startswith("[") else float(bs_raw)
+    if is_clf:
+        bs_val = min(max(bs_val, 1e-6), 1.0 - 1e-6)
+        return math.log(bs_val / (1.0 - bs_val))
+    return bs_val
+
+
+def export_xgb_head(booster: xgb.Booster, is_clf: bool, n_trees: int | None = None) -> dict[str, Any]:
+    base_score = round(parse_xgb_base_score(booster, is_clf), 6)
+    dumps = booster[:n_trees].get_dump(dump_format="json") if n_trees is not None else booster.get_dump(dump_format="json")
+    trees = [flatten_xgb_tree(json.loads(s)) for s in dumps]
+    return {"baseScore": base_score, "trees": trees}
+
+
+def scale_flat_trees(trees: list[list[list[float | int]]], scale: float) -> list[list[list[float | int]]]:
+    scaled: list[list[list[float | int]]] = []
+    for tree in trees:
+        t_copy: list[list[float | int]] = []
+        for feat, thresh, left, right in tree:
+            if feat == -1:
+                t_copy.append([-1, round(float(thresh) * scale, 6), -1, -1])
+            else:
+                t_copy.append([feat, thresh, left, right])
+        scaled.append(t_copy)
+    return scaled
+
+
+def merge_gbdt_heads(
+    lgbm_head: dict[str, Any],
+    xgb_head: dict[str, Any],
+    w_lgbm_rel: float,
+    w_xgb_rel: float,
+) -> dict[str, Any]:
+    """Linearly fold LightGBM + XGBoost flat trees into one schema-compatible GBDT head."""
+    merged_base = round(
+        w_lgbm_rel * float(lgbm_head["baseScore"]) + w_xgb_rel * float(xgb_head["baseScore"]),
+        6,
+    )
+    merged_trees = scale_flat_trees(lgbm_head["trees"], w_lgbm_rel) + scale_flat_trees(xgb_head["trees"], w_xgb_rel)
+    return {"baseScore": merged_base, "trees": merged_trees}
 
 
 def eval_exported_trees(feats: np.ndarray, head_obj: dict[str, Any]) -> np.ndarray:
@@ -660,41 +730,55 @@ def fit_binary_stacker_oof_val(
     for k, b_idx in enumerate(oof_w_blocks):
         oof_sw[b_idx] = oof_block_weights[k] / max(len(b_idx), 1)
 
+    n_oof, k_models = logits_oof.shape
     scales = np.maximum(np.std(logits_oof, axis=0), 1e-3)
 
     candidates: list[np.ndarray] = []
-    for i in range(21):
-        u0 = i / 20.0
-        for j in range(21 - i):
-            u1 = j / 20.0
-            u2 = max(0.0, 1.0 - u0 - u1)
-            w_raw = np.array([u0, u1, u2], dtype=np.float64) / scales
-            w_sum = float(np.sum(w_raw))
-            if w_sum > 1e-8:
-                candidates.append(w_raw / w_sum)
+    if k_models == 3:
+        for i in range(21):
+            u0 = i / 20.0
+            for j in range(21 - i):
+                u1 = j / 20.0
+                u2 = max(0.0, 1.0 - u0 - u1)
+                w_raw = np.array([u0, u1, u2], dtype=np.float64) / scales
+                w_sum = float(np.sum(w_raw))
+                if w_sum > 1e-8:
+                    candidates.append(w_raw / w_sum)
+    else:
+        steps = 10
+        for i in range(steps + 1):
+            for j in range(steps + 1 - i):
+                for l in range(steps + 1 - i - j):
+                    m = steps - i - j - l
+                    w_raw = (np.array([i, j, l, m], dtype=np.float64) / steps) / scales
+                    w_sum = float(np.sum(w_raw))
+                    if w_sum > 1e-8:
+                        candidates.append(w_raw / w_sum)
 
     for reg_val in (1e-3, 1e-2, 5e-2, 0.2):
         def oof_only_obj(params: np.ndarray, reg: float = reg_val) -> float:
-            w = params[:3]
-            b = params[3]
+            w = params[:k_models]
+            b = params[k_models]
             z = logits_oof @ w + b
             p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
             nll = -float(np.sum(oof_sw * (y_oof * np.log(p) + (1.0 - y_oof) * np.log(1.0 - p))))
             return nll + reg * float(np.sum(w ** 2)) + 1e-4 * float(b ** 2)
 
+        x0 = np.concatenate([np.full(k_models, 1.0 / k_models), [0.0]])
+        bounds = [(0.0, 5.0)] * k_models + [(-3.0, 3.0)]
         res = minimize(
             oof_only_obj,
-            x0=np.array([0.33, 0.45, 0.22, 0.0], dtype=np.float64),
-            bounds=[(0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (-3.0, 3.0)],
+            x0=x0,
+            bounds=bounds,
             method="L-BFGS-B",
         )
-        w_fit = np.maximum(0.0, res.x[:3])
+        w_fit = np.maximum(0.0, res.x[:k_models])
         if float(np.sum(w_fit)) > 1e-6:
             candidates.append(w_fit / float(np.sum(w_fit)))
 
     standalone_oof_aucs = [
         float(np.sum([oof_block_weights[k] * roc_auc_score(y_oof[b], logits_oof[b, j]) for k, b in enumerate(oof_w_blocks)]))
-        for j in range(3)
+        for j in range(k_models)
     ]
     max_standalone_oof_auc = max(standalone_oof_aucs)
 
@@ -715,7 +799,7 @@ def fit_binary_stacker_oof_val(
         _, _, best_w = min(valid_w, key=lambda c: (c[1], -c[0]))
     else:
         best_j = int(np.argmax(standalone_oof_aucs))
-        best_w = np.zeros(3, dtype=np.float64)
+        best_w = np.zeros(k_models, dtype=np.float64)
         best_w[best_j] = 1.0
 
     z_all_best = logits_all @ best_w
@@ -1231,6 +1315,83 @@ def main() -> int:
     lgbm_json = {"numFeatures": 36, "heads": lgbm_heads_json}
 
     # ==========================================
+    # Model B2: XGBoost (hist, Val-tuned early stopping)
+    # ==========================================
+    xgb_config_grid: list[dict[str, Any]] = [
+        dict(max_depth=4, min_child_weight=80, learning_rate=0.025, subsample=0.80, colsample_bytree=0.75, reg_alpha=1.0, reg_lambda=5.0),
+        dict(max_depth=3, min_child_weight=120, learning_rate=0.030, subsample=0.80, colsample_bytree=0.70, reg_alpha=2.0, reg_lambda=8.0),
+        dict(max_depth=5, min_child_weight=150, learning_rate=0.020, subsample=0.80, colsample_bytree=0.65, reg_alpha=2.0, reg_lambda=10.0),
+        dict(max_depth=4, min_child_weight=50, learning_rate=0.020, subsample=0.80, colsample_bytree=0.80, reg_alpha=0.5, reg_lambda=3.0),
+    ]
+    xgb_heads_json: dict[str, Any] = {}
+    xgb_val_logits = np.zeros((len(val_idx), 6), dtype=np.float64)
+    xgb_test_logits = np.zeros((len(test_idx), 6), dtype=np.float64)
+    best_xgb_cfgs: dict[str, tuple[dict[str, Any], int]] = {}
+
+    for head_name, col_idx, is_clf in head_specs:
+        best_val_metric = float("inf")
+        best_model_x = None
+        best_cfg = xgb_config_grid[0]
+        for cfg in xgb_config_grid:
+            common_x = dict(
+                n_estimators=260,
+                tree_method="hist",
+                early_stopping_rounds=35,
+                random_state=args.seed,
+                n_jobs=min(4, os.cpu_count() or 4),
+                **cfg,
+            )
+            if is_clf:
+                mx = xgb.XGBClassifier(eval_metric="logloss", **common_x)
+                mx.fit(
+                    X_feats[train_idx],
+                    Y[train_idx, col_idx].astype(int),
+                    eval_set=[(X_feats[val_idx], Y[val_idx, col_idx].astype(int))],
+                    verbose=False,
+                )
+                raw_va = mx.predict(X_feats[val_idx], output_margin=True)
+                p_va = np.clip(sigmoid_np(raw_va), 1e-6, 1.0 - 1e-6)
+                val_metric = float(log_loss(Y[val_idx, col_idx].astype(int), p_va))
+            else:
+                mx = xgb.XGBRegressor(eval_metric="rmse", **common_x)
+                mx.fit(
+                    X_feats[train_idx],
+                    Y[train_idx, col_idx],
+                    eval_set=[(X_feats[val_idx], Y[val_idx, col_idx])],
+                    verbose=False,
+                )
+                raw_va = mx.predict(X_feats[val_idx])
+                val_metric = float(np.mean((raw_va - Y[val_idx, col_idx]) ** 2))
+            if val_metric < best_val_metric:
+                best_val_metric = val_metric
+                best_model_x = mx
+                best_cfg = cfg
+
+        assert best_model_x is not None
+        booster_x = best_model_x.get_booster()
+        n_used = getattr(best_model_x, "best_iteration", None)
+        n_trees_raw = int(n_used + 1) if n_used is not None else len(booster_x.get_dump())
+        best_xgb_cfgs[head_name] = (best_cfg, max(30, n_trees_raw))
+        head_obj = export_xgb_head(booster_x, is_clf=is_clf, n_trees=n_trees_raw)
+        xgb_heads_json[head_name] = head_obj
+        raw_val = eval_exported_trees(X_feats[val_idx], head_obj)
+        raw_test = eval_exported_trees(X_feats[test_idx], head_obj)
+        ref_val = (
+            best_model_x.predict(X_feats[val_idx], output_margin=True)
+            if is_clf
+            else best_model_x.predict(X_feats[val_idx])
+        )
+        max_diff = float(np.max(np.abs(raw_val - ref_val)))
+        print(
+            f"[xgb]  {head_name:10s} trees={len(head_obj['trees']):3d} depth={best_cfg['max_depth']} "
+            f"val_loss={best_val_metric:.4f} val_raw_diff={max_diff:.2e}",
+            flush=True,
+        )
+        assert max_diff < 1e-3, f"XGB tree export mismatch on {head_name}: {max_diff}"
+        xgb_val_logits[:, col_idx] = raw_val
+        xgb_test_logits[:, col_idx] = raw_test
+
+    # ==========================================
     # Model C: Prior-Preserving Historical Analog Bank (Val-selected features + topK)
     # ==========================================
     top16_lgbm_idx = sorted(int(i) for i in np.argsort(-gain_importance_sum)[:16])
@@ -1271,6 +1432,7 @@ def main() -> int:
 
     oof_cnn_logits = np.zeros((n_fwd_oof, 6), dtype=np.float64)
     oof_lgbm_logits = np.zeros((n_fwd_oof, 6), dtype=np.float64)
+    oof_xgb_logits = np.zeros((n_fwd_oof, 6), dtype=np.float64)
     oof_analog: dict[str, np.ndarray] = {
         "drop4h": np.zeros(n_fwd_oof, dtype=np.float64),
         "drop12h": np.zeros(n_fwd_oof, dtype=np.float64),
@@ -1323,6 +1485,24 @@ def main() -> int:
                 m_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx])
             oof_lgbm_logits[fwd_slice, col_idx] = m_f.booster_.predict(X_feats[fold_va_idx], raw_score=True)
 
+            x_cfg, x_trees = best_xgb_cfgs[head_name]
+            x_est = min(x_trees, 140)
+            x_kw = dict(
+                n_estimators=x_est,
+                tree_method="hist",
+                random_state=args.seed + block_i,
+                n_jobs=min(4, os.cpu_count() or 4),
+                **x_cfg,
+            )
+            if is_clf:
+                mx_f = xgb.XGBClassifier(**x_kw)
+                mx_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx].astype(int), verbose=False)
+                oof_xgb_logits[fwd_slice, col_idx] = mx_f.predict(X_feats[fold_va_idx], output_margin=True)
+            else:
+                mx_f = xgb.XGBRegressor(**x_kw)
+                mx_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx], verbose=False)
+                oof_xgb_logits[fwd_slice, col_idx] = mx_f.predict(X_feats[fold_va_idx])
+
         fold_rng = np.random.default_rng(args.seed + 700 + block_i)
         fold_analog_bank = build_analog_bank(X_feats[fold_tr_idx], R_outcomes[fold_tr_idx], analog_feats, analog_topk, fold_rng)
         fold_analog_pred = analog_predict_exported(X_feats[fold_va_idx], fold_analog_bank)
@@ -1334,12 +1514,16 @@ def main() -> int:
     oof_global_idx = train_idx[fwd_oof_pos]
 
     # ==========================================
-    # Calibrated Meta-Stacker (4-Forward-Block Variance-Standardized + LOBO CV Calibration)
+    # Calibrated Meta-Stacker (4-Model Causal OOF+Val + Schema-Compatible GBDT Folding)
     # ==========================================
     stacker_cfg: dict[str, Any] = {}
     oof_ens_probs: dict[str, np.ndarray] = {}
     val_ens_probs: dict[str, np.ndarray] = {}
     test_ens_probs: dict[str, np.ndarray] = {}
+    gbdt_oof_logits = oof_lgbm_logits.copy()
+    gbdt_val_logits = lgbm_val_logits.copy()
+    gbdt_test_logits = lgbm_test_logits.copy()
+    xgb_active_heads: dict[str, float] = {}
 
     for head_name, col_idx in [
         ("drop4h", 0),
@@ -1347,36 +1531,60 @@ def main() -> int:
         ("drop24h", 2),
         ("upside24h", 3),
     ]:
-        oof_X_stk = np.column_stack([
+        oof_X_4 = np.column_stack([
             oof_cnn_logits[:, col_idx],
             oof_lgbm_logits[:, col_idx],
+            oof_xgb_logits[:, col_idx],
             logit_np(oof_analog[head_name]),
         ])
-        val_X_stk = np.column_stack([
+        val_X_4 = np.column_stack([
             cnn_val_logits[:, col_idx],
             lgbm_val_logits[:, col_idx],
+            xgb_val_logits[:, col_idx],
             logit_np(analog_val[head_name]),
         ])
-        test_X_stk = np.column_stack([
+        test_X_4 = np.column_stack([
             cnn_test_logits[:, col_idx],
             lgbm_test_logits[:, col_idx],
+            xgb_test_logits[:, col_idx],
             logit_np(analog_test[head_name]),
         ])
-        cfg = fit_binary_stacker_oof_val(
-            logits_oof=oof_X_stk,
+        cfg_4 = fit_binary_stacker_oof_val(
+            logits_oof=oof_X_4,
             y_oof=Y[oof_global_idx, col_idx].astype(int),
             oof_blocks=fwd_oof_blocks,
-            logits_val=val_X_stk,
+            logits_val=val_X_4,
             y_val=Y[val_idx, col_idx].astype(int),
             allow_isotonic=(head_name == "drop24h"),
         )
-        stacker_cfg[head_name] = cfg
-        oof_ens_probs[head_name] = eval_binary_stacker(oof_X_stk, cfg)
-        val_ens_probs[head_name] = eval_binary_stacker(val_X_stk, cfg)
-        test_ens_probs[head_name] = eval_binary_stacker(test_X_stk, cfg)
+        w_cnn, w_lgbm, w_xgb, w_ana = cfg_4["weights"]
+        w_gbdt = w_lgbm + w_xgb
+        if w_xgb > 1e-6 and w_gbdt > 1e-8:
+            rel_l = w_lgbm / w_gbdt
+            rel_x = w_xgb / w_gbdt
+            merged_head = merge_gbdt_heads(lgbm_heads_json[head_name], xgb_heads_json[head_name], rel_l, rel_x)
+            lgbm_heads_json[head_name] = merged_head
+            gbdt_oof_logits[:, col_idx] = rel_l * oof_lgbm_logits[:, col_idx] + rel_x * oof_xgb_logits[:, col_idx]
+            gbdt_val_logits[:, col_idx] = eval_exported_trees(X_feats[val_idx], merged_head)
+            gbdt_test_logits[:, col_idx] = eval_exported_trees(X_feats[test_idx], merged_head)
+            ref_merged_val = rel_l * lgbm_val_logits[:, col_idx] + rel_x * xgb_val_logits[:, col_idx]
+            merged_diff = float(np.max(np.abs(gbdt_val_logits[:, col_idx] - ref_merged_val)))
+            assert merged_diff < 1e-3, f"Merged GBDT parity mismatch on {head_name}: {merged_diff}"
+            xgb_active_heads[head_name] = round(float(w_xgb), 5)
+
+        cfg_3 = dict(cfg_4)
+        cfg_3["weights"] = round_nested([w_cnn, w_gbdt, w_ana], 5)
+        stacker_cfg[head_name] = cfg_3
+
+        oof_X_3 = np.column_stack([oof_cnn_logits[:, col_idx], gbdt_oof_logits[:, col_idx], logit_np(oof_analog[head_name])])
+        val_X_3 = np.column_stack([cnn_val_logits[:, col_idx], gbdt_val_logits[:, col_idx], logit_np(analog_val[head_name])])
+        test_X_3 = np.column_stack([cnn_test_logits[:, col_idx], gbdt_test_logits[:, col_idx], logit_np(analog_test[head_name])])
+        oof_ens_probs[head_name] = eval_binary_stacker(oof_X_3, cfg_3)
+        val_ens_probs[head_name] = eval_binary_stacker(val_X_3, cfg_3)
+        test_ens_probs[head_name] = eval_binary_stacker(test_X_3, cfg_3)
         print(
-            f"[stacker] {head_name:10s} weights={cfg['weights']} bias={cfg['bias']} "
-            f"temp={cfg['temp']} iso={'yes' if 'isoX' in cfg else 'no'}",
+            f"[stacker] {head_name:10s} weights4={[round(x, 5) for x in cfg_4['weights']]} "
+            f"folded_weights={cfg_3['weights']} temp={cfg_3['temp']} iso={'yes' if 'isoX' in cfg_3 else 'no'}",
             flush=True,
         )
 
@@ -1414,7 +1622,7 @@ def main() -> int:
     for head_name, col_idx in [("drop4h", 0), ("drop12h", 1), ("drop24h", 2), ("upside24h", 3)]:
         yt = y_test[:, col_idx].astype(int)
         p_cnn = sigmoid_np(cnn_test_logits[:, col_idx])
-        p_lgbm = sigmoid_np(lgbm_test_logits[:, col_idx])
+        p_lgbm = sigmoid_np(gbdt_test_logits[:, col_idx])
         p_ana = analog_test[head_name]
         p_ens = test_ens_probs[head_name]
         auc_report[head_name] = {
@@ -1427,12 +1635,12 @@ def main() -> int:
     # Calibration & High-Conviction on drop24h (Test)
     yt24 = y_test[:, 2].astype(int)
     p24_cnn = sigmoid_np(cnn_test_logits[:, 2])
-    p24_lgbm = sigmoid_np(lgbm_test_logits[:, 2])
+    p24_lgbm = sigmoid_np(gbdt_test_logits[:, 2])
     p24_ana = analog_test["drop24h"]
     p24_ens = test_ens_probs["drop24h"]
 
     # Raw uncalibrated weighted logit stacker probability (pre-Platt/Temp/Isotonic)
-    test_X_24 = np.column_stack([cnn_test_logits[:, 2], lgbm_test_logits[:, 2], logit_np(p24_ana)])
+    test_X_24 = np.column_stack([cnn_test_logits[:, 2], gbdt_test_logits[:, 2], logit_np(p24_ana)])
     p24_uncal = sigmoid_np(test_X_24 @ np.array(stacker_cfg["drop24h"]["weights"]))
 
     brier_uncal_raw = float(brier_score_loss(yt24, p24_uncal))
@@ -1630,6 +1838,12 @@ def main() -> int:
         + (" + cross-fitted Isotonic calibration" if "isoX" in stacker_cfg["drop24h"] else "")
     )
 
+    gbdt_label = (
+        f"Model B (LightGBM + XGBoost GBDT; XGB active on {', '.join(xgb_active_heads.keys())})"
+        if xgb_active_heads
+        else "Model B (LightGBM)"
+    )
+
     backtest_md = f"""# Hindsight 3-Model Quant Ensemble — Out-of-Sample Backtest Report
 
 **Generated:** {artifacts["trainedAt"]}
@@ -1645,7 +1859,7 @@ def main() -> int:
 
 ## 2. Out-of-Sample ROC-AUC (Untouched Test Split)
 
-| Target Horizon | Model A (1D-CNN + ResMLP) | Model B (LightGBM) | Model C (Analog k-NN) | Stacked Ensemble |
+| Target Horizon | Model A (1D-CNN + ResMLP) | {gbdt_label} | Model C (Analog k-NN) | Stacked Ensemble |
 | --- | ---: | ---: | ---: | ---: |
 | `drop4h` (low <= -3% in 4h) | {auc_report['drop4h']['cnn']:.4f} | {auc_report['drop4h']['lgbm']:.4f} | {auc_report['drop4h']['analog']:.4f} | **{auc_report['drop4h']['ensemble']:.4f}** |
 | `drop12h` (low <= -4% in 12h) | {auc_report['drop12h']['cnn']:.4f} | {auc_report['drop12h']['lgbm']:.4f} | {auc_report['drop12h']['analog']:.4f} | **{auc_report['drop12h']['ensemble']:.4f}** |
@@ -1680,7 +1894,7 @@ def main() -> int:
 Pure-TypeScript runtime inference backed by offline-trained weights in `packages/shared/src/model/ensembleArtifacts.json` ({size_bytes:,} bytes / {size_mb:.3f} MB uncompressed).
 
 - **Model A (1D-CNN + ResMLP):** PyTorch `Conv1d(6->24, k=5) -> Conv1d(24->32, k=3) -> GlobalAvg/MaxPool(64)` fused with `Linear(24->48) -> LayerNorm -> ResBlock(48)` -> `Linear(112->48) -> Linear(48->6)`.
-- **Model B (LightGBM):** 6 gradient-boosted tree heads (`max_depth={depth_str}`, `num_leaves={leaves_str}`, Val early stopping) over 36 features (24 tabular + 12 sequence summary), exported as flat preorder node arrays.
+- **{gbdt_label}:** 6 gradient-boosted tree heads (`max_depth={depth_str}`, `num_leaves={leaves_str}`, Val early stopping; XGBoost `hist` folded on `{', '.join(xgb_active_heads.keys()) or 'none'}`) over 36 features (24 tabular + 12 sequence summary), exported as flat preorder node arrays.
 - **Model C (Historical Analog k-NN):** {len(analog_json["states"]):,} prior-preserving real Train states across 10 temporal blocks quantized to int8 (`quantScale=32.0`) over 16 Val-selected features (`Top-{analog_topk}` cosine similarity).
 - **Meta-Stacker:** {cal_desc}.
 

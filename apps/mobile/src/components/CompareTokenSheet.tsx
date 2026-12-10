@@ -97,11 +97,11 @@ export function CompareTokenSheet({
 
       const extracted = extractSolanaMintFromInput(rawInput)
       if (!extracted) {
-        setInputError('Enter a valid Solana mint, Solana Pay URI, or DEX URL.')
+        setInputError('Enter a valid Solana mint or DEX URL.')
         return
       }
       if (extracted === baseAudit.mint) {
-        setInputError('Select a different token to compare against.')
+        setInputError('Choose a different token to compare.')
         return
       }
 
@@ -167,7 +167,7 @@ export function CompareTokenSheet({
           commitFetchError(err.message)
         } else {
           commitFetchError(
-            err instanceof Error ? err.message : 'Unable to fetch token for comparison.',
+            err instanceof Error ? err.message : 'Could not load token.',
           )
         }
       } finally {
@@ -209,7 +209,7 @@ export function CompareTokenSheet({
     if (!rightAudit || shareBusy) return
     setShareBusy(true)
     setShareNotice(null)
-    const summary = `Hindsight Token Compare: $${leftSymbol} (${baseAudit.riskScore.totalScore}/100) vs $${rightSymbol} (${rightAudit.riskScore.totalScore}/100) | Data powered by CoinGecko`
+    const summary = `Hindsight: $${leftSymbol} (${baseAudit.riskScore.totalScore}/100) vs $${rightSymbol} (${rightAudit.riskScore.totalScore}/100) | Data powered by CoinGecko`
 
     try {
       let uri: string | undefined
@@ -239,7 +239,7 @@ export function CompareTokenSheet({
               dialogTitle: `Share ${leftSymbol} vs ${rightSymbol}`,
               UTI: 'public.png',
             })
-            setShareNotice('VS Battle card PNG shared.')
+            setShareNotice('Comparison card shared.')
             return
           }
         } catch {
@@ -249,11 +249,11 @@ export function CompareTokenSheet({
 
       await Share.share({
         message: summary,
-        title: `Hindsight Token Compare: $${leftSymbol} vs $${rightSymbol}`,
+        title: `Hindsight: $${leftSymbol} vs $${rightSymbol}`,
       })
-      setShareNotice('VS Battle summary shared.')
+      setShareNotice('Comparison summary shared.')
     } catch {
-      setShareNotice('Unable to share VS Battle card right now.')
+      setShareNotice('Could not share comparison card.')
     } finally {
       setShareBusy(false)
     }
@@ -263,8 +263,8 @@ export function CompareTokenSheet({
     <InteractiveLiquidSheet
       visible={visible}
       onClose={onClose}
-      title="Compare Tokens"
-      subtitle={`$${leftSymbol} (${shortenAddress(baseAudit.mint)}) vs benchmark or custom mint`}
+      title="Compare"
+      subtitle={`$${leftSymbol} (${shortenAddress(baseAudit.mint)}) side by side`}
       testID="compare-token-sheet"
       maxHeightRatio={0.9}
       contentStyle={styles.sheetBody}
@@ -310,7 +310,7 @@ export function CompareTokenSheet({
             if (inputError) setInputError(null)
           }}
           onSubmitEditing={() => void loadComparisonToken(mintInput)}
-          placeholder="Paste mint address or DEX URL..."
+          placeholder="Paste mint or DEX URL"
           placeholderTextColor={SUNLIT_COLORS.textMuted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -342,7 +342,7 @@ export function CompareTokenSheet({
         {loading ? (
           <View testID="compare-loading" style={styles.loadingBox}>
             <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-            <Text style={styles.loadingText}>Auditing opponent token...</Text>
+            <Text style={styles.loadingText}>Loading token...</Text>
           </View>
         ) : null}
 
@@ -429,7 +429,7 @@ export function CompareTokenSheet({
             >
               <Ionicons name="share-outline" size={16} color={SUNLIT_COLORS.accent} />
               <Text style={styles.fetchBtnText}>
-                {shareBusy ? 'Rendering 1080×1350 PNG...' : 'Share VS Card'}
+                {shareBusy ? 'Preparing card...' : 'Share Comparison'}
               </Text>
             </GlassPill>
 

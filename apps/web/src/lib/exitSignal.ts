@@ -338,6 +338,7 @@ export interface PositionPlan {
   unrealizedPnlPct: number;
   presetLabel: string;
   recommendation: EnsembleAction;
+  suggestedSellLabel: string;
   tp1Usd: number | null;
   tp2Usd: number | null;
   slUsd: number | null;
@@ -462,10 +463,10 @@ export type ExitTimingVerdict =
   | 'BALANCED_HOLD';
 
 export type ExitTimingShortBadge =
-  | 'SELL ZONE'
-  | 'HOLD DIP'
-  | 'SPLIT SELL'
-  | 'SET TARGET';
+  | 'Sell Zone'
+  | 'Hold Dip'
+  | 'Split Sell'
+  | 'Set Target';
 
 export interface ExitTimingSignalInput {
   priceUsd: number | null;
@@ -501,22 +502,22 @@ function round2(n: number): number {
 export function formatEnsembleActionLabel(action: EnsembleAction): string {
   switch (action) {
     case 'TAKE_PROFIT':
-      return 'TAKE PROFIT';
+      return 'Take Profit';
     case 'SCALE_OUT':
-      return 'SCALE OUT';
+      return 'Trim';
     case 'HOLD':
-      return 'HOLD';
+      return 'Hold';
     case 'STOP_LOSS_RISK':
-      return 'STOP-LOSS RISK';
+      return 'Exit Risk';
     case 'WAIT_NO_EDGE':
     default:
-      return 'WAIT — NO EDGE';
+      return 'Wait';
   }
 }
 
 /**
- * Lightweight browser helper matching @tapcheck/shared `positionPlan()`
- * for 1-tap entry presets (-20%, Even, +50%, 2x, Custom Entry).
+ * Browser helper matching @tapcheck/shared `positionPlan()`
+ * for entry presets (-20%, Even, +50%, 2x, Custom).
  */
 export function computePositionPlan(
   forecast: EnsembleExitForecast | null | undefined,
@@ -534,7 +535,7 @@ export function computePositionPlan(
     else if (Math.abs(unrealizedPnlPct - 100) < 1) derivedLabel = '2x';
     else if (Math.abs(unrealizedPnlPct - 50) < 1) derivedLabel = '+50%';
     else if (Math.abs(unrealizedPnlPct + 20) < 1) derivedLabel = '-20%';
-    else derivedLabel = 'Custom Entry';
+    else derivedLabel = 'Custom';
   }
 
   if (!forecast || !forecast.available || !forecast.takeProfitZone || !forecast.stopLossZone) {
@@ -544,12 +545,13 @@ export function computePositionPlan(
       unrealizedPnlPct,
       presetLabel: derivedLabel,
       recommendation: 'WAIT_NO_EDGE',
+      suggestedSellLabel: 'Wait',
       tp1Usd: null,
       tp2Usd: null,
       slUsd: null,
-      plainSummary: `Your position is ${
-        unrealizedPnlPct >= 0 ? `up +${unrealizedPnlPct}%` : `down ${unrealizedPnlPct}%`
-      }. Live exit targets need at least 48h of hourly chart data.`,
+      plainSummary: `P&L ${
+        unrealizedPnlPct >= 0 ? `+${unrealizedPnlPct}%` : `${unrealizedPnlPct}%`
+      } · Targets require 48h of hourly candles.`,
     };
   }
 
@@ -576,30 +578,41 @@ export function computePositionPlan(
     }
   }
 
-  const pnlPhrase =
-    unrealizedPnlPct > 0.5
-      ? `up +${unrealizedPnlPct}% from entry`
-      : unrealizedPnlPct < -0.5
-        ? `down ${unrealizedPnlPct}% from entry`
-        : 'near breakeven';
+  let suggestedSellLabel = 'Wait';
+  if (forecast.safetyCapApplied) {
+    suggestedSellLabel = 'Exit 100%';
+  } else if (recommendation === 'TAKE_PROFIT') {
+    suggestedSellLabel = unrealizedPnlPct >= 50 ? 'Sell 50%' : 'Sell 35%';
+  } else if (recommendation === 'SCALE_OUT') {
+    suggestedSellLabel = 'Trim 25%';
+  } else if (recommendation === 'STOP_LOSS_RISK') {
+    suggestedSellLabel = 'Exit 50%';
+  } else if (recommendation === 'HOLD') {
+    suggestedSellLabel = 'Sell 0%';
+  }
 
   const tp1Str = formatUsd(tp1Usd);
-  const tp2Str = formatUsd(tp2Usd);
   const slStr = formatUsd(slUsd);
+  const pnlPhrase =
+    unrealizedPnlPct > 0.5
+      ? `+${unrealizedPnlPct}% from entry`
+      : unrealizedPnlPct < -0.5
+        ? `${unrealizedPnlPct}% from entry`
+        : 'Near breakeven';
 
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `You're ${pnlPhrase}, and token safety flags are active. Protect yourself near ${slStr} or exit now rather than holding into risk.`;
+    plainSummary = `${pnlPhrase} · Safety flags active. Exit or guard below ${slStr}.`;
   } else if (recommendation === 'TAKE_PROFIT') {
-    plainSummary = `You're ${pnlPhrase} with ${drop24}% 24h pullback risk. Lock in gains around ${tp1Str} (${tp2Str} stretch) and trail your stop at ${slStr}.`;
+    plainSummary = `${pnlPhrase} · Target ${tp1Str}, trailing stop ${slStr}.`;
   } else if (recommendation === 'SCALE_OUT') {
-    plainSummary = `You're ${pnlPhrase}. Trim a slice toward ${tp1Str} to de-risk while keeping a stop near ${slStr}.`;
+    plainSummary = `${pnlPhrase} · Trim into ${tp1Str}, stop ${slStr}.`;
   } else if (recommendation === 'STOP_LOSS_RISK') {
-    plainSummary = `You're ${pnlPhrase} with elevated drop pressure (${drop24}%). Respect a hard stop at ${slStr} to cap further loss.`;
+    plainSummary = `${pnlPhrase} · ${drop24}% 24h drop risk, hard stop ${slStr}.`;
   } else if (recommendation === 'HOLD') {
-    plainSummary = `You're ${pnlPhrase} with steady support. Target ${tp1Str} (${tp2Str} stretch) and protect below ${slStr}.`;
+    plainSummary = `${pnlPhrase} · Target ${tp1Str}, stop ${slStr}.`;
   } else {
-    plainSummary = `You're ${pnlPhrase}, and short-term direction is coin-flip. Watch ${tp1Str} upside vs ${slStr} support before acting.`;
+    plainSummary = `${pnlPhrase} · Watch ${tp1Str} target vs ${slStr} stop.`;
   }
 
   return {
@@ -608,6 +621,7 @@ export function computePositionPlan(
     unrealizedPnlPct,
     presetLabel: derivedLabel,
     recommendation,
+    suggestedSellLabel,
     tp1Usd,
     tp2Usd,
     slUsd,
@@ -674,8 +688,8 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
 
   const keepPhrase =
     estimatedKeep1kUsd !== null
-      ? `with ~$${estimatedKeep1kUsd.toFixed(0)} kept per $1,000 sold`
-      : 'with live $1,000 exit quote pending';
+      ? `~$${estimatedKeep1kUsd.toFixed(0)} est. receive per $1k`
+      : '$1k Jupiter quote pending';
 
   let verdict: ExitTimingVerdict;
   let shortBadge: ExitTimingShortBadge;
@@ -684,24 +698,24 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
 
   if (isThinLiquidity) {
     verdict = 'THIN_LIQUIDITY_EXIT';
-    shortBadge = 'SPLIT SELL';
-    headline = 'Thin pool — split your sell';
-    reason = `Spot sits at ${rangePositionPct}% of its 24h range in thinner liquidity ${keepPhrase}.`;
+    shortBadge = 'Split Sell';
+    headline = 'Thin liquidity — split order size';
+    reason = `${rangePositionPct}% of 24h range · ${keepPhrase}.`;
   } else if (rangePositionPct >= 75) {
     verdict = 'TAKE_PROFIT_ZONE';
-    shortBadge = 'SELL ZONE';
-    headline = 'Near today’s peak — consider taking profit';
-    reason = `Spot sits at ${rangePositionPct}% of its 24h range near the high ${keepPhrase}.`;
+    shortBadge = 'Sell Zone';
+    headline = 'Near 24h high — take profit zone';
+    reason = `${rangePositionPct}% of 24h range · ${keepPhrase}.`;
   } else if (rangePositionPct <= 25) {
     verdict = 'HOLD_NEAR_DIP';
-    shortBadge = 'HOLD DIP';
-    headline = 'Near today’s low — hold or set a bounce target';
-    reason = `Spot sits at ${rangePositionPct}% of its 24h range near the dip ${keepPhrase}.`;
+    shortBadge = 'Hold Dip';
+    headline = 'Near 24h low — hold or set target';
+    reason = `${rangePositionPct}% of 24h range · ${keepPhrase}.`;
   } else {
     verdict = 'BALANCED_HOLD';
-    shortBadge = 'SET TARGET';
-    headline = 'Mid-range — drag your sell target rail';
-    reason = `Spot sits at ${rangePositionPct}% of its 24h range ${keepPhrase}.`;
+    shortBadge = 'Set Target';
+    headline = 'Mid-range — set target or stop';
+    reason = `${rangePositionPct}% of 24h range · ${keepPhrase}.`;
   }
 
   return {

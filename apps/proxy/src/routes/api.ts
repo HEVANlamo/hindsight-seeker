@@ -76,6 +76,41 @@ async function parseRpcJsonBody(req: Request): Promise<unknown> {
   }
 }
 
+function buildModelPipelineSummary(purgeGapHours: number) {
+  return {
+    summary: 'Inputs -> Calibrated 24h risk/upside odds & TP/SL -> Sell / Trim / Hold / Wait',
+    inputs: [
+      '48h hourly price & wick shape',
+      'Momentum & range position',
+      'SOL & BTC market context',
+      'Jupiter $1k/$5k/$25k slippage',
+      'RugCheck & top-10 holder safety',
+      '5m vs 1h DEX order flow',
+    ],
+    models: [
+      {
+        name: '1D-CNN Pattern Reader',
+        role: 'Reads the last 48 hourly candles to spot exhaustion wicks, blow-off tops, and support breaks.',
+      },
+      {
+        name: 'LightGBM + XGBoost Tree Models',
+        role: 'Weighs momentum, volatility, SOL/BTC context, exit slippage, and holder risk (with XGBoost sharpening 4h crash risk) to estimate 4h/12h/24h odds and TP/SL bands.',
+      },
+      {
+        name: 'Historical Analog Matcher',
+        role: 'Finds the closest past Solana market states and checks how price actually moved 4h and 24h later.',
+      },
+      {
+        name: 'Calibrated Stacker',
+        role: 'Blends all three model votes into calibrated probabilities so stated percentages match real historical hit rates.',
+      },
+    ],
+    decisionRule:
+      'Exit Risk when 4h drop risk >= 55% inside a strong downside signal or RugCheck flags critical contract risk; Take Profit when 24h drop risk >= 66% (or safety cap triggers on insider/unlocked LP risk); Trim when 24h drop risk >= 52% with >= 8pt downside edge; Hold when 24h upside >= 50%, drop risk <= 42%, and >= 10pt upside edge; otherwise Wait.',
+    zeroLeakage: `${purgeGapHours}h purge gaps between Train/Val/Test; strictly causal historical candles; live predictions sealed with SHA-256 before grading`,
+  };
+}
+
 export function createApiRouter(deps: RouteDependencies = {}) {
   const api = new Hono<{ Bindings: Env }>();
 
@@ -97,6 +132,12 @@ export function createApiRouter(deps: RouteDependencies = {}) {
   api.get('/api/model/metrics', (c) => {
     const artifacts = getDefaultEnsembleArtifacts();
     const testMetrics = (artifacts as { testMetrics?: unknown }).testMetrics ?? null;
+    const rawPurgeGap = (artifacts.datasetStats as { purgeGapHours?: unknown } | undefined)
+      ?.purgeGapHours;
+    const purgeGapHours =
+      typeof rawPurgeGap === 'number' && Number.isFinite(rawPurgeGap) && rawPurgeGap > 0
+        ? rawPurgeGap
+        : 24;
     c.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
     return c.json(
       {
@@ -104,6 +145,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
         trainedAt: artifacts.trainedAt,
         datasetStats: artifacts.datasetStats ?? null,
         testMetrics,
+        pipeline: buildModelPipelineSummary(purgeGapHours),
       },
       200,
     );

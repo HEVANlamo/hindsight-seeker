@@ -27,30 +27,33 @@ export function buildCompareRows(leftAudit: TokenAuditResponse, rightAudit: Toke
   const scoreWinner: CompareMetricRow['winner'] =
     leftScore > rightScore ? 'left' : rightScore > leftScore ? 'right' : 'tie'
 
-  const getExitLoss = (audit: TokenAuditResponse): number | null => {
+  const getExitReceive = (audit: TokenAuditResponse): number | null => {
     const exit = audit.exitReality
-    if (!exit?.available || exit.exit1kUsd === null) return null
-    if (exit.exitLossUsd !== null && Number.isFinite(exit.exitLossUsd)) {
-      return Math.max(0, exit.exitLossUsd)
+    if (!exit?.available) return null
+    if (exit.exit1kUsd !== null && Number.isFinite(exit.exit1kUsd)) {
+      return Math.max(0, exit.exit1kUsd)
     }
-    return Math.max(0, 1000 - exit.exit1kUsd)
+    if (exit.exitLossUsd !== null && Number.isFinite(exit.exitLossUsd)) {
+      return Math.max(0, 1000 - Math.max(0, exit.exitLossUsd))
+    }
+    return null
   }
 
   const formatExitValue = (audit: TokenAuditResponse): string => {
-    const loss = getExitLoss(audit)
-    if (loss === null) return 'Unavailable'
-    return `-${formatUsd(loss)}`
+    const receive = getExitReceive(audit)
+    if (receive === null) return 'Unavailable'
+    return formatUsd(receive)
   }
 
-  const leftLoss = getExitLoss(leftAudit)
-  const rightLoss = getExitLoss(rightAudit)
+  const leftReceive = getExitReceive(leftAudit)
+  const rightReceive = getExitReceive(rightAudit)
   let exitWinner: CompareMetricRow['winner'] = 'tie'
-  if (leftLoss !== null && rightLoss !== null) {
-    if (leftLoss < rightLoss) exitWinner = 'left'
-    else if (rightLoss < leftLoss) exitWinner = 'right'
-  } else if (leftLoss !== null) {
+  if (leftReceive !== null && rightReceive !== null) {
+    if (leftReceive > rightReceive) exitWinner = 'left'
+    else if (rightReceive > leftReceive) exitWinner = 'right'
+  } else if (leftReceive !== null) {
     exitWinner = 'left'
-  } else if (rightLoss !== null) {
+  } else if (rightReceive !== null) {
     exitWinner = 'right'
   }
 
@@ -93,35 +96,35 @@ export function buildCompareRows(leftAudit: TokenAuditResponse, rightAudit: Toke
   return [
     {
       key: 'score',
-      label: 'Verdict & Score',
+      label: 'Score',
       leftValue: `${leftAudit.riskScore.overallStatus} · ${leftScore}/100`,
       rightValue: `${rightAudit.riskScore.overallStatus} · ${rightScore}/100`,
       winner: scoreWinner,
     },
     {
       key: 'exit',
-      label: '$1,000 Exit Loss',
+      label: '$1k Est. Receive',
       leftValue: formatExitValue(leftAudit),
       rightValue: formatExitValue(rightAudit),
       winner: exitWinner,
     },
     {
       key: 'liquidity',
-      label: 'Pool Liquidity',
+      label: 'Liquidity',
       leftValue: formatCompactUsd(leftLiq),
       rightValue: formatCompactUsd(rightLiq),
       winner: liqWinner,
     },
     {
       key: 'holders',
-      label: 'Top-10 Holders',
+      label: 'Top 10 Holders',
       leftValue: leftHolders !== null ? `${leftHolders.toFixed(1)}%` : '--',
       rightValue: rightHolders !== null ? `${rightHolders.toFixed(1)}%` : '--',
       winner: holdersWinner,
     },
     {
       key: 'momentum',
-      label: '24h Momentum',
+      label: '24h Change',
       leftValue: formatPct(leftChange),
       rightValue: formatPct(rightChange),
       winner: momentumWinner,

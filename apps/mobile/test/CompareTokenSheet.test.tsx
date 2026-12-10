@@ -186,6 +186,11 @@ describe('CompareTokenSheet & CompareShareCard', () => {
     expect(screen.getByTestId('compare-winner-right-exit')).toBeTruthy()
     expect(screen.getByTestId('compare-winner-right-holders')).toBeTruthy()
     expect(screen.getByTestId('compare-winner-right-momentum')).toBeTruthy()
+    expect(screen.getAllByText('$1k Est. Receive').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('$996.00').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('$998.50').length).toBeGreaterThan(0)
+    expect(screen.getByText('Share Comparison')).toBeTruthy()
+    expect(screen.queryByText(/Exit Reality|VS Battle|Auditing opponent/i)).toBeNull()
 
     // Invalid mint input error
     await fireEvent.changeText(screen.getByTestId('compare-mint-input'), 'invalid-mint')

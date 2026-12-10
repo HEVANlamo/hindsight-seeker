@@ -134,7 +134,7 @@ export function WalletSeekerSheet({
       await wallet.connect(transport)
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setNotice('Wallet connection cancelled — tap again whenever ready.')
+        setNotice('Connection cancelled.')
       } else {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to connect wallet.')
       }
@@ -190,7 +190,7 @@ export function WalletSeekerSheet({
       }
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setNotice('SIWS verification cancelled in wallet. Tap to retry.')
+        setNotice('Verification cancelled.')
       } else {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to verify Seeker SGT.')
       }
@@ -210,8 +210,8 @@ export function WalletSeekerSheet({
     <InteractiveLiquidSheet
       visible={visible}
       onClose={onClose}
-      title="Wallet & Seeker"
-      subtitle="Connect Seeker or mobile wallet, verify SGT, and switch network"
+      title="Wallet"
+      subtitle="Solana wallet, network, and SGT"
       testID="wallet-seeker-sheet"
       maxHeightRatio={0.88}
       contentStyle={styles.sheetBody}
@@ -244,9 +244,9 @@ export function WalletSeekerSheet({
 
         {!wallet.connected ? (
           <GlassCard style={styles.card}>
-            <Text style={styles.cardTitle}>Connect Solana Wallet</Text>
+            <Text style={styles.cardTitle}>Connect Wallet</Text>
             <Text style={styles.cardSubtitle}>
-              Use Seeker Connect or Mobile Wallet Adapter for Safe Sell & SGT verification.
+              Seeker or Mobile Wallet Adapter.
             </Text>
 
             <View style={styles.connectButtons}>
@@ -319,13 +319,15 @@ export function WalletSeekerSheet({
 
               <View style={styles.sgtSection}>
                 <View style={styles.sgtInfoRow}>
-                  <Text style={styles.sgtLabel}>Seeker Genesis Token (SGT)</Text>
+                  <Text style={styles.sgtLabel}>Seeker SGT</Text>
                   <Text style={styles.sgtValue}>
                     {effectiveVerification
                       ? effectiveVerification.hasSgt
-                        ? `Verified (${effectiveVerification.tier === 'SEEKER_PRO' ? 'Seeker Pro' : 'Claimed'})`
-                        : 'No SGT found'
-                      : 'Not checked'}
+                        ? effectiveVerification.tier === 'SEEKER_PRO'
+                          ? 'Verified · Pro'
+                          : 'Verified'
+                        : 'Not found'
+                      : 'Not verified'}
                   </Text>
                 </View>
 
@@ -352,10 +354,10 @@ export function WalletSeekerSheet({
                     }
                   >
                     {verifyBusy
-                      ? 'Verifying SIWS...'
+                      ? 'Verifying...'
                       : effectiveVerification?.verified
-                        ? 'Re-verify Seeker SGT'
-                        : 'Verify Seeker SGT (SIWS)'}
+                        ? 'Re-verify SGT'
+                        : 'Verify Seeker SGT'}
                   </Text>
                 </GlassPill>
               </View>
@@ -363,7 +365,7 @@ export function WalletSeekerSheet({
 
             <GlassCard testID="wallet-sheet-holdings" style={styles.card}>
               <View style={styles.holdingsHeader}>
-                <Text style={styles.sectionTitle}>Wallet Holdings</Text>
+                <Text style={styles.sectionTitle}>Holdings</Text>
                 {shield?.solBalance !== null && shield?.solBalance !== undefined ? (
                   <Text style={[styles.solBalanceText, TABULAR_NUMS_STYLE]}>
                     {shield.solBalance.toFixed(3)} SOL
@@ -374,7 +376,7 @@ export function WalletSeekerSheet({
               {holdingsLoading ? (
                 <View style={styles.loadingRow}>
                   <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                  <Text style={styles.loadingText}>Loading wallet tokens...</Text>
+                  <Text style={styles.loadingText}>Loading balances...</Text>
                 </View>
               ) : holdings.length > 0 ? (
                 holdings.slice(0, 8).map((item) => (
@@ -408,8 +410,8 @@ export function WalletSeekerSheet({
               ) : (
                 <Text style={styles.emptyHoldingsText}>
                   {shield?.balances.available === false
-                    ? 'Token balance list requires CoinGecko Analyst+ plan.'
-                    : 'No SPL token holdings found for this wallet.'}
+                    ? 'Token balances unavailable on current API plan.'
+                    : 'No token balances found.'}
                 </Text>
               )}
             </GlassCard>

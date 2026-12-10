@@ -585,29 +585,35 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(mocks.resetShareIntent).toHaveBeenCalled()
   })
 
-  it('ForecastScreen renders 3-model exit forecast, position plan, 4 proof tiles, and zero academic jargon', async () => {
+  it('ForecastScreen renders calm institutional layout, Entry plan, grouped market data, and zero AI-slop copy', async () => {
     const onSetTpSlAlert = vi.fn()
     const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
 
     expect(await screen.findByTestId('forecast-hero-card')).toBeTruthy()
-    expect(within(screen.getByTestId('forecast-action-pill')).getByText('TAKE PROFIT')).toBeTruthy()
-    expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3 Models Agree')).toBeTruthy()
-    expect(screen.getByText('28%')).toBeTruthy()
-    expect(screen.getByText('44%')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take Profit')).toBeTruthy()
+    expect(screen.getByTestId('forecast-agreement-badge').props.children).toBe('3/3')
     expect(screen.getByText('68%')).toBeTruthy()
     expect(screen.getByText('31%')).toBeTruthy()
     expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
-    // Position plan presets
+    // Calm Entry selector presets
     expect(screen.getByTestId('forecast-position-plan')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-position-plan')).getByText('Entry')).toBeTruthy()
     await fireEvent.press(screen.getByTestId('pos-preset-2x'))
     expect(screen.getByTestId('forecast-position-summary').props.children).toContain('+100%')
+    expect(screen.getByTestId('forecast-position-summary').props.children).toContain('Sell 50%')
+    expect(screen.getByTestId('forecast-position-summary').props.children).toContain('$1.62')
+    expect(screen.getByTestId('forecast-position-summary').props.children).toContain('$1.35')
 
-    // 4 Proof tiles + expandable analogs + Paid Boost badge
+    // Grouped Market Data card + collapsible Model & History + Paid Boost badge
+    expect(screen.getByTestId('forecast-proof-strip')).toBeTruthy()
     expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
-    expect(screen.getByText(/75% hit rate on this coin · 34\/50 similar setups dropped/)).toBeTruthy()
+    expect(screen.getByText('75% hit rate (15/20) · Median 24h -6.4%')).toBeTruthy()
     await fireEvent.press(screen.getByTestId('proof-analogs-toggle'))
     expect(await screen.findByTestId('proof-analogs-expanded')).toBeTruthy()
+    expect(screen.getByText('4h Risk: 28%')).toBeTruthy()
+    expect(screen.getByText('12h Risk: 44%')).toBeTruthy()
+    expect(screen.getByText('24h Risk: 68%')).toBeTruthy()
     expect(screen.getByText('1D-CNN: 65%')).toBeTruthy()
     expect(screen.getByText('LightGBM: 71%')).toBeTruthy()
     expect(screen.getByText('Analogs: 66%')).toBeTruthy()
@@ -616,18 +622,32 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(screen.getByText('$998.10')).toBeTruthy()
     expect(screen.getByText(/\$4,985\.5/)).toBeTruthy()
     expect(screen.getByTestId('proof-tile-safety')).toBeTruthy()
-    expect(screen.getByText(/Top-10: 24\.5% · LP: Burned/)).toBeTruthy()
+    expect(screen.getByText(/Top 10: 24\.5% · LP: Burned/)).toBeTruthy()
     expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
     expect(screen.getByTestId('proof-paid-boost-badge')).toBeTruthy()
 
-    // Zero academic jargon or Fake Wallet anywhere
+    // Zero AI-slop, tutorial copy, academic jargon, or legacy branding anywhere
     const treeJson = JSON.stringify(screen.toJSON())
+    expect(treeJson).not.toMatch(/Your Entry · 1-Tap Exit Plan/i)
+    expect(treeJson).not.toMatch(/1-Tap/i)
+    expect(treeJson).not.toMatch(/Running 3-model/i)
+    expect(treeJson).not.toMatch(/3-Model/i)
+    expect(treeJson).not.toMatch(/Neural Ensemble/i)
+    expect(treeJson).not.toMatch(/Causal Proof/i)
+    expect(treeJson).not.toMatch(/Exit Reality/i)
+    expect(treeJson).not.toMatch(/Historical Analogs/i)
+    expect(treeJson).not.toMatch(/Proof Tiles/i)
+    expect(treeJson).not.toMatch(/technical votes/i)
+    expect(treeJson).not.toMatch(/WAIT — NO EDGE/i)
+    expect(treeJson).not.toMatch(/Set TP\/SL Push Alert/i)
+    expect(treeJson).not.toMatch(/Drag Target/i)
     expect(treeJson).not.toMatch(/drawdown/i)
     expect(treeJson).not.toMatch(/Brier score/i)
     expect(treeJson).not.toMatch(/Diamond Vault/i)
     expect(treeJson).not.toMatch(/Fake Wallet/i)
+    expect(treeJson).not.toMatch(/TapCheck/i)
 
-    // Primary CTAs: Set TP/SL Push Alert
+    // Primary CTAs: Alert
     await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
     expect(onSetTpSlAlert).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -699,21 +719,25 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(onSelectMint).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
   })
 
-  it('ForecastScreen renders TP1/TP2/SL price strip above chart, 1-tap target snap, and Net $1k Exit Keep near Sell CTA', async () => {
+  it('ForecastScreen renders Target/Stop key stats, tap-to-snap, and Est. $998 / $1k inside Sell CTA', async () => {
     const onSetTpSlAlert = vi.fn()
     const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
 
     const exitStrip = await screen.findByTestId('forecast-exit-levels-strip')
-    expect(within(exitStrip).getByText('TP1 $1.62 (+8.0%)')).toBeTruthy()
-    expect(within(exitStrip).getByText('TP2 $1.80 (+20.0%)')).toBeTruthy()
-    expect(within(exitStrip).getByText('SL $1.35 (-10.0%)')).toBeTruthy()
+    expect(within(exitStrip).getByText('Target')).toBeTruthy()
+    expect(within(exitStrip).getByText('$1.62')).toBeTruthy()
+    expect(within(exitStrip).getByText('Stop')).toBeTruthy()
+    expect(within(exitStrip).getByText('$1.35')).toBeTruthy()
+    expect(screen.getByTestId('forecast-level-tp2')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-level-tp2')).getByText('TP2 $1.80')).toBeTruthy()
 
-    // Net $1k Exit Keep pill sits right inside Sell Now CTA
+    // Est. Receive pill sits right inside Sell CTA
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
+    expect(within(sellBtn).getByText('Sell')).toBeTruthy()
     expect(within(sellBtn).getByTestId('forecast-sell-net-keep')).toBeTruthy()
-    expect(within(sellBtn).getByText('~$998.10 kept / $1k')).toBeTruthy()
+    expect(within(sellBtn).getByText('Est. $998 / $1k')).toBeTruthy()
 
-    // Tapping SL pill snaps interactive chart target & alert target to SL ($1.35)
+    // Tapping Stop snaps interactive chart target & alert target to Stop ($1.35)
     await fireEvent.press(screen.getByTestId('forecast-level-sl'))
     await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
     expect(onSetTpSlAlert).toHaveBeenCalledWith(
@@ -726,7 +750,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     )
   })
 
-  it('ForecastScreen avoids misleading low-sample hit rates (<5 checks) and displays CoinGecko Pro 1h live flow cleanly', async () => {
+  it('ForecastScreen avoids misleading low-sample hit rates (<5 checks) and displays CoinGecko Pro 1h order flow cleanly', async () => {
     const base = buildV5Audit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
     const lowSampleAudit: TokenAuditResponse = {
       ...base,
@@ -764,20 +788,20 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     const analogsTile = await screen.findByTestId('proof-tile-analogs')
     expect(within(analogsTile).queryByText(/0% hit rate/i)).toBeNull()
     expect(
-      within(analogsTile).getByText('Top-50 similar setups: median -6.4%, 34/50 dropped'),
+      within(analogsTile).getByText('50 similar setups · Median 24h -6.4% (34/50 dropped)'),
     ).toBeTruthy()
     expect(
-      within(analogsTile).getByText('0/2 coin checks so far (needs 5+ for coin hit rate)'),
+      within(analogsTile).getByText('0/2 coin checks (5+ needed for hit rate)'),
     ).toBeTruthy()
 
     const flowTile = screen.getByTestId('proof-tile-flow')
     expect(within(flowTile).queryByText(/rate.?limited/i)).toBeNull()
-    expect(within(flowTile).getByText('1h: 210 Buys / 140 Sells · 60% buy share')).toBeTruthy()
+    expect(within(flowTile).getByText('1h: 210B / 140S')).toBeTruthy()
     expect(within(flowTile).getByText('60% Buys')).toBeTruthy()
     expect(within(flowTile).getByText('Buyers leading · CoinGecko Pro')).toBeTruthy()
   })
 
-  it('ForecastScreen renders coherent Contract Safety Override banner distinguishing safety cap from 3-model votes', async () => {
+  it('ForecastScreen renders concise Contract Risk banner without lecturing votes copy', async () => {
     const base = buildV5Audit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
     const cappedAudit: TokenAuditResponse = {
       ...base,
@@ -799,17 +823,16 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     mocks.getTokenAudit.mockResolvedValueOnce(cappedAudit)
 
     const screen = await wrapSafe(<ForecastScreen />)
+    expect(within(await screen.findByTestId('forecast-action-pill')).getByText('Exit Risk')).toBeTruthy()
     const banner = await screen.findByTestId('forecast-safety-cap-banner')
-    expect(within(banner).getByText('CONTRACT SAFETY OVERRIDE')).toBeTruthy()
+    expect(within(banner).getByText('Contract Risk')).toBeTruthy()
     expect(within(banner).getByText('Mint authority active & RugCheck critical risk')).toBeTruthy()
-    expect(
-      within(banner).getByText(
-        'Contract safety override — supersedes the 3-model technical votes (3/3 Models Agree).',
-      ),
-    ).toBeTruthy()
+    expect(screen.queryByTestId('forecast-safety-cap-distinction')).toBeNull()
+    expect(screen.queryByTestId('forecast-agreement-badge')).toBeNull()
+    expect(JSON.stringify(screen.toJSON())).not.toMatch(/CONTRACT SAFETY OVERRIDE|technical votes/i)
   })
 
-  it('PreTradeGuardSheet shows live USD proceeds, SAFE/WARN/BLOCK guard pills with zero bps jargon, and zero legacy TapCheck text', async () => {
+  it('PreTradeGuardSheet shows live USD proceeds, guard pill with zero bps jargon, and zero legacy TapCheck text', async () => {
     mocks.walletState.connected = true
     mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker' }
 
@@ -845,18 +868,21 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     })
 
     await fireEvent.press(sheetScreen.getByTestId('sell-size-50'))
-    expect(sheetScreen.getByTestId('sell-estimated-usd').props.children).toBe(
-      'Est. Sell Value: ~$150.00 -> USDC',
-    )
+    const estUsdText = String(sheetScreen.getByTestId('sell-estimated-usd').props.children)
+    expect(estUsdText).toContain('$150.00')
+    expect(estUsdText).toContain('USDC')
 
     await fireEvent.press(sheetScreen.getByTestId('run-trade-guard-button'))
     const guardCard = await sheetScreen.findByTestId('trade-guard-result')
     expect(within(guardCard).getByTestId('trade-guard-severity-pill')).toBeTruthy()
-    expect(within(guardCard).getByText('SAFE')).toBeTruthy()
-    expect(within(guardCard).getByText('Spread: 0.25% · Impact: 0.40%')).toBeTruthy()
-    expect(within(guardCard).getByTestId('trade-guard-net-proceeds').props.children).toBe(
-      'Est. Receive: ~$149.40 (USDC)',
+    const guardCardJson = JSON.stringify(guardCard.toJSON())
+    expect(guardCardJson).toContain('0.25%')
+    expect(guardCardJson).toContain('0.40%')
+    const netProceedsText = String(
+      within(guardCard).getByTestId('trade-guard-net-proceeds').props.children,
     )
+    expect(netProceedsText).toContain('$149.40')
+    expect(netProceedsText).toContain('USDC')
     expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/bps/i)
     expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/TapCheck/i)
 

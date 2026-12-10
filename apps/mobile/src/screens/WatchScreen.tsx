@@ -53,8 +53,8 @@ import {
 import { syncAlarmsToWidget } from '@/src/widget/widgetStorage'
 
 const CONDITION_OPTIONS: readonly LiquidSegmentOption<AlertCondition>[] = [
-  { value: 'below', label: 'Drops Below', testID: 'watch-cond-below' },
-  { value: 'above', label: 'Rises Above', testID: 'watch-cond-above' },
+  { value: 'below', label: 'Below', testID: 'watch-cond-below' },
+  { value: 'above', label: 'Above', testID: 'watch-cond-above' },
 ]
 
 export interface WatchPrefillAlert {
@@ -344,8 +344,8 @@ export function WatchScreen({
         void triggerLocalAlertNotification({
           mint: rule.mint,
           symbol: rule.symbol ?? ticker,
-          title: `Hindsight Alarm Hit: ${ticker}`,
-          body: `Hindsight Alarm Hit: ${ticker} crossed ${formatUsd(rule.threshold)}!`,
+          title: `${ticker} Alert Triggered`,
+          body: `${ticker} crossed ${formatUsd(rule.threshold)}.`,
         })
       }
     }
@@ -433,16 +433,16 @@ export function WatchScreen({
       const nextPriceMap = { ...priceByMintRef.current, [SAMPLE_MINTS.JUP]: jupPrice }
       await syncAlarmsToWidget(created.list.rules, nextPriceMap)
       setStarterNotice(
-        `${kind === 'tp' ? 'Take Profit' : 'Buy-Back Dip'} alarm set for $JUP at ${formatUsd(threshold)}.`,
+        `${kind === 'tp' ? 'Target' : 'Stop'} alert set for $JUP at ${formatUsd(threshold)}.`,
       )
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
         setStarterNotice(
-          'Free tier allows up to 3 active alarms. Verify Seeker SGT for unlimited.',
+          'Free limit reached (3 alerts). Verify Seeker SGT for unlimited.',
         )
       } else {
-        setStarterNotice(err instanceof Error ? err.message : 'Unable to create alarm.')
+        setStarterNotice(err instanceof Error ? err.message : 'Unable to create alert.')
       }
     } finally {
       setStarterBusy(null)
@@ -492,9 +492,9 @@ export function WatchScreen({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
-        setFormError('Free tier allows up to 3 active alarms. Verify Seeker SGT for unlimited.')
+        setFormError('Free limit reached (3 alerts). Verify Seeker SGT for unlimited.')
       } else {
-        setFormError(err instanceof Error ? err.message : 'Unable to create alarm.')
+        setFormError(err instanceof Error ? err.message : 'Unable to create alert.')
       }
     } finally {
       setCreateBusy(false)
@@ -514,7 +514,7 @@ export function WatchScreen({
     setPushNotice(null)
     const granted = await ensureNotificationPermissions()
     if (!granted) {
-      setPushNotice('Enable notifications in Android Settings to test alarm push notifications.')
+      setPushNotice('Enable notifications in Android Settings to test push alerts.')
       return
     }
     const rule = targetRule ?? rules[0]
@@ -528,11 +528,11 @@ export function WatchScreen({
     await triggerLocalAlertNotification({
       mint,
       symbol: sym,
-      title: `[Test Preview] ${ticker} Alarm`,
-      body: `Preview only — real alert fires when ${ticker} ${ruleCondition === 'above' ? 'rises above' : 'drops below'} ${targetLabel} (Now: ${nowLabel}).`,
+      title: `[Test] ${ticker} Alert`,
+      body: `Test preview · Fires when ${ticker} ${ruleCondition === 'above' ? 'rises above' : 'drops below'} ${targetLabel} (Now ${nowLabel}).`,
       delaySeconds: 1,
     })
-    setPushNotice(`Scheduled local alarm push for ${ticker}.`)
+    setPushNotice(`Test alert sent for ${ticker}.`)
   }
 
   const handleOpenCustomSheet = () => {
@@ -644,6 +644,24 @@ export function WatchScreen({
 
   const jupLivePrice = priceByMint[SAMPLE_MINTS.JUP] ?? null
 
+  const triggeredCount = useMemo(
+    () =>
+      rules.filter((rule) => {
+        const livePrice = priceByMint[rule.mint] ?? null
+        return (
+          rule.metric === 'price_usd' &&
+          (rule as { active?: boolean }).active !== false &&
+          livePrice !== null &&
+          Number.isFinite(livePrice) &&
+          livePrice > 0 &&
+          (rule.condition === 'above'
+            ? livePrice >= rule.threshold
+            : livePrice <= rule.threshold)
+        )
+      }).length,
+    [priceByMint, rules],
+  )
+
   return (
     <AmbientBackdrop>
       <SafeAreaView edges={['top']} style={styles.safeArea}>
@@ -656,17 +674,22 @@ export function WatchScreen({
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerBlock}>
-            <Text style={styles.overline}>ALERTS</Text>
-            <Text style={styles.titleText}>TP / SL Push Alerts</Text>
-            <Text style={styles.headerSubtitle}>
-              Get notified the moment your take-profit or stop-loss target hits.
-            </Text>
+            <Text style={styles.titleText}>Alerts</Text>
           </View>
 
-          {/* Active Alarms Card */}
+          {/* Active Alerts Card */}
           <GlassCard variant="elevated" style={styles.sectionCard}>
             <View style={styles.sectionHeader}>
-              <Text style={styles.sectionTitle}>Active Alarms ({rules.length})</Text>
+              <View style={styles.sectionHeaderLeft}>
+                <Text style={styles.sectionTitle}>Active ({rules.length})</Text>
+                {triggeredCount > 0 ? (
+                  <View style={styles.triggeredCountPill}>
+                    <Text style={styles.triggeredCountText}>
+                      Triggered ({triggeredCount})
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
               {rules.length > 0 ? (
                 <GlassPill
                   testID="watch-open-create-btn"
@@ -677,7 +700,7 @@ export function WatchScreen({
                 >
                   <Ionicons name="add" size={14} color={SUNLIT_COLORS.accent} />
                   <Text style={[styles.smallPillText, { color: SUNLIT_COLORS.accent }]}>
-                    Custom Target
+                    New Alert
                   </Text>
                 </GlassPill>
               ) : null}
@@ -698,7 +721,7 @@ export function WatchScreen({
             {alertsLoading ? (
               <View style={styles.loadingBox}>
                 <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                <Text style={styles.loadingText}>Loading your exit &amp; buy-back alarms...</Text>
+                <Text style={styles.loadingText}>Loading alerts...</Text>
               </View>
             ) : alertsError ? (
               <Text selectable style={styles.errorText}>
@@ -707,10 +730,7 @@ export function WatchScreen({
             ) : rules.length === 0 ? (
               <View testID="watch-empty-state" style={styles.emptyState}>
                 <EmptyAlarmHorizonGraphic />
-                <Text style={styles.emptyTitle}>No Active Alarms Yet</Text>
-                <Text style={styles.emptyCopy}>
-                  Start with a one-tap alarm on $JUP or set a custom target on any Solana coin.
-                </Text>
+                <Text style={styles.emptyTitle}>No Active Alerts</Text>
 
                 <View style={styles.starterStack}>
                   <SpringPressable
@@ -730,8 +750,8 @@ export function WatchScreen({
                     )}
                     <Text style={styles.starterPrimaryText}>
                       {jupLivePrice
-                        ? `+ Take Profit (+10% on $JUP · ${formatUsd(jupLivePrice * 1.1)})`
-                        : '+ Take Profit (+10% on $JUP)'}
+                        ? `Target +10% · $JUP (${formatUsd(jupLivePrice * 1.1)})`
+                        : 'Target +10% · $JUP'}
                     </Text>
                   </SpringPressable>
 
@@ -752,8 +772,8 @@ export function WatchScreen({
                     )}
                     <Text style={styles.starterDipText}>
                       {jupLivePrice
-                        ? `+ Buy-Back Dip (-8% on $JUP · ${formatUsd(jupLivePrice * 0.92)})`
-                        : '+ Buy-Back Dip (-8% on $JUP)'}
+                        ? `Stop -8% · $JUP (${formatUsd(jupLivePrice * 0.92)})`
+                        : 'Stop -8% · $JUP'}
                     </Text>
                   </SpringPressable>
 
@@ -764,7 +784,7 @@ export function WatchScreen({
                     style={styles.customTargetBtn}
                   >
                     <Ionicons name="options-outline" size={15} color={SUNLIT_COLORS.textPrimary} />
-                    <Text style={styles.smallPillText}>Custom Target</Text>
+                    <Text style={styles.smallPillText}>New Alert</Text>
                   </GlassPill>
                 </View>
               </View>
@@ -797,11 +817,11 @@ export function WatchScreen({
                   const isClose = !isHit && deltaPct !== null && Math.abs(deltaPct) <= 5
                   const distanceLabel = isHit
                     ? isTakeProfit
-                      ? 'TP target hit · Lock profit'
-                      : 'SL target hit · Protect capital'
+                      ? 'Target Triggered'
+                      : 'Stop Triggered'
                     : deltaPct !== null
-                      ? `${deltaPct > 0 ? '+' : ''}${deltaPct.toFixed(1)}% to ${isTakeProfit ? 'TP' : 'SL'}`
-                      : 'Awaiting live price'
+                      ? `${deltaPct > 0 ? '+' : ''}${deltaPct.toFixed(1)}% to ${isTakeProfit ? 'Target' : 'Stop'}`
+                      : 'Price pending'
 
                   const distancePillColors =
                     isHit || isClose
@@ -883,7 +903,7 @@ export function WatchScreen({
                               ]}
                             >
                               <Ionicons name="flash" size={13} color="#FFFFFF" />
-                              <Text style={styles.sellNowBtnText}>Sell Now</Text>
+                              <Text style={styles.sellNowBtnText}>Sell</Text>
                             </SpringPressable>
                           ) : null}
                         </View>
@@ -901,8 +921,8 @@ export function WatchScreen({
         <InteractiveLiquidSheet
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
-          title="Set Exit or Buy-Back Alarm"
-          subtitle="Search any Solana coin or scan a QR to set your target"
+          title="New Alert"
+          subtitle="Price target or stop"
           testID="watch-create-alert-sheet"
         >
           <ScrollView
@@ -915,7 +935,7 @@ export function WatchScreen({
                 testID="watch-coin-search-input"
                 value={coinSearchQuery}
                 onChangeText={handleSearchQueryChange}
-                placeholder="Search coin, ticker, or paste mint / DEX link"
+                placeholder="Search token or paste mint"
                 placeholderTextColor={SUNLIT_COLORS.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -935,7 +955,7 @@ export function WatchScreen({
 
             <View style={styles.gridHeaderRow}>
               <Text style={styles.fieldLabel}>
-                {coinSearchQuery.trim().length > 0 ? 'Matching Coins' : 'Popular Solana Coins'}
+                {coinSearchQuery.trim().length > 0 ? 'Matching Tokens' : 'Popular Tokens'}
               </Text>
               {remoteSearchBusy ? (
                 <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
@@ -999,7 +1019,7 @@ export function WatchScreen({
                 />
               </View>
               <View style={styles.col}>
-                <Text style={styles.fieldLabel}>Target USD</Text>
+                <Text style={styles.fieldLabel}>Price (USD)</Text>
                 <TextInput
                   testID="watch-alert-threshold-input"
                   value={formThreshold}
@@ -1048,8 +1068,8 @@ export function WatchScreen({
               >
                 <Text style={[styles.presetPillText, { color: SUNLIT_COLORS.accent }]}>
                   {selectedCoinLivePrice
-                    ? `-8% Dip · ${formatUsd(selectedCoinLivePrice * 0.92)}`
-                    : '-8% Dip'}
+                    ? `-8% Stop · ${formatUsd(selectedCoinLivePrice * 0.92)}`
+                    : '-8% Stop'}
                 </Text>
               </GlassPill>
             </View>
@@ -1060,7 +1080,7 @@ export function WatchScreen({
               onChange={setFormCondition}
             />
 
-            <Text style={styles.fieldLabel}>Token Mint (Auto-filled / Advanced)</Text>
+            <Text style={styles.fieldLabel}>Token Mint</Text>
             <TextInput
               testID="watch-alert-mint-input"
               value={formMint}
@@ -1087,7 +1107,7 @@ export function WatchScreen({
               {createBusy ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text style={styles.connectBtnText}>Save Alarm</Text>
+                <Text style={styles.connectBtnText}>Save Alert</Text>
               )}
             </SpringPressable>
           </ScrollView>
@@ -1132,23 +1152,12 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   headerBlock: {
-    gap: 3,
-  },
-  overline: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1,
-    color: SUNLIT_COLORS.textMuted,
+    gap: 2,
   },
   titleText: {
     fontSize: 24,
     fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
-  },
-  headerSubtitle: {
-    fontSize: 13,
-    lineHeight: 18,
-    color: SUNLIT_COLORS.textSecondary,
   },
   sectionCard: {
     gap: 12,
@@ -1158,6 +1167,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+  },
+  sectionHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  triggeredCountPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    borderWidth: 1,
+    borderColor: 'rgba(22, 163, 74, 0.28)',
+  },
+  triggeredCountText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.safeFg,
+    ...TABULAR_NUMS_STYLE,
   },
   sectionTitle: {
     fontSize: 16,
@@ -1199,12 +1227,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
-  },
-  emptyCopy: {
-    fontSize: 13,
-    lineHeight: 19,
-    color: SUNLIT_COLORS.textSecondary,
-    textAlign: 'center',
   },
   starterStack: {
     width: '100%',

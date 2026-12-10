@@ -33,6 +33,9 @@ const REPO_EXCLUDED_DIRS = new Set([
   'android',
   'ios',
   '.venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
 ]);
 
 const GITIGNORED_LOCAL_SECRET_FILES = new Set([
@@ -64,6 +67,20 @@ const BINARY_IMAGE_OR_ASSET_EXTS = new Set([
   '.jks',
   '.so',
   '.jar',
+  '.pyc',
+  '.pyo',
+  '.npz',
+  '.npy',
+  '.parquet',
+  '.pt',
+  '.pth',
+  '.onnx',
+  '.pkl',
+  '.bin',
+  '.sqlite',
+  '.db',
+  '.gz',
+  '.zip',
 ]);
 
 // Constructed dynamically so this scanner file never triggers naive self-matches.
@@ -185,6 +202,8 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
 
   // 1. CoinGecko CG-... literal keys
   for (const match of content.matchAll(CG_LITERAL_RE)) {
+    const suffix = match[0].slice(CG_KEY_PREFIX.length);
+    if (!isApk && isPlaceholder(suffix)) continue;
     findings.push({
       location,
       rule: 'CoinGecko API key literal (CG-...)',

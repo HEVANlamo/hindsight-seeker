@@ -48,8 +48,8 @@ export type PreTradeMode = 'mainnet_swap' | 'devnet_memo'
 export type SellOutputChoice = 'USDC' | 'SOL'
 
 const PRETRADE_MODE_OPTIONS: readonly LiquidSegmentOption<PreTradeMode>[] = [
-  { value: 'mainnet_swap', label: 'Mainnet Safe Sell', testID: 'tab-mainnet-swap' },
-  { value: 'devnet_memo', label: 'Devnet Proof Test (0 SOL)', testID: 'tab-devnet-memo' },
+  { value: 'mainnet_swap', label: 'Sell', testID: 'tab-mainnet-swap' },
+  { value: 'devnet_memo', label: 'Devnet Test', testID: 'tab-devnet-memo' },
 ]
 
 const MIN_DEVNET_LAMPORTS = 1_000_000n
@@ -452,8 +452,8 @@ export function PreTradeGuardSheet({
     setAmountInput(formatTokenQuantityInput(fallbackAmount, sellDecimals))
     setQuoteSizeNote(
       wallet.connected
-        ? `No ${symbol} wallet balance detected — previewing quote size.`
-        : 'Connect wallet for live balance sizing, or preview quote below.',
+        ? `No ${symbol} balance found — previewing quote.`
+        : 'Connect wallet for balance sizing.',
     )
   }
 
@@ -542,7 +542,7 @@ export function PreTradeGuardSheet({
       await wallet.connect(preferred)
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setCancelledNotice('Wallet connection cancelled. Tap to retry anytime.')
+        setCancelledNotice('Wallet connection cancelled.')
       } else {
         setErrorMessage(formatSignError(err, mode, symbol).message)
       }
@@ -619,7 +619,7 @@ export function PreTradeGuardSheet({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setCancelledNotice('Signing cancelled in wallet. Tap "Sign Devnet Memo" to retry.')
+        setCancelledNotice('Signing cancelled.')
       } else {
         const formatted = formatSignError(err, 'devnet_memo', symbol)
         if (formatted.isInsufficientFunds) {
@@ -691,7 +691,7 @@ export function PreTradeGuardSheet({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setCancelledNotice('Sell cancelled in wallet. No funds moved — tap to retry.')
+        setCancelledNotice('Sell cancelled. No funds moved.')
       } else if (isApiError(err) && err.guard) {
         setGuardResult(err.guard)
         setErrorMessage(stripSolanaDecoderHint(err.message))
@@ -738,8 +738,8 @@ export function PreTradeGuardSheet({
     <InteractiveLiquidSheet
       visible={visible}
       onClose={handleClose}
-      title="Sell Guard (Jupiter)"
-      subtitle={`Sell ${symbol} -> ${outputLabel} • Mainnet Safe Sell`}
+      title={mode === 'devnet_memo' ? 'Devnet Test' : `Sell ${symbol}`}
+      subtitle={mode === 'devnet_memo' ? 'Solana Devnet memo' : `Jupiter · ${outputLabel} · Mainnet`}
       testID="pretrade-guard-sheet"
       maxHeightRatio={0.9}
       contentStyle={styles.sheetBody}
@@ -761,9 +761,9 @@ export function PreTradeGuardSheet({
         >
           {!wallet.connected ? (
             <GlassCard style={styles.connectBox}>
-              <Text style={styles.connectTitle}>Wallet Required to Sign</Text>
+              <Text style={styles.connectTitle}>Connect Wallet</Text>
               <Text style={styles.connectHint}>
-                Connect Seeker or a mobile wallet to sign on Solana.
+                Connect Seeker or MWA to sign.
               </Text>
               <View style={styles.connectButtons}>
                 <GlassPill
@@ -790,7 +790,7 @@ export function PreTradeGuardSheet({
           ) : (
             <View style={styles.walletPill}>
               <Text style={styles.walletPillText}>
-                Connected: {shortenAddress(String(wallet.account?.address ?? ''))} ({transportLabel}) • {clusterLabel}
+                {shortenAddress(String(wallet.account?.address ?? ''))} · {transportLabel} · {clusterLabel}
               </Text>
             </View>
           )}
@@ -814,7 +814,7 @@ export function PreTradeGuardSheet({
           {mode === 'devnet_memo' ? (
             <GlassCard style={styles.panel}>
               <View style={styles.panelHeaderRow}>
-                <Text style={styles.panelTitle}>Devnet Risk Attestation Memo</Text>
+                <Text style={styles.panelTitle}>Devnet Test</Text>
                 {wallet.connected ? (
                   <Text testID="devnet-balance-label" style={styles.balanceLabel}>
                     {balanceChecking
@@ -827,7 +827,7 @@ export function PreTradeGuardSheet({
               </View>
 
               <Text style={styles.panelDesc} numberOfLines={2}>
-                0 SOL Mainnet risk — records Hindsight audit on Solana Devnet.
+                0 Mainnet SOL. Signs a test memo on Devnet.
               </Text>
 
               {showDevnetAirdropCta ? (
@@ -845,7 +845,7 @@ export function PreTradeGuardSheet({
                     </Text>
                   </GlassPill>
                   <Text style={styles.airdropHint}>
-                    Requests free Devnet SOL for 0-cost memo attestation.
+                    Free Devnet SOL for memo fee.
                   </Text>
                 </View>
               ) : null}
@@ -900,13 +900,13 @@ export function PreTradeGuardSheet({
                 style={styles.fullPill}
               >
                 <Text style={styles.accentBtnText}>
-                  {busy ? 'Signing & Confirming...' : 'Sign Devnet Memo'}
+                  {busy ? 'Signing...' : 'Sign Devnet Memo'}
                 </Text>
               </GlassPill>
 
               {memoResult ? (
                 <View testID="devnet-memo-success" style={styles.successBox}>
-                  <Text style={styles.successTitle}>Confirmed on Solana Devnet</Text>
+                  <Text style={styles.successTitle}>Confirmed on Devnet</Text>
                   <Text selectable style={styles.monoText} numberOfLines={1}>
                     Sig: {memoResult.signature}
                   </Text>
@@ -918,18 +918,21 @@ export function PreTradeGuardSheet({
                     }
                     style={styles.linkBtn}
                   >
-                    <Text style={styles.linkText}>View on Solscan (Devnet)</Text>
+                    <Text style={styles.linkText}>View on Solscan</Text>
                   </SpringPressable>
                 </View>
               ) : null}
             </GlassCard>
           ) : (
             <GlassCard style={styles.panel}>
-              <Text style={styles.panelTitle}>
-                Sell {symbol} -&gt; {outputLabel} • Mainnet Safe Sell
-              </Text>
-              <Text style={styles.panelDesc} numberOfLines={2}>
-                Checks live Jupiter quote vs CoinGecko spot • Blocks &gt;3.0% spread or &gt;5% impact.
+              <View style={styles.panelTitleRow}>
+                <Text style={styles.panelTitle}>Sell {symbol}</Text>
+                <View style={styles.routeTag}>
+                  <Text style={styles.routeTagText}>Jupiter</Text>
+                </View>
+              </View>
+              <Text style={styles.panelDesc} numberOfLines={1}>
+                Blocks &gt;3% spread or &gt;5% price impact.
               </Text>
 
               <View style={styles.outputRow}>
@@ -978,11 +981,11 @@ export function PreTradeGuardSheet({
                 <Text style={styles.balanceHintText}>
                   {wallet.connected
                     ? tokenBalanceLoading
-                      ? `Checking ${symbol} balance...`
+                      ? 'Checking balance...'
                       : tokenBalance !== null
-                        ? `Wallet: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0 ? ` (~${formatUsd(tokenBalance * priceUsd)})` : ''}`
-                        : `Wallet Balance: unavailable (${symbol})`
-                    : `Exit Sizing (${symbol})`}
+                        ? `Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0 ? ` (~${formatUsd(tokenBalance * priceUsd)})` : ''}`
+                        : `Balance unavailable (${symbol})`
+                    : `Amount (${symbol})`}
                 </Text>
               </View>
 
@@ -1043,10 +1046,10 @@ export function PreTradeGuardSheet({
 
               <Text testID="sell-estimated-usd" style={styles.estimatedUsdText}>
                 {estimatedNetProceedsUsd !== null
-                  ? `Est. Net Proceeds: ~${formatUsd(estimatedNetProceedsUsd)} in ${outputLabel}`
+                  ? `Est. Receive: ~${formatUsd(estimatedNetProceedsUsd)} (${outputLabel})`
                   : estimatedGrossUsd !== null
                     ? `Est. Sell Value: ~${formatUsd(estimatedGrossUsd)} -> ${outputLabel}`
-                    : `Enter a ${symbol} amount to preview ${outputLabel} exit.`}
+                    : `Enter ${symbol} amount to quote ${outputLabel}.`}
               </Text>
 
               <GlassPill
@@ -1057,7 +1060,7 @@ export function PreTradeGuardSheet({
                 style={styles.fullPill}
               >
                 <Text style={styles.secondaryBtnText}>
-                  {busy ? 'Checking Exit Quote...' : 'Check Exit Quote & Guard'}
+                  {busy ? 'Quoting...' : 'Get Quote'}
                 </Text>
               </GlassPill>
 
@@ -1093,8 +1096,20 @@ export function PreTradeGuardSheet({
                       {`Est. Receive: ~${formatUsd(estimatedNetProceedsUsd)} (${outputLabel})`}
                     </Text>
                   ) : null}
+                  {estimatedNetProceedsUsd !== null ? (
+                    <View style={styles.guardKvRow}>
+                      <Text style={styles.guardKvLabel}>Min Received</Text>
+                      <Text style={styles.guardKvValue}>
+                        {`~${formatUsd(estimatedNetProceedsUsd * 0.99)} (${outputLabel})`}
+                      </Text>
+                    </View>
+                  ) : null}
+                  <View style={styles.guardKvRow}>
+                    <Text style={styles.guardKvLabel}>Route</Text>
+                    <Text style={styles.guardKvValue}>Jupiter</Text>
+                  </View>
                   <Text style={styles.guardDetail}>
-                    CoinGecko Spot: {formatUsd(guardResult.coingeckoPriceUsd)} • Jupiter Route:{' '}
+                    Spot: {formatUsd(guardResult.coingeckoPriceUsd)} · Route:{' '}
                     {formatUsd(guardResult.jupiterImpliedPriceUsd)}
                   </Text>
                   {guardResult.reasons.map((r, i) => (
@@ -1122,7 +1137,7 @@ export function PreTradeGuardSheet({
                     {overrideWarn ? <Text style={styles.checkmark}>✓</Text> : null}
                   </View>
                   <Text style={styles.overrideText}>
-                    Sell anyway (accept moderate spread warning)
+                    Accept spread warning and continue
                   </Text>
                 </SpringPressable>
               ) : null}
@@ -1137,16 +1152,16 @@ export function PreTradeGuardSheet({
               >
                 <Text style={isBlocked ? styles.dangerBtnText : styles.accentBtnText}>
                   {isBlocked
-                    ? 'Blocked by Price Guard (>3% spread)'
+                    ? 'Blocked (>3% spread)'
                     : busy
-                      ? 'Building & Signing Sell...'
-                      : `Sign & Sell ${symbol} -> ${outputLabel}`}
+                      ? 'Signing...'
+                      : `Sell ${symbol} for ${outputLabel}`}
                 </Text>
               </GlassPill>
 
               {swapResult ? (
                 <View testID="mainnet-swap-success" style={styles.successBox}>
-                  <Text style={styles.successTitle}>Confirmed on Solana Mainnet</Text>
+                  <Text style={styles.successTitle}>Sold on Mainnet</Text>
                   <Text selectable style={styles.monoText} numberOfLines={1}>
                     Sig: {swapResult.signature}
                   </Text>
@@ -1158,7 +1173,7 @@ export function PreTradeGuardSheet({
                     }
                     style={styles.linkBtn}
                   >
-                    <Text style={styles.linkText}>View on Solscan (Mainnet)</Text>
+                    <Text style={styles.linkText}>View on Solscan</Text>
                   </SpringPressable>
                 </View>
               ) : null}
@@ -1268,6 +1283,25 @@ const styles = StyleSheet.create({
   },
   panelHeaderRow: {
     gap: 2,
+  },
+  panelTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  routeTag: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    borderWidth: 1,
+    borderColor: 'rgba(0, 122, 255, 0.24)',
+  },
+  routeTagText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
   },
   panelTitle: {
     fontSize: 15,
@@ -1420,6 +1454,22 @@ const styles = StyleSheet.create({
   },
   guardDetail: {
     fontSize: 12,
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  guardKvRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  guardKvLabel: {
+    fontSize: 12,
+    color: SUNLIT_COLORS.textSecondary,
+  },
+  guardKvValue: {
+    fontSize: 12,
+    fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },

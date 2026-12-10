@@ -70,7 +70,7 @@ export const RiskReceiptCard = React.forwardRef<React.ComponentRef<typeof View>,
         </View>
 
         <View style={styles.exitRow}>
-          <Text style={styles.exitLabel}>$1,000 Exit Reality</Text>
+          <Text style={styles.exitLabel}>Est. Receive ($1,000)</Text>
           <Text style={styles.exitValue}>{exitText}</Text>
         </View>
 

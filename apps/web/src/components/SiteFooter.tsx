@@ -7,7 +7,7 @@ export interface SiteFooterProps {
 
 export function SiteFooter({ onNavigate }: SiteFooterProps) {
   return (
-    <footer className="border-t border-[#DCE5F2] bg-white/70">
+    <footer className="border-t border-[#E2E8F0] bg-white">
       <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 sm:px-6 md:flex-row md:items-center md:justify-between lg:px-8">
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2.5">
@@ -21,10 +21,9 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
             <span className="font-[family-name:var(--font-display)] text-base font-bold tracking-[-0.03em] text-[#0B1220]">
               Hindsight
             </span>
-            <span className="text-xs font-medium text-[#64748B]">· Built for Solana Seeker</span>
+            <span className="text-xs font-medium text-[#64748B]">· Solana Seeker</span>
           </div>
-          <p className="text-[13px] text-[#4B5565]">
-            Live Solana market telemetry —{' '}
+          <p className="text-[13px] text-[#475569]">
             <a
               href={COINGECKO_API_URL}
               target="_blank"
@@ -38,14 +37,14 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
               href="https://www.geckoterminal.com"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-[#4B5565] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF]"
+              className="font-medium text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF]"
             >
               GeckoTerminal
             </a>
           </p>
         </div>
 
-        <nav aria-label="Footer" className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#4B5565]">
+        <nav aria-label="Footer" className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#475569]">
           <a
             href={mediaManifest.githubRepoUrl}
             target="_blank"

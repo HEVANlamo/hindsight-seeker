@@ -424,7 +424,7 @@ export async function runTradeGuard(
       coingeckoPriceUsd: null,
       jupiterImpliedPriceUsd: null,
       quote: null,
-      reasons: ['Jupiter quote unavailable; verify pool liquidity before swapping.'],
+      reasons: ['No Jupiter route available. Check pool liquidity before trading.'],
       checkedAt,
     };
   }
@@ -452,7 +452,7 @@ export async function runTradeGuard(
       coingeckoPriceUsd: null,
       jupiterImpliedPriceUsd: null,
       quote,
-      reasons: ['Unable to resolve SPL mint decimals to verify implied execution price.'],
+      reasons: ['Token decimals unavailable; unable to verify execution price.'],
       checkedAt,
     };
   }
@@ -471,7 +471,7 @@ export async function runTradeGuard(
       coingeckoPriceUsd: null,
       jupiterImpliedPriceUsd: null,
       quote,
-      reasons: ['Invalid quote amounts returned by Jupiter.'],
+      reasons: ['Jupiter returned invalid quote amounts.'],
       checkedAt,
     };
   }
@@ -554,12 +554,12 @@ export async function runTradeGuard(
     allowed = false;
     if (isDeviationBlock) {
       reasons.push(
-        `Blocked: ${actionLabel} price is ${deviationBps} bps off CoinGecko spot (max ${RISK_THRESHOLDS.PRICE_DEVIATION_BLOCK_BPS} bps). You could lose value to a stale or thin pool.`,
+        `${actionLabel} blocked: ${deviationBps} bps off spot (max ${RISK_THRESHOLDS.PRICE_DEVIATION_BLOCK_BPS} bps). Thin or stale pool.`,
       );
     }
     if (isImpactBlock) {
       reasons.push(
-        `Blocked: ${actionLabel} price impact is ${priceImpactPct!.toFixed(2)}% (max ${RISK_THRESHOLDS.PRICE_IMPACT_BLOCK_PCT}%). Split into smaller orders to protect proceeds.`,
+        `${actionLabel} blocked: ${priceImpactPct!.toFixed(2)}% price impact (max ${RISK_THRESHOLDS.PRICE_IMPACT_BLOCK_PCT}%). Split order size.`,
       );
     }
   } else if (isDeviationWarn || isImpactWarn || deviationBps === null) {
@@ -567,22 +567,22 @@ export async function runTradeGuard(
     allowed = true;
     if (isDeviationWarn) {
       reasons.push(
-        `Caution: ${actionLabel} spread is ${deviationBps} bps vs CoinGecko spot (${(priceImpactPct ?? 0).toFixed(2)}% price impact). Confirm before executing.`,
+        `${actionLabel} spread ${deviationBps} bps vs spot (${(priceImpactPct ?? 0).toFixed(2)}% impact). Confirm to proceed.`,
       );
     }
     if (isImpactWarn) {
       reasons.push(
-        `Caution: ${actionLabel} price impact is ${priceImpactPct!.toFixed(2)}% (spread ${deviationBps !== null ? `${deviationBps} bps` : 'n/a'}). Consider splitting your exit.`,
+        `${actionLabel} impact ${priceImpactPct!.toFixed(2)}% (spread ${deviationBps !== null ? `${deviationBps} bps` : 'n/a'}). Consider splitting size.`,
       );
     }
     if (deviationBps === null) {
       reasons.push(
-        `Caution: CoinGecko USD spot price unavailable for one leg; ${actionLabel.toLowerCase()} spread could not be verified (price impact ${priceImpactPct !== null ? `${priceImpactPct.toFixed(2)}%` : 'unknown'}).`,
+        `Spot price unavailable; ${actionLabel.toLowerCase()} spread unverified (impact ${priceImpactPct !== null ? `${priceImpactPct.toFixed(2)}%` : 'n/a'}).`,
       );
     }
   } else {
     reasons.push(
-      `${actionLabel} looks clean: ${deviationBps} bps spread vs CoinGecko spot and ${(priceImpactPct ?? 0).toFixed(2)}% price impact.`,
+      `${actionLabel} clear: ${deviationBps} bps spread, ${(priceImpactPct ?? 0).toFixed(2)}% price impact.`,
     );
   }
 
@@ -619,7 +619,7 @@ export async function buildGuardedSwapTransaction(
   );
 
   if (!guard.available || !guard.quote) {
-    throw new AppError(502, 'JUPITER_QUOTE_UNAVAILABLE', guard.reasons[0] ?? 'Jupiter quote unavailable', {
+    throw new AppError(502, 'JUPITER_QUOTE_UNAVAILABLE', guard.reasons[0] ?? 'No Jupiter route available', {
       guard,
     });
   }

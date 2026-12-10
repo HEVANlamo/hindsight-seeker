@@ -81,6 +81,13 @@ describe('Hono API routes', () => {
         auc: Record<string, Record<string, number>>;
         pnlBacktest: Record<string, unknown>;
       };
+      pipeline: {
+        summary: string;
+        inputs: string[];
+        models: Array<{ name: string; role: string }>;
+        decisionRule: string;
+        zeroLeakage: string;
+      };
     };
 
     const artifacts = getDefaultEnsembleArtifacts() as unknown as {
@@ -101,6 +108,35 @@ describe('Hono API routes', () => {
     expect(json.datasetStats.samplesTotal).toBeGreaterThan(0);
     expect(json.testMetrics.auc).toBeDefined();
     expect(json.testMetrics.pnlBacktest).toBeDefined();
+
+    // Plain-language pipeline breakdown for judges & founders (Mentor Kay guidance)
+    expect(json.pipeline.summary).toContain('Calibrated');
+    expect(json.pipeline.summary).toContain('Sell / Trim / Hold / Wait');
+    expect(json.pipeline.inputs).toEqual([
+      '48h hourly price & wick shape',
+      'Momentum & range position',
+      'SOL & BTC market context',
+      'Jupiter $1k/$5k/$25k slippage',
+      'RugCheck & top-10 holder safety',
+      '5m vs 1h DEX order flow',
+    ]);
+    expect(json.pipeline.models).toHaveLength(4);
+    for (const member of json.pipeline.models) {
+      expect(member.name.length).toBeGreaterThan(3);
+      expect(member.role.length).toBeGreaterThan(15);
+    }
+    expect(json.pipeline.decisionRule).toContain('Take Profit');
+    expect(json.pipeline.decisionRule).toContain('Trim');
+    expect(json.pipeline.decisionRule).toContain('Hold');
+    expect(json.pipeline.decisionRule).toContain('Exit Risk');
+    expect(json.pipeline.decisionRule).toContain('Wait');
+    expect(json.pipeline.decisionRule).toContain('RugCheck');
+    expect(json.pipeline.zeroLeakage).toContain('24h purge gaps');
+    expect(json.pipeline.zeroLeakage).toContain('SHA-256');
+
+    const pipelineText = JSON.stringify(json.pipeline);
+    expect(pipelineText).not.toMatch(/LayerNorm|ResBlock|Conv1d|cosine similarity|Platt|LOBO/i);
+    expect(pipelineText).not.toMatch(/TapCheck|Neural Ensemble|Causal Proof|1-Tap|AI-powered/i);
   });
 
   it('GET /api/token/:mint/audit validates mint and maps 429 cleanly', async () => {

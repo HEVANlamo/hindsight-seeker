@@ -10,11 +10,11 @@ export interface TopNavProps {
 const APP_VERSION_LABEL = 'v5.0.0';
 
 const NAV_LINKS = [
-  { label: 'Live Forecast', hash: '#live-sell-check' },
+  { label: 'Live Check', hash: '#live-sell-check' },
   { label: 'Track Record', hash: '#track-record' },
-  { label: '3-Tab App', hash: '#inside' },
+  { label: 'Mobile App', hash: '#inside' },
   { label: 'Demo', hash: '#demo' },
-  { label: 'Architecture', hash: '#architecture' },
+  { label: 'How It Works', hash: '#architecture' },
 ] as const;
 
 export function TopNav({ currentPath, onNavigate }: TopNavProps) {
@@ -65,9 +65,9 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           <img
             src="/icon.png"
             alt="Hindsight app icon"
-            width={34}
-            height={34}
-            className="h-8.5 w-8.5 rounded-[10px] border border-[#DCE5F2] object-cover shadow-xs"
+            width={32}
+            height={32}
+            className="h-8 w-8 rounded-[10px] border border-[#DCE5F2] object-cover"
           />
           <span className="font-[family-name:var(--font-display)] text-[17px] font-bold tracking-[-0.03em]">
             Hindsight
@@ -83,7 +83,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
                 e.preventDefault();
                 handleSectionClick(link.hash);
               }}
-              className="text-sm font-medium text-[#4B5565] transition-colors hover:text-[#0B1220]"
+              className="text-sm font-medium text-[#475569] transition-colors hover:text-[#0B1220]"
             >
               {link.label}
             </a>
@@ -95,22 +95,19 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
             href={mediaManifest.githubRepoUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white/80 px-3.5 py-2 text-sm font-medium text-[#0B1220] transition-colors hover:bg-white"
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3.5 py-2 text-sm font-medium text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
           >
-            <Github className="h-4 w-4 text-[#4B5565]" aria-hidden="true" />
+            <Github className="h-4 w-4 text-[#475569]" aria-hidden="true" />
             <span>GitHub</span>
           </a>
           <a
             href={mediaManifest.apkDownloadUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 rounded-full bg-[#007AFF] px-4 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#0062CC]"
+            className="inline-flex items-center gap-2 rounded-full bg-[#007AFF] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#0062CC]"
           >
             <Download className="h-4 w-4" aria-hidden="true" />
             <span>Download APK</span>
-            <span className="tabular-nums rounded-full bg-white/20 px-1.5 py-0.5 text-[11px] font-semibold">
-              {APP_VERSION_LABEL}
-            </span>
           </a>
         </div>
 
@@ -119,14 +116,14 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           onClick={() => setMobileOpen((prev) => !prev)}
           aria-expanded={mobileOpen}
           aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DCE5F2] bg-white/85 text-[#0B1220] md:hidden"
+          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DCE5F2] bg-white text-[#0B1220] md:hidden"
         >
           {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
         </button>
       </div>
 
       {mobileOpen && (
-        <div className="border-t border-[#DCE5F2] bg-[#FAFBFD]/98 px-4 pb-5 pt-3 shadow-lg md:hidden">
+        <div className="border-t border-[#DCE5F2] bg-white px-4 pb-5 pt-3 shadow-lg md:hidden">
           <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
             {NAV_LINKS.map((link) => (
               <a
@@ -136,7 +133,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
                   e.preventDefault();
                   handleSectionClick(link.hash);
                 }}
-                className="rounded-xl px-3 py-2.5 text-[15px] font-medium text-[#0B1220] hover:bg-[#E7EDF6]/60"
+                className="rounded-xl px-3 py-2.5 text-[15px] font-medium text-[#0B1220] hover:bg-[#F7F9FC]"
               >
                 {link.label}
               </a>
@@ -159,8 +156,8 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
               rel="noopener noreferrer"
               className="inline-flex items-center justify-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-4 py-2.5 text-sm font-medium text-[#0B1220]"
             >
-              <Github className="h-4 w-4 text-[#4B5565]" aria-hidden="true" />
-              <span>View on GitHub</span>
+              <Github className="h-4 w-4 text-[#475569]" aria-hidden="true" />
+              <span>GitHub</span>
             </a>
           </div>
         </div>

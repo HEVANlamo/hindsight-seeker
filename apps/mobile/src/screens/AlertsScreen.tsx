@@ -49,28 +49,28 @@ const ALERT_PRESETS: {
 }[] = [
   {
     id: 'price_above',
-    label: 'Price Above ($)',
+    label: 'Target Above ($)',
     metric: 'price_usd',
     condition: 'above',
     placeholder: '1.50',
   },
   {
     id: 'price_below',
-    label: 'Price Below ($)',
+    label: 'Stop Below ($)',
     metric: 'price_usd',
     condition: 'below',
     placeholder: '0.80',
   },
   {
     id: 'liquidity_below',
-    label: 'Liquidity Drop ($)',
+    label: 'Liquidity Below ($)',
     metric: 'liquidity_usd',
     condition: 'below',
     placeholder: '50000',
   },
   {
     id: 'risk_below',
-    label: 'Risk Score Drop',
+    label: 'Score Below',
     metric: 'risk_score',
     condition: 'below',
     placeholder: '60',
@@ -182,7 +182,7 @@ export function AlertsScreen({
     if (atFreeLimit) {
       setFormIsError(true)
       setFormMessage(
-        `Free tier allows up to ${maxRules} alerts. Verify Seeker SGT in Wallet & Seeker for unlimited alerts.`,
+        `Free limit (${maxRules}/${maxRules}). Verify Seeker SGT for unlimited alerts.`,
       )
       return
     }
@@ -258,9 +258,9 @@ export function AlertsScreen({
         >
           <View style={styles.headerRow}>
             <View style={styles.headerTextCol}>
-              <Text style={styles.title}>Price & Risk Alerts</Text>
+              <Text style={styles.title}>Alerts</Text>
               <Text style={styles.subtitle}>
-                Wallet: {shortenAddress(activeWalletAddress)}
+                {shortenAddress(activeWalletAddress)}
               </Text>
             </View>
             <GlassPill
@@ -276,8 +276,8 @@ export function AlertsScreen({
                 ]}
               >
                 {tier === 'SEEKER_PRO'
-                  ? `SEEKER_PRO (${rules.length}/∞)`
-                  : `FREE (${rules.length}/${maxRules ?? 3})`}
+                  ? `Seeker Pro · ${rules.length}`
+                  : `Free · ${rules.length}/${maxRules ?? 3}`}
               </Text>
             </GlassPill>
           </View>
@@ -294,7 +294,7 @@ export function AlertsScreen({
               }}
               style={styles.newAlertPill}
             >
-              <Text style={styles.newAlertText}>+ New Alert</Text>
+              <Text style={styles.newAlertText}>New Alert</Text>
             </GlassPill>
 
             <GlassPill
@@ -310,7 +310,7 @@ export function AlertsScreen({
           {atFreeLimit ? (
             <View testID="alert-limit-banner" style={styles.limitBanner}>
               <Text style={styles.limitText}>
-                Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet & Seeker to unlock unlimited alerts.
+                Free limit ({maxRules}/{maxRules}). Verify Seeker SGT for unlimited alerts.
               </Text>
             </View>
           ) : null}
@@ -330,7 +330,7 @@ export function AlertsScreen({
                     )
                   }
                 >
-                  <Text style={styles.openXrayLink}>Open in Forecast →</Text>
+                  <Text style={styles.openXrayLink}>Open Forecast →</Text>
                 </SpringPressable>
               ) : null}
             </View>
@@ -339,7 +339,7 @@ export function AlertsScreen({
           {loading ? (
             <GlassCard style={styles.loadingCard}>
               <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-              <Text style={styles.subtitle}>Loading alert rules...</Text>
+              <Text style={styles.subtitle}>Loading alerts...</Text>
             </GlassCard>
           ) : null}
 
@@ -360,11 +360,11 @@ export function AlertsScreen({
 
           {!loading && !apiError ? (
             <GlassCard style={styles.rulesCard}>
-              <Text style={styles.sectionLabel}>Active Alerts ({rules.length})</Text>
+              <Text style={styles.sectionLabel}>Active ({rules.length})</Text>
               {rules.length === 0 ? (
                 <View style={styles.emptySection}>
                   <Text style={styles.emptyText}>
-                    No active alert rules yet. Tap + New Alert to monitor price, liquidity, or risk score.
+                    No active alerts.
                   </Text>
                 </View>
               ) : (
@@ -384,8 +384,8 @@ export function AlertsScreen({
                         onPress={() => onOpenMintInXRay?.(rule.mint)}
                       >
                         <Text style={styles.ruleTitle}>
-                          {rule.symbol ?? shortenAddress(rule.mint)} • {rule.metric} {rule.condition}{' '}
-                          {rule.threshold}
+                          {rule.symbol ?? shortenAddress(rule.mint)} ·{' '}
+                          {rule.condition === 'above' ? 'Above' : 'Below'} {rule.threshold}
                         </Text>
                         <Text style={styles.ruleMint}>{shortenAddress(rule.mint)}</Text>
                       </SpringPressable>
@@ -411,8 +411,8 @@ export function AlertsScreen({
         <InteractiveLiquidSheet
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
-          title="Create Alert"
-          subtitle="Monitor price, liquidity, or Hindsight risk score"
+          title="New Alert"
+          subtitle="Price, liquidity, or safety score"
           testID="create-alert-sheet"
           maxHeightRatio={0.88}
         >
@@ -475,7 +475,7 @@ export function AlertsScreen({
             {atFreeLimit ? (
               <View testID="create-alert-limit-banner" style={styles.modalLimitBanner}>
                 <Text style={styles.limitText}>
-                  Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet & Seeker to unlock unlimited alerts.
+                  Free limit ({maxRules}/{maxRules}). Verify Seeker SGT for unlimited alerts.
                 </Text>
               </View>
             ) : null}
@@ -502,7 +502,7 @@ export function AlertsScreen({
               style={styles.createButton}
             >
               <Text style={styles.primaryBtnText}>
-                {submitting ? 'Saving...' : 'Create Alert'}
+                {submitting ? 'Saving...' : 'Save Alert'}
               </Text>
             </GlassPill>
           </ScrollView>

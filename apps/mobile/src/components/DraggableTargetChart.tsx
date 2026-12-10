@@ -34,7 +34,6 @@ import { SpringPressable } from '@/src/components/SpringPressable'
 import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
 import { triggerSelectionHaptic } from '@/src/services/haptics'
 import {
-  formatTicker,
   formatUsd,
   GLASS_RADII,
   SUNLIT_COLORS,
@@ -87,7 +86,7 @@ const PRESET_CHIPS: readonly PresetConfig[] = [
   { id: 'plus5', testID: 'target-preset-plus5', label: '+5%', multiplier: 1.05 },
   { id: 'plus15', testID: 'target-preset-plus15', label: '+15%', multiplier: 1.15 },
   { id: 'plus30', testID: 'target-preset-plus30', label: '+30%', multiplier: 1.3 },
-  { id: 'dip8', testID: 'target-preset-dip8', label: '-8% Dip', multiplier: 0.92, isDip: true },
+  { id: 'dip8', testID: 'target-preset-dip8', label: '-8%', multiplier: 0.92, isDip: true },
 ]
 
 function priceToPlotY(price: number, minBound: number, maxBound: number): number {
@@ -451,7 +450,7 @@ export function DraggableTargetChart({
     return (
       <View testID={testID} style={styles.stateCard}>
         <ActivityIndicator testID="target-chart-loading" size="small" color={SUNLIT_COLORS.accent} />
-        <Text style={styles.stateTitle}>Loading 24h chart...</Text>
+        <Text style={styles.stateTitle}>Loading chart...</Text>
       </View>
     )
   }
@@ -480,7 +479,7 @@ export function DraggableTargetChart({
     return (
       <View testID={testID} style={styles.stateCard}>
         <Text testID="target-chart-empty" style={styles.stateTitle}>
-          {`24h price curve unavailable for ${formatTicker(symbol || 'TOKEN')}.`}
+          Chart unavailable
         </Text>
       </View>
     )
@@ -494,20 +493,20 @@ export function DraggableTargetChart({
     absSlip !== null ? (effectiveTarget / spotPrice) * 1000 * (1 - absSlip / 100) : null
 
   const readoutText = isAboveOrEqual
-    ? keepEst !== null && absSlip !== null
-      ? `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · $1,000 → keep ~${formatUsd(keepEst)} (-${absSlip.toFixed(1)}% slip)`
-      : `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Set sell alarm`
-    : keepEst !== null && absSlip !== null
-      ? `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · keep ~${formatUsd(keepEst)} (-${absSlip.toFixed(1)}% slip) · Alert if price dips here`
-      : `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Alert if price dips here`
+    ? keepEst !== null
+      ? `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
+      : `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%)`
+    : keepEst !== null
+      ? `Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
+      : `Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%)`
 
   const tpZoneLabelText =
     validTp1 !== null && validTp2 !== null && Math.abs(validTp2 - validTp1) > 1e-12
-      ? `TP ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
+      ? `Target ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
       : validTp1 !== null
-        ? `TP1 ${formatUsd(validTp1)}`
-        : 'TP'
-  const slZoneLabelText = validSl !== null ? `SL ${formatUsd(validSl)}` : 'SL'
+        ? `Target ${formatUsd(validTp1)}`
+        : 'Target'
+  const slZoneLabelText = validSl !== null ? `Stop ${formatUsd(validSl)}` : 'Stop'
 
   const railColor = isAboveOrEqual ? SUNLIT_COLORS.safe : SKY_BLUE
   const railTextColor = isAboveOrEqual ? SUNLIT_COLORS.safeFg : SKY_BLUE_DARK
@@ -527,8 +526,10 @@ export function DraggableTargetChart({
       >
         <Text
           selectable
+          adjustsFontSizeToFit
+          minimumFontScale={0.85}
           style={[styles.readoutText, { color: railTextColor }]}
-          numberOfLines={2}
+          numberOfLines={1}
         >
           {readoutText}
         </Text>
@@ -558,9 +559,9 @@ export function DraggableTargetChart({
                 width={usableWidth}
                 height={tpZoneRect.height}
                 rx={4}
-                fill="rgba(22, 163, 74, 0.16)"
-                stroke="rgba(22, 163, 74, 0.42)"
-                strokeWidth={1.2}
+                fill="rgba(22, 163, 74, 0.09)"
+                stroke="rgba(22, 163, 74, 0.30)"
+                strokeWidth={1}
                 strokeDasharray="3,3"
               />
             ) : null}
@@ -573,9 +574,9 @@ export function DraggableTargetChart({
                 width={usableWidth}
                 height={slZoneRect.height}
                 rx={4}
-                fill="rgba(220, 38, 38, 0.15)"
-                stroke="rgba(220, 38, 38, 0.38)"
-                strokeWidth={1.2}
+                fill="rgba(220, 38, 38, 0.08)"
+                stroke="rgba(220, 38, 38, 0.28)"
+                strokeWidth={1}
                 strokeDasharray="3,3"
               />
             ) : null}
@@ -672,7 +673,7 @@ export function DraggableTargetChart({
               ]}
             >
               <Text style={[styles.railBadgeText, { color: railTextColor }]} numberOfLines={1}>
-                {isAboveOrEqual ? `Sell +${deltaPct.toFixed(1)}%` : `Stop ${deltaPct.toFixed(1)}%`}
+                {isAboveOrEqual ? `Target +${deltaPct.toFixed(1)}%` : `Stop ${deltaPct.toFixed(1)}%`}
               </Text>
             </View>
 
@@ -690,7 +691,7 @@ export function DraggableTargetChart({
       </GestureDetector>
 
       <View testID="draggable-target-legend" style={styles.legendRow}>
-        <Text style={styles.legendText}>● Live Price · ○ Drag Target</Text>
+        <Text style={styles.legendText}>● Live · ○ Target</Text>
       </View>
 
       <View style={styles.presetsRow}>
@@ -745,16 +746,16 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   readoutPillProfit: {
-    backgroundColor: 'rgba(220, 252, 231, 0.65)',
-    borderColor: 'rgba(22, 163, 74, 0.28)',
+    backgroundColor: 'rgba(220, 252, 231, 0.48)',
+    borderColor: 'rgba(22, 163, 74, 0.22)',
   },
   readoutPillDip: {
-    backgroundColor: 'rgba(224, 242, 254, 0.78)',
-    borderColor: 'rgba(14, 165, 233, 0.30)',
+    backgroundColor: 'rgba(224, 242, 254, 0.56)',
+    borderColor: 'rgba(14, 165, 233, 0.24)',
   },
   readoutText: {
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     lineHeight: 17,
     ...TABULAR_NUMS_STYLE,
   },

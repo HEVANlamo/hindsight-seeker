@@ -3,6 +3,7 @@ import {
   PositionPlanSchema,
   SAMPLE_MINTS,
   extractEnsembleFeatures,
+  formatTraderActionLabel,
   getDefaultEnsembleArtifacts,
   inferEnsembleFromFeatures,
   positionPlan,
@@ -262,7 +263,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(thinPoolForecast.action).not.toBe('HOLD');
   });
 
-  it('computes positionPlan accurately for 1-tap presets (-20%, Even, +50%, 2x, Custom) with suggestedSellPct and riskRewardRatio', () => {
+  it('computes positionPlan accurately for entry presets (-20%, Even, +50%, 2x, Custom) with suggestedSellPct and riskRewardRatio', () => {
     const candles = makeHourlySeries(80, 1.0, 0.001);
     const logit = (p: number) => Math.log(p / (1 - p));
 
@@ -329,8 +330,12 @@ describe('exitEnsemble pure TS engine', () => {
     expect(p2x.riskRewardRatio).toBe(
       Number(((p2x.tp1Usd! - 2.0) / (2.0 - p2x.slUsd!)).toFixed(2)),
     );
-    expect(p2x.plainSummary).toContain('Lock 50%');
-    expect(p2x.plainSummary).not.toMatch(/\b(drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit)\b/i);
+    expect(p2x.plainSummary).toContain('+100%');
+    expect(p2x.plainSummary).toContain('Take 50%');
+    expect(p2x.plainSummary).toContain('R:R)');
+    expect(p2x.plainSummary).not.toMatch(
+      /\b(1-Tap|Neural Ensemble|Causal Proof|drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit)\b/i,
+    );
     expect(PositionPlanSchema.safeParse(p2x).success).toBe(true);
   });
 
@@ -354,7 +359,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(chopForecast.available).toBe(true);
     expect(chopForecast.action).toBe('WAIT_NO_EDGE');
     expect(chopForecast.modelBreakdown?.convictionTier).toBe('LOW_NO_EDGE');
-    expect(chopForecast.plainSummary).toContain('Low-conviction chop');
+    expect(chopForecast.plainSummary).toContain('Low-conviction range.');
 
     const proof = runTokenCausalProof(candles, {
       mint: SAMPLE_MINTS.BONK,
@@ -385,7 +390,7 @@ describe('exitEnsemble pure TS engine', () => {
     const candles = makeHourlySeries(80, 1.5, 0.005);
     const logit = (p: number) => Math.log(p / (1 - p));
     const bullishFixture = makeFixtureArtifacts();
-    // Make all 3 sub-models < 50% drop (would otherwise say "3/3 signals see steady support")
+    // Make all 3 sub-models < 50% drop (would otherwise say "3/3 bullish")
     bullishFixture.cnn.head.weight = bullishFixture.cnn.head.weight.map(() =>
       Array.from({ length: 48 }, () => 0),
     );
@@ -409,7 +414,7 @@ describe('exitEnsemble pure TS engine', () => {
       artifacts: bullishFixture,
     });
     expect(clean.action).toBe('HOLD');
-    expect(clean.modelBreakdown?.agreementLabel).toBe('3/3 signals see steady support');
+    expect(clean.modelBreakdown?.agreementLabel).toBe('3/3 bullish');
 
     const capped = runEnsembleExitForecast({
       mint: SAMPLE_MINTS.JUP,
@@ -432,10 +437,8 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(capped.safetyCapApplied).toBe(true);
     expect(capped.action).toBe('STOP_LOSS_RISK');
-    expect(capped.modelBreakdown?.agreementLabel).toBe(
-      'Safety override — contract/LP risk detected',
-    );
-    expect(capped.modelBreakdown?.agreementLabel).not.toContain('steady support');
+    expect(capped.modelBreakdown?.agreementLabel).toBe('Safety override');
+    expect(capped.modelBreakdown?.agreementLabel).not.toContain('bullish');
     expect(capped.modelBreakdown?.convictionTier).toBe('HIGH');
   });
 
@@ -562,6 +565,266 @@ describe('exitEnsemble pure TS engine', () => {
     const e2eMs = (performance.now() - e2eStart) / runs;
     expect(forecast.available).toBe(true);
     expect(e2eMs).toBeLessThan(15);
-    expect(forecast.plainSummary).not.toMatch(/\b(CNN|LightGBM|isotonic|logit|tensor|AUC)\b/i);
+    expect(forecast.plainSummary).not.toMatch(
+      /\b(1-Tap|Neural Ensemble|Causal Proof|CNN|LightGBM|isotonic|logit|tensor|AUC)\b/i,
+    );
+  });
+
+  it('produces crisp institutional trader copy across all actions, agreements, and position plans without AI-slop', () => {
+    expect(formatTraderActionLabel('TAKE_PROFIT')).toBe('Take Profit');
+    expect(formatTraderActionLabel('SCALE_OUT')).toBe('Trim');
+    expect(formatTraderActionLabel('HOLD')).toBe('Hold');
+    expect(formatTraderActionLabel('STOP_LOSS_RISK')).toBe('Exit Risk');
+    expect(formatTraderActionLabel('WAIT_NO_EDGE')).toBe('Wait');
+
+    const candles = makeHourlySeries(80, 2.0, 0.002);
+    const logit = (p: number) => Math.log(p / (1 - p));
+
+    const makeSubModelFixture = (opts: {
+      cnnBear: boolean;
+      lgbmBear: boolean;
+      analogBear: boolean;
+      drop4: number;
+      drop12: number;
+      drop24: number;
+      upside24: number;
+    }) => {
+      const f = makeFixtureArtifacts();
+      f.cnn.head.weight = f.cnn.head.weight.map(() => Array.from({ length: 48 }, () => 0));
+      f.cnn.head.bias = opts.cnnBear ? [2, 2, 2, -2, 0.08, 0.05] : [-2, -2, -2, 2, 0.08, 0.05];
+      f.lgbm.heads.drop24h = { baseScore: opts.lgbmBear ? 2 : -2, trees: [[[-1, 0, 0, 0]]] };
+      f.analog.states = f.analog.states.map((s) => ({
+        ...s,
+        r24: opts.analogBear ? -40 : 20,
+        md24: opts.analogBear ? -60 : -10,
+        mg24: opts.analogBear ? 15 : 65,
+      }));
+      f.stacker.drop4h = { weights: [0, 0, 0], bias: logit(opts.drop4), temp: 1 };
+      f.stacker.drop12h = { weights: [0, 0, 0], bias: logit(opts.drop12), temp: 1 };
+      f.stacker.drop24h = { weights: [0, 0, 0], bias: logit(opts.drop24), temp: 1 };
+      f.stacker.upside24h = { weights: [0, 0, 0], bias: logit(opts.upside24), temp: 1 };
+      return f;
+    };
+
+    const bannedCopyPattern =
+      /1-Tap|Neural Ensemble|Causal Proof|\b(drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit|tensor)\b/i;
+
+    const unavailable = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles.slice(0, 20),
+    });
+    expect(unavailable.available).toBe(false);
+    expect(unavailable.plainSummary).toBe('Needs 48h of hourly price history for exit levels.');
+    expect(positionPlan(unavailable, 2.0, 1.0).plainSummary).toBe(
+      '+100% · Needs 48h of hourly price history for exit levels.',
+    );
+
+    const bear3 = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: true,
+        analogBear: true,
+        drop4: 0.62,
+        drop12: 0.68,
+        drop24: 0.72,
+        upside24: 0.2,
+      }),
+    });
+    expect(bear3.action).toBe('STOP_LOSS_RISK');
+    expect(bear3.modelBreakdown?.agreementLabel).toBe('3/3 bearish');
+    expect(bear3.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Cut size or protect below \$/);
+    expect(positionPlan(bear3, 2.0, 2.5).plainSummary).toMatch(
+      /^-20% · Cut 100% or stop at \$.*\(\d+\.\d+:1 R:R\)$/,
+    );
+
+    const bear2TakeProfit = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: true,
+        analogBear: false,
+        drop4: 0.45,
+        drop12: 0.58,
+        drop24: 0.68,
+        upside24: 0.25,
+      }),
+    });
+    expect(bear2TakeProfit.action).toBe('TAKE_PROFIT');
+    expect(bear2TakeProfit.modelBreakdown?.agreementLabel).toBe('2/3 bearish');
+    expect(bear2TakeProfit.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Take profit near \$/);
+    expect(positionPlan(bear2TakeProfit, 2.0, 2.0).plainSummary).toMatch(
+      /^Even · Take 40% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+    );
+
+    const bear1ScaleOut = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.4,
+        drop12: 0.5,
+        drop24: 0.56,
+        upside24: 0.35,
+      }),
+    });
+    expect(bear1ScaleOut.action).toBe('SCALE_OUT');
+    expect(bear1ScaleOut.modelBreakdown?.agreementLabel).toBe('Split · bearish tilt');
+    expect(bear1ScaleOut.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Trim near \$/);
+    expect(positionPlan(bear1ScaleOut, 2.0, 2.0).plainSummary).toMatch(
+      /^Even · Trim 30% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+    );
+
+    const bull3 = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: false,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.15,
+        drop12: 0.2,
+        drop24: 0.25,
+        upside24: 0.65,
+      }),
+    });
+    expect(bull3.action).toBe('HOLD');
+    expect(bull3.modelBreakdown?.agreementLabel).toBe('3/3 bullish');
+    expect(bull3.plainSummary).toMatch(/^65% 24h upside vs 25% risk\. Target \$/);
+    expect(positionPlan(bull3, 2.0, 2.0).plainSummary).toMatch(
+      /^Even · Hold · Target \$.* \/ \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+    );
+
+    const bull2 = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.2,
+        drop12: 0.25,
+        drop24: 0.3,
+        upside24: 0.58,
+      }),
+    });
+    expect(bull2.modelBreakdown?.agreementLabel).toBe('2/3 bullish');
+
+    const bull1 = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: true,
+        analogBear: false,
+        drop4: 0.2,
+        drop12: 0.25,
+        drop24: 0.3,
+        upside24: 0.58,
+      }),
+    });
+    expect(bull1.modelBreakdown?.agreementLabel).toBe('Split · bullish tilt');
+
+    const lowConv = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: false,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.15,
+        drop12: 0.2,
+        drop24: 0.25,
+        upside24: 0.25,
+      }),
+    });
+    expect(lowConv.action).toBe('WAIT_NO_EDGE');
+    expect(lowConv.modelBreakdown?.agreementLabel).toBe('Low conviction');
+    expect(lowConv.plainSummary).toMatch(/^Low-conviction range\. Target \$/);
+    expect(positionPlan(lowConv, 2.0, 2.0).plainSummary).toMatch(
+      /^Even · Wait · Target \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+    );
+
+    const splitSignal = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: makeSubModelFixture({
+        cnnBear: true,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.25,
+        drop12: 0.4,
+        drop24: 0.55,
+        upside24: 0.55,
+      }),
+    });
+    expect(splitSignal.action).toBe('WAIT_NO_EDGE');
+    expect(splitSignal.modelBreakdown?.agreementLabel).toBe('Split signals');
+    expect(splitSignal.plainSummary).toMatch(/^Mixed signal \(55% risk \/ 55% upside\)\. Target \$/);
+
+    const safetyCapped = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 3000,
+        rugScoreNormalized: 0.9,
+        lpLockedPct: 50,
+        lpBurned: false,
+        mintAuthorityActive: true,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: true,
+        topRiskFlags: ['Mint authority active'],
+      },
+      artifacts: makeSubModelFixture({
+        cnnBear: false,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.15,
+        drop12: 0.2,
+        drop24: 0.25,
+        upside24: 0.65,
+      }),
+    });
+    expect(safetyCapped.safetyCapApplied).toBe(true);
+    expect(safetyCapped.plainSummary).toMatch(/^Contract risk \(critical contract risk\)\. Exit or set stop near \$/);
+    expect(positionPlan(safetyCapped, 2.0, 2.0).plainSummary).toMatch(
+      /^Safety cap: sell 100% or stop at \$.*$/,
+    );
+
+    for (const f of [
+      unavailable,
+      bear3,
+      bear2TakeProfit,
+      bear1ScaleOut,
+      bull3,
+      bull2,
+      bull1,
+      lowConv,
+      splitSignal,
+      safetyCapped,
+    ]) {
+      expect(f.plainSummary).not.toMatch(bannedCopyPattern);
+      if (f.modelBreakdown) {
+        expect(f.modelBreakdown.agreementLabel).not.toMatch(bannedCopyPattern);
+      }
+      expect(positionPlan(f, 2.0, 1.5).plainSummary).not.toMatch(bannedCopyPattern);
+    }
   });
 });

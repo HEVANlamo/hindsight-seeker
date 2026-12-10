@@ -29,6 +29,7 @@ import { QrScannerModal } from '@/src/components/QrScannerModal'
 import { RiskBreakdownCard } from '@/src/components/RiskBreakdownCard'
 import { RiskReceiptCard } from '@/src/components/RiskReceiptCard'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
+import { WalletSeekerSheet } from '@/src/components/WalletSeekerSheet'
 import { AlertsScreen } from '@/src/screens/AlertsScreen'
 import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
 import { WalletShieldScreen } from '@/src/screens/WalletShieldScreen'
@@ -37,6 +38,7 @@ import { XRayScreen } from '@/src/screens/XRayScreen'
 import { ApiError } from '@/src/services/apiClient'
 import { saveCachedTokenAudit } from '@/src/services/auditCache'
 import type { UseTapCheckShareIntentOptions } from '@/src/services/shareIntent'
+import { TapCheckWidget } from '@/src/widget/TapCheckWidget'
 
 const safeAreaInitialMetrics = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -824,7 +826,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(screen.getByTestId('risk-receipt-card')).toBeTruthy()
       expect(screen.getByText('$JUP')).toBeTruthy()
       expect(screen.getByText('JUPyiw...NsDvCN')).toBeTruthy()
-      expect(screen.getByText('$1,000 Exit Reality')).toBeTruthy()
+      expect(screen.getByText('Est. Receive ($1,000)')).toBeTruthy()
       expect(screen.getByText(/\$996\.03 • -0\.40% slip/)).toBeTruthy()
       expect(screen.getByText('Liquidity')).toBeTruthy()
       expect(screen.getByText('Top-10')).toBeTruthy()
@@ -1499,7 +1501,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(mocks.triggerSelectionHaptic).not.toHaveBeenCalled()
       await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
       expect(await screen.findByTestId('trade-guard-result')).toBeTruthy()
-      expect(screen.getByText(/Blocked by Price Guard/)).toBeTruthy()
+      expect(screen.getByText(/Blocked \(>3% spread\)/)).toBeTruthy()
       expect(mocks.executeMainnetSafeSwap).not.toHaveBeenCalled()
     })
 
@@ -2015,7 +2017,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(await alertsScreen.findByTestId('alert-limit-banner')).toBeTruthy()
       await fireEvent.press(alertsScreen.getByTestId('open-create-alert-sheet'))
       expect(
-        alertsScreen.getByText('Monitor price, liquidity, or Hindsight risk score'),
+        alertsScreen.getByText('Price, liquidity, or safety score'),
       ).toBeTruthy()
 
       mocks.walletState.connected = true
@@ -2181,7 +2183,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         '4h 2/2 · 24h 1/1',
       )
 
-      expect(within(screen.getByTestId('track-action-tr-1')).getByText('TAKE PROFIT')).toBeTruthy()
+      expect(within(screen.getByTestId('track-action-tr-1')).getByText('Take Profit')).toBeTruthy()
       expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
       expect(screen.getByTestId('track-grade-tr-1')).toBeTruthy()
       expect(screen.getByTestId('track-sha-tr-1')).toBeTruthy()
@@ -2190,16 +2192,16 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(within(screen.getByTestId('track-grade-4h-tr-1')).getByText(/4h HIT · -4\.20%/)).toBeTruthy()
       expect(within(screen.getByTestId('track-grade-24h-tr-1')).getByText(/24h HIT · -9\.80%/)).toBeTruthy()
 
-      expect(within(screen.getByTestId('track-action-tr-2')).getByText('STOP-LOSS RISK')).toBeTruthy()
+      expect(within(screen.getByTestId('track-action-tr-2')).getByText('Exit Risk')).toBeTruthy()
       expect(within(screen.getByTestId('track-agree-tr-2')).getByText('2/3 Agree')).toBeTruthy()
       expect(within(screen.getByTestId('track-grade-4h-tr-2')).getByText(/4h HIT · -5\.00%/)).toBeTruthy()
       expect(within(screen.getByTestId('track-grade-24h-pending-tr-2')).getByText('24h Pending')).toBeTruthy()
 
-      expect(within(screen.getByTestId('track-action-tr-3')).getByText('SCALE OUT')).toBeTruthy()
+      expect(within(screen.getByTestId('track-action-tr-3')).getByText('Trim')).toBeTruthy()
       expect(within(screen.getByTestId('track-agree-tr-3')).getByText('1/3 Agree')).toBeTruthy()
     })
 
-    it('WatchScreen shows exact distance to TP/SL and renders one-tap Sell Now when close or hit', async () => {
+    it('WatchScreen shows exact distance to Target/Stop and renders Sell CTA when close or hit', async () => {
       const tpCloseRule: AlertRule = {
         id: 'w-tp-close',
         walletAddress: SAMPLE_MINTS.SOL,
@@ -2235,11 +2237,11 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(await screen.findByTestId('watch-distance-w-tp-close')).toBeTruthy()
       await waitFor(() => {
         expect(
-          within(screen.getByTestId('watch-distance-w-tp-close')).getByText('+2.4% to TP'),
+          within(screen.getByTestId('watch-distance-w-tp-close')).getByText('+2.4% to Target'),
         ).toBeTruthy()
       })
       expect(
-        within(screen.getByTestId('watch-distance-w-sl-far')).getByText('-8.0% to SL'),
+        within(screen.getByTestId('watch-distance-w-sl-far')).getByText('-8.0% to Stop'),
       ).toBeTruthy()
 
       expect(screen.getByTestId('watch-sell-now-w-tp-close')).toBeTruthy()
@@ -2247,6 +2249,139 @@ describe('Gate 4 UI & Contract Tests', () => {
 
       await fireEvent.press(screen.getByTestId('watch-sell-now-w-tp-close'))
       expect(await screen.findByTestId('pretrade-guard-sheet')).toBeTruthy()
+    })
+
+    it('contains zero legacy branding and zero banned AI-slop phrases across secondary screens, sheets, nav, and widget', async () => {
+      const sampleJup = buildSampleAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+      mocks.getTokenAudit.mockResolvedValue(sampleJup)
+
+      mocks.getTrackRecord.mockResolvedValueOnce({
+        totalLocked: 1,
+        graded4hCount: 1,
+        graded24hCount: 0,
+        hits4h: 1,
+        hits24h: 0,
+        winRate4hPct: 100,
+        winRate24hPct: null,
+        overallWinRatePct: 100,
+        updatedAt: '2026-12-10T06:00:00.000Z',
+        recentEntries: [],
+      })
+      mocks.listAlerts.mockResolvedValue({
+        walletAddress: SAMPLE_MINTS.SOL,
+        tier: 'FREE',
+        maxRules: 3,
+        rules: [],
+      })
+
+      const preTrade = await wrapSafe(
+        <PreTradeGuardSheet
+          visible
+          mint={SAMPLE_MINTS.JUP}
+          symbol="JUP"
+          riskScore={88}
+          decimals={6}
+          priceUsd={1.5}
+          onClose={vi.fn()}
+        />,
+      )
+      const walletSheet = await wrapSafe(
+        <WalletSeekerSheet
+          visible
+          onClose={vi.fn()}
+          verification={null}
+          onVerificationChange={vi.fn()}
+        />,
+      )
+      const trackScreen = await wrapSafe(<TrackRecordScreen />)
+      expect(await trackScreen.findByTestId('track-record-header')).toBeTruthy()
+      const watchScreen = await wrapSafe(<WatchScreen />)
+      expect(await watchScreen.findByTestId('watch-empty-state')).toBeTruthy()
+      const alertsScreen = await wrapSafe(<AlertsScreen />)
+      await waitFor(() => expect(mocks.listAlerts).toHaveBeenCalled())
+      const tabBar = await wrapSafe(<FloatingTabBar activeIndex={0} />)
+      const receiptCard = await wrapSafe(<RiskReceiptCard audit={sampleJup} />)
+      const widgetTree = TapCheckWidget({
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          name: 'Jupiter',
+          priceUsd: 1.5,
+          priceChange24hPct: 4.5,
+          riskScore: 88,
+          overallStatus: 'SAFE',
+          neuralAction: 'TAKE_PROFIT',
+          tp1Usd: 1.62,
+          slUsd: 1.35,
+          updatedAt: '2026-12-10T06:00:00.000Z',
+        },
+      })
+
+      const collectWidgetText = (node: unknown, out: string[] = []): string[] => {
+        if (!node || typeof node !== 'object') return out
+        if (Array.isArray(node)) {
+          for (const item of node) collectWidgetText(item, out)
+          return out
+        }
+        const el = node as { props?: { text?: unknown; children?: unknown } }
+        if (typeof el.props?.text === 'string') out.push(el.props.text)
+        if (el.props?.children) collectWidgetText(el.props.children, out)
+        return out
+      }
+
+      const bannedPatterns = [
+        /\bTapCheck\b/i,
+        /\bRisk X-Ray\b/i,
+        /\bWallet Shield\b/i,
+        /1-Tap Position Plan/i,
+        /\b1-Tap\b/i,
+        /\bone-tap\b/i,
+        /Neural Ensemble/i,
+        /Causal Proof/i,
+        /Quant Ensemble/i,
+        /Exit Reality/i,
+      ]
+
+      const renderedBlobs = [
+        collectVisibleText(preTrade.toJSON()).join('\n'),
+        collectVisibleText(walletSheet.toJSON()).join('\n'),
+        collectVisibleText(trackScreen.toJSON()).join('\n'),
+        collectVisibleText(watchScreen.toJSON()).join('\n'),
+        collectVisibleText(alertsScreen.toJSON()).join('\n'),
+        collectVisibleText(tabBar.toJSON()).join('\n'),
+        collectVisibleText(receiptCard.toJSON()).join('\n'),
+        collectWidgetText(widgetTree).join('\n'),
+      ]
+
+      for (const blob of renderedBlobs) {
+        for (const pattern of bannedPatterns) {
+          expect(blob).not.toMatch(pattern)
+        }
+      }
+
+      const ownedSourcePaths = [
+        '../src/screens/TrackRecordScreen.tsx',
+        '../src/screens/WatchScreen.tsx',
+        '../src/screens/AlertsScreen.tsx',
+        '../src/components/PreTradeGuardSheet.tsx',
+        '../src/components/WalletSeekerSheet.tsx',
+        '../src/components/FloatingTabBar.tsx',
+        '../src/components/RiskReceiptCard.tsx',
+        '../src/widget/TapCheckWidget.tsx',
+      ]
+
+      for (const rel of ownedSourcePaths) {
+        const raw = fs.readFileSync(path.resolve(__dirname, rel), 'utf8')
+        const sanitized = raw
+          .replace(/@tapcheck\/[a-z0-9_-]+/gi, '')
+          .replace(/tapcheck:\/\//gi, '')
+          .replace(/\b(?:use|handle|register|refresh|Use)TapCheck[A-Za-z0-9_]*\b/g, '')
+          .replace(/\bTapCheck[A-Z][A-Za-z0-9_]*\b/g, '')
+          .replace(/\.exitReality\b/g, '')
+        for (const pattern of bannedPatterns) {
+          expect(sanitized).not.toMatch(pattern)
+        }
+      }
     })
   })
 })

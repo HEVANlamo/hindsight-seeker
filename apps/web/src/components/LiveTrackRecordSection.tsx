@@ -61,7 +61,9 @@ function GradeBadge({
         : 'border-[#CBD5E1] bg-[#F1F5F9] text-[#475569]';
 
   return (
-    <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${tone}`}>
+    <span
+      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${tone}`}
+    >
       {grade === 'HIT' ? (
         <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
       ) : grade === 'MISS' ? (
@@ -130,41 +132,40 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
   return (
     <section
       id="track-record"
-      className="scroll-mt-16 border-b border-[#DCE5F2]/80 bg-white/55 py-16 sm:py-24"
+      className="scroll-mt-16 border-b border-[#E2E8F0] bg-white py-16 sm:py-20"
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="max-w-[66ch]">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3 py-1 text-xs font-semibold text-[#0062CC]">
+          <div className="max-w-[60ch]">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-[#F7F9FC] px-3 py-1 text-xs font-semibold text-[#0062CC]">
               <ShieldCheck className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
-              <span>Public SHA-256 Prediction Ledger</span>
+              <span>SHA-256 Ledger</span>
             </div>
-            <h2 className="mt-3 font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
-              Live verified track record, graded every 5 minutes.
+            <h2 className="mt-3 font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
+              Public track record, graded every 5 minutes.
             </h2>
-            <p className="mt-3 text-[16px] leading-[1.65] text-[#4B5565]">
-              Every forecast locks a timestamped SHA-256 receipt (and optional Solana Memo proof)
-              before outcomes are graded automatically against live CoinGecko spot prices at 4h and
-              24h. Click any token to inspect its live forecast above.
+            <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
+              Every call locks a timestamped SHA-256 receipt before 4h and 24h prices are graded
+              automatically against CoinGecko spot.
             </p>
           </div>
 
           <button
             type="button"
             onClick={() => setReloadNonce((n) => n + 1)}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3.5 py-2 text-xs font-semibold text-[#0B1220] shadow-2xs transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-3.5 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#007AFF]' : ''}`} aria-hidden="true" />
             <span className="tabular-nums">
-              {loading ? 'Syncing Ledger' : `Updated ${formatUpdatedTime(data?.updatedAt)}`}
+              {loading ? 'Syncing' : `Updated ${formatUpdatedTime(data?.updatedAt)}`}
             </span>
           </button>
         </div>
 
         {/* Summary KPI Strip */}
         <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="sunlit-glass rounded-[22px] p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Live Verified Win Rate</div>
+          <div className="sunlit-glass rounded-2xl p-5">
+            <div className="text-xs font-semibold text-[#64748B]">Win Rate</div>
             <div
               data-testid="track-record-win-rate"
               className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#15803D]"
@@ -173,44 +174,44 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                 ? `${data.overallWinRatePct.toFixed(1)}%`
                 : 'Tracking'}
             </div>
-            <div className="tabular-nums mt-1 text-xs text-[#4B5565]">
+            <div className="tabular-nums mt-1 text-xs text-[#64748B]">
               {data
                 ? `4h ${data.hits4h}/${data.graded4hCount} · 24h ${data.hits24h}/${data.graded24hCount}`
-                : 'Awaiting first 4h/24h resolution'}
+                : 'Awaiting 4h/24h resolution'}
             </div>
           </div>
 
-          <div className="sunlit-glass rounded-[22px] p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Graded Predictions</div>
+          <div className="sunlit-glass rounded-2xl p-5">
+            <div className="text-xs font-semibold text-[#64748B]">Graded</div>
             <div
               data-testid="track-record-graded-count"
               className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#0B1220]"
             >
               {data ? gradedEntriesCount : '--'}
             </div>
-            <div className="mt-1 text-xs text-[#4B5565]">4h & 24h resolved outcomes</div>
+            <div className="mt-1 text-xs text-[#64748B]">4h & 24h resolved</div>
           </div>
 
-          <div className="sunlit-glass rounded-[22px] p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Active Tracked</div>
+          <div className="sunlit-glass rounded-2xl p-5">
+            <div className="text-xs font-semibold text-[#64748B]">Active</div>
             <div
               data-testid="track-record-active-count"
               className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#007AFF]"
             >
               {data ? activeTrackedCount : '--'}
             </div>
-            <div className="mt-1 text-xs text-[#4B5565]">Locked receipts awaiting window</div>
+            <div className="mt-1 text-xs text-[#64748B]">Awaiting horizon window</div>
           </div>
 
-          <div className="sunlit-glass rounded-[22px] p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Total Checks Logged</div>
+          <div className="sunlit-glass rounded-2xl p-5">
+            <div className="text-xs font-semibold text-[#64748B]">Total Logged</div>
             <div
               data-testid="track-record-total-count"
               className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#0B1220]"
             >
               {data ? data.totalLocked : '--'}
             </div>
-            <div className="mt-1 text-xs text-[#4B5565]">SHA-256 timestamped entries</div>
+            <div className="mt-1 text-xs text-[#64748B]">SHA-256 receipts</div>
           </div>
         </div>
 
@@ -232,8 +233,8 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                   onClick={() => setFilter(pill.id)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                     active
-                      ? 'bg-[#0B1220] text-white shadow-2xs'
-                      : 'border border-[#DCE5F2] bg-white text-[#4B5565] hover:border-[#007AFF]/40 hover:text-[#0B1220]'
+                      ? 'bg-[#0B1220] text-white'
+                      : 'border border-[#E2E8F0] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
                   }`}
                 >
                   {pill.label}
@@ -246,7 +247,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             href={COINGECKO_API_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-xs font-semibold text-[#4B5565] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
+            className="text-xs font-semibold text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
           >
             Data powered by CoinGecko
           </a>
@@ -255,8 +256,8 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
         {/* Loading / Error / Entries */}
         {loading && !data && (
           <div data-testid="track-record-loading" className="mt-5 space-y-3" aria-busy="true">
-            <div className="h-24 animate-pulse rounded-2xl bg-[#E7EDF6]/75" />
-            <div className="h-24 animate-pulse rounded-2xl bg-[#E7EDF6]/75" />
+            <div className="h-24 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
+            <div className="h-24 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
           </div>
         )}
 
@@ -271,7 +272,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                 <h3 className="text-sm font-bold text-[#0B1220]">
                   Could not load live prediction ledger
                 </h3>
-                <p className="mt-1 text-sm text-[#4B5565]">{error}</p>
+                <p className="mt-1 text-sm text-[#475569]">{error}</p>
                 <button
                   type="button"
                   onClick={() => setReloadNonce((n) => n + 1)}
@@ -288,8 +289,8 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
         {data && (
           <div data-testid="track-record-list" className="mt-5 space-y-3">
             {filteredEntries.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-[#DCE5F2] bg-white/80 p-6 text-center text-sm text-[#64748B]">
-                No {filter === 'all' ? '' : `${filter} `}predictions in the current window yet.
+              <div className="rounded-2xl border border-dashed border-[#DCE5F2] bg-[#FAFBFD] p-6 text-center text-sm text-[#64748B]">
+                No {filter === 'all' ? '' : `${filter} `}predictions in this window yet.
               </div>
             ) : (
               filteredEntries.map((entry) => {
@@ -332,8 +333,8 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                           {formatEnsembleActionLabel(entry.action)}
                         </span>
 
-                        <span className="rounded-full border border-[#DCE5F2] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4B5565] tabular-nums">
-                          {entry.agreementCount}/3 Agree
+                        <span className="rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-2 py-0.5 text-[11px] font-semibold text-[#475569] tabular-nums">
+                          {entry.agreementCount}/3 agree
                         </span>
 
                         <span className="text-xs text-[#64748B] tabular-nums">
@@ -341,19 +342,19 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                         </span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#4B5565] tabular-nums">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569] tabular-nums">
                         <span>
-                          Entry: <strong className="text-[#0B1220]">{formatUsd(entry.entryPriceUsd)}</strong>
+                          Entry <strong className="text-[#0B1220]">{formatUsd(entry.entryPriceUsd)}</strong>
                         </span>
-                        <span>24h Drop Risk: {entry.dropProb24hPct.toFixed(1)}%</span>
-                        {entry.tp1Usd !== null && <span>TP1 {formatUsd(entry.tp1Usd)}</span>}
-                        {entry.slUsd !== null && <span>SL {formatUsd(entry.slUsd)}</span>}
+                        <span>24h Risk {entry.dropProb24hPct.toFixed(1)}%</span>
+                        {entry.tp1Usd !== null && <span>Target {formatUsd(entry.tp1Usd)}</span>}
+                        {entry.slUsd !== null && <span>Stop {formatUsd(entry.slUsd)}</span>}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <span
                           title={entry.receiptSha256}
-                          className="rounded-md border border-[#DCE5F2] bg-[#FAFBFD] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4B5565]"
+                          className="rounded-md border border-[#E2E8F0] bg-[#FAFBFD] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#475569]"
                         >
                           SHA-256: {entry.receiptSha256.slice(0, 12)}…
                         </span>

@@ -38,54 +38,43 @@ release:
   catalog:
     en-US:
       name: Hindsight
-      short_description: 3-model Solana exit forecasts, Jupiter sell guard, TP/SL alerts & widget.
+      short_description: Solana exit targets, 24h risk odds, Jupiter sell quotes & TP/SL alerts.
       long_description: |
-        Hindsight is a profit-first Solana exit intelligence app for Seeker.
-        Powered by CoinGecko Pro & Onchain market telemetry fused with a
-        3-model quant ensemble running in < 15ms on Cloudflare Workers,
-        Hindsight gives you actionable Take-Profit and Stop-Loss zones,
-        verified historical proof, and one-tap Jupiter sell execution.
+        Hindsight gives Solana traders clear exit levels on Seeker: live Target
+        and Stop zones, calibrated 24h Risk and 24h Upside odds, and real
+        Jupiter net receive quotes in under 15ms.
 
         Key Features:
-        - Tab 1 — Forecast (3-Model Quant Ensemble): Combines a PyTorch 1D-CNN +
-          ResMLP, LightGBM, and Top-50 Historical Analog k-NN through a
-          Validation-calibrated meta-stacker with a deterministic RugCheck hard
-          safety cap. View 4h, 12h, and 24h drop risk & 24h upside
-          probabilities, model agreement, and an interactive chart with shaded
-          TP1-TP2 (green) and SL (red) zones plus a pulsing Live Price dot and
-          2-way draggable target rail.
-        - 1-Tap Position Plan & 4 Proof Tiles: Enter your cost basis with
-          one tap (-20%, Even, +50%, 2x, or Custom Entry) for personalized
-          TP/SL guidance, backed by 4 proof tiles: Historical Analogs &
-          per-token hit rate, Jupiter $1k/$5k/$25k Exit Reality slippage,
-          RugCheck LP safety + CoinGecko Pro Top-10 holder concentration, and
-          DexScreener 5m vs. 1h buy/sell flow with Paid Boost detection.
-        - True Mainnet Safe Sell & Devnet Proof Test: Execute real Mainnet
-          Token -> USDC or Token -> SOL swaps via Jupiter with 25%, 50%, and
-          100% wallet-balance sizing and pre-trade spread/impact protection, or
-          sign a 0-SOL Devnet Proof Test memo.
-        - Tab 2 — Track Record (Live SHA-256 Proof): Inspect live verified win
-          rate, graded vs. pending predictions, SHA-256 forecast receipts, and
-          realized HIT/MISS outcomes graded automatically every 5 minutes, or
-          lock a prediction on-chain via Solana Memo.
-        - Tab 3 — Alerts & Seeker Home Widget: Set TP/SL push alerts backed by
-          a 5-minute Cloudflare Workers cron (Expo Push) with 2-way sync to the
-          Sunlit Porcelain Android Home Widget showing live exit targets.
-        - Seeker-Native Identity & Share Intent: Connect via Seeker Connect or
-          Mobile Wallet Adapter, verify Ed25519 SIWS + Seeker Genesis Token
-          (SGT) and .skr domains in the Wallet & Seeker sheet, or share any
-          Solana token link or QR straight into Forecast.
+        - Tab 1 — Forecast: See a clear Sell, Trim, Hold, or Wait signal with
+          4h, 12h, and 24h risk and upside probabilities, model agreement, and an
+          interactive chart with Target (green) and Stop (red) zones plus a
+          draggable target rail.
+        - Entry & Market Context: Set your Entry (-20%, Even, +50%, 2x, or
+          custom price) for tailored Target and Stop levels, backed by past
+          analog win rates, RugCheck LP and mint/freeze checks, CoinGecko Pro
+          Top-10 holder concentration, and 5m vs. 1h DexScreener order flow.
+        - Jupiter Sell & Devnet Test: Check live $1k, $5k, and $25k Est.
+          Receive quotes after slippage, execute Mainnet Sell (Token -> USDC or
+          Token -> SOL at 25%, 50%, or 100%) with pre-trade spread and price
+          impact checks, or sign a 0-SOL Devnet test memo.
+        - Tab 2 — Track Record: Public SHA-256 forecast ledger graded every 5
+          minutes against live CoinGecko prices (HIT / MISS / Tracking), with
+          optional Solana Memo receipts.
+        - Tab 3 — Alerts & Home Widget: Background TP/SL push alerts (Expo
+          Push) synced with the Seeker home-screen widget showing live targets.
+        - Seeker Native: Seeker Connect & Mobile Wallet Adapter, Ed25519 SIWS +
+          Seeker Genesis Token (SGT) and .skr domain resolution, plus Android
+          Share Intent from any Solana token link or QR code.
 
         Data powered by CoinGecko & GeckoTerminal.
       new_in_version: |
-        Hindsight v5.0.0 introduces a focused 3-tab architecture (Forecast,
-        Track Record, Alerts) powered by a live 3-model quant ensemble (PyTorch
-        1D-CNN + ResMLP, LightGBM, Top-50 Historical Analog k-NN) with
-        shaded TP1-TP2 and SL chart zones, 1-Tap Position Plan (-20%, Even,
-        +50%, 2x, Custom Entry), 4 Proof Tiles, True Mainnet Safe Sell (Token ->
-        USDC/SOL via Jupiter with 25%/50%/100% sizing), persisted custom coins,
-        live SHA-256 Track Record with 5m auto-grading and Solana Memo sealing,
-        Expo Push TP/SL alerts, and the Hindsight Home Widget.
+        Hindsight v5.0.0 introduces a 3-tab layout (Forecast, Track Record,
+        Alerts) with calibrated 24h Risk and 24h Upside forecasts, interactive
+        Target and Stop chart zones, Entry presets (-20%, Even, +50%, 2x,
+        custom), live Jupiter $1k/$5k/$25k Est. Receive quotes, Mainnet Sell
+        (Token -> USDC/SOL at 25%/50%/100%), persisted custom coins, a
+        5-minute auto-graded SHA-256 Track Record with Solana Memo receipts,
+        Expo Push TP/SL alerts, and the Seeker home-screen widget.
       saga_features: >-
         Seeker Connect, Mobile Wallet Adapter, Seeker Genesis Token (SGT) SIWS
         verification, .skr domain resolution, Android Share Intent, Android Home
@@ -111,20 +100,20 @@ license:
 solana_mobile_dapp_publisher_portal:
   google_store_package: ""
   testing_instructions: |
-    1. Launch Hindsight to Tab 1 (Forecast). Tap quick tokens (SOL, JUP, WIF,
-       BONK), open "+ Any Coin" (search or QR scan) to persist a custom token,
+    1. Launch Hindsight to Tab 1 (Forecast). Switch quick tokens (SOL, JUP, WIF,
+       BONK), open "+ Add" (search or QR scan) to persist a custom token,
        or share a Solana token URL via Android Share Intent to open Forecast
        directly for that mint.
-    2. Inspect the 3-Model Ensemble card (Action Pill, Model Agreement, 4h/12h/24h
-       probabilities), scrub the chart showing shaded TP1-TP2 / SL zones and
-       the pulsing Live Price dot, switch Position Plan presets (-20%, Even,
-       +50%, 2x, Custom Entry), and review the 4 Proof Tiles (Analogs, Jupiter
-       $1k/$5k/$25k Exit Reality, CoinGecko Pro + RugCheck, DexScreener 5m/1h).
+    2. Review the exit signal (Sell, Trim, Hold, or Wait), 4h/12h/24h odds,
+       and model agreement. Scrub the chart showing Target and Stop zones,
+       switch Entry presets (-20%, Even, +50%, 2x, Custom), and inspect Jupiter
+       $1k/$5k/$25k Est. Receive slippage, RugCheck + CoinGecko Pro holder
+       safety, historical analogs, and 5m/1h DexScreener flow.
     3. Open the top-right Wallet & Seeker sheet to connect MWA/Seeker Connect,
        run Ed25519 SIWS + SGT verification, and switch Mainnet/Devnet clusters.
-       Tap "Sell Now (Jupiter Guard)" to verify Token -> USDC/SOL sell quotes
-       with 25%/50%/100% sizing or run "Devnet Proof Test (0 SOL)".
-    4. Swipe to Tab 2 (Track Record) to view live SHA-256 prediction receipts,
-       filter All/Graded/Pending, tap "Lock On-Chain (Solana Memo)", or tap any
-       row to jump back to Forecast. Swipe to Tab 3 (Alerts) to create a TP/SL
+       Tap Sell to verify Token -> USDC/SOL quotes with 25%/50%/100% sizing or
+       run the 0-SOL Devnet test.
+    4. Swipe to Tab 2 (Track Record) to view live SHA-256 receipts, filter
+       All/Graded/Pending, tap "Verify On-Chain", or tap any row
+       to jump back to Forecast. Swipe to Tab 3 (Alerts) to create a TP/SL
        push alert and confirm the Hindsight Home Widget updates with the target.

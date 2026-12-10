@@ -1,5 +1,6 @@
 import {
-  BrainCircuit,
+  ArrowRight,
+  BarChart3,
   Check,
   Copy,
   ExternalLink,
@@ -17,12 +18,12 @@ interface ProofItem {
   readonly title: string;
   readonly detail: string;
   readonly stack: string;
-  readonly icon: 'brain' | 'key' | 'server' | 'memo';
+  readonly icon: 'model' | 'key' | 'server' | 'memo';
 }
 
 const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
   version: '1.0.0',
-  trainedAt: '2026-12-10T08:46:02.697384+00:00',
+  trainedAt: '2026-12-10T15:48:35.830729+00:00',
   datasetStats: {
     poolsCount: 94,
     samplesTotal: 174582,
@@ -33,10 +34,10 @@ const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
   },
   testMetrics: {
     auc: {
-      drop4h: { cnn: 0.7438, lgbm: 0.7672, analog: 0.7179, ensemble: 0.7655 },
-      drop12h: { cnn: 0.7139, lgbm: 0.7188, analog: 0.6924, ensemble: 0.7182 },
+      drop4h: { cnn: 0.7438, lgbm: 0.7794, analog: 0.7179, ensemble: 0.7757 },
+      drop12h: { cnn: 0.7139, lgbm: 0.7188, analog: 0.6924, ensemble: 0.719 },
       drop24h: { cnn: 0.6745, lgbm: 0.6937, analog: 0.6618, ensemble: 0.6908 },
-      upside24h: { cnn: 0.7581, lgbm: 0.7853, analog: 0.7557, ensemble: 0.7814 },
+      upside24h: { cnn: 0.7581, lgbm: 0.7853, analog: 0.7557, ensemble: 0.7823 },
     },
     brierUncalibrated: 0.1929,
     brierCalibrated: 0.1925,
@@ -65,12 +66,12 @@ const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
         exitRatePct: 3.27,
       },
       ensembleExit: {
-        meanReturn24hPct: 0.1941,
-        stdReturn24hPct: 9.1585,
-        riskAdjRatio: 0.0212,
+        meanReturn24hPct: 0.1968,
+        stdReturn24hPct: 9.1611,
+        riskAdjRatio: 0.0215,
         p10Return24hPct: -7.5108,
         severeLoss5PctRate: 15.46,
-        exitRatePct: 4.32,
+        exitRatePct: 4.27,
       },
     },
   },
@@ -104,6 +105,37 @@ interface BacktestHighlight {
   readonly note: string;
 }
 
+interface PipelineStage {
+  readonly step: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly detail: string;
+}
+
+const PIPELINE_STAGES: readonly PipelineStage[] = [
+  {
+    step: '1. Market Inputs',
+    title: 'Price, volume, liquidity & order flow',
+    summary:
+      'Reads the past 48–72 hours of hourly candles, pool depth, $1k–$25k Jupiter slippage, buy/sell flow, and SOL market regime.',
+    detail: 'Raw Solana features updated live',
+  },
+  {
+    step: '2. Risk & Price Model',
+    title: 'Three independent checks combined',
+    summary:
+      'A 1D-CNN reads recent chart shape, LightGBM + XGBoost decision trees check liquidity and momentum rules, and Historical Analogs compare the 50 closest past setups.',
+    detail: 'Calibrated into real drop & upside odds',
+  },
+  {
+    step: '3. Actionable Exit Plan',
+    title: 'Clear action, target & stop',
+    summary:
+      'Converts those probabilities into 24h Risk, Target, Stop, and a direct Take Profit, Trim, Hold, Exit Risk, or Wait call with a SHA-256 receipt.',
+    detail: 'Direct Jupiter swap execution',
+  },
+];
+
 interface EndpointOption {
   readonly id: string;
   readonly label: string;
@@ -123,21 +155,21 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     label: '/api/model/metrics',
     path: '/api/model/metrics',
     description:
-      'Live deployed 3-model ensemble dataset stats, out-of-sample ROC-AUC, calibration, and after-slippage PnL backtest JSON.',
+      'Dataset stats, out-of-sample ROC-AUC, calibration, and after-slippage PnL backtest JSON.',
   },
   {
     id: 'jup-audit',
     label: '/api/token/JUP.../audit',
     path: '/api/token/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/audit',
     description:
-      'Live Jupiter (JUP) 3-model ensemble forecast, TP/SL zones, multi-size $1k/$5k/$25k exit reality, RugCheck, and DexScreener flow.',
+      'Live Jupiter (JUP) forecast, Target/Stop zones, $1k/$5k/$25k Jupiter quotes, RugCheck, and order flow.',
   },
   {
     id: 'track-record',
     label: '/api/predictions/track-record',
     path: '/api/predictions/track-record',
     description:
-      'Live public SHA-256 prediction ledger graded every 5 minutes against CoinGecko spot prices.',
+      'Public SHA-256 prediction ledger graded every 5 minutes against CoinGecko spot prices.',
   },
   {
     id: 'radar',
@@ -151,8 +183,8 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
 function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
   const cls = 'h-5 w-5 text-[#007AFF]';
   switch (kind) {
-    case 'brain':
-      return <BrainCircuit className={cls} aria-hidden="true" />;
+    case 'model':
+      return <BarChart3 className={cls} aria-hidden="true" />;
     case 'key':
       return <KeyRound className={cls} aria-hidden="true" />;
     case 'server':
@@ -241,10 +273,10 @@ export function ArchitectureProofStrip() {
       {
         label: '24h Upside ROC-AUC',
         value: upside24h.toFixed(4),
-        note: `Stacked ensemble across ${datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools (${datasetStats.samplesTotal.toLocaleString('en-US')} states)`,
+        note: `${datasetStats.poolsCount.toLocaleString('en-US')} Solana pools · ${datasetStats.samplesTotal.toLocaleString('en-US')} hourly states`,
       },
       {
-        label: '3/3 High-Conviction Precision',
+        label: '3/3 Agreement Precision',
         value: `${precision.toFixed(2)}%`,
         note: `${count.toLocaleString('en-US')} signals vs ${baseRate.toFixed(2)}% base (${lift.toFixed(1)}x lift) · Calibrated Brier ${brierCal.toFixed(4)} · ECE ${eceCal.toFixed(4)}`,
       },
@@ -259,30 +291,30 @@ export function ArchitectureProofStrip() {
   const proofItems: readonly ProofItem[] = useMemo(
     () => [
       {
-        title: '3-Model Quant Ensemble',
+        title: 'Calibrated Multi-Model Stack',
         detail:
-          'PyTorch 1D-CNN + ResMLP, LightGBM, and Top-50 Historical Analogs fused via a calibrated meta-stacker.',
+          '1D-CNN, LightGBM + XGBoost, and Historical Analogs combined into calibrated drop and upside probabilities.',
         stack: `drop4h AUC ${testMetrics.auc.drop4h.ensemble.toFixed(4)} · upside24h AUC ${testMetrics.auc.upside24h.ensemble.toFixed(4)} · 3/3 precision ${testMetrics.highConviction3of3PrecisionPct.toFixed(2)}%`,
-        icon: 'brain',
+        icon: 'model',
       },
       {
-        title: 'Multi-Source Edge Fusion',
+        title: 'Live Edge Telemetry',
         detail:
-          'CoinGecko Pro Onchain OHLCV, Jupiter $1k/$5k/$25k quotes, RugCheck LP safety, and DexScreener 5m/1h flow run in < 15ms on Cloudflare Workers.',
-        stack: 'Cloudflare Workers · KV Stale Fallback · 5m Grading Cron',
+          'CoinGecko Pro OHLCV, Jupiter $1k/$5k/$25k quotes, RugCheck LP safety, and DexScreener order flow run on Cloudflare Workers.',
+        stack: 'Cloudflare Workers · KV Fallback · 5m Grading Cron',
         icon: 'server',
       },
       {
-        title: '0 Leaked Secrets in APK',
+        title: 'Zero Keys in APK',
         detail:
-          'Built on the official Solana Mobile Expo Kit with MWA + Seeker SGT SIWS; automated scanner verifies zero private keys or RPC secrets ship in the binary.',
+          'Built on Solana Mobile Expo Kit with MWA + Seeker SGT SIWS; automated scanner verifies zero private keys or RPC secrets ship in the binary.',
         stack: 'scripts/verify_no_leaked_keys.mjs · @solana/kit v8',
         icon: 'key',
       },
       {
-        title: 'SHA-256 + Solana Memo Proof',
+        title: 'SHA-256 + Memo Proof',
         detail:
-          'Every forecast locks a deterministic SHA-256 receipt with optional Solana Memo attestation and 300 bps Jupiter Mainnet Safe Sell spread protection.',
+          'Every call locks a deterministic SHA-256 receipt with optional Solana Memo attestation and 300 bps Jupiter spread protection.',
         stack: '@solana-program/memo · Verifiable Solscan Receipts',
         icon: 'memo',
       },
@@ -358,22 +390,20 @@ export function ArchitectureProofStrip() {
   };
 
   return (
-    <section id="architecture" className="scroll-mt-16 border-t border-[#DCE5F2]/80 py-16 sm:py-24">
+    <section id="architecture" className="scroll-mt-16 border-t border-[#E2E8F0] py-16 sm:py-20">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="max-w-[68ch]">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
-              3-Model Quant Ensemble & verifiable edge architecture.
-            </h2>
-          </div>
+        <div className="max-w-[66ch]">
+          <h2 className="font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
+            How it works & backtest results.
+          </h2>
           <p
             data-testid="architecture-dataset-summary"
-            className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]"
+            className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]"
           >
-            Trained with strict {datasetStats.purgeGapHours}-hour purged walk-forward splits on{' '}
+            Trained with {datasetStats.purgeGapHours}-hour purged walk-forward splits across{' '}
             {datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools and{' '}
             {datasetStats.samplesTotal.toLocaleString('en-US')} hourly market states — zero
-            lookahead, zero client keys, and inspectable live below.
+            lookahead, zero client keys.
             {metricsSyncedLive && (
               <span className="ml-2 inline-flex items-center rounded-full bg-[#DCFCE7] px-2 py-0.5 text-[11px] font-semibold text-[#15803D]">
                 Live Model Sync · v{modelMetrics.version}
@@ -382,39 +412,78 @@ export function ArchitectureProofStrip() {
           </p>
         </div>
 
+        {/* Plain-Language 3-Step Prediction Pipeline */}
+        <div
+          data-testid="model-pipeline-flow"
+          className="sunlit-glass mt-8 rounded-[22px] p-5 sm:p-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6ECF5] pb-3.5">
+            <span className="font-[family-name:var(--font-display)] text-sm font-bold text-[#0B1220]">
+              From Market Data to Exit Plan
+            </span>
+            <span className="inline-flex flex-wrap items-center gap-1.5 text-xs font-medium text-[#64748B]">
+              <span>Market features</span>
+              <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
+              <span>Calibrated risk & upside</span>
+              <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
+              <span>Target, Stop & Action</span>
+            </span>
+          </div>
+
+          <div className="mt-4 grid gap-4 md:grid-cols-3">
+            {PIPELINE_STAGES.map((stage) => (
+              <div
+                key={stage.step}
+                className="flex flex-col justify-between rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-4"
+              >
+                <div>
+                  <div className="text-xs font-bold text-[#0062CC]">{stage.step}</div>
+                  <h3 className="mt-1 font-[family-name:var(--font-display)] text-[15px] font-bold text-[#0B1220]">
+                    {stage.title}
+                  </h3>
+                  <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">{stage.summary}</p>
+                </div>
+                <div className="mt-3 border-t border-[#E6ECF5] pt-2.5 text-[11px] font-medium text-[#64748B]">
+                  {stage.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
         {/* Out-of-Sample Backtest Strip (auto-synced from /api/model/metrics) */}
         <div
           data-testid="backtest-metrics-strip"
-          className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+          className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
         >
           {backtestHighlights.map((item) => (
-            <div key={item.label} className="sunlit-glass rounded-[22px] p-5">
+            <div key={item.label} className="sunlit-glass rounded-2xl p-5">
               <div className="text-xs font-semibold text-[#64748B]">{item.label}</div>
               <div className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-2xl font-extrabold text-[#0B1220]">
                 {item.value}
               </div>
-              <p className="mt-1 text-xs leading-[1.5] text-[#4B5565]">{item.note}</p>
+              <p className="mt-1 text-xs leading-[1.5] text-[#475569]">{item.note}</p>
             </div>
           ))}
         </div>
 
-        {/* 4 Architecture & Safety Cards */}
+        {/* 4 Verification Cards */}
         <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {proofItems.map((item) => (
             <div
               key={item.title}
-              className="sunlit-glass flex flex-col justify-between rounded-[22px] p-5"
+              className="sunlit-glass flex flex-col justify-between rounded-2xl p-5"
             >
               <div>
-                <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DCE5F2] bg-white">
+                <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E8F0] bg-[#F7F9FC]">
                   <ProofIcon kind={item.icon} />
                 </div>
-                <h3 className="mt-4 font-[family-name:var(--font-display)] text-[16px] font-bold leading-snug text-[#0B1220]">
+                <h3 className="mt-3.5 font-[family-name:var(--font-display)] text-[15px] font-bold leading-snug text-[#0B1220]">
                   {item.title}
                 </h3>
-                <p className="mt-2 text-sm leading-[1.6] text-[#4B5565]">{item.detail}</p>
+                <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">{item.detail}</p>
               </div>
-              <div className="mt-4 border-t border-[#DCE5F2]/80 pt-3 text-[11px] font-semibold text-[#64748B]">
+              <div className="mt-4 border-t border-[#E6ECF5] pt-3 text-[11px] font-semibold text-[#64748B]">
                 {item.stack}
               </div>
             </div>
@@ -422,10 +491,10 @@ export function ArchitectureProofStrip() {
         </div>
 
         {/* CoinGecko Attribution Strip */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#DCE5F2] bg-white/85 px-5 py-3.5 text-xs">
-          <span className="font-medium text-[#4B5565]">
-            Multi-source market telemetry powered by CoinGecko Pro Onchain API, Jupiter Quote API,
-            RugCheck, and DexScreener.
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E2E8F0] bg-white px-5 py-3.5 text-xs">
+          <span className="font-medium text-[#475569]">
+            Live Solana market data via CoinGecko Pro Onchain API, Jupiter Quote API, RugCheck,
+            and DexScreener.
           </span>
           <div className="flex items-center gap-3 font-semibold">
             <a
@@ -443,7 +512,7 @@ export function ArchitectureProofStrip() {
               href="https://www.geckoterminal.com"
               target="_blank"
               rel="noopener noreferrer"
-              className="text-[#4B5565] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
+              className="text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
             >
               GeckoTerminal
             </a>
@@ -451,7 +520,7 @@ export function ArchitectureProofStrip() {
         </div>
 
         {/* Interactive Live Endpoint Inspector */}
-        <div className="sunlit-glass-instrument mt-8 rounded-[26px] p-5 sm:p-7">
+        <div className="sunlit-glass-instrument mt-8 rounded-[24px] p-5 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[#0B1220] text-white">
@@ -462,7 +531,7 @@ export function ArchitectureProofStrip() {
                   Live Endpoint Inspector
                 </h3>
                 <p className="text-xs text-[#64748B]">
-                  Click any route to fetch live same-origin JSON directly from the Hindsight proxy
+                  Inspect live same-origin JSON responses from the Hindsight proxy
                 </p>
               </div>
             </div>
@@ -472,7 +541,7 @@ export function ArchitectureProofStrip() {
                 href={selectedEndpoint.path}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]"
               >
                 <span>Open Raw JSON</span>
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -490,8 +559,8 @@ export function ArchitectureProofStrip() {
                   onClick={() => void inspectEndpoint(endpoint)}
                   className={`rounded-full px-3.5 py-2 font-mono text-xs font-semibold transition-colors ${
                     active
-                      ? 'bg-[#007AFF] text-white shadow-xs'
-                      : 'border border-[#DCE5F2] bg-white text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]'
+                      ? 'bg-[#007AFF] text-white'
+                      : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]'
                   }`}
                 >
                   GET {endpoint.label}
@@ -503,7 +572,7 @@ export function ArchitectureProofStrip() {
           {selectedEndpoint ? (
             <div
               data-testid="endpoint-inspector-panel"
-              className="mt-4 overflow-hidden rounded-2xl border border-[#DCE5F2] bg-[#0B1220] text-[#E2E8F0]"
+              className="mt-4 overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#0B1220] text-[#E2E8F0]"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
@@ -566,8 +635,8 @@ export function ArchitectureProofStrip() {
               </div>
             </div>
           ) : (
-            <div className="mt-4 rounded-2xl border border-dashed border-[#DCE5F2] bg-[#FAFBFD] px-4 py-4 text-xs text-[#64748B]">
-              Select any route above to inspect live JSON straight from{' '}
+            <div className="mt-4 rounded-2xl border border-dashed border-[#E2E8F0] bg-[#FAFBFD] px-4 py-4 text-xs text-[#64748B]">
+              Select any route above to inspect live JSON from{' '}
               <span className="font-mono font-semibold text-[#0B1220]">/health</span> or{' '}
               <span className="font-mono font-semibold text-[#0B1220]">/api/*</span>.
             </div>

@@ -176,6 +176,7 @@ describe('jupiter pre-trade guard & swap service', () => {
     expect(guard.severity).toBe('BLOCK');
     expect(guard.allowed).toBe(false);
     expect(guard.priceImpactPct).toBeCloseTo(6.0, 2);
+    expect(guard.reasons[0]).toBe('Swap blocked: 6.00% price impact (max 5%). Split order size.');
   });
 
   it('handles unavailable Jupiter route cleanly without fabricating prices', async () => {
@@ -195,6 +196,7 @@ describe('jupiter pre-trade guard & swap service', () => {
     expect(guard.severity).toBe('WARN');
     expect(guard.deviationBps).toBeNull();
     expect(guard.jupiterImpliedPriceUsd).toBeNull();
+    expect(guard.reasons[0]).toBe('No Jupiter route available. Check pool liquidity before trading.');
 
     await expect(
       buildGuardedSwapTransaction(
@@ -488,10 +490,8 @@ describe('jupiter pre-trade guard & swap service', () => {
       ),
     ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
 
-    // Plain-English profit-first messages across SAFE, WARN, and BLOCK verdicts for Token -> USDC & Token -> SOL
-    expect(sellUsdcGuard.reasons[0]).toContain('Sell to USDC');
-    expect(sellUsdcGuard.reasons[0]).toContain('10 bps');
-    expect(sellUsdcGuard.reasons[0]).toContain('0.10%');
+    // Crisp numbers-first messages across SAFE, WARN, and BLOCK verdicts for Token -> USDC & Token -> SOL
+    expect(sellUsdcGuard.reasons[0]).toBe('Sell to USDC clear: 10 bps spread, 0.10% price impact.');
 
     const warnUsdcGuard = await runTradeGuard(
       {
@@ -503,8 +503,9 @@ describe('jupiter pre-trade guard & swap service', () => {
       { fetchFn: sellFetch },
     );
     expect(warnUsdcGuard.severity).toBe('WARN');
-    expect(warnUsdcGuard.reasons[0]).toContain('Sell to USDC');
-    expect(warnUsdcGuard.reasons[0]).toContain('250 bps');
+    expect(warnUsdcGuard.reasons[0]).toBe(
+      'Sell to USDC spread 250 bps vs spot (1.00% impact). Confirm to proceed.',
+    );
 
     const blockSolGuard = await runTradeGuard(
       {
@@ -516,8 +517,16 @@ describe('jupiter pre-trade guard & swap service', () => {
       { fetchFn: sellFetch },
     );
     expect(blockSolGuard.severity).toBe('BLOCK');
-    expect(blockSolGuard.reasons[0]).toContain('Sell to SOL');
-    expect(blockSolGuard.reasons[0]).toContain('2000 bps');
+    expect(blockSolGuard.reasons[0]).toBe(
+      'Sell to SOL blocked: 2000 bps off spot (max 300 bps). Thin or stale pool.',
+    );
+
+    const allMessages = JSON.stringify([
+      sellUsdcGuard.reasons,
+      warnUsdcGuard.reasons,
+      blockSolGuard.reasons,
+    ]);
+    expect(allMessages).not.toMatch(/TapCheck|looks clean|You could lose value|Neural|AI-powered|1-Tap/i);
   });
 
   it('gracefully degrades computeExitRealityMultiSize when $25k or $5k/$25k routes throw timeout errors', async () => {

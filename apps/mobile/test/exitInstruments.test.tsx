@@ -184,7 +184,7 @@ describe('DraggableTargetChart', () => {
     )
 
     expect(screen.getByTestId('target-chart-loading')).toBeTruthy()
-    expect(screen.getByText('Loading 24h chart...')).toBeTruthy()
+    expect(screen.getByText('Loading chart...')).toBeTruthy()
     expect(screen.queryByText(/unavailable/i)).toBeNull()
   })
 
@@ -242,7 +242,7 @@ describe('DraggableTargetChart', () => {
 
     // Initial +10% target ($1.20 -> $1.32) keepEst = (1.32/1.2)*1000*(1 - 0.005) = 1094.5
     expect(
-      screen.getByText(/Target \$1\.32 \(\+10\.0%\) · \$1,000 → keep ~\$1,094\.5 \(-0\.5% slip\)/),
+      screen.getByText(/Target \$1\.32 \(\+10\.0%\) · Est\. \$1,094\.5 \/ \$1k/),
     ).toBeTruthy()
 
     const panInstance = panSpy.mock.results[panSpy.mock.results.length - 1]?.value as {
@@ -267,7 +267,7 @@ describe('DraggableTargetChart', () => {
       | undefined
     const onEndCb = panInstance.onEnd.mock.calls[0]?.[0] as (() => void) | undefined
 
-    // Drag downward below spot price ($1.20) into Buy-Back / Stop territory
+    // Drag downward below spot price ($1.20) into Stop territory
     await act(async () => {
       onBeginCb?.()
       onUpdateCb?.({ translationY: 110 })
@@ -278,7 +278,7 @@ describe('DraggableTargetChart', () => {
     const draggedPrice = onTargetPriceChange.mock.calls[onTargetPriceChange.mock.calls.length - 1]?.[0] as number
     expect(draggedPrice).toBeLessThan(1.2)
     expect(
-      screen.getByText(/Buy-Back \/ Stop .* · keep ~\$[\d,.]+ \(-0\.5% slip\) · Alert if price dips here/),
+      screen.getByText(/Stop \$[\d,.]+ \(-[\d.]+%\) · Est\. \$[\d,.]+ \/ \$1k/),
     ).toBeTruthy()
     expect(mocks.triggerSelectionHaptic).toHaveBeenCalled()
 
@@ -295,7 +295,11 @@ describe('DraggableTargetChart', () => {
     await fireEvent.press(screen.getByTestId('target-preset-dip8'))
     expect(onTargetPriceChange).toHaveBeenLastCalledWith(1.104)
 
-    expect(JSON.stringify(screen.toJSON())).not.toContain('NaN')
+    const treeJson = JSON.stringify(screen.toJSON())
+    expect(treeJson).not.toContain('NaN')
+    expect(treeJson).not.toMatch(/Drag target/i)
+    expect(treeJson).not.toMatch(/Alert if price dips/i)
+    expect(treeJson).not.toMatch(/Set sell alarm/i)
     panSpy.mockRestore()
   })
 
@@ -318,14 +322,14 @@ describe('DraggableTargetChart', () => {
     expect(screen.getByTestId('chart-sl-zone')).toBeTruthy()
     expect(screen.getByTestId('chart-tp-label')).toBeTruthy()
     expect(screen.getByTestId('chart-sl-label')).toBeTruthy()
-    expect(screen.getByText('TP $1.30–$1.45')).toBeTruthy()
-    expect(screen.getByText('SL $1.08')).toBeTruthy()
+    expect(screen.getByText('Target $1.30–$1.45')).toBeTruthy()
+    expect(screen.getByText('Stop $1.08')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-rail-badge')).toBeTruthy()
-    expect(screen.getByText('Sell +10.0%')).toBeTruthy()
+    expect(screen.getByText('Target +10.0%')).toBeTruthy()
     expect(screen.getByTestId('chart-live-price-dot')).toBeTruthy()
     expect(screen.getByTestId('chart-live-pulse-ring')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-legend')).toBeTruthy()
-    expect(screen.getByText('● Live Price · ○ Drag Target')).toBeTruthy()
+    expect(screen.getByText('● Live · ○ Target')).toBeTruthy()
   })
 })
 

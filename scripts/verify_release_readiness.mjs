@@ -8,7 +8,8 @@
  *   3. Clickable CoinGecko attribution across mobile, widget, and web
  *   4. ML artifact size budget (< 1.5 MB) and schema integrity
  *   5. Numeric consistency between `ensembleArtifacts.json` and `eval/` docs
- *   6. Optional `--live` Cloudflare Worker probes (`/health`, track-record, SOL audit, model metrics)
+ *   6. Copy quality & plain-language model guide (`eval/HOW_IT_WORKS.md` + anti-slop scan)
+ *   7. Optional `--live` Cloudflare Worker probes (`/health`, track-record, SOL audit, model metrics)
  *
  * Usage:
  *   node scripts/verify_release_readiness.mjs
@@ -65,7 +66,7 @@ function walkSourceFiles(dir, exts) {
       continue;
     }
     if (!entry.isFile()) continue;
-    if (/\.test\.[jt]sx?$/.test(entry.name)) continue;
+    if (/\.(?:test|spec)\.[jt]sx?$/.test(entry.name)) continue;
     if (exts.has(path.extname(entry.name).toLowerCase())) {
       results.push(fullPath);
     }
@@ -91,7 +92,10 @@ function stripAllowedTechnicalIdentifiers(line) {
 }
 
 function runCheck1ZeroSecrets(repoRoot, apkPath) {
-  const scriptPath = path.join(repoRoot, 'scripts', 'verify_no_leaked_keys.mjs');
+  const repoScriptPath = path.join(repoRoot, 'scripts', 'verify_no_leaked_keys.mjs');
+  const scriptPath = fs.existsSync(repoScriptPath)
+    ? repoScriptPath
+    : path.join(__dirname, 'verify_no_leaked_keys.mjs');
   const args = [scriptPath, '--repo', repoRoot];
   if (apkPath) {
     args.push('--apk', apkPath);
@@ -454,6 +458,98 @@ function runCheck5ReportConsistency(repoRoot, artifact, bytes) {
   };
 }
 
+const BANNED_SLOP_RE =
+  /\b(?:1-tap\s+(?:position|exit)\s+plan|neural\s+(?:ensemble|exit|tp\/sl|forecast)|causal\s+proof|(?:4\s+live\s+)?proof\s+tiles|quant\s+ensemble)\b/i;
+
+function stripCommentsAndTechnicalForCopyCheck(source, ext) {
+  let cleaned = source;
+  if (ext === '.ts' || ext === '.tsx' || ext === '.js' || ext === '.jsx') {
+    cleaned = cleaned
+      .replace(/\{\/\*[\s\S]*?\*\/\}/g, (m) => m.replace(/[^\n]/g, ''))
+      .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ''));
+  }
+
+  return cleaned.split(/\r?\n/).map((line) => {
+    if (ext === '.yaml' || ext === '.yml') {
+      return line.replace(/^\s*#.*$/, '');
+    }
+    if (ext === '.md') {
+      return line;
+    }
+    if (/^\s*import\b/.test(line)) {
+      return '';
+    }
+    return line
+      .replace(/^\s*\/\/.*$/, '')
+      .replace(/\s+\/\/.*$/, '')
+      .replace(/(?:testID|data-testid)\s*=\s*(?:"[^"]*"|'[^']*'|\{[^}]*\})/g, '')
+      .replace(/\.replace\(\s*\/(?:\\.|[^/\\\n])+\/[dgimsuvy]*\s*,/g, '.replace(,')
+      .replace(/\/\\b(?:\\.|[^/\\\n])+\\b\/[dgimsuvy]*/g, '');
+  });
+}
+
+function runCheck6CopyQuality(repoRoot) {
+  const codeExts = new Set(['.ts', '.tsx', '.js', '.jsx']);
+  const candidateFiles = [
+    ...walkSourceFiles(path.join(repoRoot, 'apps', 'mobile', 'src'), codeExts),
+    ...walkSourceFiles(path.join(repoRoot, 'apps', 'web', 'src'), codeExts),
+  ];
+
+  for (const relDoc of ['dapp-store/config.yaml', 'JUDGES.md']) {
+    const absDoc = path.join(repoRoot, relDoc);
+    if (fs.existsSync(absDoc)) {
+      candidateFiles.push(absDoc);
+    }
+  }
+
+  const findings = [];
+  let scannedFiles = 0;
+
+  for (const filePath of candidateFiles) {
+    scannedFiles += 1;
+    const relPath = path.relative(repoRoot, filePath).replace(/\\/g, '/');
+    const ext = path.extname(filePath).toLowerCase();
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const lines = stripCommentsAndTechnicalForCopyCheck(raw, ext);
+    lines.forEach((line, idx) => {
+      const match = BANNED_SLOP_RE.exec(line);
+      if (match) {
+        findings.push(`${relPath}:${idx + 1}: matched "${match[0]}" in ${line.trim().slice(0, 120)}`);
+      }
+    });
+  }
+
+  const howItWorksRel = 'eval/HOW_IT_WORKS.md';
+  const howItWorksPath = path.join(repoRoot, howItWorksRel);
+  if (!fs.existsSync(howItWorksPath)) {
+    findings.push(`${howItWorksRel}: missing plain-language model guide`);
+  } else {
+    const guideText = fs.readFileSync(howItWorksPath, 'utf8');
+    if (guideText.trim().length === 0) {
+      findings.push(`${howItWorksRel}: file is empty`);
+    } else {
+      const legacyRe = /\bTapCheck\b|\bRisk X-Ray\b|\bWallet Shield\b/i;
+      const guideLines = guideText.split(/\r?\n/);
+      guideLines.forEach((line, idx) => {
+        if (legacyRe.test(stripAllowedTechnicalIdentifiers(line))) {
+          findings.push(`${howItWorksRel}:${idx + 1}: legacy branding in ${line.trim().slice(0, 120)}`);
+        }
+      });
+    }
+  }
+
+  if (findings.length > 0) {
+    return {
+      ok: false,
+      detail: `Found ${findings.length} copy/guide issue(s) across ${scannedFiles} file(s):\n    - ${findings.join('\n    - ')}`,
+    };
+  }
+  return {
+    ok: true,
+    detail: `0 banned AI-slop phrases across ${scannedFiles} files; ${howItWorksRel} present and brand-clean`,
+  };
+}
+
 async function fetchJsonWithTimeout(url) {
   const res = await fetch(url, {
     headers: { accept: 'application/json' },
@@ -469,7 +565,7 @@ async function fetchJsonWithTimeout(url) {
   return { status: res.status, json };
 }
 
-async function runCheck6LiveProbes(apiUrl) {
+async function runCheck7LiveProbes(apiUrl) {
   const failures = [];
   const notes = [];
 
@@ -583,12 +679,15 @@ async function main() {
   const c5 = runCheck5ReportConsistency(repoRoot, c4.artifact, c4.bytes);
   results.push({ name: '5. Artifact-to-Report Consistency', ...c5 });
 
+  const c6 = runCheck6CopyQuality(repoRoot);
+  results.push({ name: '6. Copy Quality & Plain-Language Model Guide', ...c6 });
+
   if (live) {
-    const c6 = await runCheck6LiveProbes(apiUrl);
-    results.push({ name: `6. Live API Probes (${apiUrl})`, ...c6 });
+    const c7 = await runCheck7LiveProbes(apiUrl);
+    results.push({ name: `7. Live API Probes (${apiUrl})`, ...c7 });
   } else {
     console.log(
-      '[SKIP] 6. Live API Probes (pass --live to verify live Cloudflare Worker endpoints)',
+      '[SKIP] 7. Live API Probes (pass --live to verify live Cloudflare Worker endpoints)',
     );
   }
 

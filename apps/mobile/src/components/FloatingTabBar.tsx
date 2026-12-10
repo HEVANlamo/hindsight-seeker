@@ -612,6 +612,7 @@ const styles = StyleSheet.create({
   tabLabel: {
     fontSize: 11,
     fontWeight: '600',
+    letterSpacing: -0.1,
     color: SUNLIT_COLORS.textSecondary,
   },
   tabLabelActive: {

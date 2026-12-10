@@ -43,13 +43,13 @@ describe('computeExitTimingSignal', () => {
 
     expect(signal.verdict).toBe('TAKE_PROFIT_ZONE');
     expect(signal.shortBadge).toBe('SELL ZONE');
-    expect(signal.headline).toBe('Good Zone to Take Profit');
+    expect(signal.headline).toBe('Take-Profit Zone');
     expect(signal.rangePositionPct).toBe(75);
     expect(signal.low24hUsd).toBe(1.0);
     expect(signal.high24hUsd).toBe(2.0);
     expect(signal.estimatedKeep1kUsd).toBe(988);
-    expect(signal.reason).toContain('75%');
-    expect(signal.reason).toContain('$988 kept per $1,000 sold');
+    expect(signal.reason).toContain('75% of 24h range');
+    expect(signal.reason).toContain('Est. receive $988 / $1k');
   });
 
   it('returns HOLD_NEAR_DIP when rangePositionPct <= 25 and liquidity/slippage are healthy', () => {
@@ -62,11 +62,11 @@ describe('computeExitTimingSignal', () => {
 
     expect(signal.verdict).toBe('HOLD_NEAR_DIP');
     expect(signal.shortBadge).toBe('HOLD DIP');
-    expect(signal.headline).toBe("Hold — Near Today's Low");
+    expect(signal.headline).toBe('Hold · Near 24h Low');
     expect(signal.rangePositionPct).toBe(25);
     expect(signal.estimatedKeep1kUsd).toBe(995);
-    expect(signal.reason).toContain('25%');
-    expect(signal.reason).toContain('$995 kept per $1,000 sold');
+    expect(signal.reason).toContain('25% of 24h range');
+    expect(signal.reason).toContain('Est. receive $995 / $1k');
   });
 
   it('returns BALANCED_HOLD when rangePositionPct is strictly between 25 and 75', () => {
@@ -79,11 +79,11 @@ describe('computeExitTimingSignal', () => {
 
     expect(signal.verdict).toBe('BALANCED_HOLD');
     expect(signal.shortBadge).toBe('SET TARGET');
-    expect(signal.headline).toBe('Balanced — Set Your Sell Target');
+    expect(signal.headline).toBe('Mid-Range · Set Target');
     expect(signal.rangePositionPct).toBe(50);
     expect(signal.estimatedKeep1kUsd).toBe(950.1);
-    expect(signal.reason).toContain('50%');
-    expect(signal.reason).toContain('$950 kept per $1,000 sold');
+    expect(signal.reason).toContain('50% of 24h range');
+    expect(signal.reason).toContain('Est. receive $950 / $1k');
   });
 
   it('prioritizes THIN_LIQUIDITY_EXIT over TAKE_PROFIT_ZONE when slippage >= 5% or liquidity < $25k', () => {
@@ -96,11 +96,11 @@ describe('computeExitTimingSignal', () => {
 
     expect(highSlippage.verdict).toBe('THIN_LIQUIDITY_EXIT');
     expect(highSlippage.shortBadge).toBe('SPLIT SELL');
-    expect(highSlippage.headline).toBe('Thin Pool — Split Your Sell');
+    expect(highSlippage.headline).toBe('Thin Liquidity · Split Exit');
     expect(highSlippage.rangePositionPct).toBe(95);
     expect(highSlippage.estimatedKeep1kUsd).toBe(950);
-    expect(highSlippage.reason).toContain('95%');
-    expect(highSlippage.reason).toContain('$950 kept per $1,000 sold');
+    expect(highSlippage.reason).toContain('95% of 24h range');
+    expect(highSlippage.reason).toContain('Est. receive $950 / $1k');
 
     const shallowPool = computeExitTimingSignal({
       priceUsd: 1.9,
@@ -236,7 +236,12 @@ describe('computeExitTimingSignal', () => {
     ];
 
     for (const signal of verdicts) {
-      expect(signal.reason).not.toMatch(/\b(drawdown|Brier|AUC|isotonic|logit)\b/i);
+      expect(signal.headline).not.toMatch(
+        /1-Tap|Neural Ensemble|Causal Proof|\b(drawdown|Brier|AUC|isotonic|logit)\b/i,
+      );
+      expect(signal.reason).not.toMatch(
+        /1-Tap|Neural Ensemble|Causal Proof|\b(drawdown|Brier|AUC|isotonic|logit)\b/i,
+      );
       expect(signal.reason.length).toBeGreaterThan(20);
     }
   });

@@ -73,7 +73,7 @@ export function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F5F7FB] text-[#0B1220]">
+    <div className="flex min-h-screen flex-col bg-[#F7F9FC] text-[#0B1220]">
       <TopNav currentPath={route} onNavigate={navigate} />
 
       <div className="flex-1">

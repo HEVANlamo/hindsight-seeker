@@ -11,21 +11,21 @@ interface WalkthroughChapter {
 const CHAPTERS: readonly WalkthroughChapter[] = [
   {
     time: '0:00',
-    title: '1. Forecast & Position Plan',
+    title: '1. Live Exit Check',
     summary:
-      'Share any Solana link or mint into Tab 1, inspect the 3-model TP/SL forecast, 1-tap Position Plan, and 4 live proof tiles.',
+      'Share any Solana link or mint into Tab 1 to check 24h Risk, Target and Stop zones, entry P&L split, and net Jupiter receive.',
   },
   {
     time: '1:00',
-    title: '2. Mainnet Safe Sell & SHA-256 Proof',
+    title: '2. Safe Sell & Memo Receipt',
     summary:
-      'Run Jupiter Token -> USDC/SOL swaps with 25%/50%/100% sizing and 300 bps spread guard, then lock a Solana Memo receipt.',
+      'Execute Token to USDC/SOL swaps via Jupiter with 25%/50%/100% sizing and a 300 bps spread guard, then lock a Solana Memo receipt.',
   },
   {
     time: '2:00',
-    title: '3. Track Record, Push Alerts & Widget',
+    title: '3. Track Record & Alerts',
     summary:
-      'Verify live 4h/24h HIT & MISS grades, arm 5-minute Cron push alerts, and sync dashed target rails to your Seeker widget.',
+      'Inspect live 4h and 24h HIT/MISS grades, set background push price targets, and sync the home-screen widget.',
   },
 ];
 
@@ -92,21 +92,20 @@ export function DemoVideoTheater() {
   }, [youtubeUrl, localVideoPath]);
 
   return (
-    <section id="demo" className="scroll-mt-16 border-t border-[#DCE5F2]/80 bg-white/45 py-16 sm:py-24">
+    <section id="demo" className="scroll-mt-16 border-t border-[#E2E8F0] bg-white py-16 sm:py-20">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="max-w-[66ch]">
-          <h2 className="font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
-            3-minute Seeker walkthrough
+        <div className="max-w-[60ch]">
+          <h2 className="font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
+            3-minute Seeker walkthrough.
           </h2>
-          <p className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]">
-            Watch Hindsight v5.0 run end-to-end on Android: 3-model neural exit forecasts, TRUE SELL
-            Jupiter guard swaps, live SHA-256 track record grading, and home-screen widget sync.
+          <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
+            End-to-end on Android: live exit check, guarded Jupiter sell, SHA-256 track record
+            grading, and home-screen widget sync.
           </p>
         </div>
 
-        {/* 16:9 Frosted Cinema Stage */}
-        <div className="sunlit-glass-instrument mt-8 overflow-hidden rounded-[28px] p-3 sm:p-4">
-          <div className="relative aspect-video w-full overflow-hidden rounded-[20px] border border-[#DCE5F2] bg-[#FAFBFD]">
+        <div className="sunlit-glass-instrument mt-8 overflow-hidden rounded-[24px] p-3 sm:p-4">
+          <div className="relative aspect-video w-full overflow-hidden rounded-[18px] border border-[#E2E8F0] bg-[#FAFBFD]">
             {youtubeUrl ? (
               <iframe
                 src={youtubeUrl}
@@ -129,56 +128,55 @@ export function DemoVideoTheater() {
             ) : (
               <div
                 data-testid="demo-theater-cover"
-                className="flex h-full w-full flex-col justify-between bg-[radial-gradient(65%_75%_at_80%_15%,rgba(0,122,255,0.12),rgba(250,251,253,0)_65%),linear-gradient(180deg,#FAFBFD_0%,#EFF4FB_100%)] p-6 sm:p-10"
+                className="flex h-full w-full flex-col justify-between bg-[radial-gradient(65%_75%_at_80%_15%,rgba(0,122,255,0.08),rgba(250,251,253,0)_65%),linear-gradient(180deg,#FAFBFD_0%,#EFF4FB_100%)] p-6 sm:p-10"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white/90 px-3 py-1.5 text-xs font-semibold text-[#0B1220]">
+                  <div className="inline-flex items-center gap-2 rounded-full border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B1220]">
                     <Film className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
                     <span>Seeker Device Capture Ready</span>
                   </div>
-                  <span className="tabular-nums inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white/80 px-3 py-1 text-xs font-medium text-[#4B5565]">
+                  <span className="tabular-nums inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-[#475569]">
                     <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>3:00 runtime</span>
                   </span>
                 </div>
 
                 <div className="my-auto flex flex-col items-center py-4 text-center">
-                  <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[#007AFF]/20 bg-white shadow-md sm:h-20 sm:w-20">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[#007AFF]/20 bg-white shadow-sm sm:h-20 sm:w-20">
                     <Play className="ml-1 h-7 w-7 fill-[#007AFF] text-[#007AFF] sm:h-8 sm:w-8" aria-hidden="true" />
                   </div>
                   <h3 className="mt-5 font-[family-name:var(--font-display)] text-xl font-bold text-[#0B1220] sm:text-2xl">
                     Drop in your walkthrough recording anytime
                   </h3>
-                  <p className="mt-2 max-w-[54ch] text-sm leading-[1.6] text-[#4B5565]">
+                  <p className="mt-2 max-w-[52ch] text-sm leading-[1.6] text-[#475569]">
                     Place an MP4 at{' '}
-                    <code className="rounded bg-white/90 px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
+                    <code className="rounded bg-white px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
                       apps/web/public/media/demo.mp4
                     </code>{' '}
-                    or paste a YouTube/Loom embed URL into{' '}
-                    <code className="rounded bg-white/90 px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
+                    or add a YouTube/Loom URL in{' '}
+                    <code className="rounded bg-white px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
                       src/config/mediaManifest.ts
                     </code>
                     .
                   </p>
                 </div>
 
-                <div className="hidden items-center justify-between border-t border-[#DCE5F2]/80 pt-4 text-xs font-medium text-[#4B5565] sm:flex">
+                <div className="hidden items-center justify-between border-t border-[#E2E8F0] pt-4 text-xs font-medium text-[#475569] sm:flex">
                   <span className="inline-flex items-center gap-1.5">
                     <Upload className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
-                    <span>Zero component edits required to publish video</span>
+                    <span>Ready for MP4 or embed</span>
                   </span>
-                  <span className="tabular-nums text-[#64748B]">16:9 · 1080p MP4 or Embed</span>
+                  <span className="tabular-nums text-[#64748B]">16:9 · 1080p</span>
                 </div>
               </div>
             )}
           </div>
 
-          {/* 3-chapter guide */}
           <div className="mt-4 grid gap-3 md:grid-cols-3">
             {CHAPTERS.map((chapter) => (
               <div
                 key={chapter.time}
-                className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-4"
+                className="rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD] p-4"
               >
                 <div className="flex items-center gap-2">
                   <span className="tabular-nums rounded-full bg-[#007AFF]/10 px-2.5 py-0.5 text-xs font-bold text-[#0062CC]">
@@ -188,7 +186,7 @@ export function DemoVideoTheater() {
                     {chapter.title}
                   </h3>
                 </div>
-                <p className="mt-2 text-xs leading-[1.6] text-[#4B5565]">{chapter.summary}</p>
+                <p className="mt-2 text-xs leading-[1.6] text-[#475569]">{chapter.summary}</p>
               </div>
             ))}
           </div>

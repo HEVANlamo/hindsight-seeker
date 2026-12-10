@@ -143,7 +143,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'TAKE PROFIT',
+        label: 'Take Profit',
         bg: '#DCFCE7',
         border: '#86EFAC',
         text: '#15803D',
@@ -151,7 +151,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
       }
     case 'SCALE_OUT':
       return {
-        label: 'SCALE OUT',
+        label: 'Trim',
         bg: '#FEF3C7',
         border: '#FCD34D',
         text: '#B45309',
@@ -159,7 +159,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
       }
     case 'STOP_LOSS_RISK':
       return {
-        label: 'STOP-LOSS RISK',
+        label: 'Exit Risk',
         bg: '#FFE4E6',
         border: '#FDA4AF',
         text: '#B91C1C',
@@ -167,7 +167,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
       }
     case 'HOLD':
       return {
-        label: 'HOLD',
+        label: 'Hold',
         bg: '#EFF6FF',
         border: '#BFDBFE',
         text: '#1D4ED8',
@@ -176,7 +176,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'WAIT',
+        label: 'Wait',
         bg: '#E7EDF6',
         border: '#DCE5F2',
         text: '#5B6475',
@@ -367,7 +367,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
 
   let targetBadgeText: string | null = null
   if (activeTargetPriceUsd !== null) {
-    const prefix = activeTargetCondition === 'below' ? 'DIP' : 'TP'
+    const prefix = activeTargetCondition === 'below' ? 'Stop' : 'Target'
     if (
       snapshot?.priceUsd !== null &&
       snapshot?.priceUsd !== undefined &&
@@ -403,7 +403,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         : exitBadge
           ? exitBadge
           : snapshot?.mint
-            ? '+ SET TARGET'
+            ? '+ Set Target'
             : `${statusPalette.label} · ${scoreLabel}`
 
   const badgeClickProps = snapshot?.mint
@@ -464,13 +464,13 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
   const neuralTargetSubtitle =
     neuralAction && (tpRailUsd !== null || slRailUsd !== null)
       ? tpRailUsd !== null && slRailUsd !== null
-        ? `TP ${formatPriceUsd(tpRailUsd)} · SL ${formatPriceUsd(slRailUsd)}`
+        ? `Target ${formatPriceUsd(tpRailUsd)} · Stop ${formatPriceUsd(slRailUsd)}`
         : tpRailUsd !== null
-          ? `TP ${formatPriceUsd(tpRailUsd)}`
-          : `SL ${formatPriceUsd(slRailUsd)}`
+          ? `Target ${formatPriceUsd(tpRailUsd)}`
+          : `Stop ${formatPriceUsd(slRailUsd)}`
       : null
 
-  const subtitleText = snapshot?.tagline ?? neuralTargetSubtitle ?? snapshot?.name ?? 'Sell Timing Signal'
+  const subtitleText = snapshot?.tagline ?? neuralTargetSubtitle ?? snapshot?.name ?? '24h Forecast'
 
   const agreementFooterText =
     neuralPalette &&
@@ -478,7 +478,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
     Number.isFinite(snapshot.agreementCount) &&
     typeof snapshot?.dropProb24hPct === 'number' &&
     Number.isFinite(snapshot.dropProb24hPct)
-      ? `${Math.round(snapshot.agreementCount)}/3 Agree · ${Math.round(snapshot.dropProb24hPct)}% drop`
+      ? `${Math.round(snapshot.agreementCount)}/3 · ${Math.round(snapshot.dropProb24hPct)}% 24h Risk`
       : null
 
   const mainClickProps = snapshot?.mint

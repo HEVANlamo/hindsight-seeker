@@ -382,7 +382,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     expect(await screen.findByTestId('sell-verdict-headline')).toBeTruthy()
     expect(screen.getByTestId('sell-verdict-headline').props.children).toBe(
-      'Good Zone to Take Profit',
+      'Take-Profit Zone',
     )
     expect(within(screen.getByTestId('sell-verdict-badge')).getByText('SELL ZONE')).toBeTruthy()
     expect(screen.getByTestId('sell-exit-horizon-gauge')).toBeTruthy()
@@ -638,8 +638,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(await screen.findByTestId('watch-empty-state')).toBeTruthy()
     expect(screen.getByTestId('watch-empty-bell-svg')).toBeTruthy()
     expect(screen.queryByTestId('watch-compass-sculpture')).toBeNull()
-    expect(screen.getByText('ALERTS')).toBeTruthy()
-    expect(screen.getByText('TP / SL Push Alerts')).toBeTruthy()
+    expect(screen.getByText('Alerts')).toBeTruthy()
     expect(screen.getByTestId('watch-starter-tp-btn')).toBeTruthy()
     expect(screen.getByTestId('watch-starter-dip-btn')).toBeTruthy()
     expect(screen.getByTestId('watch-open-create-btn')).toBeTruthy()
@@ -669,13 +668,13 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     expect(await screen.findByTestId('watch-rule-rule-1')).toBeTruthy()
 
-    // Inline Test pill triggers local [Test Preview] push & Trade Guard opens sheet
+    // Inline Test pill triggers local [Test] push & Trade Guard opens sheet
     await fireEvent.press(screen.getByTestId('watch-test-push-rule-1'))
     await waitFor(() => expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledOnce())
     expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: '[Test Preview] $JUP Alarm',
-        body: expect.stringContaining('Preview only — real alert fires when $JUP rises above'),
+        title: '[Test] $JUP Alert',
+        body: expect.stringContaining('Test preview · Fires when $JUP rises above'),
       }),
     )
 
@@ -1007,7 +1006,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     const screen = await wrapSafe(<WatchScreen />)
 
-    // Live Alarm Evaluator renders TARGET HIT badge and fires Hindsight Alarm Hit once
+    // Live Alarm Evaluator renders TARGET HIT badge and fires $JUP Alert Triggered once
     expect(await screen.findByTestId('watch-triggered-rule-hit-1')).toBeTruthy()
     expect(screen.getByText('TARGET HIT')).toBeTruthy()
     await waitFor(() => {
@@ -1016,8 +1015,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
       expect.objectContaining({
         mint: SAMPLE_MINTS.JUP,
-        title: 'Hindsight Alarm Hit: $JUP',
-        body: 'Hindsight Alarm Hit: $JUP crossed $1.20!',
+        title: '$JUP Alert Triggered',
+        body: '$JUP crossed $1.20.',
       }),
     )
 

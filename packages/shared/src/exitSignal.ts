@@ -104,10 +104,10 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
     (absSlip !== null && absSlip >= HIGH_SLIPPAGE_PCT_THRESHOLD) ||
     (validLiquidity !== null && validLiquidity < THIN_LIQUIDITY_USD_THRESHOLD);
 
-  const keepPhrase =
+  const estReceive =
     estimatedKeep1kUsd !== null
-      ? `with $${estimatedKeep1kUsd.toFixed(0)} kept per $1,000 sold`
-      : 'with $1,000 exit quote unavailable';
+      ? `Est. receive $${estimatedKeep1kUsd.toFixed(0)} / $1k`
+      : '$1k exit quote unavailable';
 
   let verdict: ExitTimingVerdict;
   let shortBadge: ExitTimingShortBadge;
@@ -117,23 +117,23 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
   if (isThinLiquidity) {
     verdict = 'THIN_LIQUIDITY_EXIT';
     shortBadge = 'SPLIT SELL';
-    headline = 'Thin Pool — Split Your Sell';
-    reason = `Thin pool at ${rangePositionPct}% of today's range (${keepPhrase}) — split your sell into smaller clips to protect proceeds.`;
+    headline = 'Thin Liquidity · Split Exit';
+    reason = `${rangePositionPct}% of 24h range · ${estReceive} · Split size into smaller clips.`;
   } else if (rangePositionPct >= 75) {
     verdict = 'TAKE_PROFIT_ZONE';
     shortBadge = 'SELL ZONE';
-    headline = 'Good Zone to Take Profit';
-    reason = `Near today's high (${rangePositionPct}% of 24h range, ${keepPhrase}) — strong spot to lock in profit or trim size.`;
+    headline = 'Take-Profit Zone';
+    reason = `${rangePositionPct}% of 24h range · ${estReceive} · Trim or take profit near highs.`;
   } else if (rangePositionPct <= 25) {
     verdict = 'HOLD_NEAR_DIP';
     shortBadge = 'HOLD DIP';
-    headline = "Hold — Near Today's Low";
-    reason = `Near today's low (${rangePositionPct}% of 24h range, ${keepPhrase}) — hold for a bounce or guard below your stop.`;
+    headline = 'Hold · Near 24h Low';
+    reason = `${rangePositionPct}% of 24h range · ${estReceive} · Hold near support or guard stop.`;
   } else {
     verdict = 'BALANCED_HOLD';
     shortBadge = 'SET TARGET';
-    headline = 'Balanced — Set Your Sell Target';
-    reason = `Mid-range at ${rangePositionPct}% of today's range (${keepPhrase}) — wait for a cleaner setup or set TP/SL alerts.`;
+    headline = 'Mid-Range · Set Target';
+    reason = `${rangePositionPct}% of 24h range · ${estReceive} · Set target and stop levels.`;
   }
 
   return {

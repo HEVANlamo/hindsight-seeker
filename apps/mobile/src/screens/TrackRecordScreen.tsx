@@ -61,28 +61,28 @@ function getActionBadgeMeta(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'TAKE PROFIT',
+        label: 'Take Profit',
         bg: SUNLIT_COLORS.safeBg,
         border: 'rgba(22, 163, 74, 0.34)',
         fg: SUNLIT_COLORS.safeFg,
       }
     case 'SCALE_OUT':
       return {
-        label: 'SCALE OUT',
+        label: 'Trim',
         bg: SUNLIT_COLORS.warnBg,
         border: 'rgba(217, 119, 6, 0.36)',
         fg: SUNLIT_COLORS.warnFg,
       }
     case 'STOP_LOSS_RISK':
       return {
-        label: 'STOP-LOSS RISK',
+        label: 'Exit Risk',
         bg: SUNLIT_COLORS.dangerBg,
         border: 'rgba(220, 38, 38, 0.36)',
         fg: SUNLIT_COLORS.dangerFg,
       }
     case 'HOLD':
       return {
-        label: 'HOLD',
+        label: 'Hold',
         bg: SUNLIT_COLORS.accentBg,
         border: 'rgba(0, 122, 255, 0.32)',
         fg: SUNLIT_COLORS.accent,
@@ -90,7 +90,7 @@ function getActionBadgeMeta(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'WAIT',
+        label: 'Wait',
         bg: SUNLIT_COLORS.recessedTrack,
         border: SUNLIT_COLORS.border,
         fg: SUNLIT_COLORS.textSecondary,
@@ -253,13 +253,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerRow}>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={styles.overline}>LIVE PROOF</Text>
-              <Text style={styles.titleText}>Track Record</Text>
-              <Text style={styles.subtitleText}>
-                Timestamped forecasts graded automatically against live CoinGecko prices.
-              </Text>
-            </View>
+            <Text style={styles.titleText}>Track Record</Text>
             <GlassPill
               testID="track-record-refresh-btn"
               onPress={() => void loadTrackRecord(true)}
@@ -269,7 +263,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
             </GlassPill>
           </View>
 
-          {/* Top Trust Header */}
+          {/* Summary Strip */}
           <GlassCard variant="elevated" testID="track-record-header" style={styles.trustCard}>
             <View style={styles.statsGrid}>
               <View style={styles.statBox}>
@@ -288,13 +282,13 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                 </Text>
               </View>
               <View style={styles.statBox}>
-                <Text style={styles.statLabel}>Active</Text>
+                <Text style={styles.statLabel}>Pending</Text>
                 <Text testID="track-record-active-count" style={styles.statValue}>
                   {String(activeTrackedCount)}
                 </Text>
               </View>
               <View style={styles.statBox}>
-                <Text style={styles.statLabel}>Total Checks</Text>
+                <Text style={styles.statLabel}>Total</Text>
                 <Text testID="track-record-total-count" style={styles.statValue}>
                   {String(trackRecord?.totalLocked ?? 0)}
                 </Text>
@@ -349,7 +343,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
           {loading && !trackRecord ? (
             <GlassCard style={styles.centerBox}>
               <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-              <Text style={styles.loadingText}>Loading live predictions...</Text>
+              <Text style={styles.loadingText}>Loading track record...</Text>
             </GlassCard>
           ) : error && !trackRecord ? (
             <GlassCard style={styles.centerBox}>
@@ -367,7 +361,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
             </GlassCard>
           ) : filteredEntries.length === 0 ? (
             <GlassCard testID="track-record-empty" style={styles.centerBox}>
-              <Text style={styles.emptyText}>No predictions in this view yet.</Text>
+              <Text style={styles.emptyText}>No entries yet.</Text>
             </GlassCard>
           ) : (
             <View style={styles.rowsList}>
@@ -412,7 +406,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           style={[styles.gradeBadge, { backgroundColor: badgeBg }]}
                         >
                           <Text style={[styles.gradeBadgeText, { color: badgeFg }]}>
-                            {grade ? grade.grade : 'Tracking...'}
+                            {grade ? grade.grade : 'Tracking'}
                           </Text>
                         </View>
                       </View>
@@ -518,7 +512,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           {`Entry ${formatUsd(entry.entryPriceUsd)}`}
                         </Text>
                         <Text style={styles.metricItem}>
-                          {`24h Drop ${Math.round(entry.dropProb24hPct)}%`}
+                          {`24h Risk ${Math.round(entry.dropProb24hPct)}%`}
                         </Text>
                         {grade ? (
                           <Text style={styles.metricRealized}>
@@ -526,7 +520,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           </Text>
                         ) : (
                           <Text style={styles.metricMuted}>
-                            {`TP ${formatUsd(entry.tp1Usd)} · SL ${formatUsd(entry.slUsd)}`}
+                            {`Target ${formatUsd(entry.tp1Usd)} · Stop ${formatUsd(entry.slUsd)}`}
                           </Text>
                         )}
                       </View>
@@ -565,7 +559,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           ) : (
                             <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
                           )}
-                          <Text style={styles.lockMemoText}>Lock On-Chain (Solana Memo)</Text>
+                          <Text style={styles.lockMemoText}>Verify On-Chain</Text>
                         </SpringPressable>
                       )}
                     </View>
@@ -593,25 +587,14 @@ const styles = StyleSheet.create({
   },
   headerRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
-  },
-  overline: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1,
-    color: SUNLIT_COLORS.textMuted,
   },
   titleText: {
     fontSize: 24,
     fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
-  },
-  subtitleText: {
-    fontSize: 13,
-    lineHeight: 18,
-    color: SUNLIT_COLORS.textSecondary,
   },
   refreshBtn: {
     width: 38,

@@ -225,7 +225,7 @@ export async function createWalletAlert(
     throw new AppError(
       403,
       'ALERT_LIMIT_REACHED',
-      `Free tier allows up to ${RISK_THRESHOLDS.FREE_ALERT_LIMIT} alert rules. Verify Seeker Genesis Token for unlimited alerts.`,
+      `Free tier supports up to ${RISK_THRESHOLDS.FREE_ALERT_LIMIT} alerts. Verify Seeker Genesis Token for unlimited alerts.`,
       {
         tier,
         maxRules: RISK_THRESHOLDS.FREE_ALERT_LIMIT,
@@ -316,15 +316,64 @@ export async function deleteWalletAlert(
   };
 }
 
+function formatPriceUsd(value: number): string {
+  if (value >= 1) {
+    return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  if (value >= 0.01) {
+    return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+  }
+  return `$${value.toPrecision(4)}`;
+}
+
 function formatMetricValue(metric: AlertMetric, value: number): string {
   if (metric === 'price_usd') {
-    if (value >= 1) return `$${value.toFixed(4)}`;
-    return `$${value.toPrecision(4)}`;
+    return formatPriceUsd(value);
   }
   if (metric === 'liquidity_usd') {
     return `$${Math.round(value).toLocaleString('en-US')}`;
   }
   return `${Math.round(value)}/100`;
+}
+
+export function formatAlertNotification(
+  rule: Pick<AlertRule, 'mint' | 'symbol' | 'metric' | 'condition' | 'threshold'>,
+  currentVal: number,
+): { title: string; body: string } {
+  const label = rule.symbol?.trim() || rule.mint.slice(0, 6);
+  const currentStr = formatMetricValue(rule.metric, currentVal);
+  const thresholdStr = formatMetricValue(rule.metric, rule.threshold);
+
+  if (rule.metric === 'price_usd') {
+    const pctDelta =
+      rule.threshold > 0 ? ((currentVal - rule.threshold) / rule.threshold) * 100 : null;
+    const deltaTag =
+      pctDelta !== null && Number.isFinite(pctDelta) && Math.abs(pctDelta) >= 0.1
+        ? ` (${pctDelta >= 0 ? '+' : ''}${pctDelta.toFixed(1)}%)`
+        : '';
+    if (rule.condition === 'above') {
+      return {
+        title: `${label} hit target ${currentStr}${deltaTag}`,
+        body: `Spot ${currentStr} is above your ${thresholdStr} target. Check exit quote.`,
+      };
+    }
+    return {
+      title: `${label} crossed stop ${currentStr}${deltaTag}`,
+      body: `Spot ${currentStr} is below your ${thresholdStr} stop. Check exit quote.`,
+    };
+  }
+
+  if (rule.metric === 'liquidity_usd') {
+    return {
+      title: `${label} liquidity ${rule.condition} ${thresholdStr}`,
+      body: `Pool depth is ${currentStr} (${rule.condition} ${thresholdStr}). Check exit slippage.`,
+    };
+  }
+
+  return {
+    title: `${label} Safety Score ${currentStr}`,
+    body: `Safety Score moved ${rule.condition} ${thresholdStr} (now ${currentStr}). Review token risk.`,
+  };
 }
 
 export async function fetchBatchSpotPrices(
@@ -522,19 +571,7 @@ export async function evaluateActiveAlertsAndPush(
         continue;
       }
 
-      const label = rule.symbol?.trim() || rule.mint.slice(0, 6);
-      let title: string;
-      let body: string;
-      if (rule.metric === 'price_usd') {
-        title = `Hindsight TP/SL Alert: ${label}`;
-        body = `${label} hit ${formatMetricValue('price_usd', currentVal)} (${rule.condition === 'above' ? 'above target' : 'below stop'} ${formatMetricValue('price_usd', rule.threshold)}). Open Hindsight to check exit liquidity.`;
-      } else if (rule.metric === 'liquidity_usd') {
-        title = `Hindsight Liquidity Alert: ${label}`;
-        body = `${label} pool liquidity is ${formatMetricValue('liquidity_usd', currentVal)} (${rule.condition} ${formatMetricValue('liquidity_usd', rule.threshold)}). Check exit slippage now.`;
-      } else {
-        title = `Hindsight Safety Alert: ${label}`;
-        body = `${label} Safety Score is ${formatMetricValue('risk_score', currentVal)} (${rule.condition} ${formatMetricValue('risk_score', rule.threshold)}). Review risk factors.`;
-      }
+      const { title, body } = formatAlertNotification(rule, currentVal);
 
       const payload = {
         to: pushTokenCache,

@@ -1434,6 +1434,25 @@ export function inferEnsembleFromFeatures(
 // Decision, RugCheck Safety Cap, Receipt, Position Plan & Causal Proof
 // ============================================================================
 
+/**
+ * Formats an EnsembleAction into concise institutional trader UI copy.
+ */
+export function formatTraderActionLabel(action: EnsembleAction): string {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return 'Take Profit';
+    case 'SCALE_OUT':
+      return 'Trim';
+    case 'HOLD':
+      return 'Hold';
+    case 'STOP_LOSS_RISK':
+      return 'Exit Risk';
+    case 'WAIT_NO_EDGE':
+    default:
+      return 'Wait';
+  }
+}
+
 function buildPlainSummary(params: {
   action: EnsembleAction;
   dropProb24hPct: number;
@@ -1448,24 +1467,24 @@ function buildPlainSummary(params: {
   const sl = formatUsdPrice(params.slUsd);
 
   if (params.safetyCapReason) {
-    return `Safety alert: ${params.safetyCapReason}. Sudden drop risk is high — exit or protect your funds near ${sl} before liquidity thins.`;
+    return `Contract risk (${params.safetyCapReason}). Exit or set stop near ${sl}.`;
   }
 
   switch (params.action) {
     case 'STOP_LOSS_RISK':
-      return `High drop risk (${params.dropProb24hPct}% chance of a 5%+ drop in 24h). Tighten your stop near ${sl} or take cash off the table.`;
+      return `${params.dropProb24hPct}% 24h drop risk. Cut size or protect below ${sl}.`;
     case 'TAKE_PROFIT':
-      return `Strong zone to lock in profit (${params.dropProb24hPct}% drop risk in 24h). Take profit into strength around ${tp1} and trail your stop at ${sl}.`;
+      return `${params.dropProb24hPct}% 24h drop risk. Take profit near ${tp1} · Stop ${sl}.`;
     case 'SCALE_OUT':
-      return `Selling pressure is building (${params.dropProb24hPct}% 24h drop risk). Trim partial size near ${tp1} and protect below ${sl}.`;
+      return `${params.dropProb24hPct}% 24h drop risk. Trim near ${tp1} · Stop ${sl}.`;
     case 'HOLD':
-      return `Upside odds lead (${params.upsideProb24hPct}% chance of a +5% push vs ${params.dropProb24hPct}% drop risk). Hold with targets at ${tp1} / ${tp2} and stop at ${sl}.`;
+      return `${params.upsideProb24hPct}% 24h upside vs ${params.dropProb24hPct}% risk. Target ${tp1} / ${tp2} · Stop ${sl}.`;
     case 'WAIT_NO_EDGE':
     default:
       if (params.dropProb24hPct < 52 && params.upsideProb24hPct < 50) {
-        return `Low-conviction chop — wait for a cleaner setup or set TP/SL alerts (${tp1} target / ${sl} stop).`;
+        return `Low-conviction range. Target ${tp1} · Stop ${sl}.`;
       }
-      return `Signals are split (${params.dropProb24hPct}% drop vs ${params.upsideProb24hPct}% upside odds) — wait for a cleaner setup or set TP/SL alerts at ${tp1} / ${sl}.`;
+      return `Mixed signal (${params.dropProb24hPct}% risk / ${params.upsideProb24hPct}% upside). Target ${tp1} · Stop ${sl}.`;
   }
 }
 
@@ -1516,8 +1535,7 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
       action: 'WAIT_NO_EDGE',
       takeProfitZone: null,
       stopLossZone: null,
-      plainSummary:
-        'Not enough hourly trading history yet to generate a reliable 24-hour exit plan.',
+      plainSummary: 'Needs 48h of hourly price history for exit levels.',
       safetyCapApplied: false,
       receiptSha256,
       unavailableReason,
@@ -1577,10 +1595,10 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
 
     agreementLabel =
       agreementCount === 3
-        ? '3/3 signals warn of downside'
+        ? '3/3 bearish'
         : agreementCount === 2
-          ? '2/3 signals lean cautious'
-          : 'Signals split — watch downside risk';
+          ? '2/3 bearish'
+          : 'Split · bearish tilt';
   } else if (isBullishSignal) {
     agreementCount = votes.filter((p) => p < 50).length;
     if (
@@ -1597,10 +1615,10 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
     action = 'HOLD';
     agreementLabel =
       agreementCount === 3
-        ? '3/3 signals see steady support'
+        ? '3/3 bullish'
         : agreementCount === 2
-          ? '2/3 signals favor holding'
-          : 'Signals split — upside leads';
+          ? '2/3 bullish'
+          : 'Split · bullish tilt';
   } else {
     // Low-volatility chop or two-way coin-flip: never fall through to HOLD
     const bearishVotes = votes.filter((p) => p >= 50).length;
@@ -1608,9 +1626,7 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
     convictionTier = 'LOW_NO_EDGE';
     action = 'WAIT_NO_EDGE';
     agreementLabel =
-      dropProb24hPct < 52 && upsideProb24hPct < 50
-        ? 'No clear directional edge — low-conviction chop'
-        : 'Signals split — no clear consensus';
+      dropProb24hPct < 52 && upsideProb24hPct < 50 ? 'Low conviction' : 'Split signals';
   }
 
   // RugCheck Hard Safety Cap
@@ -1640,9 +1656,9 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
       rc.lpBurned !== true &&
       (highRugScore || effectiveLiquidityUsd === null || effectiveLiquidityUsd < 500_000);
     const reasons: string[] = [];
-    if (rc.criticalRiskFlag) reasons.push('critical token contract risk flag');
-    if (rc.insiderRiskFlag) reasons.push('insider supply concentration risk');
-    if (unlockedLpRisk) reasons.push('unlocked pool liquidity (<10% locked)');
+    if (rc.criticalRiskFlag) reasons.push('critical contract risk');
+    if (rc.insiderRiskFlag) reasons.push('insider supply risk');
+    if (unlockedLpRisk) reasons.push('unlocked LP (<10% locked)');
 
     if (reasons.length > 0) {
       safetyCapApplied = true;
@@ -1657,7 +1673,7 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
         action = 'TAKE_PROFIT';
       }
       agreementCount = votes.filter((p) => p >= 50).length;
-      agreementLabel = 'Safety override — contract/LP risk detected';
+      agreementLabel = 'Safety override';
       convictionTier = rc.criticalRiskFlag
         ? 'HIGH'
         : convictionTier === 'LOW_NO_EDGE'
@@ -1737,7 +1753,7 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
 }
 
 /**
- * Computes a personalized position exit plan for 1-tap entry presets (-20%, Even, +50%, 2x, Custom).
+ * Computes an entry-relative position exit plan for entry presets (-20%, Even, +50%, 2x, Custom).
  */
 export function positionPlan(
   forecast: EnsembleExitForecast,
@@ -1748,6 +1764,12 @@ export function positionPlan(
   const safeCurrent = Number.isFinite(currentPriceUsd) && currentPriceUsd > 0 ? currentPriceUsd : 1;
   const safeEntry = Number.isFinite(entryPriceUsd) && entryPriceUsd > 0 ? entryPriceUsd : safeCurrent;
   const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
+  const pnlTag =
+    unrealizedPnlPct > 0.5
+      ? `+${unrealizedPnlPct}%`
+      : unrealizedPnlPct < -0.5
+        ? `${unrealizedPnlPct}%`
+        : 'Even';
 
   let derivedLabel = presetLabel?.trim();
   if (!derivedLabel) {
@@ -1770,7 +1792,7 @@ export function positionPlan(
       slUsd: null,
       suggestedSellPct: null,
       riskRewardRatio: null,
-      plainSummary: `Your position is ${unrealizedPnlPct >= 0 ? `up +${unrealizedPnlPct}%` : `down ${unrealizedPnlPct}%`}. Live exit targets need at least 48h of hourly chart data.`,
+      plainSummary: `${pnlTag} · Needs 48h of hourly price history for exit levels.`,
     };
   }
 
@@ -1823,31 +1845,24 @@ export function positionPlan(
     suggestedSellPct = 0;
   }
 
-  const pnlPhrase =
-    unrealizedPnlPct > 0.5
-      ? `up +${unrealizedPnlPct}% from entry`
-      : unrealizedPnlPct < -0.5
-        ? `down ${unrealizedPnlPct}% from entry`
-        : 'near breakeven';
-
   const tp1Str = formatUsdPrice(tp1Usd);
+  const tp2Str = formatUsdPrice(tp2Usd);
   const slStr = formatUsdPrice(slUsd);
-  const rrPhrase =
-    riskRewardRatio !== null ? ` (${riskRewardRatio.toFixed(1)}:1 reward-to-risk)` : '';
+  const rrTag = riskRewardRatio !== null ? ` (${riskRewardRatio.toFixed(1)}:1 R:R)` : '';
 
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `You're ${pnlPhrase}, and token safety flags are active. Exit ${suggestedSellPct}% now or protect your funds at ${slStr} rather than holding into risk.`;
+    plainSummary = `Safety cap: sell ${suggestedSellPct}% or stop at ${slStr}`;
   } else if (recommendation === 'TAKE_PROFIT') {
-    plainSummary = `You're ${pnlPhrase} with ${drop24}% 24h drop risk. Lock ${suggestedSellPct}% near ${tp1Str} and trail your stop at ${slStr}${rrPhrase}.`;
+    plainSummary = `${pnlTag} · Take ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}${rrTag}`;
   } else if (recommendation === 'SCALE_OUT') {
-    plainSummary = `You're ${pnlPhrase}. Trim ${suggestedSellPct}% near ${tp1Str} to bank profit and guard the rest at ${slStr}${rrPhrase}.`;
+    plainSummary = `${pnlTag} · Trim ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}${rrTag}`;
   } else if (recommendation === 'STOP_LOSS_RISK') {
-    plainSummary = `You're ${pnlPhrase} with heavy drop risk (${drop24}%). Cut ${suggestedSellPct}% or respect a hard stop at ${slStr} to cap further losses${rrPhrase}.`;
+    plainSummary = `${pnlTag} · Cut ${suggestedSellPct}% or stop at ${slStr}${rrTag}`;
   } else if (recommendation === 'HOLD') {
-    plainSummary = `You're ${pnlPhrase} with steady upside odds. Hold with targets at ${tp1Str} / ${formatUsdPrice(tp2Usd)} and stop at ${slStr}${rrPhrase}.`;
+    plainSummary = `${pnlTag} · Hold · Target ${tp1Str} / ${tp2Str} · Stop ${slStr}${rrTag}`;
   } else {
-    plainSummary = `You're ${pnlPhrase} in low-conviction chop. Wait for a cleaner setup or set TP at ${tp1Str} and stop at ${slStr}${rrPhrase}.`;
+    plainSummary = `${pnlTag} · Wait · Target ${tp1Str} · Stop ${slStr}${rrTag}`;
   }
 
   return {

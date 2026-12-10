@@ -353,7 +353,7 @@ describe('TapCheckWidget', () => {
       `tapcheck://alerts?mint=${encodeURIComponent(SAMPLE_MINTS.JUP)}&symbol=JUP`,
     )
     const textNodes = tree.filter((n) => typeof n.props.text === 'string').map((n) => n.props.text)
-    expect(textNodes).toContain('TP $1.50 (+20%)')
+    expect(textNodes).toContain('Target $1.50 (+20%)')
 
     // 2. Update existing snapshot when target / price changes
     const dipRule: AlertRule = {
@@ -589,9 +589,9 @@ describe('TapCheckWidget', () => {
     const tree = expandElementTree(React.createElement(TapCheckWidget, { snapshot: saved }))
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
     const texts = textNodes.map((n) => n.props.text)
-    expect(texts).toContain('TAKE PROFIT')
-    expect(texts).toContain('TP $1.62 · SL $1.35')
-    expect(texts).toContain('3/3 Agree · 68% drop')
+    expect(texts).toContain('Take Profit')
+    expect(texts).toContain('Target $1.62 · Stop $1.35')
+    expect(texts).toContain('3/3 · 68% 24h Risk')
 
     const svgStr = String(tree.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
     expect(svgStr).toContain('stroke-dasharray="4,3"')
@@ -601,5 +601,39 @@ describe('TapCheckWidget', () => {
     const cgNode = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
     expect(cgNode?.props.clickAction).toBe('OPEN_URI')
     expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
+  })
+
+  it('renders crisp native verdict labels (Take Profit, Trim, Hold, Exit Risk, Wait) with fontSize >= 10', () => {
+    const cases = [
+      { action: 'TAKE_PROFIT' as const, expected: 'Take Profit' },
+      { action: 'SCALE_OUT' as const, expected: 'Trim' },
+      { action: 'HOLD' as const, expected: 'Hold' },
+      { action: 'STOP_LOSS_RISK' as const, expected: 'Exit Risk' },
+      { action: 'WAIT_NO_EDGE' as const, expected: 'Wait' },
+    ]
+    for (const item of cases) {
+      const tree = expandElementTree(
+        React.createElement(TapCheckWidget, {
+          snapshot: {
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            name: 'Jupiter',
+            priceUsd: 1.5,
+            priceChange24hPct: 2.1,
+            riskScore: 85,
+            overallStatus: 'SAFE',
+            neuralAction: item.action,
+            tp1Usd: 1.62,
+            slUsd: 1.35,
+            updatedAt: '2026-12-10T06:00:00.000Z',
+          },
+        }),
+      )
+      const textNodes = tree.filter((n) => typeof n.props.text === 'string')
+      expect(textNodes.map((n) => n.props.text)).toContain(item.expected)
+      for (const node of textNodes) {
+        expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
+      }
+    }
   })
 })

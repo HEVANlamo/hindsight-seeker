@@ -10,6 +10,7 @@ import {
   clearAlertsMemoryStore,
   createWalletAlert,
   evaluateActiveAlertsAndPush,
+  formatAlertNotification,
   registerPushToken,
 } from '../src/services/alerts';
 import { clearMemoryCache } from '../src/services/cache';
@@ -554,7 +555,8 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(run1.skippedCooldownCount).toBe(0);
     expect(pushRequests).toHaveLength(1);
     expect(pushRequests[0].body.to).toBe(EXPO_TOKEN);
-    expect(pushRequests[0].body.title).toBe('Hindsight TP/SL Alert: JUP');
+    expect(pushRequests[0].body.title).toBe('JUP hit target $0.61 (+10.9%)');
+    expect(pushRequests[0].body.body).toBe('Spot $0.61 is above your $0.55 target. Check exit quote.');
     expect(pushRequests[0].headers.get('Content-Type')).toBe('application/json');
 
     // 10 minutes later: still within 30m cooldown -> skipped!
@@ -733,9 +735,54 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(evalRes.sentPushCount).toBe(0);
     expect(evalRes.errors.some((e) => e.includes('DeviceNotRegistered'))).toBe(true);
     expect(pushPayloads).toHaveLength(1);
-    expect(pushPayloads[0].title).toBe('Hindsight Safety Alert: JUP');
-    expect(pushPayloads[0].body).toContain('Safety Score');
+    expect(pushPayloads[0].title).toBe('JUP Safety Score 0/100');
+    expect(pushPayloads[0].body).toBe('Safety Score moved below 55/100 (now 0/100). Review token risk.');
     expect(pushPayloads[0].body).not.toContain('Pocket Risk Score');
+    expect(pushPayloads[0].title).not.toMatch(/TapCheck/i);
     expect(await kv.get(`push_token:${WALLET_A}`)).toBeNull();
+  });
+
+  it('formats crisp trader push notifications without legacy branding or AI-slop', () => {
+    const tpHit = formatAlertNotification(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        metric: 'price_usd',
+        condition: 'above',
+        threshold: 0.84,
+      },
+      0.91,
+    );
+    expect(tpHit.title).toBe('JUP hit target $0.91 (+8.3%)');
+    expect(tpHit.body).toBe('Spot $0.91 is above your $0.84 target. Check exit quote.');
+
+    const stopHit = formatAlertNotification(
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        metric: 'price_usd',
+        condition: 'below',
+        threshold: 112.0,
+      },
+      112.0,
+    );
+    expect(stopHit.title).toBe('SOL crossed stop $112.00');
+    expect(stopHit.body).toBe('Spot $112.00 is below your $112.00 stop. Check exit quote.');
+
+    const liqAlert = formatAlertNotification(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        metric: 'liquidity_usd',
+        condition: 'below',
+        threshold: 50_000,
+      },
+      38_500,
+    );
+    expect(liqAlert.title).toBe('JUP liquidity below $50,000');
+    expect(liqAlert.body).toBe('Pool depth is $38,500 (below $50,000). Check exit slippage.');
+
+    const combined = JSON.stringify([tpHit, stopHit, liqAlert]);
+    expect(combined).not.toMatch(/TapCheck|Pocket Risk|Risk X-Ray|Neural|AI-powered|Causal Proof|1-Tap/i);
   });
 });
