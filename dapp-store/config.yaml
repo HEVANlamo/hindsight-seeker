@@ -9,8 +9,8 @@ app:
   address: "" # Populate with App NFT mint address from https://publish.solanamobile.com
   android_package: com.tapcheck.app
   urls:
-    license_url: https://github.com/OWNER/tapcheck-seeker/blob/main/apps/mobile/LICENSE
-    copyright_url: https://github.com/OWNER/tapcheck-seeker/blob/main/apps/mobile/LICENSE
+    license_url: https://github.com/HEVANlamo/hindsight-seeker/blob/main/apps/mobile/LICENSE
+    copyright_url: https://github.com/HEVANlamo/hindsight-seeker/blob/main/apps/mobile/LICENSE
     privacy_policy_url: ./PRIVACY.md
     website: https://hindsight.tapcheck-proxy.workers.dev
   media:
@@ -48,12 +48,12 @@ release:
 
         Key Features:
         - Tab 1 — Forecast (3-Model Quant Ensemble): Combines a PyTorch 1D-CNN +
-          ResMLP, LightGBM (153-165 trees/head), and Top-50 Historical Analog
-          k-NN (1,600 quantized states) through a calibrated meta-stacker
-          (T=0.975) with a deterministic RugCheck hard safety cap. View 4h, 12h,
-          and 24h drop risk & 24h upside probabilities, model agreement, and an
-          interactive chart with shaded TP1-TP2 (green) and SL (red) zones
-          plus a pulsing Live Price dot and 2-way draggable target rail.
+          ResMLP, LightGBM, and Top-50 Historical Analog k-NN through a
+          Validation-calibrated meta-stacker with a deterministic RugCheck hard
+          safety cap. View 4h, 12h, and 24h drop risk & 24h upside
+          probabilities, model agreement, and an interactive chart with shaded
+          TP1-TP2 (green) and SL (red) zones plus a pulsing Live Price dot and
+          2-way draggable target rail.
         - 1-Tap Position Plan & 4 Proof Tiles: Enter your cost basis with
           one tap (-20%, Even, +50%, 2x, or Custom Entry) for personalized
           TP/SL guidance, backed by 4 proof tiles: Historical Analogs &

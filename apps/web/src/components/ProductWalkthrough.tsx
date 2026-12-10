@@ -280,14 +280,22 @@ function V5TabDeviceFrame({
 
           <div className="relative aspect-[9/14.5] w-full overflow-hidden">
             {status !== 'loaded' && (
-              <div className="h-full w-full" data-testid={`v5-fallback-${tabKey}`}>
-                {tabKey === 'forecast' ? (
-                  <ForecastTabPreview />
-                ) : tabKey === 'trackRecord' ? (
-                  <TrackRecordTabPreview />
-                ) : (
-                  <AlertsTabPreview />
-                )}
+              <div className="flex h-full w-full flex-col" data-testid={`v5-fallback-${tabKey}`}>
+                <div
+                  data-testid={`v5-preview-label-${tabKey}`}
+                  className="flex items-center justify-center border-y border-[#DCE5F2] bg-white/90 px-3 py-1 text-[9px] font-bold uppercase tracking-wider text-[#64748B]"
+                >
+                  Illustrative UI Preview
+                </div>
+                <div className="min-h-0 flex-1">
+                  {tabKey === 'forecast' ? (
+                    <ForecastTabPreview />
+                  ) : tabKey === 'trackRecord' ? (
+                    <TrackRecordTabPreview />
+                  ) : (
+                    <AlertsTabPreview />
+                  )}
+                </div>
               </div>
             )}
 

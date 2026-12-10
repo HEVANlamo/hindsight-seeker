@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TapCheck Key-Leak Scanner
+ * Hindsight Key-Leak Scanner
  *
  * Scans the repository source/config files AND (when --apk <path> is provided)
  * parses the Android APK ZIP Central Directory in memory (avoiding Windows
@@ -13,6 +13,7 @@
  *   node scripts/verify_no_leaked_keys.mjs --apk path/to/app.apk
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -31,13 +32,17 @@ const REPO_EXCLUDED_DIRS = new Set([
   'coverage',
   'android',
   'ios',
+  '.venv',
 ]);
 
-const REPO_EXCLUDED_RELATIVE_PATHS = new Set([
+const GITIGNORED_LOCAL_SECRET_FILES = new Set([
   'apps/proxy/.dev.vars',
   '.dev.vars',
   '.env',
   '.env.local',
+]);
+
+const REPO_EXCLUDED_RELATIVE_PATHS = new Set([
   'scripts/verify_no_leaked_keys.mjs',
   'package-lock.json',
 ]);
@@ -65,11 +70,21 @@ const BINARY_IMAGE_OR_ASSET_EXTS = new Set([
 const CG_KEY_PREFIX = 'CG' + '-';
 const HEADER_PRO = ['x', 'cg', 'pro', 'api', 'key'].join('-');
 const HEADER_DEMO = ['x', 'cg', 'demo', 'api', 'key'].join('-');
+const HEADER_X_API_KEY = ['x', 'api', 'key'].join('-');
 const ENV_CG_KEY = ['COINGECKO', 'API', 'KEY'].join('_');
 const ENV_RPC_URL = ['SOLANA', 'MAINNET', 'RPC', 'URL'].join('_');
+const ENV_BIRDEYE_KEY = ['BIRDEYE', 'API', 'KEY'].join('_');
+const ENV_HELIUS_KEY = ['HELIUS', 'API', 'KEY'].join('_');
+const ENV_SOLSCAN_KEY = ['SOLSCAN', 'API', 'KEY'].join('_');
+const ENV_CRYPTOPANIC_KEY = ['CRYPTOPANIC', 'API', 'KEY'].join('_');
+const ENV_CF_TOKEN = ['CLOUDFLARE', 'API', 'TOKEN'].join('_');
+const ENV_CF_SHORT_TOKEN = ['CF', 'API', 'TOKEN'].join('_');
+const ENV_CF_KEY = ['CLOUDFLARE', 'API', 'KEY'].join('_');
+const ENV_EXPO_TOKEN = ['EXPO', 'TOKEN'].join('_');
+const ENV_EXPO_ACCESS_TOKEN = ['EXPO', 'ACCESS', 'TOKEN'].join('_');
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:your[_-]|example|placeholder|dummy|mock|fake|test[_-]|changeme|xxx|<[^>]+>|\$\{)/i;
+  /^(?:your[_-]|example|placeholder|dummy|mock|fake|test[_-]|changeme|xxx|<[^>]+>|\$\{|ExponentPushToken)/i;
 
 const PRIVATE_RPC_RULES = [
   {
@@ -117,6 +132,43 @@ const HARDCODED_RPC_ASSIGN_RE = new RegExp(
   `${ENV_RPC_URL}[ \\t]*[:=][ \\t]*['"\`]?(https?:\\/\\/[^\\s'"\`]+)['"\`]?`,
   'gi',
 );
+
+const THIRD_PARTY_ENV_RULES = [
+  ENV_BIRDEYE_KEY,
+  ENV_HELIUS_KEY,
+  ENV_SOLSCAN_KEY,
+  ENV_CRYPTOPANIC_KEY,
+  ENV_CF_TOKEN,
+  ENV_CF_SHORT_TOKEN,
+  ENV_CF_KEY,
+  ENV_EXPO_TOKEN,
+  ENV_EXPO_ACCESS_TOKEN,
+].map((envName) => ({
+  envName,
+  regex: new RegExp(
+    `${envName}[ \\t]*[:=][ \\t]*['"\`]?([A-Za-z0-9._-]{16,})['"\`]?`,
+    'gi',
+  ),
+}));
+
+const X_API_KEY_HEX32_RE = new RegExp(
+  `['"\`]?${HEADER_X_API_KEY}['"\`]?[ \\t]*[:=][ \\t]*['"\`]([0-9a-f]{32})['"\`]`,
+  'gi',
+);
+
+const BIRDEYE_X_API_KEY_RE = new RegExp(
+  `birdeye[^\\n]{0,80}${HEADER_X_API_KEY}['"\`]?[ \\t]*[:=][ \\t]*['"\`]([A-Za-z0-9._-]{16,})['"\`]`,
+  'gi',
+);
+
+const SOLANA_JSON_KEYPAIR_RE =
+  /(?:^|[\s:=])\[\s*(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*){63}(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*\]/g;
+
+const SOLANA_B58_PRIVATE_KEY_RE =
+  /(?:SOLANA_PRIVATE_KEY|WALLET_PRIVATE_KEY|SIGNER_PRIVATE_KEY|KEYPAIR_SECRET|PRIVATE_KEY)[ \t]*[:=][ \t]*['"`]?([1-9A-HJ-NP-Za-km-z]{80,96})['"`]?/gi;
+
+const WALLET_MNEMONIC_RE =
+  /(?:SEED_PHRASE|WALLET_MNEMONIC|SOLANA_MNEMONIC)[ \t]*[:=][ \t]*['"`]([a-z]+(?:\s+[a-z]+){11,23})['"`]/gi;
 
 function isPlaceholder(val) {
   return !val || PLACEHOLDER_VALUE_RE.test(val.trim());
@@ -199,13 +251,87 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
     }
   }
 
-  // 7. Strict APK & apps/mobile rules: mobile bundle must NEVER reference CoinGecko secret headers or secret env var names
+  // 7. Hardcoded third-party & infra API keys/tokens (Birdeye, Helius, Solscan, CryptoPanic, Cloudflare, Expo)
+  for (const rule of THIRD_PARTY_ENV_RULES) {
+    for (const match of content.matchAll(rule.regex)) {
+      const val = match[1] ?? '';
+      if (!isPlaceholder(val)) {
+        findings.push({
+          location,
+          rule: `Hardcoded ${rule.envName} value`,
+          sample: `${rule.envName}=...`,
+        });
+      }
+    }
+  }
+
+  // 8. Birdeye / 32-hex x-api-key header literals
+  for (const match of content.matchAll(X_API_KEY_HEX32_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: `Hardcoded ${HEADER_X_API_KEY} 32-hex literal`,
+        sample: `${HEADER_X_API_KEY}: ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(BIRDEYE_X_API_KEY_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: `Hardcoded Birdeye ${HEADER_X_API_KEY} header value`,
+        sample: `${HEADER_X_API_KEY}: ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+
+  // 9. Solana private key & mnemonic patterns (64-byte JSON keypair array, base58 secret key, seed phrase)
+  for (const match of content.matchAll(SOLANA_JSON_KEYPAIR_RE)) {
+    findings.push({
+      location,
+      rule: 'Solana 64-byte JSON keypair array',
+      sample: `${match[0].trim().slice(0, 28)}...`,
+    });
+  }
+  for (const match of content.matchAll(SOLANA_B58_PRIVATE_KEY_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded Solana base58 private key',
+        sample: `${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(WALLET_MNEMONIC_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded wallet mnemonic / seed phrase',
+        sample: `${val.split(/\s+/).slice(0, 2).join(' ')} ...`,
+      });
+    }
+  }
+
+  // 10. Strict APK & apps/mobile rules: mobile bundle must NEVER reference secret headers or secret env var names
   if (isApk || isMobilePath) {
     const forbiddenMobileRefs = [
       { re: new RegExp(HEADER_PRO, 'i'), label: `Forbidden mobile reference to ${HEADER_PRO}` },
       { re: new RegExp(HEADER_DEMO, 'i'), label: `Forbidden mobile reference to ${HEADER_DEMO}` },
       { re: new RegExp(ENV_CG_KEY), label: `Forbidden mobile reference to ${ENV_CG_KEY}` },
       { re: new RegExp(ENV_RPC_URL), label: `Forbidden mobile reference to ${ENV_RPC_URL}` },
+      { re: new RegExp(ENV_BIRDEYE_KEY), label: `Forbidden mobile reference to ${ENV_BIRDEYE_KEY}` },
+      { re: new RegExp(ENV_HELIUS_KEY), label: `Forbidden mobile reference to ${ENV_HELIUS_KEY}` },
+      { re: new RegExp(ENV_SOLSCAN_KEY), label: `Forbidden mobile reference to ${ENV_SOLSCAN_KEY}` },
+      { re: new RegExp(ENV_CRYPTOPANIC_KEY), label: `Forbidden mobile reference to ${ENV_CRYPTOPANIC_KEY}` },
+      { re: new RegExp(ENV_CF_TOKEN), label: `Forbidden mobile reference to ${ENV_CF_TOKEN}` },
+      { re: new RegExp(ENV_CF_SHORT_TOKEN), label: `Forbidden mobile reference to ${ENV_CF_SHORT_TOKEN}` },
+      { re: new RegExp(ENV_CF_KEY), label: `Forbidden mobile reference to ${ENV_CF_KEY}` },
+      { re: new RegExp(ENV_EXPO_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_TOKEN}` },
+      { re: new RegExp(ENV_EXPO_ACCESS_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_ACCESS_TOKEN}` },
     ];
     for (const check of forbiddenMobileRefs) {
       if (check.re.test(content)) {
@@ -248,8 +374,27 @@ export function scanContentForSecrets(content, location, opts = {}) {
   return findings;
 }
 
+function getGitTrackedFiles(repoRoot) {
+  try {
+    const stdout = execFileSync('git', ['ls-files'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return new Set(
+      stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().replace(/\\/g, '/'))
+        .filter(Boolean),
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function scanRepository(repoRoot) {
   const findings = [];
+  const trackedFiles = getGitTrackedFiles(repoRoot);
 
   function walkRepo(currentDir) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -265,6 +410,21 @@ export function scanRepository(repoRoot) {
 
       if (!entry.isFile()) continue;
       if (REPO_EXCLUDED_RELATIVE_PATHS.has(relPath)) continue;
+
+      const isLocalSecretFile =
+        /(?:^|\/)\.env(?:\.(?!example$)[^/]+)?$/i.test(relPath) ||
+        /(?:^|\/)\.dev\.vars$/i.test(relPath);
+      if (isLocalSecretFile) {
+        if (trackedFiles && trackedFiles.has(relPath)) {
+          findings.push({
+            location: relPath,
+            rule: 'Tracked local secret/env file in git',
+            sample: relPath,
+          });
+        } else if (GITIGNORED_LOCAL_SECRET_FILES.has(relPath)) {
+          continue;
+        }
+      }
 
       const ext = path.extname(entry.name).toLowerCase();
       if (BINARY_IMAGE_OR_ASSET_EXTS.has(ext)) continue;

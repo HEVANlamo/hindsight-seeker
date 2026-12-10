@@ -261,9 +261,15 @@ describe('LiveSellCheckHero (v5.0 3-Model Neural Forecast)', () => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
 
-    // 3-Model Neural Forecast header & probabilities
+    // 3-Model Neural Forecast header & probabilities (unified verdict, no contradictory dual badge)
     expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('TAKE PROFIT');
+    expect(screen.queryByTestId('exit-verdict-badge')).not.toBeInTheDocument();
     expect(screen.getByTestId('model-agreement-badge')).toHaveTextContent('3/3 Models Agree');
+    const profitStrip = screen.getByTestId('profit-target-strip');
+    expect(profitStrip).toHaveTextContent('TP1 $127.87 (+8.0%)');
+    expect(profitStrip).toHaveTextContent('TP2 $134.98 (+14.0%)');
+    expect(profitStrip).toHaveTextContent('SL $111.30 (-6.0%)');
+    expect(profitStrip).toHaveTextContent('$1k Keep $994.20');
     expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('42.5%');
     expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('58.1%');
     expect(screen.getByTestId('horizon-probabilities')).toHaveTextContent('68.4%');
@@ -459,6 +465,191 @@ describe('LiveSellCheckHero (v5.0 3-Model Neural Forecast)', () => {
     const pillRect = slider.querySelector('rect');
     expect(Number(pillRect?.getAttribute('width'))).toBeGreaterThan(200);
   });
+
+  it('loads any pasted Solana mint or Pump.fun URL immediately via /api/token/<mint>/audit', async () => {
+    const customMint = '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr';
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`/api/token/${customMint}/audit`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              buildMockAudit({
+                mint: customMint,
+                token: {
+                  name: 'Popcat',
+                  symbol: 'POPCAT',
+                  decimals: 9,
+                  imageUrl: null,
+                  priceUsd: 0.425,
+                  fdvUsd: 420_000_000,
+                  marketCapUsd: 420_000_000,
+                  volume24hUsd: 45_000_000,
+                  priceChange24hPct: 11.4,
+                  coingeckoCoinId: 'popcat',
+                },
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(buildMockAudit()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+
+    const input = screen.getByTestId('mint-search-input');
+    fireEvent.change(input, { target: { value: `https://pump.fun/coin/${customMint}` } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.4250');
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/token/${customMint}/audit`,
+      expect.any(Object),
+    );
+  });
+
+  it('searches Solana tickers via /api/tokens/search and loads selected token audit', async () => {
+    const searchMint = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/tokens/search?q=wif')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              query: 'wif',
+              items: [
+                {
+                  mint: searchMint,
+                  symbol: 'WIF',
+                  name: 'dogwifhat',
+                  priceUsd: 1.92,
+                  liquidityUsd: 18_500_000,
+                },
+              ],
+              updatedAt: '2026-12-10T06:00:00.000Z',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.includes(`/api/token/${searchMint}/audit`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              buildMockAudit({
+                mint: searchMint,
+                token: {
+                  name: 'dogwifhat',
+                  symbol: 'WIF',
+                  decimals: 6,
+                  imageUrl: null,
+                  priceUsd: 1.92,
+                  fdvUsd: 1_920_000_000,
+                  marketCapUsd: 1_920_000_000,
+                  volume24hUsd: 210_000_000,
+                  priceChange24hPct: 6.5,
+                  coingeckoCoinId: 'dogwifcoin',
+                },
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(buildMockAudit()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+
+    const input = screen.getByTestId('mint-search-input');
+    fireEvent.change(input, { target: { value: 'wif' } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mint-search-results')).toHaveTextContent('dogwifhat');
+    });
+
+    fireEvent.click(within(screen.getByTestId('mint-search-results')).getByRole('option'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$1.92');
+    });
+  });
+
+  it('shows honest analog baseline for low-sample coins and graceful flow fallback without rate-limited copy', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify(
+          buildMockAudit({
+            historicalProof: {
+              available: true,
+              evaluatedSignals: 2,
+              correctSignals: 1,
+              hitRatePct: 50,
+              recentSignals: [],
+            },
+            dexFlow: {
+              available: false,
+              crossPoolLiquidityUsd: null,
+              buys5m: null,
+              sells5m: null,
+              buys1h: null,
+              sells1h: null,
+              buys6h: null,
+              sells6h: null,
+              buys24h: null,
+              sells24h: null,
+              buySellRatio5m: null,
+              buySellRatio1h: null,
+              buySellRatio6h: null,
+              buySellRatio24h: null,
+              sellAccel5mVs1h: null,
+              paidBoostCount: 0,
+              paidPromotionFlag: false,
+              unavailableReason: 'RATE_LIMITED',
+            },
+          }),
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+
+    const analogsTile = screen.getByTestId('proof-tile-analogs');
+    expect(analogsTile).toHaveTextContent('Top-50 Analogs');
+    expect(analogsTile).toHaveTextContent('Median 24h -3.40% · 66% drop rate');
+    expect(analogsTile).toHaveTextContent('2 coin checks (building sample)');
+
+    const flowTile = screen.getByTestId('proof-tile-flow');
+    expect(flowTile).toHaveTextContent('24h Vol $2.40B');
+    expect(flowTile).toHaveTextContent('Live CoinGecko Pro flow active');
+    expect(document.body.textContent ?? '').not.toMatch(/rate-limited/i);
+  });
 });
 
 describe('LiveTrackRecordSection', () => {
@@ -520,6 +711,10 @@ describe('ProductWalkthrough (v5.0 3-Tab Mobile App)', () => {
     expect(screen.getByRole('heading', { name: /1\. Forecast/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /2\. Track Record/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /3\. Alerts/i })).toBeInTheDocument();
+
+    expect(screen.getByTestId('v5-preview-label-forecast')).toHaveTextContent('Illustrative UI Preview');
+    expect(screen.getByTestId('v5-preview-label-trackRecord')).toHaveTextContent('Illustrative UI Preview');
+    expect(screen.getByTestId('v5-preview-label-alerts')).toHaveTextContent('Illustrative UI Preview');
 
     const text = document.body.textContent ?? '';
     expect(text).not.toMatch(/Past Exits|Wallet Mirror|Blind Candlestick|Daily 5|Diamond Vault|Brier score|drawdown/i);
@@ -712,10 +907,10 @@ describe('ArchitectureProofStrip out-of-sample metrics & live endpoint inspector
     render(<ArchitectureProofStrip />);
 
     const strip = screen.getByTestId('backtest-metrics-strip');
-    expect(strip).toHaveTextContent('0.7517');
-    expect(strip).toHaveTextContent('0.7097');
-    expect(strip).toHaveTextContent('64.67%');
-    expect(strip).toHaveTextContent('+1.37%');
+    expect(strip).toHaveTextContent('0.7655');
+    expect(strip).toHaveTextContent('0.7814');
+    expect(strip).toHaveTextContent('65.90%');
+    expect(strip).toHaveTextContent('+0.19%');
     expect(document.body.textContent ?? '').not.toMatch(/Brier score|Diamond Vault|drawdown/i);
 
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
@@ -766,6 +961,118 @@ describe('ArchitectureProofStrip out-of-sample metrics & live endpoint inspector
     expect(screen.getByTestId('endpoint-inspector-panel')).not.toHaveTextContent(
       'track-record-should-not-win',
     );
+  });
+
+  it('hydrates live metrics from GET /api/model/metrics and exposes it in the endpoint inspector', async () => {
+    const liveMetrics = {
+      version: '5.1.0',
+      trainedAt: '2026-12-10T05:00:00.000Z',
+      datasetStats: {
+        poolsCount: 142,
+        samplesTotal: 84210,
+        trainCount: 59000,
+        valCount: 12000,
+        testCount: 11200,
+        purgeGapHours: 24,
+      },
+      testMetrics: {
+        auc: {
+          drop4h: { cnn: 0.76, lgbm: 0.78, analog: 0.69, ensemble: 0.7842 },
+          drop12h: { cnn: 0.7, lgbm: 0.72, analog: 0.65, ensemble: 0.715 },
+          drop24h: { cnn: 0.67, lgbm: 0.71, analog: 0.61, ensemble: 0.7085 },
+          upside24h: { cnn: 0.75, lgbm: 0.7, analog: 0.65, ensemble: 0.7391 },
+        },
+        brierUncalibrated: 0.161,
+        brierCalibrated: 0.1542,
+        eceUncalibrated: 0.132,
+        eceCalibrated: 0.0891,
+        baseDrop24hPct: 18.41,
+        highConviction3of3Count: 512,
+        highConviction3of3PrecisionPct: 68.75,
+        pnlBacktest: {
+          testStates: 11200,
+          ensembleExitThreshold: 0.68,
+          buyAndHold: {
+            meanReturn24hPct: 1.2863,
+            stdReturn24hPct: 8.9,
+            riskAdjRatio: 0.144,
+            p10Return24hPct: -4.6,
+            severeLoss5PctRate: 9.1,
+            exitRatePct: 0,
+          },
+          rsiBaseline: {
+            meanReturn24hPct: 1.403,
+            stdReturn24hPct: 8.5,
+            riskAdjRatio: 0.165,
+            p10Return24hPct: -4.2,
+            severeLoss5PctRate: 7.6,
+            exitRatePct: 4.05,
+          },
+          ensembleExit: {
+            meanReturn24hPct: 1.624,
+            stdReturn24hPct: 8.1,
+            riskAdjRatio: 0.2005,
+            p10Return24hPct: -3.9,
+            severeLoss5PctRate: 6.4,
+            exitRatePct: 3.5,
+          },
+        },
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        if (String(input).includes('/api/model/metrics')) {
+          return Promise.resolve(
+            new Response(JSON.stringify(liveMetrics), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return Promise.resolve(new Response('', { status: 404 }));
+      }),
+    );
+
+    render(<ArchitectureProofStrip />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('backtest-metrics-strip')).toHaveTextContent('0.7842');
+    });
+
+    const strip = screen.getByTestId('backtest-metrics-strip');
+    expect(strip).toHaveTextContent('0.7085');
+    expect(strip).toHaveTextContent('0.7391');
+    expect(strip).toHaveTextContent('68.75%');
+    expect(strip).toHaveTextContent('Calibrated Brier 0.1542 · ECE 0.0891');
+    expect(strip).toHaveTextContent('+1.62%');
+    expect(strip).toHaveTextContent('+1.6240% ensemble vs +1.2863% Buy & Hold & +1.4030% RSI(14)');
+    expect(screen.getByTestId('architecture-dataset-summary')).toHaveTextContent(
+      '142 real Solana pools and 84,210 hourly market states',
+    );
+    expect(document.body.textContent ?? '').not.toMatch(/Brier score|Diamond Vault|drawdown/i);
+
+    fireEvent.click(screen.getByRole('button', { name: 'GET /api/model/metrics' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('endpoint-inspector-panel')).toHaveTextContent('"version": "5.1.0"');
+    });
+  });
+
+  it('gracefully keeps baseline metrics when /api/model/metrics returns 404', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response('Not found', { status: 404 })),
+    );
+
+    render(<ArchitectureProofStrip />);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const strip = screen.getByTestId('backtest-metrics-strip');
+    expect(strip).toHaveTextContent('0.7655');
+    expect(strip).toHaveTextContent('0.7814');
+    expect(strip).toHaveTextContent('65.90%');
+    expect(strip).toHaveTextContent('+0.19%');
   });
 });
 

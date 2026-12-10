@@ -1,4 +1,4 @@
-# TapCheck dApp Store Visual Assets
+# Hindsight dApp Store Visual Assets
 
 All PNG assets in this directory are valid, non-zero-byte OLED-themed (`#080B10`) graphics sized for the Solana dApp Store (`dapp-store/config.yaml`).
 
@@ -6,11 +6,11 @@ All PNG assets in this directory are valid, non-zero-byte OLED-themed (`#080B10`
 
 | File | Dimensions | Purpose | Notes |
 | :--- | :--- | :--- | :--- |
-| `icon-512x512.png` | `512 x 512` | App Icon | TapCheck geometric radar/shield icon with traffic-light accents |
-| `banner-1200x600.png` | `1200 x 600` | Feature Banner | Dark OLED hero banner highlighting Risk X-Ray, 300 bps Guard & Seeker + MWA |
-| `screenshots/01-xray.png` | `1080 x 1920` | Screenshot 1 | Placeholder frame for **Token Risk X-Ray** (`SOL`, `JUP`, `MNGO` + 5-factor breakdown) |
+| `icon-512x512.png` | `512 x 512` | App Icon | Hindsight geometric radar/shield icon with traffic-light accents |
+| `banner-1200x600.png` | `1200 x 600` | Feature Banner | Dark OLED hero banner highlighting Exit Forecast, 300 bps Guard & Seeker + MWA |
+| `screenshots/01-xray.png` | `1080 x 1920` | Screenshot 1 | Placeholder frame for **Token Forecast & Safety** (`SOL`, `JUP`, `MNGO` + 5-factor breakdown) |
 | `screenshots/02-guard.png` | `1080 x 1920` | Screenshot 2 | Placeholder frame for **Pre-Trade Price Guard** (Devnet Memo + Mainnet Safe Swap) |
-| `screenshots/03-wallet-shield.png` | `1080 x 1920` | Screenshot 3 | Placeholder frame for **Wallet Shield & SGT** (Seeker Connect + SIWS + SGT/SKR) |
+| `screenshots/03-wallet-shield.png` | `1080 x 1920` | Screenshot 3 | Placeholder frame for **Portfolio & Seeker Connect** (Seeker Connect + SIWS + SGT/SKR) |
 | `screenshots/04-widget.png` | `1080 x 1920` | Screenshot 4 | Placeholder frame for **Home Widget & Alerts** (`TapCheckWidget` + Push Deep-Link) |
 
 ## Replacing Screenshot Placeholders with Real Device Captures

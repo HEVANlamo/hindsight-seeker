@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import {
   type AlertRule,
   computeExitTimingSignal,
+  type EnsembleAction,
   type ExitTimingShortBadge,
   type InstinctRankTier,
   type MissedTradeItem,
@@ -38,6 +39,14 @@ const VALID_EXIT_BADGES = new Set<ExitTimingShortBadge>([
   'SET TARGET',
 ])
 
+const VALID_NEURAL_ACTIONS = new Set<EnsembleAction>([
+  'TAKE_PROFIT',
+  'SCALE_OUT',
+  'HOLD',
+  'STOP_LOSS_RISK',
+  'WAIT_NO_EDGE',
+])
+
 export function sanitizeSparklinePrices(prices: unknown): number[] | undefined {
   if (!Array.isArray(prices)) {
     return undefined
@@ -66,6 +75,35 @@ export function snapshotFromTokenAudit(audit: TokenAuditResponse): TapCheckWidge
     recentTrades: audit.recentTrades?.available ? audit.recentTrades.trades : undefined,
   })
 
+  const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null
+  const neuralAction = forecast ? forecast.action : null
+  const dropProb24hPct =
+    forecast &&
+    typeof forecast.dropProb24hPct === 'number' &&
+    Number.isFinite(forecast.dropProb24hPct)
+      ? forecast.dropProb24hPct
+      : null
+  const agreementCount =
+    forecast?.modelBreakdown &&
+    typeof forecast.modelBreakdown.agreementCount === 'number' &&
+    Number.isFinite(forecast.modelBreakdown.agreementCount)
+      ? Math.max(0, Math.min(3, Math.floor(forecast.modelBreakdown.agreementCount)))
+      : null
+  const tp1Usd =
+    forecast?.takeProfitZone &&
+    typeof forecast.takeProfitZone.tp1Usd === 'number' &&
+    Number.isFinite(forecast.takeProfitZone.tp1Usd) &&
+    forecast.takeProfitZone.tp1Usd > 0
+      ? forecast.takeProfitZone.tp1Usd
+      : null
+  const slUsd =
+    forecast?.stopLossZone &&
+    typeof forecast.stopLossZone.slUsd === 'number' &&
+    Number.isFinite(forecast.stopLossZone.slUsd) &&
+    forecast.stopLossZone.slUsd > 0
+      ? forecast.stopLossZone.slUsd
+      : null
+
   return {
     mint: audit.mint,
     symbol: audit.token?.symbol ?? audit.mint.slice(0, 6),
@@ -76,6 +114,11 @@ export function snapshotFromTokenAudit(audit: TokenAuditResponse): TapCheckWidge
     riskScore: audit.riskScore.totalScore,
     overallStatus: audit.riskScore.overallStatus,
     exitBadge: exitSignal.shortBadge,
+    neuralAction,
+    dropProb24hPct,
+    agreementCount,
+    tp1Usd,
+    slUsd,
     exitSlippagePct,
     exit1kUsd,
     ...(sparklinePrices ? { sparklinePrices } : {}),
@@ -126,6 +169,11 @@ export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot 
       VALID_EXIT_BADGES.has(parsed.exitBadge as ExitTimingShortBadge)
         ? (parsed.exitBadge as ExitTimingShortBadge)
         : null
+    const parsedNeuralAction =
+      typeof parsed.neuralAction === 'string' &&
+      VALID_NEURAL_ACTIONS.has(parsed.neuralAction as EnsembleAction)
+        ? (parsed.neuralAction as EnsembleAction)
+        : null
     return {
       mint: parsed.mint,
       symbol: parsed.symbol,
@@ -141,6 +189,27 @@ export async function getPinnedWidgetSnapshot(): Promise<TapCheckWidgetSnapshot 
           ? parsed.overallStatus
           : null,
       exitBadge: parsedBadge,
+      neuralAction: parsedNeuralAction,
+      dropProb24hPct:
+        typeof parsed.dropProb24hPct === 'number' && Number.isFinite(parsed.dropProb24hPct)
+          ? parsed.dropProb24hPct
+          : null,
+      agreementCount:
+        typeof parsed.agreementCount === 'number' && Number.isFinite(parsed.agreementCount)
+          ? Math.max(0, Math.min(3, Math.floor(parsed.agreementCount)))
+          : null,
+      tp1Usd:
+        typeof parsed.tp1Usd === 'number' &&
+        Number.isFinite(parsed.tp1Usd) &&
+        parsed.tp1Usd > 0
+          ? parsed.tp1Usd
+          : null,
+      slUsd:
+        typeof parsed.slUsd === 'number' &&
+        Number.isFinite(parsed.slUsd) &&
+        parsed.slUsd > 0
+          ? parsed.slUsd
+          : null,
       exitSlippagePct:
         typeof parsed.exitSlippagePct === 'number' ? parsed.exitSlippagePct : null,
       exit1kUsd: typeof parsed.exit1kUsd === 'number' ? parsed.exit1kUsd : null,
@@ -249,6 +318,30 @@ export async function savePinnedWidgetSnapshot(
   const normalized: TapCheckWidgetSnapshot = {
     ...snapshot,
     exitBadge: snapshot.exitBadge ?? null,
+    neuralAction:
+      typeof snapshot.neuralAction === 'string' && VALID_NEURAL_ACTIONS.has(snapshot.neuralAction)
+        ? snapshot.neuralAction
+        : null,
+    dropProb24hPct:
+      typeof snapshot.dropProb24hPct === 'number' && Number.isFinite(snapshot.dropProb24hPct)
+        ? snapshot.dropProb24hPct
+        : null,
+    agreementCount:
+      typeof snapshot.agreementCount === 'number' && Number.isFinite(snapshot.agreementCount)
+        ? Math.max(0, Math.min(3, Math.floor(snapshot.agreementCount)))
+        : null,
+    tp1Usd:
+      typeof snapshot.tp1Usd === 'number' &&
+      Number.isFinite(snapshot.tp1Usd) &&
+      snapshot.tp1Usd > 0
+        ? snapshot.tp1Usd
+        : null,
+    slUsd:
+      typeof snapshot.slUsd === 'number' &&
+      Number.isFinite(snapshot.slUsd) &&
+      snapshot.slUsd > 0
+        ? snapshot.slUsd
+        : null,
     exitSlippagePct: snapshot.exitSlippagePct ?? null,
     exit1kUsd: snapshot.exit1kUsd ?? null,
     missedDeltaUsd: snapshot.missedDeltaUsd ?? null,

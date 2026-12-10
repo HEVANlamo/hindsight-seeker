@@ -1103,7 +1103,7 @@ describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
     const solPool = 'Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE';
 
     const hourly120 = Array.from({ length: 120 }, (_, i) => {
-      const c = 0.50 + Math.sin(i / 8) * 0.04;
+      const c = Number((0.50 * Math.exp(Math.sin(i / 7) * 0.32)).toFixed(6));
       return [nowSec - (120 - i) * 3600, c * 0.99, c * 1.02, c * 0.98, c, 25_000 + i * 100];
     });
     const daily30 = Array.from({ length: 30 }, (_, i) => [
@@ -1218,12 +1218,169 @@ describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
     expect(audit.marketRegime?.solPriceUsd).toBe(151);
     expect(audit.rugCheck?.available).toBe(true);
     expect(audit.rugCheck?.lpLockedPct).toBe(95);
-    expect(audit.dexFlow?.available).toBe(false);
+    expect(audit.dexFlow?.available).toBe(true);
+    expect(audit.dexFlow?.buys1h).toBe(40);
+    expect(audit.dexFlow?.sells1h).toBe(30);
+    expect(audit.dexFlow?.crossPoolLiquidityUsd).toBe(2_000_000);
     expect(audit.proBoosters?.birdeye.available).toBe(false);
     expect(audit.proBoosters?.birdeye.unavailableReason).toBe('API_KEY_NOT_CONFIGURED');
     expect(audit.ensembleForecast?.available).toBe(true);
     expect(audit.ensembleForecast?.receiptSha256).toHaveLength(64);
     expect(audit.historicalProof?.available).toBe(true);
     expect(audit.historicalProof?.evaluatedSignals).toBeGreaterThan(0);
+  });
+
+  it('falls back to CoinGecko Pro pool transactions (m5/h1/h6/h24) when DexScreener returns 429 and uses token_audit:v7 cache key', async () => {
+    const kv = createMockKv();
+    const POOL_A = 'PoolAlpha1111111111111111111111111111111111';
+    const POOL_B = 'PoolBeta22222222222222222222222222222222222';
+    const dexUrls: string[] = [];
+
+    // Seed poisoned v6 cache key to verify v7 bypasses it
+    await kv.put(
+      `token_audit:v6:pro_analyst:${SAMPLE_MINTS.JUP}`,
+      JSON.stringify({ value: { mint: SAMPLE_MINTS.JUP, poisoned: true }, expiresAt: 9_999_999_999_999 }),
+    );
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('solana.com')) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { value: null } });
+      }
+      if (url.includes('api.dexscreener.com')) {
+        dexUrls.push(url);
+        return jsonResponse({ error: 'rate limited' }, 429);
+      }
+      if (url.includes('api.rugcheck.xyz')) {
+        return jsonResponse({ score: 1, score_normalised: 1, lpLockedPct: 0, risks: [] });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}?include=top_pools`)) {
+        return jsonResponse({
+          data: { attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.50' } },
+          included: [
+            {
+              id: `solana_${POOL_A}`,
+              type: 'pool',
+              attributes: {
+                address: POOL_A,
+                name: 'JUP / USDC',
+                base_token_price_usd: '0.50',
+                reserve_in_usd: '1200000',
+                volume_usd: { h24: '3000000' },
+                transactions: {
+                  m5: { buys: 15, sells: 35 },
+                  h1: { buys: 200, sells: 200 },
+                  h6: { buys: 1000, sells: 800 },
+                  h24: { buys: 4000, sells: 3500 },
+                },
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.USDC}` } },
+              },
+            },
+            {
+              id: `solana_${POOL_B}`,
+              type: 'pool',
+              attributes: {
+                address: POOL_B,
+                name: 'JUP / SOL',
+                base_token_price_usd: '0.50',
+                reserve_in_usd: '300000',
+                volume_usd: { h24: '500000' },
+                transactions: {
+                  m5: { buys: 5, sells: 45 }, // combined 5m: 20 buys, 80 sells -> sellShare5m = 0.80
+                  h1: { buys: 100, sells: 100 }, // combined 1h: 300 buys, 300 sells -> sellShare1h = 0.50
+                  h6: { buys: 500, sells: 500 },
+                  h24: { buys: 1000, sells: 1500 },
+                },
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({ data: { attributes: { gt_score: 90, mint_authority: 'no', freeze_authority: 'no' } } });
+      }
+      if (url.includes('/top_holders')) {
+        return jsonResponse({ data: { attributes: { holders: [] } } });
+      }
+      if (url.includes('/holders_chart')) {
+        return jsonResponse({ data: { attributes: { token_holders_list: [] } } });
+      }
+      if (url.includes('/ohlcv/') || url.includes('/trades') || url.includes('/market_chart')) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: [] } } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const audit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn,
+      sleepFn: async () => undefined,
+    });
+
+    expect(TokenAuditResponseSchema.safeParse(audit).success).toBe(true);
+    expect(dexUrls).toHaveLength(1);
+    expect(audit.dexFlow?.available).toBe(true);
+    expect(audit.dexFlow?.crossPoolLiquidityUsd).toBe(1_500_000);
+    expect(audit.dexFlow?.primaryPairAddress).toBe(POOL_A);
+    expect(audit.dexFlow?.buys5m).toBe(20);
+    expect(audit.dexFlow?.sells5m).toBe(80);
+    expect(audit.dexFlow?.buys1h).toBe(300);
+    expect(audit.dexFlow?.sells1h).toBe(300);
+    expect(audit.dexFlow?.buys6h).toBe(1500);
+    expect(audit.dexFlow?.sells6h).toBe(1300);
+    expect(audit.dexFlow?.buys24h).toBe(5000);
+    expect(audit.dexFlow?.sells24h).toBe(5000);
+    expect(audit.dexFlow?.buySellRatio5m).toBeCloseTo(0.2, 4);
+    expect(audit.dexFlow?.buySellRatio1h).toBeCloseTo(0.5, 4);
+    expect(audit.dexFlow?.sellAccel5mVs1h).toBeCloseTo(0.3, 4);
+    expect(await kv.get(`token_audit:v7:pro_analyst:${SAMPLE_MINTS.JUP}`)).not.toBeNull();
+
+    // When pools have NO transactions data and DexScreener 429s, dexFlow remains unavailable (RATE_LIMITED)
+    clearMemoryCache();
+    const noTxnFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/tokens/${SAMPLE_MINTS.BONK}?include=top_pools`)) {
+        return jsonResponse({
+          data: { attributes: { name: 'Bonk', symbol: 'BONK', decimals: 5, price_usd: '0.00002' } },
+          included: [
+            {
+              id: `solana_${POOL_A}`,
+              type: 'pool',
+              attributes: {
+                address: POOL_A,
+                name: 'BONK / SOL',
+                base_token_price_usd: '0.00002',
+                reserve_in_usd: '900000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.BONK}` } },
+                quote_token: { data: { id: `solana_${SAMPLE_MINTS.SOL}` } },
+              },
+            },
+          ],
+        });
+      }
+      return fetchFn(input);
+    };
+
+    const noTxnAudit = await getTokenAudit(SAMPLE_MINTS.BONK, env, {
+      fetchFn: noTxnFetch,
+      sleepFn: async () => undefined,
+    });
+    expect(noTxnAudit.dexFlow?.available).toBe(false);
+    expect(noTxnAudit.dexFlow?.unavailableReason).toBe('RATE_LIMITED');
   });
 });

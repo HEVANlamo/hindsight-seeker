@@ -277,7 +277,9 @@ describe('DraggableTargetChart', () => {
     expect(onTargetPriceChange).toHaveBeenCalled()
     const draggedPrice = onTargetPriceChange.mock.calls[onTargetPriceChange.mock.calls.length - 1]?.[0] as number
     expect(draggedPrice).toBeLessThan(1.2)
-    expect(screen.getByText(/Buy-Back \/ Stop .* · Alert if price dips here/)).toBeTruthy()
+    expect(
+      screen.getByText(/Buy-Back \/ Stop .* · keep ~\$[\d,.]+ \(-0\.5% slip\) · Alert if price dips here/),
+    ).toBeTruthy()
     expect(mocks.triggerSelectionHaptic).toHaveBeenCalled()
 
     // Test all 4 preset chips
@@ -316,6 +318,10 @@ describe('DraggableTargetChart', () => {
     expect(screen.getByTestId('chart-sl-zone')).toBeTruthy()
     expect(screen.getByTestId('chart-tp-label')).toBeTruthy()
     expect(screen.getByTestId('chart-sl-label')).toBeTruthy()
+    expect(screen.getByText('TP $1.30–$1.45')).toBeTruthy()
+    expect(screen.getByText('SL $1.08')).toBeTruthy()
+    expect(screen.getByTestId('draggable-target-rail-badge')).toBeTruthy()
+    expect(screen.getByText('Sell +10.0%')).toBeTruthy()
     expect(screen.getByTestId('chart-live-price-dot')).toBeTruthy()
     expect(screen.getByTestId('chart-live-pulse-ring')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-legend')).toBeTruthy()

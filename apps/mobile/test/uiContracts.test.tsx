@@ -3,10 +3,12 @@ import Clipboard from '@react-native-clipboard/clipboard'
 import { SeekerConnectError } from '@solana-mobile/seeker-connect-react-native'
 import { act, fireEvent, render, waitFor, within } from '@testing-library/react-native'
 import {
+  type AlertRule,
   CLASSIC_RADAR_TOKENS,
   computePocketRiskScore,
   SAMPLE_MINTS,
   type TokenAuditResponse,
+  type TrackRecordResponse,
   type TradeGuardResponse,
   type WalletShieldResponse,
 } from '@tapcheck/shared'
@@ -18,6 +20,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BrandIntroOverlay } from '@/src/components/BrandIntroOverlay'
 import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
+import { CompareShareCard } from '@/src/components/CompareShareCard'
+import { ErrorStateCard } from '@/src/components/ErrorStateCard'
 import { FloatingTabBar } from '@/src/components/FloatingTabBar'
 import { LiquidSegmentedControl } from '@/src/components/LiquidSegmentedControl'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
@@ -26,7 +30,9 @@ import { RiskBreakdownCard } from '@/src/components/RiskBreakdownCard'
 import { RiskReceiptCard } from '@/src/components/RiskReceiptCard'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
 import { AlertsScreen } from '@/src/screens/AlertsScreen'
+import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
 import { WalletShieldScreen } from '@/src/screens/WalletShieldScreen'
+import { WatchScreen } from '@/src/screens/WatchScreen'
 import { XRayScreen } from '@/src/screens/XRayScreen'
 import { ApiError } from '@/src/services/apiClient'
 import { saveCachedTokenAudit } from '@/src/services/auditCache'
@@ -61,6 +67,8 @@ const mocks = vi.hoisted(() => ({
     mint: SAMPLE_MINTS.JUP,
   })),
   savePinnedWidgetSnapshot: vi.fn(async (s: unknown) => s),
+  syncAlarmsToWidget: vi.fn(async () => undefined),
+  getAndRegisterExpoPushToken: vi.fn(async () => 'ExponentPushToken[mock]'),
   shareRiskCardPng: vi.fn(async () => ({
     method: 'expo-sharing' as const,
     source: 'view-shot' as const,
@@ -180,10 +188,12 @@ vi.mock('@/src/widget/widgetStorage', () => ({
     updatedAt: audit.fetchedAt,
   })),
   savePinnedWidgetSnapshot: mocks.savePinnedWidgetSnapshot,
+  syncAlarmsToWidget: mocks.syncAlarmsToWidget,
 }))
 
 vi.mock('@/src/services/notifications', () => ({
   ensureNotificationPermissions: mocks.ensureNotificationPermissions,
+  getAndRegisterExpoPushToken: mocks.getAndRegisterExpoPushToken,
   triggerLocalAlertNotification: mocks.triggerLocalAlertNotification,
 }))
 
@@ -1917,6 +1927,326 @@ describe('Gate 4 UI & Contract Tests', () => {
       const segAStyle = StyleSheet.flatten(screen.getByTestId('seg-a').props.style)
       expect(segAStyle.borderRadius).toBeGreaterThanOrEqual(0)
       expect(segAStyle.minHeight).toBeGreaterThanOrEqual(6)
+    })
+  })
+
+  describe('v5.0.0 Zero-Legacy Branding, TrackRecord Verdicts & Watch TP/SL Actions', () => {
+    function collectVisibleText(node: unknown, out: string[] = []): string[] {
+      if (typeof node === 'string') {
+        out.push(node)
+        return out
+      }
+      if (!node || typeof node !== 'object') {
+        return out
+      }
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          collectVisibleText(item, out)
+        }
+        return out
+      }
+      const el = node as { props?: { accessibilityLabel?: unknown }; children?: unknown[] | null }
+      if (typeof el.props?.accessibilityLabel === 'string') {
+        out.push(el.props.accessibilityLabel)
+      }
+      if (el.children) {
+        collectVisibleText(el.children, out)
+      }
+      return out
+    }
+
+    it('contains zero user-facing "TapCheck", "Risk X-Ray", or "Wallet Shield" copy across ErrorStateCard, RiskReceiptCard, CompareShareCard, AlertsScreen, WalletShieldScreen, and TrackRecordScreen', async () => {
+      const sampleJup = buildSampleAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+      const sampleSol = buildSampleAudit(SAMPLE_MINTS.SOL, 'SOL', 'Wrapped SOL')
+
+      const errorCard = await wrapSafe(<ErrorStateCard kind="offline" />)
+      expect(errorCard.getByText(/Unable to reach Hindsight live data services/)).toBeTruthy()
+
+      const receiptCard = await wrapSafe(<RiskReceiptCard audit={sampleJup} />)
+      expect(receiptCard.getByText('HINDSIGHT SAFETY RECEIPT')).toBeTruthy()
+
+      const compareCard = await wrapSafe(
+        <CompareShareCard leftAudit={sampleJup} rightAudit={sampleSol} />,
+      )
+      expect(compareCard.getByText('HINDSIGHT COMPARE')).toBeTruthy()
+      expect(compareCard.getByText('SOLANA EXIT INTELLIGENCE')).toBeTruthy()
+
+      mocks.listAlerts.mockResolvedValueOnce({
+        walletAddress: SAMPLE_MINTS.SOL,
+        tier: 'FREE',
+        maxRules: 3,
+        rules: [
+          {
+            id: 'r-limit-1',
+            walletAddress: SAMPLE_MINTS.SOL,
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            metric: 'price_usd',
+            condition: 'above',
+            threshold: 1.5,
+            active: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+          },
+          {
+            id: 'r-limit-2',
+            walletAddress: SAMPLE_MINTS.SOL,
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            metric: 'price_usd',
+            condition: 'above',
+            threshold: 1.6,
+            active: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+          },
+          {
+            id: 'r-limit-3',
+            walletAddress: SAMPLE_MINTS.SOL,
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            metric: 'price_usd',
+            condition: 'above',
+            threshold: 1.7,
+            active: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+          },
+        ],
+      })
+      const alertsScreen = await wrapSafe(<AlertsScreen />)
+      expect(await alertsScreen.findByTestId('alert-limit-banner')).toBeTruthy()
+      await fireEvent.press(alertsScreen.getByTestId('open-create-alert-sheet'))
+      expect(
+        alertsScreen.getByText('Monitor price, liquidity, or Hindsight risk score'),
+      ).toBeTruthy()
+
+      mocks.walletState.connected = true
+      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker Wallet' }
+      mocks.getWalletShield.mockResolvedValueOnce({
+        address: SAMPLE_MINTS.SOL,
+        solBalance: 2.0,
+        balances: {
+          available: true,
+          items: [
+            {
+              mint: SAMPLE_MINTS.JUP,
+              symbol: 'JUP',
+              name: 'Jupiter',
+              amount: 100,
+              priceUsd: 1.25,
+              valueUsd: 125,
+            },
+          ],
+        },
+        pnl: {
+          available: false,
+          realizedPnlUsd: null,
+          unrealizedPnlUsd: null,
+          totalPnlUsd: null,
+          winRatePct: null,
+        },
+        recentTrades: { available: false, trades: null },
+        riskFlags: [],
+        dataSource: 'coingecko_pro',
+        cached: false,
+        fetchedAt: '2026-12-10T00:00:00.000Z',
+        warnings: [],
+      })
+      const walletScreen = await wrapSafe(<WalletShieldScreen />)
+      expect(await walletScreen.findByText('Portfolio & Safety')).toBeTruthy()
+      expect(await walletScreen.findByTestId(`wallet-balance-row-${SAMPLE_MINTS.JUP}`)).toBeTruthy()
+
+      mocks.getTrackRecord.mockResolvedValueOnce({
+        totalLocked: 1,
+        graded4hCount: 1,
+        graded24hCount: 0,
+        hits4h: 1,
+        hits24h: 0,
+        winRate4hPct: 100,
+        winRate24hPct: null,
+        overallWinRatePct: 100,
+        updatedAt: '2026-12-10T06:00:00.000Z',
+        recentEntries: [],
+      })
+      const trackScreen = await wrapSafe(<TrackRecordScreen />)
+      expect(await trackScreen.findByTestId('track-record-header')).toBeTruthy()
+
+      for (const tree of [
+        errorCard.toJSON(),
+        receiptCard.toJSON(),
+        compareCard.toJSON(),
+        alertsScreen.toJSON(),
+        walletScreen.toJSON(),
+        trackScreen.toJSON(),
+      ]) {
+        const joined = collectVisibleText(tree).join('\n')
+        expect(joined).not.toMatch(/tapcheck/i)
+        expect(joined).not.toMatch(/risk x-ray/i)
+        expect(joined).not.toMatch(/wallet shield/i)
+      }
+    })
+
+    it('TrackRecordScreen renders action badges, agreement chips, 4h/24h hit breakdown, and separate 4h/24h grade pills', async () => {
+      const record: TrackRecordResponse = {
+        totalLocked: 3,
+        graded4hCount: 2,
+        graded24hCount: 1,
+        hits4h: 2,
+        hits24h: 1,
+        winRate4hPct: 100,
+        winRate24hPct: 100,
+        overallWinRatePct: 100,
+        updatedAt: '2026-12-10T06:00:00.000Z',
+        recentEntries: [
+          {
+            id: 'tr-1',
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            lockedAt: '2026-12-09T06:00:00.000Z',
+            entryPriceUsd: 1.5,
+            action: 'TAKE_PROFIT',
+            dropProb4hPct: 30,
+            dropProb24hPct: 72,
+            upsideProb24hPct: 24,
+            agreementCount: 3,
+            convictionTier: 'HIGH',
+            tp1Usd: 1.62,
+            slUsd: 1.35,
+            receiptSha256: '11112222333344445555666677778888',
+            memoTxSignature: null,
+            status: 'GRADED',
+            grade4h: {
+              grade: 'HIT',
+              realizedPct: -4.2,
+              resolvedPriceUsd: 1.437,
+              gradedAt: '2026-12-09T10:00:00.000Z',
+            },
+            grade24h: {
+              grade: 'HIT',
+              realizedPct: -9.8,
+              resolvedPriceUsd: 1.353,
+              gradedAt: '2026-12-10T06:00:00.000Z',
+            },
+          },
+          {
+            id: 'tr-2',
+            mint: SAMPLE_MINTS.SOL,
+            symbol: 'SOL',
+            lockedAt: '2026-12-10T01:00:00.000Z',
+            entryPriceUsd: 190,
+            action: 'STOP_LOSS_RISK',
+            dropProb4hPct: 62,
+            dropProb24hPct: 74,
+            upsideProb24hPct: 18,
+            agreementCount: 2,
+            convictionTier: 'MEDIUM',
+            tp1Usd: 205,
+            slUsd: 175,
+            receiptSha256: 'aaaa2222333344445555666677778888',
+            memoTxSignature: null,
+            status: 'PARTIAL',
+            grade4h: {
+              grade: 'HIT',
+              realizedPct: -5.0,
+              resolvedPriceUsd: 180.5,
+              gradedAt: '2026-12-10T05:00:00.000Z',
+            },
+            grade24h: null,
+          },
+          {
+            id: 'tr-3',
+            mint: SAMPLE_MINTS.BONK,
+            symbol: 'BONK',
+            lockedAt: '2026-12-10T05:30:00.000Z',
+            entryPriceUsd: 0.000025,
+            action: 'SCALE_OUT',
+            dropProb4hPct: 41,
+            dropProb24hPct: 58,
+            upsideProb24hPct: 35,
+            agreementCount: 1,
+            convictionTier: 'LOW_NO_EDGE',
+            tp1Usd: 0.000028,
+            slUsd: 0.000022,
+            receiptSha256: 'bbbb2222333344445555666677778888',
+            memoTxSignature: null,
+            status: 'LOCKED',
+            grade4h: null,
+            grade24h: null,
+          },
+        ],
+      }
+      mocks.getTrackRecord.mockResolvedValueOnce(record)
+
+      const screen = await wrapSafe(<TrackRecordScreen />)
+      expect(await screen.findByTestId('track-record-row-tr-1')).toBeTruthy()
+      expect(screen.getByTestId('track-record-horizon-breakdown').props.children).toBe(
+        '4h 2/2 · 24h 1/1',
+      )
+
+      expect(within(screen.getByTestId('track-action-tr-1')).getByText('TAKE PROFIT')).toBeTruthy()
+      expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
+      expect(screen.getByTestId('track-grade-tr-1')).toBeTruthy()
+      expect(screen.getByTestId('track-sha-tr-1')).toBeTruthy()
+      expect(screen.getByTestId('track-lock-memo-tr-1')).toBeTruthy()
+
+      expect(within(screen.getByTestId('track-grade-4h-tr-1')).getByText(/4h HIT · -4\.20%/)).toBeTruthy()
+      expect(within(screen.getByTestId('track-grade-24h-tr-1')).getByText(/24h HIT · -9\.80%/)).toBeTruthy()
+
+      expect(within(screen.getByTestId('track-action-tr-2')).getByText('STOP-LOSS RISK')).toBeTruthy()
+      expect(within(screen.getByTestId('track-agree-tr-2')).getByText('2/3 Agree')).toBeTruthy()
+      expect(within(screen.getByTestId('track-grade-4h-tr-2')).getByText(/4h HIT · -5\.00%/)).toBeTruthy()
+      expect(within(screen.getByTestId('track-grade-24h-pending-tr-2')).getByText('24h Pending')).toBeTruthy()
+
+      expect(within(screen.getByTestId('track-action-tr-3')).getByText('SCALE OUT')).toBeTruthy()
+      expect(within(screen.getByTestId('track-agree-tr-3')).getByText('1/3 Agree')).toBeTruthy()
+    })
+
+    it('WatchScreen shows exact distance to TP/SL and renders one-tap Sell Now when close or hit', async () => {
+      const tpCloseRule: AlertRule = {
+        id: 'w-tp-close',
+        walletAddress: SAMPLE_MINTS.SOL,
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        metric: 'price_usd',
+        condition: 'above',
+        threshold: 1.28,
+        active: true,
+        createdAt: '2026-12-10T00:00:00.000Z',
+      }
+      const slFarRule: AlertRule = {
+        id: 'w-sl-far',
+        walletAddress: SAMPLE_MINTS.SOL,
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        metric: 'price_usd',
+        condition: 'below',
+        threshold: 1.15,
+        active: true,
+        createdAt: '2026-12-10T00:00:00.000Z',
+      }
+
+      mocks.getTokenAudit.mockResolvedValue(buildSampleAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter'))
+      mocks.listAlerts.mockResolvedValueOnce({
+        walletAddress: SAMPLE_MINTS.SOL,
+        tier: 'FREE',
+        maxRules: 3,
+        rules: [tpCloseRule, slFarRule],
+      })
+
+      const screen = await wrapSafe(<WatchScreen />)
+      expect(await screen.findByTestId('watch-distance-w-tp-close')).toBeTruthy()
+      await waitFor(() => {
+        expect(
+          within(screen.getByTestId('watch-distance-w-tp-close')).getByText('+2.4% to TP'),
+        ).toBeTruthy()
+      })
+      expect(
+        within(screen.getByTestId('watch-distance-w-sl-far')).getByText('-8.0% to SL'),
+      ).toBeTruthy()
+
+      expect(screen.getByTestId('watch-sell-now-w-tp-close')).toBeTruthy()
+      expect(screen.queryByTestId('watch-sell-now-w-sl-far')).toBeNull()
+
+      await fireEvent.press(screen.getByTestId('watch-sell-now-w-tp-close'))
+      expect(await screen.findByTestId('pretrade-guard-sheet')).toBeTruthy()
     })
   })
 })

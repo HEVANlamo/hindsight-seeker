@@ -158,7 +158,7 @@ export function buildRiskShareSummaryText(audit: TokenAuditResponse): string {
     exitSegment = `${exitUsd}${slip}`
   }
 
-  return `TapCheck Risk X-Ray: $${symbol} (${score}/100 ${status}) | $1k Exit: ${exitSegment} | Mint: ${audit.mint} | Data powered by CoinGecko`
+  return `Hindsight Safety Receipt: $${symbol} (${score}/100 ${status}) | $1k Exit: ${exitSegment} | Mint: ${audit.mint} | Data powered by CoinGecko`
 }
 
 export function renderFallbackRiskReceiptPng(audit: TokenAuditResponse): Uint8Array {
@@ -187,7 +187,7 @@ export function renderFallbackRiskReceiptPng(audit: TokenAuditResponse): Uint8Ar
   fillRect(data, CARD_WIDTH, 60, 76, CARD_WIDTH - 120, 14, accent)
 
   // Header & Token Symbol
-  drawBitmapText(data, 'TAPCHECK RISK X-RAY', 108, 132, 6, textSecondary)
+  drawBitmapText(data, 'HINDSIGHT SAFETY RECEIPT', 108, 132, 6, textSecondary)
   drawBitmapText(data, `$${symbol}`, 108, 220, 14, textPrimary)
   drawBitmapText(data, `PRICE ${priceText}`, 108, 360, 7, textPrimary)
 
@@ -279,7 +279,7 @@ export async function shareRiskCardPng({ viewRef, audit }: ShareRiskCardInput): 
 
   await Share.share({
     message: summary,
-    title: `TapCheck ${symbol} Risk X-Ray`,
+    title: `Hindsight ${symbol} Safety Receipt`,
   })
 
   return {

@@ -52,22 +52,44 @@ function pushTokenKey(walletAddress: string): string {
   return `push_token:${walletAddress}`;
 }
 
+const VALID_ALERT_METRICS = new Set<AlertMetric>(['price_usd', 'liquidity_usd', 'risk_score']);
+
+function isValidAlertRule(value: unknown): value is AlertRule {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as Partial<AlertRule>;
+  return (
+    typeof r.id === 'string' &&
+    r.id.trim().length > 0 &&
+    typeof r.walletAddress === 'string' &&
+    isValidSolanaAddress(r.walletAddress) &&
+    typeof r.mint === 'string' &&
+    isValidSolanaAddress(r.mint) &&
+    typeof r.metric === 'string' &&
+    VALID_ALERT_METRICS.has(r.metric as AlertMetric) &&
+    (r.condition === 'above' || r.condition === 'below') &&
+    typeof r.threshold === 'number' &&
+    Number.isFinite(r.threshold) &&
+    typeof r.active === 'boolean'
+  );
+}
+
 async function readWalletAlerts(walletAddress: string, kv?: KVNamespace): Promise<AlertRule[]> {
   const key = `alerts:${walletAddress}`;
   if (kv) {
-    const kvVal = await kv.get<AlertRule[]>(key, 'json').catch(() => null);
+    const kvVal = await kv.get<unknown[]>(key, 'json').catch(() => null);
     if (Array.isArray(kvVal)) {
-      memAlertsByWallet.set(key, kvVal);
-      for (const rule of kvVal) {
+      const valid = kvVal.filter(isValidAlertRule);
+      memAlertsByWallet.set(key, valid);
+      for (const rule of valid) {
         memAlertIndex.set(rule.id, walletAddress);
       }
-      return kvVal;
+      return valid;
     }
     return [];
   }
 
   const mem = memAlertsByWallet.get(key);
-  return mem ? [...mem] : [];
+  return mem ? mem.filter(isValidAlertRule) : [];
 }
 
 async function writeWalletAlerts(
@@ -117,13 +139,23 @@ async function readPushToken(walletAddress: string, kv?: KVNamespace): Promise<s
   const key = pushTokenKey(walletAddress);
   if (kv) {
     const val = await kv.get(key).catch(() => null);
-    if (typeof val === 'string' && val.trim().length > 0) {
-      memPushTokensByWallet.set(walletAddress, val.trim());
-      return val.trim();
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0 && trimmed.length <= 200) {
+        memPushTokensByWallet.set(walletAddress, trimmed);
+        return trimmed;
+      }
     }
     return null;
   }
-  return memPushTokensByWallet.get(walletAddress) ?? null;
+  const mem = memPushTokensByWallet.get(walletAddress);
+  if (typeof mem === 'string') {
+    const trimmed = mem.trim();
+    if (trimmed.length > 0 && trimmed.length <= 200) {
+      return trimmed;
+    }
+  }
+  return null;
 }
 
 export async function registerPushToken(
@@ -295,15 +327,20 @@ function formatMetricValue(metric: AlertMetric, value: number): string {
   return `${Math.round(value)}/100`;
 }
 
-async function fetchBatchSpotPrices(
+export async function fetchBatchSpotPrices(
   mints: readonly string[],
   env: Env,
-  opts: AlertEvaluationOptions,
+  opts: AlertEvaluationOptions = {},
 ): Promise<Map<string, number>> {
   const prices = new Map<string, number>();
+  const seen = new Set<string>();
   const missing: string[] = [];
 
   for (const mint of mints) {
+    if (typeof mint !== 'string' || !isValidSolanaAddress(mint) || seen.has(mint)) {
+      continue;
+    }
+    seen.add(mint);
     if (mint === SAMPLE_MINTS.USDC || mint === SAMPLE_MINTS.USDT) {
       prices.set(mint, 1.0);
     } else {
@@ -333,7 +370,7 @@ async function fetchBatchSpotPrices(
       );
       if (res.ok && res.data && typeof res.data === 'object') {
         for (const mint of chunk) {
-          const val = toFiniteNumber(res.data[mint]?.usd);
+          const val = toFiniteNumber(res.data[mint]?.usd ?? res.data[mint.toLowerCase()]?.usd);
           if (val !== null && val > 0) {
             prices.set(mint, val);
           }
@@ -388,15 +425,21 @@ export async function evaluateActiveAlertsAndPush(
 
   for (const wallet of activeWallets) {
     const rules = await readWalletAlerts(wallet, env.TAPCHECK_KV);
-    walletRulesMap.set(wallet, rules);
+    let walletHasActive = false;
     for (const rule of rules) {
       if (!rule.active) continue;
+      walletHasActive = true;
       evaluatedRules += 1;
       if (rule.metric === 'price_usd') {
         priceMints.add(rule.mint);
       } else {
         auditMints.add(rule.mint);
       }
+    }
+    if (walletHasActive) {
+      walletRulesMap.set(wallet, rules);
+    } else {
+      await removeActiveWallet(wallet, env.TAPCHECK_KV);
     }
   }
 
@@ -480,17 +523,23 @@ export async function evaluateActiveAlertsAndPush(
       }
 
       const label = rule.symbol?.trim() || rule.mint.slice(0, 6);
-      const metricLabel =
-        rule.metric === 'price_usd'
-          ? 'Price'
-          : rule.metric === 'liquidity_usd'
-            ? 'Liquidity'
-            : 'Pocket Risk Score';
+      let title: string;
+      let body: string;
+      if (rule.metric === 'price_usd') {
+        title = `Hindsight TP/SL Alert: ${label}`;
+        body = `${label} hit ${formatMetricValue('price_usd', currentVal)} (${rule.condition === 'above' ? 'above target' : 'below stop'} ${formatMetricValue('price_usd', rule.threshold)}). Open Hindsight to check exit liquidity.`;
+      } else if (rule.metric === 'liquidity_usd') {
+        title = `Hindsight Liquidity Alert: ${label}`;
+        body = `${label} pool liquidity is ${formatMetricValue('liquidity_usd', currentVal)} (${rule.condition} ${formatMetricValue('liquidity_usd', rule.threshold)}). Check exit slippage now.`;
+      } else {
+        title = `Hindsight Safety Alert: ${label}`;
+        body = `${label} Safety Score is ${formatMetricValue('risk_score', currentVal)} (${rule.condition} ${formatMetricValue('risk_score', rule.threshold)}). Review risk factors.`;
+      }
 
       const payload = {
         to: pushTokenCache,
-        title: `${label} Alert Triggered`,
-        body: `${label} ${metricLabel} is ${rule.condition} ${formatMetricValue(rule.metric, rule.threshold)} (now ${formatMetricValue(rule.metric, currentVal)})`,
+        title,
+        body,
         data: {
           type: 'PRICE_ALERT',
           ruleId: rule.id,
@@ -517,7 +566,22 @@ export async function evaluateActiveAlertsAndPush(
             signal: controller.signal,
           });
           if (pushRes.ok) {
-            sentPushCount += 1;
+            const expoBody = (await pushRes.json().catch(() => null)) as {
+              data?: { status?: string; message?: string; details?: { error?: string } };
+            } | null;
+            if (expoBody?.data?.status === 'error') {
+              const expoError = expoBody.data.details?.error ?? expoBody.data.message ?? 'unknown';
+              errors.push(`Expo push rejected rule ${rule.id}: ${expoError}`);
+              if (expoBody.data.details?.error === 'DeviceNotRegistered') {
+                memPushTokensByWallet.delete(wallet);
+                if (env.TAPCHECK_KV) {
+                  await env.TAPCHECK_KV.delete(pushTokenKey(wallet)).catch(() => undefined);
+                }
+                pushTokenCache = null;
+              }
+            } else {
+              sentPushCount += 1;
+            }
           } else {
             errors.push(`Expo push returned HTTP ${pushRes.status} for rule ${rule.id}`);
           }
@@ -532,7 +596,13 @@ export async function evaluateActiveAlertsAndPush(
     }
 
     if (walletModified) {
-      await writeWalletAlerts(wallet, rules, env.TAPCHECK_KV);
+      try {
+        await writeWalletAlerts(wallet, rules, env.TAPCHECK_KV);
+      } catch (err) {
+        errors.push(
+          `Failed to persist alert cooldown for ${wallet}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 

@@ -533,6 +533,8 @@ export const PositionPlanSchema = z.object({
   tp1Usd: z.number().nullable(),
   tp2Usd: z.number().nullable(),
   slUsd: z.number().nullable(),
+  suggestedSellPct: z.number().min(0).max(100).nullable().optional(),
+  riskRewardRatio: z.number().nonnegative().nullable().optional(),
   plainSummary: z.string(),
 });
 export type PositionPlan = z.infer<typeof PositionPlanSchema>;

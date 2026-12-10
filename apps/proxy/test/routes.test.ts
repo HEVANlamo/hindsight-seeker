@@ -1,5 +1,11 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { HealthResponseSchema, SAMPLE_MINTS, TokenAuditResponseSchema, TokenSearchResponseSchema } from '@tapcheck/shared';
+import {
+  HealthResponseSchema,
+  SAMPLE_MINTS,
+  TokenAuditResponseSchema,
+  TokenSearchResponseSchema,
+  getDefaultEnsembleArtifacts,
+} from '@tapcheck/shared';
 import { createApp } from '../src/index';
 import { clearAlertsMemoryStore } from '../src/services/alerts';
 import { clearMemoryCache, clearRateLimitMemoryStore } from '../src/services/cache';
@@ -44,9 +50,57 @@ describe('Hono API routes', () => {
     expect(res.status).toBe(200);
     const json = (await res.json()) as Record<string, unknown>;
     expect(HealthResponseSchema.safeParse(json).success).toBe(true);
+    expect(json.version).toBe('5.0.0');
     expect(json.coingeckoMode).toBe('pro_analyst');
     expect(json.kvBound).toBe(true);
     expect(JSON.stringify(json)).not.toContain('dummy-secret-never-returned');
+
+    const overrideRes = await app.request(
+      'http://localhost/health',
+      {},
+      { ...env, PROXY_VERSION: '5.1.0-rc1' },
+    );
+    expect(overrideRes.status).toBe(200);
+    const overrideJson = (await overrideRes.json()) as Record<string, unknown>;
+    expect(overrideJson.version).toBe('5.1.0-rc1');
+  });
+
+  it('GET /api/model/metrics exposes live verified ensemble datasetStats and testMetrics', async () => {
+    const app = createApp();
+    const res = await app.request('http://localhost/api/model/metrics', {}, {});
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe(
+      'public, max-age=300, stale-while-revalidate=600',
+    );
+
+    const json = (await res.json()) as {
+      version: string;
+      trainedAt: string;
+      datasetStats: { poolsCount: number; samplesTotal: number };
+      testMetrics: {
+        auc: Record<string, Record<string, number>>;
+        pnlBacktest: Record<string, unknown>;
+      };
+    };
+
+    const artifacts = getDefaultEnsembleArtifacts() as unknown as {
+      version: string;
+      trainedAt: string;
+      datasetStats: { poolsCount: number; samplesTotal: number };
+      testMetrics: {
+        auc: Record<string, Record<string, number>>;
+        pnlBacktest: Record<string, unknown>;
+      };
+    };
+
+    expect(json.version).toBe(artifacts.version);
+    expect(json.trainedAt).toBe(artifacts.trainedAt);
+    expect(json.datasetStats).toEqual(artifacts.datasetStats);
+    expect(json.testMetrics).toEqual(artifacts.testMetrics);
+    expect(json.datasetStats.poolsCount).toBeGreaterThan(0);
+    expect(json.datasetStats.samplesTotal).toBeGreaterThan(0);
+    expect(json.testMetrics.auc).toBeDefined();
+    expect(json.testMetrics.pnlBacktest).toBeDefined();
   });
 
   it('GET /api/token/:mint/audit validates mint and maps 429 cleanly', async () => {

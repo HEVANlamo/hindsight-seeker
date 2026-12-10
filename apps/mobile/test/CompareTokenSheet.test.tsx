@@ -247,7 +247,7 @@ describe('CompareTokenSheet & CompareShareCard', () => {
     const root = card.getByTestId('compare-share-card')
     expect(root.props.collapsable).toBe(false)
     expect(StyleSheet.flatten(root.props.style).backgroundColor).toBe('#FAFBFD')
-    expect(card.getByText('TAPCHECK VS BATTLE')).toBeTruthy()
+    expect(card.getByText('HINDSIGHT COMPARE')).toBeTruthy()
     const footer = card.getByText('Data powered by CoinGecko • GeckoTerminal')
     expect(StyleSheet.flatten(footer.props.style).fontSize).toBeGreaterThanOrEqual(10)
   })

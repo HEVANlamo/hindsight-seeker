@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons'
 import { getAddMemoInstruction } from '@solana-program/memo'
 import {
+  type EnsembleAction,
   formatTicker,
+  type PredictionHorizonGrade,
   type PredictionLedgerEntry,
   type TrackRecordResponse,
 } from '@tapcheck/shared'
@@ -48,6 +50,78 @@ function formatEntryDate(iso: string): string {
     hour: 'numeric',
     minute: '2-digit',
   })
+}
+
+function getActionBadgeMeta(action: EnsembleAction): {
+  label: string
+  bg: string
+  border: string
+  fg: string
+} {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return {
+        label: 'TAKE PROFIT',
+        bg: SUNLIT_COLORS.safeBg,
+        border: 'rgba(22, 163, 74, 0.34)',
+        fg: SUNLIT_COLORS.safeFg,
+      }
+    case 'SCALE_OUT':
+      return {
+        label: 'SCALE OUT',
+        bg: SUNLIT_COLORS.warnBg,
+        border: 'rgba(217, 119, 6, 0.36)',
+        fg: SUNLIT_COLORS.warnFg,
+      }
+    case 'STOP_LOSS_RISK':
+      return {
+        label: 'STOP-LOSS RISK',
+        bg: SUNLIT_COLORS.dangerBg,
+        border: 'rgba(220, 38, 38, 0.36)',
+        fg: SUNLIT_COLORS.dangerFg,
+      }
+    case 'HOLD':
+      return {
+        label: 'HOLD',
+        bg: SUNLIT_COLORS.accentBg,
+        border: 'rgba(0, 122, 255, 0.32)',
+        fg: SUNLIT_COLORS.accent,
+      }
+    case 'WAIT_NO_EDGE':
+    default:
+      return {
+        label: 'WAIT',
+        bg: SUNLIT_COLORS.recessedTrack,
+        border: SUNLIT_COLORS.border,
+        fg: SUNLIT_COLORS.textSecondary,
+      }
+  }
+}
+
+function getGradeBadgeMeta(grade: PredictionHorizonGrade['grade']): {
+  bg: string
+  fg: string
+  border: string
+} {
+  if (grade === 'HIT') {
+    return {
+      bg: SUNLIT_COLORS.safeBg,
+      fg: SUNLIT_COLORS.safeFg,
+      border: 'rgba(22, 163, 74, 0.28)',
+    }
+  }
+  if (grade === 'MISS') {
+    return {
+      bg: SUNLIT_COLORS.dangerBg,
+      fg: SUNLIT_COLORS.dangerFg,
+      border: 'rgba(220, 38, 38, 0.28)',
+    }
+  }
+  return {
+    bg: SUNLIT_COLORS.recessedTrack,
+    fg: SUNLIT_COLORS.textSecondary,
+    border: SUNLIT_COLORS.border,
+  }
 }
 
 export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
@@ -226,6 +300,12 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                 </Text>
               </View>
             </View>
+
+            <View style={styles.horizonBreakdownRow}>
+              <Text testID="track-record-horizon-breakdown" style={styles.horizonBreakdownText}>
+                {`4h ${trackRecord?.hits4h ?? 0}/${trackRecord?.graded4hCount ?? 0} · 24h ${trackRecord?.hits24h ?? 0}/${trackRecord?.graded24hCount ?? 0}`}
+              </Text>
+            </View>
           </GlassCard>
 
           {/* Filter Pills */}
@@ -305,6 +385,10 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                   : isMiss
                     ? SUNLIT_COLORS.dangerFg
                     : SUNLIT_COLORS.textSecondary
+                const actionMeta = getActionBadgeMeta(entry.action)
+                const isFullAgree = entry.agreementCount === 3
+                const grade4hMeta = entry.grade4h ? getGradeBadgeMeta(entry.grade4h.grade) : null
+                const grade24hMeta = entry.grade24h ? getGradeBadgeMeta(entry.grade24h.grade) : null
 
                 return (
                   <GlassCard
@@ -332,6 +416,102 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           </Text>
                         </View>
                       </View>
+
+                      <View style={styles.verdictRow}>
+                        <View
+                          testID={`track-action-${entry.id}`}
+                          style={[
+                            styles.actionBadge,
+                            {
+                              backgroundColor: actionMeta.bg,
+                              borderColor: actionMeta.border,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.actionBadgeText, { color: actionMeta.fg }]}>
+                            {actionMeta.label}
+                          </Text>
+                        </View>
+
+                        <View
+                          testID={`track-agree-${entry.id}`}
+                          style={[
+                            styles.agreeChip,
+                            isFullAgree ? styles.agreeChipStrong : styles.agreeChipNeutral,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.agreeChipText,
+                              {
+                                color: isFullAgree
+                                  ? SUNLIT_COLORS.accent
+                                  : SUNLIT_COLORS.textSecondary,
+                              },
+                            ]}
+                          >
+                            {`${entry.agreementCount}/3 Agree`}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {entry.grade4h || entry.grade24h ? (
+                        <View style={styles.horizonGradesRow}>
+                          {entry.grade4h && grade4hMeta ? (
+                            <View
+                              testID={`track-grade-4h-${entry.id}`}
+                              style={[
+                                styles.horizonGradePill,
+                                {
+                                  backgroundColor: grade4hMeta.bg,
+                                  borderColor: grade4hMeta.border,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.horizonGradeText, { color: grade4hMeta.fg }]}>
+                                {`4h ${entry.grade4h.grade} · ${formatPct(entry.grade4h.realizedPct)} (${formatUsd(entry.grade4h.resolvedPriceUsd)})`}
+                              </Text>
+                            </View>
+                          ) : null}
+
+                          {entry.grade24h && grade24hMeta ? (
+                            <View
+                              testID={`track-grade-24h-${entry.id}`}
+                              style={[
+                                styles.horizonGradePill,
+                                {
+                                  backgroundColor: grade24hMeta.bg,
+                                  borderColor: grade24hMeta.border,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.horizonGradeText, { color: grade24hMeta.fg }]}>
+                                {`24h ${entry.grade24h.grade} · ${formatPct(entry.grade24h.realizedPct)} (${formatUsd(entry.grade24h.resolvedPriceUsd)})`}
+                              </Text>
+                            </View>
+                          ) : entry.grade4h ? (
+                            <View
+                              testID={`track-grade-24h-pending-${entry.id}`}
+                              style={[
+                                styles.horizonGradePill,
+                                {
+                                  backgroundColor: SUNLIT_COLORS.recessedTrack,
+                                  borderColor: SUNLIT_COLORS.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.horizonGradeText,
+                                  { color: SUNLIT_COLORS.textSecondary },
+                                ]}
+                              >
+                                24h Pending
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
 
                       <View style={styles.metricsLine}>
                         <Text style={styles.metricItem}>
@@ -468,6 +648,19 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
+  horizonBreakdownRow: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: SUNLIT_COLORS.hairline,
+    alignItems: 'center',
+  },
+  horizonBreakdownText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
   filterRow: {
     flexDirection: 'row',
     gap: 8,
@@ -539,6 +732,58 @@ const styles = StyleSheet.create({
   gradeBadgeText: {
     fontSize: 11,
     fontWeight: '800',
+  },
+  verdictRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+  },
+  actionBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+  },
+  actionBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  agreeChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+  },
+  agreeChipStrong: {
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    borderColor: 'rgba(0, 122, 255, 0.28)',
+  },
+  agreeChipNeutral: {
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+    borderColor: SUNLIT_COLORS.border,
+  },
+  agreeChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    ...TABULAR_NUMS_STYLE,
+  },
+  horizonGradesRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  horizonGradePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+  },
+  horizonGradeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    ...TABULAR_NUMS_STYLE,
   },
   metricsLine: {
     flexDirection: 'row',

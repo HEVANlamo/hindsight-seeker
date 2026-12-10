@@ -782,23 +782,113 @@ export function WatchScreen({
                       ? livePrice >= rule.threshold
                       : livePrice <= rule.threshold)
 
+                  const isPriceRule = rule.metric === 'price_usd'
+                  const hasLivePrice =
+                    isPriceRule &&
+                    livePrice !== null &&
+                    Number.isFinite(livePrice) &&
+                    livePrice > 0 &&
+                    Number.isFinite(rule.threshold) &&
+                    rule.threshold > 0
+                  const isTakeProfit = rule.condition === 'above'
+                  const deltaPct = hasLivePrice
+                    ? ((rule.threshold - livePrice) / livePrice) * 100
+                    : null
+                  const isClose = !isHit && deltaPct !== null && Math.abs(deltaPct) <= 5
+                  const distanceLabel = isHit
+                    ? isTakeProfit
+                      ? 'TP target hit · Lock profit'
+                      : 'SL target hit · Protect capital'
+                    : deltaPct !== null
+                      ? `${deltaPct > 0 ? '+' : ''}${deltaPct.toFixed(1)}% to ${isTakeProfit ? 'TP' : 'SL'}`
+                      : 'Awaiting live price'
+
+                  const distancePillColors =
+                    isHit || isClose
+                      ? isTakeProfit
+                        ? {
+                            bg: SUNLIT_COLORS.safeBg,
+                            fg: SUNLIT_COLORS.safeFg,
+                            border: 'rgba(22, 163, 74, 0.28)',
+                          }
+                        : {
+                            bg: SUNLIT_COLORS.dangerBg,
+                            fg: SUNLIT_COLORS.dangerFg,
+                            border: 'rgba(220, 38, 38, 0.28)',
+                          }
+                      : {
+                          bg: SUNLIT_COLORS.recessedTrack,
+                          fg: SUNLIT_COLORS.textSecondary,
+                          border: SUNLIT_COLORS.border,
+                        }
+
                   return (
-                    <AlarmProgressRail
-                      key={rule.id}
-                      testID={`watch-rule-${rule.id}`}
-                      rule={rule}
-                      currentPriceUsd={livePrice}
-                      triggered={isHit}
-                      onOpenTradeGuard={(targetRule) => {
-                        setGuardTarget({
-                          mint: targetRule.mint,
-                          symbol: targetRule.symbol || shortenAddress(targetRule.mint, 4),
-                        })
-                        setGuardSheetOpen(true)
-                      }}
-                      onTestPush={(targetRule) => void handleTestPush(targetRule)}
-                      onDelete={(ruleId) => void handleDeleteAlert(ruleId)}
-                    />
+                    <View key={rule.id} style={styles.ruleCardWrap}>
+                      <AlarmProgressRail
+                        testID={`watch-rule-${rule.id}`}
+                        rule={rule}
+                        currentPriceUsd={livePrice}
+                        triggered={isHit}
+                        onOpenTradeGuard={(targetRule) => {
+                          setGuardTarget({
+                            mint: targetRule.mint,
+                            symbol: targetRule.symbol || shortenAddress(targetRule.mint, 4),
+                          })
+                          setGuardSheetOpen(true)
+                        }}
+                        onTestPush={(targetRule) => void handleTestPush(targetRule)}
+                        onDelete={(ruleId) => void handleDeleteAlert(ruleId)}
+                      />
+
+                      {isPriceRule ? (
+                        <View style={styles.ruleActionBar}>
+                          <View
+                            testID={`watch-distance-${rule.id}`}
+                            style={[
+                              styles.distancePill,
+                              {
+                                backgroundColor: distancePillColors.bg,
+                                borderColor: distancePillColors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[styles.distancePillText, { color: distancePillColors.fg }]}
+                              numberOfLines={1}
+                            >
+                              {distanceLabel}
+                            </Text>
+                          </View>
+
+                          {isHit || isClose ? (
+                            <SpringPressable
+                              testID={`watch-sell-now-${rule.id}`}
+                              haptic
+                              accessibilityRole="button"
+                              accessibilityLabel={`Sell Now for ${rule.symbol || rule.mint}`}
+                              onPress={() => {
+                                setGuardTarget({
+                                  mint: rule.mint,
+                                  symbol: rule.symbol || shortenAddress(rule.mint, 4),
+                                })
+                                setGuardSheetOpen(true)
+                              }}
+                              style={[
+                                styles.sellNowBtn,
+                                {
+                                  backgroundColor: isTakeProfit
+                                    ? SUNLIT_COLORS.safe
+                                    : SUNLIT_COLORS.danger,
+                                },
+                              ]}
+                            >
+                              <Ionicons name="flash" size={13} color="#FFFFFF" />
+                              <Text style={styles.sellNowBtnText}>Sell Now</Text>
+                            </SpringPressable>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
                   )
                 })}
               </View>
@@ -1163,6 +1253,43 @@ const styles = StyleSheet.create({
   },
   rulesList: {
     gap: 10,
+  },
+  ruleCardWrap: {
+    gap: 6,
+  },
+  ruleActionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 4,
+  },
+  distancePill: {
+    flexShrink: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+  },
+  distancePillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    ...TABULAR_NUMS_STYLE,
+  },
+  sellNowBtn: {
+    minHeight: 30,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: GLASS_RADII.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  sellNowBtnText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
   walletActions: {
     gap: 10,

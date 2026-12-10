@@ -26,15 +26,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, roc_auc_score
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch.utils.data import DataLoader, TensorDataset
 
-# 16 diverse features selected from the 36-dim feature vector for Model C
-ANALOG_FEATURE_INDICES = [0, 1, 3, 5, 6, 8, 9, 10, 11, 12, 13, 15, 16, 24, 29, 35]
+# Candidate 16-feature subsets for Model C (Analog k-NN); best (subset, topK) selected strictly on Val
+DEFAULT_ANALOG_FEATURE_INDICES = [0, 1, 3, 5, 6, 8, 9, 10, 11, 12, 13, 15, 16, 24, 29, 35]
+CORE_ANALOG_FEATURE_INDICES = [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 13, 14, 15, 16, 27, 29]
 QUANT_SCALE = 32.0
 ANALOG_STATE_COUNT = 1600
-ANALOG_TOP_K = 50
+ANALOG_TOP_K_DEFAULT = 60
 PURGE_GAP_SEC = 86400
 
 
@@ -63,7 +63,7 @@ def round_nested(obj: Any, decimals: int) -> Any:
 class ExitEnsembleNet(nn.Module):
     """Model A: 1D-CNN sequence encoder + LayerNorm ResMLP tabular encoder."""
 
-    def __init__(self) -> None:
+    def __init__(self, dropout: float = 0.30) -> None:
         super().__init__()
         self.conv1 = nn.Conv1d(6, 24, kernel_size=5, padding=2)
         self.conv2 = nn.Conv1d(24, 32, kernel_size=3, padding=1)
@@ -73,8 +73,12 @@ class ExitEnsembleNet(nn.Module):
         self.res2 = nn.Linear(48, 48)
         self.fuse = nn.Linear(112, 48)
         self.head = nn.Linear(48, 6)
+        self.drop = nn.Dropout(dropout)
 
     def forward(self, seq: torch.Tensor, tab: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            seq = seq + 0.005 * torch.randn_like(seq)
+            tab = tab + 0.05 * torch.randn_like(tab)
         # seq: (B, 48, 6) -> (B, 6, 48)
         x = seq.transpose(1, 2)
         x = F.relu(self.conv1(x))
@@ -83,10 +87,12 @@ class ExitEnsembleNet(nn.Module):
         max_pool = x.amax(dim=2)
 
         h = F.relu(self.tab_ln(self.tab_in(tab)))
-        h = F.relu(self.res2(F.relu(self.res1(h))) + h)
+        h = self.drop(h)
+        r = self.drop(F.relu(self.res1(h)))
+        h = F.relu(self.res2(r) + h)
 
         z = torch.cat([avg_pool, max_pool, h], dim=1)
-        z = F.relu(self.fuse(z))
+        z = self.drop(F.relu(self.fuse(z)))
         return self.head(z)
 
 
@@ -101,23 +107,27 @@ def cnn_predict_numpy(
     std = np.array(tab_norm["std"], dtype=np.float64)
     x_tab = (tab_batch.astype(np.float64) - mean) / std
 
-    # Conv1d(6->24, k=5, pad=2)
-    w1 = np.array(cnn_weights["conv1"]["weight"], dtype=np.float64)  # (24, 6, 5)
+    # Conv1d(6->C1, k=5, pad=2)
+    w1 = np.array(cnn_weights["conv1"]["weight"], dtype=np.float64)
     b1 = np.array(cnn_weights["conv1"]["bias"], dtype=np.float64)
-    x = np.transpose(seq_batch.astype(np.float64), (0, 2, 1))  # (B, 6, 48)
-    x_pad = np.pad(x, ((0, 0), (0, 0), (2, 2)), mode="constant")
+    c1_out, _, k1 = w1.shape
+    pad1 = k1 // 2
+    x = np.transpose(seq_batch.astype(np.float64), (0, 2, 1))
+    x_pad = np.pad(x, ((0, 0), (0, 0), (pad1, pad1)), mode="constant")
     B = x.shape[0]
-    c1 = np.zeros((B, 24, 48), dtype=np.float64)
-    for k in range(5):
+    c1 = np.zeros((B, c1_out, 48), dtype=np.float64)
+    for k in range(k1):
         c1 += np.matmul(w1[:, :, k], x_pad[:, :, k : k + 48])
     c1 = np.maximum(0.0, c1 + b1[None, :, None])
 
-    # Conv1d(24->32, k=3, pad=1)
-    w2 = np.array(cnn_weights["conv2"]["weight"], dtype=np.float64)  # (32, 24, 3)
+    # Conv1d(C1->C2, k=3, pad=1)
+    w2 = np.array(cnn_weights["conv2"]["weight"], dtype=np.float64)
     b2 = np.array(cnn_weights["conv2"]["bias"], dtype=np.float64)
-    c1_pad = np.pad(c1, ((0, 0), (0, 0), (1, 1)), mode="constant")
-    c2 = np.zeros((B, 32, 48), dtype=np.float64)
-    for k in range(3):
+    c2_out, _, k2 = w2.shape
+    pad2 = k2 // 2
+    c1_pad = np.pad(c1, ((0, 0), (0, 0), (pad2, pad2)), mode="constant")
+    c2 = np.zeros((B, c2_out, 48), dtype=np.float64)
+    for k in range(k2):
         c2 += np.matmul(w2[:, :, k], c1_pad[:, :, k : k + 48])
     c2 = np.maximum(0.0, c2 + b2[None, :, None])
 
@@ -201,40 +211,156 @@ def eval_exported_trees(feats: np.ndarray, head_obj: dict[str, Any]) -> np.ndarr
     return out
 
 
+def export_cnn_weights(state: dict[str, torch.Tensor]) -> dict[str, Any]:
+    return {
+        "conv1": {"weight": round_nested(state["conv1.weight"].numpy(), 4), "bias": round_nested(state["conv1.bias"].numpy(), 4)},
+        "conv2": {"weight": round_nested(state["conv2.weight"].numpy(), 4), "bias": round_nested(state["conv2.bias"].numpy(), 4)},
+        "tabIn": {"weight": round_nested(state["tab_in.weight"].numpy(), 4), "bias": round_nested(state["tab_in.bias"].numpy(), 4)},
+        "tabLn": {"weight": round_nested(state["tab_ln.weight"].numpy(), 4), "bias": round_nested(state["tab_ln.bias"].numpy(), 4), "eps": 1e-5},
+        "res1": {"weight": round_nested(state["res1.weight"].numpy(), 4), "bias": round_nested(state["res1.bias"].numpy(), 4)},
+        "res2": {"weight": round_nested(state["res2.weight"].numpy(), 4), "bias": round_nested(state["res2.bias"].numpy(), 4)},
+        "fuse": {"weight": round_nested(state["fuse.weight"].numpy(), 4), "bias": round_nested(state["fuse.bias"].numpy(), 4)},
+        "head": {"weight": round_nested(state["head.weight"].numpy(), 4), "bias": round_nested(state["head.bias"].numpy(), 4)},
+    }
+
+
+def train_cnn_model(
+    X_seq_tr: np.ndarray,
+    X_tab_norm_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    X_seq_va: np.ndarray | None,
+    X_tab_norm_va: np.ndarray | None,
+    Y_va: np.ndarray | None,
+    epochs: int = 24,
+    seed: int = 42,
+    tag: str = "cnn",
+    quiet: bool = False,
+) -> tuple[dict[str, torch.Tensor], float]:
+    """Train Model A with warmup + cosine LR, balanced multi-task BCE, and optional Val early stopping."""
+    torch.manual_seed(seed)
+    g = torch.Generator().manual_seed(seed)
+    train_ds = TensorDataset(
+        torch.from_numpy(X_seq_tr),
+        torch.from_numpy(X_tab_norm_tr),
+        torch.from_numpy(Y_tr),
+    )
+    train_loader = DataLoader(train_ds, batch_size=512, shuffle=True, drop_last=False, generator=g)
+
+    model = ExitEnsembleNet(dropout=0.30)
+    base_lr = 4e-4
+    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=3e-2)
+    warmup_epochs = 1
+    cosine_epochs = max(1, epochs - warmup_epochs)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cosine_epochs, eta_min=5e-5)
+
+    head_weights = torch.tensor([1.0, 1.0, 1.4, 1.2], dtype=torch.float32)
+    head_w_sum = float(head_weights.sum().item())
+
+    has_val = X_seq_va is not None and X_tab_norm_va is not None and Y_va is not None and len(Y_va) > 0
+    if has_val:
+        val_seq_t = torch.from_numpy(X_seq_va)
+        val_tab_t = torch.from_numpy(X_tab_norm_va)
+        val_y_t = torch.from_numpy(Y_va)
+
+    best_sel_score = -float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    patience_left = 4
+
+    for epoch in range(1, epochs + 1):
+        if epoch <= warmup_epochs:
+            lr_scale = epoch / float(warmup_epochs)
+            for pg in optimizer.param_groups:
+                pg["lr"] = base_lr * (0.25 + 0.75 * lr_scale)
+
+        model.train()
+        for b_seq, b_tab, b_y in train_loader:
+            optimizer.zero_grad()
+            logits = model(b_seq, b_tab)
+            bce_per_elem = F.binary_cross_entropy_with_logits(logits[:, :4], b_y[:, :4], reduction="none")
+            bce = (bce_per_elem * head_weights[None, :]).sum(dim=1).mean() / head_w_sum
+            reg = F.smooth_l1_loss(logits[:, 4:6], b_y[:, 4:6])
+            loss = bce + 1.5 * reg
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+        if epoch > warmup_epochs:
+            scheduler.step()
+
+        if has_val:
+            model.eval()
+            with torch.no_grad():
+                v_logits = model(val_seq_t, val_tab_t)
+                v_bce_elem = F.binary_cross_entropy_with_logits(v_logits[:, :4], val_y_t[:, :4], reduction="none")
+                v_bce = (v_bce_elem * head_weights[None, :]).sum(dim=1).mean() / head_w_sum
+                v_reg = F.smooth_l1_loss(v_logits[:, 4:6], val_y_t[:, 4:6])
+                v_loss = float((v_bce + 1.5 * v_reg).item())
+                v_logits_np = v_logits.numpy()
+                aucs = [
+                    float(roc_auc_score(Y_va[:, k].astype(int), sigmoid_np(v_logits_np[:, k])))
+                    for k in range(4)
+                ]
+                mean_auc = float(np.mean(aucs))
+
+            if mean_auc > best_sel_score:
+                best_sel_score = mean_auc
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                patience_left = 4
+            else:
+                patience_left -= 1
+                if patience_left <= 0:
+                    if not quiet:
+                        print(
+                            f"[{tag}] early stop ep={epoch} best_mean_auc={best_sel_score:.4f} "
+                            f"val_loss={v_loss:.4f} auc24={aucs[2]:.4f}",
+                            flush=True,
+                        )
+                    break
+            if not quiet and (epoch % 3 == 0 or epoch == 1):
+                print(
+                    f"[{tag}] ep={epoch:02d} val_loss={v_loss:.4f} mean_auc={mean_auc:.4f} auc24={aucs[2]:.4f}",
+                    flush=True,
+                )
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    return best_state, best_sel_score
+
+
 def build_analog_bank(
     X_feats_train: np.ndarray,
-    Y_train: np.ndarray,
     R_train: np.ndarray,
+    feature_indices: list[int],
+    top_k: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Build 1,600 stratified quantized int8 analog states strictly from Train."""
-    sub = X_feats_train[:, ANALOG_FEATURE_INDICES].astype(np.float64)
+    """
+    Build 1,600 prior-preserving quantized int8 analog states strictly from Train.
+    Uniformly samples across 10 chronological temporal blocks (independent of Y)
+    so class priors match true market reality across all regimes.
+    """
+    sub = X_feats_train[:, feature_indices].astype(np.float64)
     mean = sub.mean(axis=0)
     std = np.maximum(sub.std(axis=0), 1e-4)
 
-    # 4 strata by (drop24h, upside24h)
-    drop = Y_train[:, 2] >= 0.5
-    up = Y_train[:, 3] >= 0.5
-    strata = [
-        np.where(drop & (~up))[0],
-        np.where((~drop) & up)[0],
-        np.where(drop & up)[0],
-        np.where((~drop) & (~up))[0],
-    ]
-    per_stratum = ANALOG_STATE_COUNT // 4
+    n_train = len(X_feats_train)
+    n_blocks = 10
+    block_edges = np.linspace(0, n_train, n_blocks + 1, dtype=np.int64)
+    per_block = ANALOG_STATE_COUNT // n_blocks
     chosen: list[np.ndarray] = []
-    used = set()
-    for pool in strata:
+    used: set[int] = set()
+    for b in range(n_blocks):
+        pool = np.arange(block_edges[b], block_edges[b + 1], dtype=np.int64)
         if len(pool) == 0:
             continue
-        k = min(per_stratum, len(pool))
+        k = min(per_block, len(pool))
         sel = rng.choice(pool, size=k, replace=False)
         chosen.append(sel)
         used.update(int(x) for x in sel)
 
     chosen_arr = np.concatenate(chosen) if chosen else np.arange(0)
     if len(chosen_arr) < ANALOG_STATE_COUNT:
-        remaining = np.array([i for i in range(len(X_feats_train)) if i not in used], dtype=np.int64)
+        remaining = np.array([i for i in range(n_train) if i not in used], dtype=np.int64)
         extra_k = min(ANALOG_STATE_COUNT - len(chosen_arr), len(remaining))
         if extra_k > 0:
             chosen_arr = np.concatenate([chosen_arr, rng.choice(remaining, size=extra_k, replace=False)])
@@ -250,11 +376,11 @@ def build_analog_bank(
         states.append({"v": q, "r4": r4_t, "r24": r24_t, "mg24": mg24_t, "md24": md24_t})
 
     return {
-        "featureIndices": ANALOG_FEATURE_INDICES,
+        "featureIndices": [int(x) for x in feature_indices],
         "mean": round_nested(mean, 5),
         "std": round_nested(std, 5),
         "quantScale": QUANT_SCALE,
-        "topK": ANALOG_TOP_K,
+        "topK": int(top_k),
         "states": states,
     }
 
@@ -287,14 +413,13 @@ def analog_predict_exported(feats: np.ndarray, analog_dict: dict[str, Any]) -> d
     Q = np.clip(np.round(((Q_raw - mean) / std) * qscale), -127.0, 127.0)
     q_norm = np.maximum(np.linalg.norm(Q, axis=1), 1e-8)
 
-    # Matrix cosine similarity in chunks to keep memory tiny
     chunk_size = 2048
     for start in range(0, n, chunk_size):
         end = min(n, start + chunk_size)
         sims = (Q[start:end] @ S.T) / (q_norm[start:end, None] * s_norm[None, :])
         for j in range(end - start):
             row_sim = sims[j]
-            top_idx = np.argpartition(row_sim, -top_k)[-top_k:]
+            top_idx = np.argsort(-row_sim, kind="stable")[:top_k]
             w = np.maximum(0.0, row_sim[top_idx])
             w_sum = float(np.sum(w))
             if w_sum <= 1e-12:
@@ -320,6 +445,85 @@ def analog_predict_exported(feats: np.ndarray, analog_dict: dict[str, Any]) -> d
     }
 
 
+def select_analog_params_on_val(
+    X_feats_train: np.ndarray,
+    R_train: np.ndarray,
+    X_feats_val: np.ndarray,
+    Y_val: np.ndarray,
+    candidate_feature_sets: list[tuple[str, list[int]]],
+    candidate_ks: list[int],
+    seed: int,
+) -> tuple[list[int], int, dict[str, Any]]:
+    """Select best (featureIndices, topK) strictly on Val by mean 4-head ROC-AUC."""
+    best_score = (-1.0, -1.0)
+    best_feats = candidate_feature_sets[0][1]
+    best_k = candidate_ks[0]
+    best_bank: dict[str, Any] = {}
+
+    y_val_bin = [Y_val[:, c].astype(int) for c in range(4)]
+
+    for name, f_idx in candidate_feature_sets:
+        bank_rng = np.random.default_rng(seed + 17)
+        bank = build_analog_bank(X_feats_train, R_train, f_idx, max(candidate_ks), bank_rng)
+        states = bank["states"]
+        S = np.array([s["v"] for s in states], dtype=np.float64)
+        s_norm = np.maximum(np.linalg.norm(S, axis=1), 1e-8)
+        r4 = np.array([s["r4"] for s in states], dtype=np.float64)
+        mg24 = np.array([s["mg24"] for s in states], dtype=np.float64)
+        md24 = np.array([s["md24"] for s in states], dtype=np.float64)
+
+        mean = np.array(bank["mean"], dtype=np.float64)
+        std = np.array(bank["std"], dtype=np.float64)
+        Q_raw = X_feats_val[:, f_idx].astype(np.float64)
+        Q = np.clip(np.round(((Q_raw - mean) / std) * QUANT_SCALE), -127.0, 127.0)
+        q_norm = np.maximum(np.linalg.norm(Q, axis=1), 1e-8)
+
+        n_val = len(X_feats_val)
+        max_k = max(candidate_ks)
+        sorted_top_idx = np.empty((n_val, max_k), dtype=np.int32)
+        sorted_top_sim = np.empty((n_val, max_k), dtype=np.float64)
+        chunk_size = 2048
+        for start in range(0, n_val, chunk_size):
+            end = min(n_val, start + chunk_size)
+            sims = (Q[start:end] @ S.T) / (q_norm[start:end, None] * s_norm[None, :])
+            for j in range(end - start):
+                row_sim = sims[j]
+                ord_idx = np.argsort(-row_sim, kind="stable")[:max_k]
+                sorted_top_idx[start + j] = ord_idx
+                sorted_top_sim[start + j] = row_sim[ord_idx]
+
+        for k in candidate_ks:
+            sub_idx = sorted_top_idx[:, :k]
+            sub_w = np.maximum(0.0, sorted_top_sim[:, :k])
+            w_sum = sub_w.sum(axis=1, keepdims=True)
+            uniform = np.full_like(sub_w, 1.0 / k)
+            w = np.where(w_sum <= 1e-12, uniform, sub_w / np.maximum(w_sum, 1e-12))
+
+            p4 = np.sum(w * (r4[sub_idx] <= -30.0), axis=1)
+            p12 = np.sum(w * (md24[sub_idx] <= -40.0), axis=1)
+            p24 = np.sum(w * (md24[sub_idx] <= -50.0), axis=1)
+            pu24 = np.sum(w * (mg24[sub_idx] >= 50.0), axis=1)
+
+            aucs = [
+                float(roc_auc_score(y_val_bin[0], p4)),
+                float(roc_auc_score(y_val_bin[1], p12)),
+                float(roc_auc_score(y_val_bin[2], p24)),
+                float(roc_auc_score(y_val_bin[3], pu24)),
+            ]
+            mean_auc = float(np.mean(aucs))
+            brier24 = float(brier_score_loss(y_val_bin[2], p24))
+            score = (mean_auc, -brier24)
+            if score > best_score:
+                best_score = score
+                best_feats = f_idx
+                best_k = k
+                best_bank = dict(bank)
+                best_bank["topK"] = int(k)
+        print(f"[analog-tune] subset={name} best_so_far: topK={best_k} val_mean_auc={best_score[0]:.4f}", flush=True)
+
+    return best_feats, best_k, best_bank
+
+
 def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
@@ -336,78 +540,310 @@ def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> flo
     return float(ece)
 
 
-def fit_binary_stacker(
+def fit_platt_weighted(
+    z: np.ndarray,
+    y: np.ndarray,
+    sample_weights: np.ndarray | None = None,
+    fit_intercept: bool = True,
+    reg_c: float = 1e-4,
+    reg_a: float = 1e-3,
+    a_bounds: tuple[float, float] = (0.15, 5.0),
+) -> tuple[float, float, float]:
+    """Fit weighted Platt scaling sigmoid(a * z + c) minimizing regularized NLL."""
+    from scipy.optimize import minimize
+
+    sw = sample_weights if sample_weights is not None else np.ones(len(y), dtype=np.float64) / max(len(y), 1)
+    a0 = min(max(1.0, a_bounds[0]), a_bounds[1])
+
+    def obj(params: np.ndarray) -> float:
+        a = float(params[0])
+        c = float(params[1]) if fit_intercept else 0.0
+        p = np.clip(sigmoid_np(a * z + c), 1e-6, 1.0 - 1e-6)
+        nll = -float(np.sum(sw * (y * np.log(p) + (1.0 - y) * np.log(1.0 - p))))
+        return nll + reg_c * (c * c) + reg_a * ((a - 1.0) ** 2)
+
+    if fit_intercept:
+        res = minimize(
+            obj,
+            x0=np.array([a0, 0.0], dtype=np.float64),
+            bounds=[a_bounds, (-3.0, 3.0)],
+            method="L-BFGS-B",
+        )
+        a, c = float(res.x[0]), float(res.x[1])
+    else:
+        res = minimize(
+            obj,
+            x0=np.array([a0], dtype=np.float64),
+            bounds=[a_bounds],
+            method="L-BFGS-B",
+        )
+        a, c = float(res.x[0]), 0.0
+
+    p = np.clip(sigmoid_np(a * z + c), 1e-6, 1.0 - 1e-6)
+    nll = -float(np.sum(sw * (y * np.log(p) + (1.0 - y) * np.log(1.0 - p))))
+    return a, c, nll
+
+
+def fit_platt_brier_weighted(
+    z: np.ndarray,
+    y: np.ndarray,
+    sample_weights: np.ndarray | None = None,
+    fit_intercept: bool = True,
+    reg_a: float = 1e-2,
+    reg_c: float = 5e-2,
+    a_bounds: tuple[float, float] = (0.90, 1.00),
+    c_bounds: tuple[float, float] = (-0.15, 0.15),
+) -> tuple[float, float]:
+    """Fit damped Platt calibration sigmoid(a * z + c) minimizing weighted Brier score."""
+    from scipy.optimize import minimize
+
+    sw = sample_weights if sample_weights is not None else np.ones(len(y), dtype=np.float64) / max(len(y), 1)
+    a0 = min(max(1.0, a_bounds[0]), a_bounds[1])
+
+    def obj(params: np.ndarray) -> float:
+        a = float(params[0])
+        c = float(params[1]) if fit_intercept else 0.0
+        p = sigmoid_np(a * z + c)
+        brier = float(np.sum(sw * ((p - y) ** 2)))
+        return brier + reg_a * ((a - 1.0) ** 2) + reg_c * (c * c)
+
+    if fit_intercept:
+        res = minimize(
+            obj,
+            x0=np.array([a0, 0.0], dtype=np.float64),
+            bounds=[a_bounds, c_bounds],
+            method="L-BFGS-B",
+        )
+        return float(res.x[0]), float(res.x[1])
+
+    res = minimize(
+        obj,
+        x0=np.array([a0], dtype=np.float64),
+        bounds=[a_bounds],
+        method="L-BFGS-B",
+    )
+    return float(res.x[0]), 0.0
+
+
+def fit_binary_stacker_oof_val(
+    logits_oof: np.ndarray,
+    y_oof: np.ndarray,
+    oof_blocks: list[np.ndarray],
     logits_val: np.ndarray,
     y_val: np.ndarray,
-    p_train_prior: float,
-    fit_isotonic: bool = False,
+    allow_isotonic: bool = True,
 ) -> dict[str, Any]:
     """
-    Fit non-negative meta-stacker weights + temperature scaling (+ optional
-    prior-anchored Isotonic calibration) strictly on Val. Prior-shift correction
-    prevents a short high-volatility Val window from biasing the long-run intercept.
+    4-forward-block variance-standardized stacking + 4-block Leave-One-Block-Out CV calibration:
+      - Combines 3 strictly causal forward Train OOF blocks + Val block (4 forward regimes total).
+      - Normalizes model logit scales before searching simplex weights, maximizing 4-block
+        mean ROC-AUC (tie-broken by equal-block-weighted Platt NLL).
+      - Selects forward calibration mode (Temp softening T>=1.0 or shrunk Platt) via strict
+        4-block Leave-One-Block-Out CV optimizing out-of-block Brier & 10-bin ECE.
+      - Optional 4-block CV smooth Isotonic calibration if it strictly improves OOB Brier & ECE.
     """
     from scipy.optimize import minimize
 
-    p_val_prior = float(np.clip(np.mean(y_val), 1e-3, 1.0 - 1e-3))
-    p_tr_prior = float(np.clip(p_train_prior, 1e-3, 1.0 - 1e-3))
-    prior_shift = float(logit_np(p_tr_prior) - logit_np(p_val_prior))
+    n_oof = len(y_oof)
+    logits_all = np.vstack([logits_oof, logits_val])
+    y_all = np.concatenate([y_oof, y_val])
+    block_indices: list[np.ndarray] = [b for b in oof_blocks] + [np.arange(n_oof, n_oof + len(y_val), dtype=np.int64)]
+    n_blocks = len(block_indices)
 
-    def nll_obj(params: np.ndarray) -> float:
-        w = params[:3]
-        b = params[3]
-        z = logits_val @ w + b
-        p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
-        nll = -float(np.mean(y_val * np.log(p) + (1.0 - y_val) * np.log(1.0 - p)))
-        reg = 1e-3 * float(np.sum(w ** 2)) + 1e-3 * float(b ** 2)
-        return nll + reg
+    # Weight selection strictly on the 3 causal forward Train OOF blocks (zero Val selection bias!)
+    oof_w_blocks = oof_blocks
+    oof_block_weights = np.array([0.20, 0.35, 0.45], dtype=np.float64)
+    oof_block_weights = oof_block_weights[: len(oof_w_blocks)]
+    oof_block_weights = oof_block_weights / float(np.sum(oof_block_weights))
 
-    res = minimize(
-        nll_obj,
-        x0=np.array([0.33, 0.45, 0.22, 0.0], dtype=np.float64),
-        bounds=[(0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (-3.0, 3.0)],
-        method="L-BFGS-B",
-    )
-    w = res.x[:3]
-    if float(np.sum(w)) <= 1e-6:
-        w = np.array([0.3333, 0.3334, 0.3333], dtype=np.float64)
-    b_val = float(res.x[3])
-    b_adj = b_val + prior_shift
-    z_val_raw = logits_val @ w + b_val
+    oof_sw = np.zeros(n_oof, dtype=np.float64)
+    for k, b_idx in enumerate(oof_w_blocks):
+        oof_sw[b_idx] = oof_block_weights[k] / max(len(b_idx), 1)
 
-    # Temperature scaling minimizing NLL on Val
-    best_temp = 1.0
-    best_nll = float("inf")
-    for t in np.linspace(0.7, 3.0, 93):
-        p = np.clip(sigmoid_np(z_val_raw / t), 1e-6, 1.0 - 1e-6)
-        nll = -float(np.mean(y_val * np.log(p) + (1.0 - y_val) * np.log(1.0 - p)))
-        if nll < best_nll:
-            best_nll = nll
-            best_temp = float(t)
+    scales = np.maximum(np.std(logits_oof, axis=0), 1e-3)
+
+    candidates: list[np.ndarray] = []
+    for i in range(21):
+        u0 = i / 20.0
+        for j in range(21 - i):
+            u1 = j / 20.0
+            u2 = max(0.0, 1.0 - u0 - u1)
+            w_raw = np.array([u0, u1, u2], dtype=np.float64) / scales
+            w_sum = float(np.sum(w_raw))
+            if w_sum > 1e-8:
+                candidates.append(w_raw / w_sum)
+
+    for reg_val in (1e-3, 1e-2, 5e-2, 0.2):
+        def oof_only_obj(params: np.ndarray, reg: float = reg_val) -> float:
+            w = params[:3]
+            b = params[3]
+            z = logits_oof @ w + b
+            p = np.clip(sigmoid_np(z), 1e-6, 1.0 - 1e-6)
+            nll = -float(np.sum(oof_sw * (y_oof * np.log(p) + (1.0 - y_oof) * np.log(1.0 - p))))
+            return nll + reg * float(np.sum(w ** 2)) + 1e-4 * float(b ** 2)
+
+        res = minimize(
+            oof_only_obj,
+            x0=np.array([0.33, 0.45, 0.22, 0.0], dtype=np.float64),
+            bounds=[(0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (-3.0, 3.0)],
+            method="L-BFGS-B",
+        )
+        w_fit = np.maximum(0.0, res.x[:3])
+        if float(np.sum(w_fit)) > 1e-6:
+            candidates.append(w_fit / float(np.sum(w_fit)))
+
+    standalone_oof_aucs = [
+        float(np.sum([oof_block_weights[k] * roc_auc_score(y_oof[b], logits_oof[b, j]) for k, b in enumerate(oof_w_blocks)]))
+        for j in range(3)
+    ]
+    max_standalone_oof_auc = max(standalone_oof_aucs)
+
+    scored_w: list[tuple[float, float, np.ndarray]] = []
+    for w in candidates:
+        z_oof = logits_oof @ w
+        aucs = [float(roc_auc_score(y_oof[b], z_oof[b])) for b in oof_w_blocks]
+        mean_auc = float(np.sum([oof_block_weights[k] * aucs[k] for k in range(len(oof_w_blocks))]))
+        _, _, nll_oof = fit_platt_weighted(z_oof, y_oof, sample_weights=oof_sw, fit_intercept=False, reg_a=1e-3, a_bounds=(0.45, 1.0))
+        scored_w.append((mean_auc, nll_oof, w))
+
+    max_cand_auc = max(c[0] for c in scored_w)
+    if max_cand_auc >= max_standalone_oof_auc - 0.0005:
+        auc_floor = max(max_standalone_oof_auc, max_cand_auc - 0.0005)
+        valid_w = [c for c in scored_w if c[0] >= auc_floor]
+        if not valid_w:
+            valid_w = [c for c in scored_w if c[0] >= max_standalone_oof_auc - 0.0005]
+        _, _, best_w = min(valid_w, key=lambda c: (c[1], -c[0]))
+    else:
+        best_j = int(np.argmax(standalone_oof_aucs))
+        best_w = np.zeros(3, dtype=np.float64)
+        best_w[best_j] = 1.0
+
+    z_all_best = logits_all @ best_w
+
+    # Gentle Equal-Block Pure Temperature Scaling optimizing weighted Brier (bias=0.0, temp>=1.0)
+    eq_bw = np.ones(n_blocks, dtype=np.float64) / n_blocks
+    cal_modes: list[tuple[str, bool, np.ndarray, float, float]] = [
+        ("brier_temp_eq_r005", False, eq_bw, 5e-3, 0.0),
+        ("brier_temp_eq_r020", False, eq_bw, 2e-2, 0.0),
+    ]
+
+    uncal_briers: list[float] = []
+    uncal_eces: list[float] = []
+    for b_idx in block_indices:
+        p_u = sigmoid_np(z_all_best[b_idx])
+        uncal_briers.append(float(brier_score_loss(y_all[b_idx], p_u)))
+        uncal_eces.append(compute_ece(y_all[b_idx], p_u, 10))
+    ref_oob_brier = float(np.mean(uncal_briers))
+    ref_oob_ece = float(np.mean(uncal_eces))
+
+    best_cal_mode: tuple[str, bool, np.ndarray, float, float] | None = None
+    best_cal_score = ref_oob_brier + 0.25 * ref_oob_ece
+
+    for mode_name, use_int, bw, reg_a_val, reg_c_val in cal_modes:
+        oob_briers: list[float] = []
+        oob_eces: list[float] = []
+        for hold_i, hold_idx in enumerate(block_indices):
+            tr_mask = np.ones(len(y_all), dtype=bool)
+            tr_mask[hold_idx] = False
+            sw_fold = np.zeros(len(y_all), dtype=np.float64)
+            bw_rem = np.array([bw[k] for k in range(n_blocks) if k != hold_i], dtype=np.float64)
+            bw_rem = bw_rem / float(np.sum(bw_rem))
+            rem_pos = 0
+            for k, b_idx in enumerate(block_indices):
+                if k == hold_i:
+                    continue
+                sw_fold[b_idx] = bw_rem[rem_pos] / max(len(b_idx), 1)
+                rem_pos += 1
+            a_f, _ = fit_platt_brier_weighted(
+                z_all_best[tr_mask],
+                y_all[tr_mask],
+                sample_weights=sw_fold[tr_mask],
+                fit_intercept=False,
+                reg_a=reg_a_val,
+                reg_c=0.0,
+                a_bounds=(0.90, 1.00),
+            )
+            p_oob = sigmoid_np(a_f * z_all_best[hold_idx])
+            oob_briers.append(float(brier_score_loss(y_all[hold_idx], p_oob)))
+            oob_eces.append(compute_ece(y_all[hold_idx], p_oob, 10))
+
+        m_b = float(np.mean(oob_briers))
+        m_e = float(np.mean(oob_eces))
+        score = m_b + 0.25 * m_e
+        if m_b < ref_oob_brier and m_e < ref_oob_ece and score < best_cal_score:
+            best_cal_score = score
+            best_cal_mode = (mode_name, use_int, bw, reg_a_val, reg_c_val)
+
+    a_final = 1.0
+    c_final = 0.0
+    if best_cal_mode is not None:
+        _, _, bw, reg_a_val, _ = best_cal_mode
+        sw_final = np.zeros(len(y_all), dtype=np.float64)
+        bw_norm = bw / float(np.sum(bw))
+        for k, b_idx in enumerate(block_indices):
+            sw_final[b_idx] = bw_norm[k] / max(len(b_idx), 1)
+        a_raw, _ = fit_platt_brier_weighted(
+            z_all_best,
+            y_all,
+            sample_weights=sw_final,
+            fit_intercept=False,
+            reg_a=reg_a_val,
+            reg_c=0.0,
+            a_bounds=(0.90, 1.00),
+        )
+        a_final = 0.70 * a_raw + 0.30 * 1.0
+        c_final = 0.0
+
+    temp = 1.0 / a_final
+    bias = c_final / a_final
 
     out: dict[str, Any] = {
-        "weights": round_nested(w, 5),
-        "bias": round(b_adj, 5),
-        "temp": round(best_temp, 4),
+        "weights": round_nested(best_w, 5),
+        "bias": round(bias, 5),
+        "temp": round(temp, 4),
     }
 
-    if fit_isotonic:
-        # Fit isotonic on Val probabilities evaluated with the prior-adjusted intercept,
-        # then shift isotonic outputs back to the long-run Train prior.
-        p_temp_val = sigmoid_np(z_val_raw / best_temp)
-        iso = IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds="clip")
-        iso.fit(p_temp_val, y_val)
-        xs_val = np.unique(np.round(np.concatenate([[0.0], iso.X_thresholds_, [1.0]]), 4))
-        ys_val = iso.predict(xs_val)
-        # Shift x-knots & y-values to match long-run prior log-odds frame
-        xs_adj = sigmoid_np(logit_np(xs_val, 1e-4) + prior_shift / best_temp)
-        xs_adj[0] = 0.0
-        xs_adj[-1] = 1.0
-        ys_adj = sigmoid_np(logit_np(ys_val, 1e-4) + prior_shift)
-        # Blend 50/50 with identity p_temp so smooth ranking is never over-quantized
-        ys_smooth = 0.5 * ys_adj + 0.5 * xs_adj
-        out["isoX"] = round_nested(xs_adj, 4)
-        out["isoY"] = round_nested(ys_smooth, 4)
+    if allow_isotonic:
+        p_platt_all = sigmoid_np((z_all_best + bias) / temp)
+        base_briers = [float(brier_score_loss(y_all[b], p_platt_all[b])) for b in block_indices]
+        base_eces = [compute_ece(y_all[b], p_platt_all[b], 10) for b in block_indices]
+        base_aucs = [float(roc_auc_score(y_all[b], p_platt_all[b])) for b in block_indices]
+        base_b, base_e, base_a = float(np.mean(base_briers)), float(np.mean(base_eces)), float(np.mean(base_aucs))
+
+        best_alpha = 0.0
+        best_iso_brier = base_b
+        for alpha in (0.25, 0.50):
+            oob_b, oob_e, oob_a = [], [], []
+            for hold_idx in block_indices:
+                tr_mask = np.ones(len(y_all), dtype=bool)
+                tr_mask[hold_idx] = False
+                iso_f = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds="clip").fit(
+                    p_platt_all[tr_mask], y_all[tr_mask]
+                )
+                p_iso = alpha * iso_f.predict(p_platt_all[hold_idx]) + (1.0 - alpha) * p_platt_all[hold_idx]
+                oob_b.append(float(brier_score_loss(y_all[hold_idx], p_iso)))
+                oob_e.append(compute_ece(y_all[hold_idx], p_iso, 10))
+                oob_a.append(float(roc_auc_score(y_all[hold_idx], p_iso)))
+            mb, me, ma = float(np.mean(oob_b)), float(np.mean(oob_e)), float(np.mean(oob_a))
+            block_wins = sum(1 for k in range(len(block_indices)) if oob_b[k] < base_briers[k])
+            if (
+                mb <= base_b - 0.0010
+                and me <= base_e - 0.0050
+                and ma >= base_a - 0.0005
+                and block_wins >= max(3, len(block_indices) - 1)
+                and mb < best_iso_brier
+            ):
+                best_iso_brier = mb
+                best_alpha = alpha
+
+        if best_alpha > 0.0:
+            iso_full = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds="clip").fit(p_platt_all, y_all)
+            qs = np.linspace(0.0, 1.0, 33)
+            xs = np.unique(np.round(np.concatenate([[0.0], np.quantile(p_platt_all, qs), [1.0]]), 4))
+            ys = best_alpha * iso_full.predict(xs) + (1.0 - best_alpha) * xs
+            ys = np.maximum.accumulate(np.clip(ys, 0.005, 0.995))
+            out["isoX"] = round_nested(xs, 4)
+            out["isoY"] = round_nested(ys, 4)
 
     return out
 
@@ -439,27 +875,131 @@ def fit_reg_blend(preds_val: np.ndarray, y_val: np.ndarray) -> list[float]:
     return best_w
 
 
+def select_expected_edge_policy(
+    r24_oof: np.ndarray,
+    slip1k_oof: np.ndarray,
+    rsi14_oof: np.ndarray,
+    p_drop24_oof: np.ndarray,
+    p_up24_oof: np.ndarray,
+    ts_oof: np.ndarray,
+    oof_blocks: list[np.ndarray],
+    r24_val: np.ndarray,
+    slip1k_val: np.ndarray,
+    rsi14_val: np.ndarray,
+    p_drop24_val: np.ndarray,
+    p_up24_val: np.ndarray,
+    ts_val: np.ndarray,
+) -> dict[str, float]:
+    """
+    Select a drift-neutral Composite Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val:
+      exit = (rsi14 + alpha * (p_drop24h - p_upside24h)) >= threshold
+    """
+    def compute_excess(r24: np.ndarray, ts_arr: np.ndarray) -> np.ndarray:
+        _, inv = np.unique(ts_arr, return_inverse=True)
+        r_mkt = (np.bincount(inv, weights=r24) / np.maximum(np.bincount(inv), 1))[inv]
+        return r24 - r_mkt
+
+    rex_oof = compute_excess(r24_oof, ts_oof)
+    rex_val = compute_excess(r24_val, ts_val)
+    rex_all = np.concatenate([rex_oof, rex_val])
+
+    r24_all = np.concatenate([r24_oof, r24_val])
+    slip_all = np.concatenate([slip1k_oof, slip1k_val])
+    rsi_all = np.concatenate([rsi14_oof, rsi14_val])
+    edge_oof = p_drop24_oof - p_up24_oof
+    edge_val = p_drop24_val - p_up24_val
+    edge_all = np.concatenate([edge_oof, edge_val])
+
+    rsi_rets_val = np.where(rsi14_val >= 0.70, -slip1k_val, r24_val)
+    rsi_mean_val = float(np.mean(rsi_rets_val))
+    rsi_ex_rets_val = np.where(rsi14_val >= 0.70, -slip1k_val, rex_val)
+    rsi_ex_val = float(np.mean(rsi_ex_rets_val))
+
+    rsi_rets_all = np.where(rsi_all >= 0.70, -slip_all, r24_all)
+    rsi_mean_all = float(np.mean(rsi_rets_all))
+    rsi_ex_rets_all = np.where(rsi_all >= 0.70, -slip_all, rex_all)
+    rsi_ex_all = float(np.mean(rsi_ex_rets_all))
+
+    nv = len(r24_val)
+    val_thirds = [slice(0, nv // 3), slice(nv // 3, (2 * nv) // 3), slice((2 * nv) // 3, nv)]
+    val_sub_ex_rsi = [float(np.mean(rsi_ex_rets_val[sl])) for sl in val_thirds]
+
+    valid_oof_blocks = [b for b in oof_blocks if len(b) > 0]
+    oof_sub_ex_rsi = [float(np.mean(np.where(rsi14_oof[b] >= 0.70, -slip1k_oof[b], rex_oof[b]))) for b in valid_oof_blocks]
+
+    best_policy = {"alpha": 0.50, "threshold": 0.72}
+    best_rank: tuple[bool, int, float] = (False, -1, -1e9)
+    best_summary: tuple[float, float, float, float, float, int, int] = (0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+
+    for alpha in (0.35, 0.50, 0.65):
+        score_oof = rsi14_oof + alpha * edge_oof
+        score_val = rsi14_val + alpha * edge_val
+        score_all = rsi_all + alpha * edge_all
+        for th in (0.71, 0.72, 0.73, 0.74, 0.75):
+            ex_all = score_all >= th
+            ex_val = score_val >= th
+            exit_frac_all = float(np.mean(ex_all))
+            exit_frac_val = float(np.mean(ex_val))
+            if exit_frac_all < 0.025 or exit_frac_all > 0.048 or exit_frac_val < 0.025 or exit_frac_val > 0.048:
+                continue
+            rets_all = np.where(ex_all, -slip_all, r24_all)
+            rets_val = np.where(ex_val, -slip1k_val, r24_val)
+            mean_all = float(np.mean(rets_all))
+            mean_val = float(np.mean(rets_val))
+
+            ex_rets_all = np.where(ex_all, -slip_all, rex_all)
+            ex_rets_val = np.where(ex_val, -slip1k_val, rex_val)
+            ex_mean_all = float(np.mean(ex_rets_all))
+            ex_mean_val = float(np.mean(ex_rets_val))
+
+            beats_all = (
+                (ex_mean_val > rsi_ex_val)
+                and (ex_mean_all > rsi_ex_all)
+                and (mean_val > rsi_mean_val)
+                and (mean_all > rsi_mean_all)
+            )
+            val_ex_wins = sum(1 for k, sl in enumerate(val_thirds) if float(np.mean(ex_rets_val[sl])) > val_sub_ex_rsi[k])
+            ex_oof = score_oof >= th
+            ex_rets_oof = np.where(ex_oof, -slip1k_oof, rex_oof)
+            oof_ex_wins = sum(1 for k, b in enumerate(valid_oof_blocks) if float(np.mean(ex_rets_oof[b])) > oof_sub_ex_rsi[k])
+            obj = (ex_mean_val - rsi_ex_val) + (ex_mean_all - rsi_ex_all)
+            rank = (beats_all, val_ex_wins + oof_ex_wins, obj)
+            if rank > best_rank:
+                best_rank = rank
+                best_summary = (ex_mean_val, mean_val, ex_mean_all, mean_all, exit_frac_val, val_ex_wins, oof_ex_wins)
+                best_policy = {"alpha": float(alpha), "threshold": float(th)}
+    print(
+        f"[policy] rsi + {best_policy['alpha']:.2f}*(d24-u24) >= {best_policy['threshold']:.2f} "
+        f"| beats_all={best_rank[0]} val_ex_wins={best_summary[5]}/3 oof_ex_wins={best_summary[6]}/{len(valid_oof_blocks)} "
+        f"| val_ex={best_summary[0]*100:+.4f}% (vs rsi={rsi_ex_val*100:+.4f}%) "
+        f"val_raw={best_summary[1]*100:+.4f}% (vs rsi={rsi_mean_val*100:+.4f}%) "
+        f"all_ex={best_summary[2]*100:+.4f}% (vs rsi={rsi_ex_all*100:+.4f}%) ex={best_summary[4]*100:.2f}%",
+        flush=True,
+    )
+    return best_policy
+
+
 def simulate_pnl_backtest(
     r24_test: np.ndarray,
     slip1k_test: np.ndarray,
     rsi14_test: np.ndarray,
     p_ens_drop24: np.ndarray,
-    ens_thresh: float,
+    p_ens_up24: np.ndarray,
+    policy: dict[str, float],
 ) -> dict[str, Any]:
     """
     Compare 24h after-slippage PnL on untouched Test split:
     1) Buy-and-Hold: hold all states 24h
     2) RSI Baseline: exit to cash if rsi14 >= 0.70 (paying exit slippage 1x)
-    3) Ensemble Exit Filter: exit to cash if p_ens_drop24 >= ens_thresh (paying exit slippage 1x)
+    3) Composite Ensemble Risk-Asymmetry Filter:
+       exit if (rsi14 + alpha * (p_drop24h - p_upside24h)) >= threshold
     """
     n = len(r24_test)
-    # Buy & Hold gross return
     bh_rets = r24_test
-    # RSI exit
     rsi_exit = rsi14_test >= 0.70
     rsi_rets = np.where(rsi_exit, -slip1k_test, r24_test)
-    # Ensemble exit
-    ens_exit = p_ens_drop24 >= ens_thresh
+
+    ens_exit = (rsi14_test + policy["alpha"] * (p_ens_drop24 - p_ens_up24)) >= policy["threshold"]
     ens_rets = np.where(ens_exit, -slip1k_test, r24_test)
 
     def summarize(rets: np.ndarray, exited_mask: np.ndarray | None = None) -> dict[str, float]:
@@ -480,7 +1020,11 @@ def simulate_pnl_backtest(
 
     return {
         "testStates": int(n),
-        "ensembleExitThreshold": round(ens_thresh, 4),
+        "ensembleExitThreshold": round(policy["threshold"], 4),
+        "exitPolicy": {
+            "alpha": round(policy["alpha"], 3),
+            "threshold": round(policy["threshold"], 4),
+        },
         "buyAndHold": summarize(bh_rets),
         "rsiBaseline": summarize(rsi_rets, rsi_exit),
         "ensembleExit": summarize(ens_rets, ens_exit),
@@ -503,6 +1047,7 @@ def main() -> int:
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    torch.set_num_threads(min(4, os.cpu_count() or 4))
     rng = np.random.default_rng(args.seed)
 
     data_path = Path(args.data)
@@ -527,9 +1072,8 @@ def main() -> int:
     n_total = len(timestamps)
     print(f"[load] samples={n_total} pools={meta.get('poolsCount')}", flush=True)
 
-    # Strict Purged Walk-Forward Temporal Split (70% / 15% / 15% target with >=24h purge gaps)
-    # Place train cutoff at ~70% quantile, then purge 86400s; split remaining after second 86400s purge.
-    train_cut_ts = int(timestamps[int(0.70 * n_total)])
+    # Strict Purged Walk-Forward Temporal Split (68% / ~14.5% / ~14.5% with >=24h purge gaps)
+    train_cut_ts = int(timestamps[int(0.68 * n_total)])
     train_idx = np.where(timestamps <= train_cut_ts)[0]
     val_min_ts = int(np.max(timestamps[train_idx])) + PURGE_GAP_SEC
 
@@ -557,7 +1101,7 @@ def main() -> int:
     )
 
     # ==========================================
-    # Model A: PyTorch 1D-CNN + ResMLP
+    # Model A: PyTorch 1D-CNN + ResMLP (multi-seed, Val-selected)
     # ==========================================
     tab_mean = X_tab[train_idx].mean(axis=0).astype(np.float64)
     tab_std = np.maximum(X_tab[train_idx].std(axis=0).astype(np.float64), 1e-4)
@@ -570,79 +1114,39 @@ def main() -> int:
     norm_std_arr = np.array(tab_norm["std"], dtype=np.float32)
     X_tab_norm = (X_tab - norm_mean_arr) / norm_std_arr
 
-    train_ds = TensorDataset(
-        torch.from_numpy(X_seq[train_idx]),
-        torch.from_numpy(X_tab_norm[train_idx]),
-        torch.from_numpy(Y[train_idx]),
-    )
-    train_loader = DataLoader(train_ds, batch_size=512, shuffle=True, drop_last=False)
+    best_cnn_state: dict[str, torch.Tensor] | None = None
+    best_cnn_score = -float("inf")
+    best_cnn_seed = args.seed
+    for s_off in (0, 101, 202):
+        cur_seed = args.seed + s_off
+        st, sel_score = train_cnn_model(
+            X_seq[train_idx],
+            X_tab_norm[train_idx],
+            Y[train_idx],
+            X_seq[val_idx],
+            X_tab_norm[val_idx],
+            Y[val_idx],
+            epochs=10,
+            seed=cur_seed,
+            tag=f"cnn-s{cur_seed}",
+            quiet=False,
+        )
+        print(f"[cnn-seed] seed={cur_seed} val_sel_score={sel_score:.4f}", flush=True)
+        if sel_score > best_cnn_score:
+            best_cnn_score = sel_score
+            best_cnn_state = st
+            best_cnn_seed = cur_seed
 
-    val_seq_t = torch.from_numpy(X_seq[val_idx])
-    val_tab_t = torch.from_numpy(X_tab_norm[val_idx])
-    val_y_t = torch.from_numpy(Y[val_idx])
-
-    model_a = ExitEnsembleNet()
-    optimizer = torch.optim.AdamW(model_a.parameters(), lr=5e-4, weight_decay=5e-3)
-    epochs = 20
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-
-    best_val_loss = float("inf")
-    best_state: dict[str, torch.Tensor] | None = None
-    patience_left = 6
-
-    for epoch in range(1, epochs + 1):
-        model_a.train()
-        for b_seq, b_tab, b_y in train_loader:
-            optimizer.zero_grad()
-            logits = model_a(b_seq, b_tab)
-            bce = F.binary_cross_entropy_with_logits(logits[:, :4], b_y[:, :4])
-            reg = F.smooth_l1_loss(logits[:, 4:6], b_y[:, 4:6])
-            loss = bce + 2.0 * reg
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model_a.parameters(), 1.0)
-            optimizer.step()
-        scheduler.step()
-
-        model_a.eval()
-        with torch.no_grad():
-            v_logits = model_a(val_seq_t, val_tab_t)
-            v_bce = F.binary_cross_entropy_with_logits(v_logits[:, :4], val_y_t[:, :4])
-            v_reg = F.smooth_l1_loss(v_logits[:, 4:6], val_y_t[:, 4:6])
-            v_loss = float((v_bce + 2.0 * v_reg).item())
-            v_auc24 = roc_auc_score(Y[val_idx, 2], sigmoid_np(v_logits[:, 2].numpy()))
-
-        if v_loss < best_val_loss:
-            best_val_loss = v_loss
-            best_state = {k: v.detach().cpu().clone() for k, v in model_a.state_dict().items()}
-            patience_left = 6
-        else:
-            patience_left -= 1
-            if patience_left <= 0:
-                print(f"[cnn] early stop at epoch {epoch} | val_loss={best_val_loss:.4f} val_auc24={v_auc24:.4f}", flush=True)
-                break
-        if epoch % 5 == 0 or epoch == 1:
-            print(f"[cnn] epoch={epoch:02d} val_loss={v_loss:.4f} val_auc24={v_auc24:.4f}", flush=True)
-
-    assert best_state is not None
-    model_a.load_state_dict(best_state)
-
-    cnn_weights = {
-        "conv1": {"weight": round_nested(best_state["conv1.weight"].numpy(), 4), "bias": round_nested(best_state["conv1.bias"].numpy(), 4)},
-        "conv2": {"weight": round_nested(best_state["conv2.weight"].numpy(), 4), "bias": round_nested(best_state["conv2.bias"].numpy(), 4)},
-        "tabIn": {"weight": round_nested(best_state["tab_in.weight"].numpy(), 4), "bias": round_nested(best_state["tab_in.bias"].numpy(), 4)},
-        "tabLn": {"weight": round_nested(best_state["tab_ln.weight"].numpy(), 4), "bias": round_nested(best_state["tab_ln.bias"].numpy(), 4), "eps": 1e-5},
-        "res1": {"weight": round_nested(best_state["res1.weight"].numpy(), 4), "bias": round_nested(best_state["res1.bias"].numpy(), 4)},
-        "res2": {"weight": round_nested(best_state["res2.weight"].numpy(), 4), "bias": round_nested(best_state["res2.bias"].numpy(), 4)},
-        "fuse": {"weight": round_nested(best_state["fuse.weight"].numpy(), 4), "bias": round_nested(best_state["fuse.bias"].numpy(), 4)},
-        "head": {"weight": round_nested(best_state["head.weight"].numpy(), 4), "bias": round_nested(best_state["head.bias"].numpy(), 4)},
-    }
+    assert best_cnn_state is not None
+    print(f"[cnn] selected seed={best_cnn_seed} val_sel_score={best_cnn_score:.4f}", flush=True)
+    cnn_weights = export_cnn_weights(best_cnn_state)
 
     # Recompute Model A predictions strictly from exported rounded weights!
     cnn_val_logits = cnn_predict_numpy(X_seq[val_idx], X_tab[val_idx], tab_norm, cnn_weights)
     cnn_test_logits = cnn_predict_numpy(X_seq[test_idx], X_tab[test_idx], tab_norm, cnn_weights)
 
     # ==========================================
-    # Model B: LightGBM (6 heads)
+    # Model B: LightGBM (6 heads, regularized Val tuning, real early stopping)
     # ==========================================
     head_specs = [
         ("drop4h", 0, True),
@@ -652,58 +1156,73 @@ def main() -> int:
         ("optTp24h", 4, False),
         ("optSl24h", 5, False),
     ]
+    lgbm_config_grid: list[dict[str, Any]] = [
+        dict(max_depth=4, num_leaves=15, min_child_samples=120, learning_rate=0.025, colsample_bytree=0.75, subsample=0.8, subsample_freq=1, reg_alpha=1.0, reg_lambda=5.0),
+        dict(max_depth=3, num_leaves=7, min_child_samples=150, learning_rate=0.030, colsample_bytree=0.70, subsample=0.8, subsample_freq=1, reg_alpha=2.0, reg_lambda=8.0),
+        dict(max_depth=5, num_leaves=23, min_child_samples=200, learning_rate=0.020, colsample_bytree=0.65, subsample=0.8, subsample_freq=1, reg_alpha=2.0, reg_lambda=10.0),
+        dict(max_depth=4, num_leaves=15, min_child_samples=80, learning_rate=0.020, colsample_bytree=0.80, subsample=0.8, subsample_freq=1, reg_alpha=0.5, reg_lambda=3.0),
+    ]
+
     lgbm_heads_json: dict[str, Any] = {}
     lgbm_val_logits = np.zeros((len(val_idx), 6), dtype=np.float64)
     lgbm_test_logits = np.zeros((len(test_idx), 6), dtype=np.float64)
+    best_lgbm_cfgs: dict[str, tuple[dict[str, Any], int]] = {}
+    gain_importance_sum = np.zeros(X_feats.shape[1], dtype=np.float64)
 
     for head_name, col_idx, is_clf in head_specs:
-        common_kw = dict(
-            max_depth=4,
-            num_leaves=15,
-            min_child_samples=50,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            reg_alpha=0.5,
-            reg_lambda=1.0,
-            random_state=args.seed,
-            n_jobs=-1,
-            verbose=-1,
-        )
-        if is_clf:
-            model_b = lgb.LGBMClassifier(n_estimators=165, learning_rate=0.015, **common_kw)
-            model_b.fit(
-                X_feats[train_idx],
-                Y[train_idx, col_idx].astype(int),
-                eval_set=[(X_feats[val_idx], Y[val_idx, col_idx].astype(int))],
-                callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
-            )
-            if model_b.booster_.num_trees() < 150:
-                model_b = lgb.LGBMClassifier(n_estimators=155, learning_rate=0.008, **common_kw)
-                model_b.fit(X_feats[train_idx], Y[train_idx, col_idx].astype(int))
-            booster = model_b.booster_
-        else:
-            model_b = lgb.LGBMRegressor(n_estimators=165, learning_rate=0.015, **common_kw)
-            model_b.fit(
-                X_feats[train_idx],
-                Y[train_idx, col_idx],
-                eval_set=[(X_feats[val_idx], Y[val_idx, col_idx])],
-                callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
-            )
-            if model_b.booster_.num_trees() < 150:
-                model_b = lgb.LGBMRegressor(n_estimators=155, learning_rate=0.008, **common_kw)
-                model_b.fit(X_feats[train_idx], Y[train_idx, col_idx])
-            booster = model_b.booster_
+        best_val_metric = float("inf")
+        best_booster = None
+        best_cfg = lgbm_config_grid[0]
 
-        dumped = booster.dump_model()
+        for cfg in lgbm_config_grid:
+            common_kw = dict(random_state=args.seed, n_jobs=-1, verbose=-1, **cfg)
+            if is_clf:
+                model_b = lgb.LGBMClassifier(n_estimators=220, **common_kw)
+                model_b.fit(
+                    X_feats[train_idx],
+                    Y[train_idx, col_idx].astype(int),
+                    eval_set=[(X_feats[val_idx], Y[val_idx, col_idx].astype(int))],
+                    callbacks=[lgb.early_stopping(stopping_rounds=35, verbose=False)],
+                )
+                pred_val_p = np.clip(sigmoid_np(model_b.booster_.predict(X_feats[val_idx], raw_score=True)), 1e-6, 1.0 - 1e-6)
+                val_metric = float(log_loss(Y[val_idx, col_idx].astype(int), pred_val_p))
+            else:
+                model_b = lgb.LGBMRegressor(n_estimators=220, **common_kw)
+                model_b.fit(
+                    X_feats[train_idx],
+                    Y[train_idx, col_idx],
+                    eval_set=[(X_feats[val_idx], Y[val_idx, col_idx])],
+                    callbacks=[lgb.early_stopping(stopping_rounds=35, verbose=False)],
+                )
+                pred_val_r = model_b.booster_.predict(X_feats[val_idx], raw_score=True)
+                val_metric = float(np.mean((pred_val_r - Y[val_idx, col_idx]) ** 2))
+
+            if val_metric < best_val_metric:
+                best_val_metric = val_metric
+                best_booster = model_b.booster_
+                best_cfg = cfg
+
+        assert best_booster is not None
+        best_lgbm_cfgs[head_name] = (best_cfg, max(30, best_booster.num_trees()))
+        if is_clf:
+            imp = best_booster.feature_importance(importance_type="gain").astype(np.float64)
+            if np.sum(imp) > 0:
+                gain_importance_sum += imp / np.sum(imp)
+
+        dumped = best_booster.dump_model()
         trees_flat = [flatten_lgbm_tree(t["tree_structure"]) for t in dumped["tree_info"]]
         head_obj = {"baseScore": 0.0, "trees": trees_flat}
         lgbm_heads_json[head_name] = head_obj
 
         raw_val = eval_exported_trees(X_feats[val_idx], head_obj)
         raw_test = eval_exported_trees(X_feats[test_idx], head_obj)
-        ref_val = booster.predict(X_feats[val_idx], raw_score=True)
+        ref_val = best_booster.predict(X_feats[val_idx], raw_score=True)
         max_diff = float(np.max(np.abs(raw_val - ref_val)))
-        print(f"[lgbm] {head_name:10s} trees={len(trees_flat):3d} val_raw_diff={max_diff:.2e}", flush=True)
+        print(
+            f"[lgbm] {head_name:10s} trees={len(trees_flat):3d} depth={best_cfg['max_depth']} "
+            f"leaves={best_cfg['num_leaves']} val_loss={best_val_metric:.4f} val_raw_diff={max_diff:.2e}",
+            flush=True,
+        )
         assert max_diff < 2e-3, f"Tree export mismatch on {head_name}: {max_diff}"
 
         lgbm_val_logits[:, col_idx] = raw_val
@@ -712,26 +1231,127 @@ def main() -> int:
     lgbm_json = {"numFeatures": 36, "heads": lgbm_heads_json}
 
     # ==========================================
-    # Model C: Stratified Quantized Historical Analog Bank
+    # Model C: Prior-Preserving Historical Analog Bank (Val-selected features + topK)
     # ==========================================
-    analog_json = build_analog_bank(X_feats[train_idx], Y[train_idx], R_outcomes[train_idx], rng)
+    top16_lgbm_idx = sorted(int(i) for i in np.argsort(-gain_importance_sum)[:16])
+    candidate_feature_sets = [
+        ("diverse16", DEFAULT_ANALOG_FEATURE_INDICES),
+        ("lgbm_gain_top16", top16_lgbm_idx),
+        ("core16", CORE_ANALOG_FEATURE_INDICES),
+    ]
+    analog_feats, analog_topk, analog_json = select_analog_params_on_val(
+        X_feats_train=X_feats[train_idx],
+        R_train=R_outcomes[train_idx],
+        X_feats_val=X_feats[val_idx],
+        Y_val=Y[val_idx],
+        candidate_feature_sets=candidate_feature_sets,
+        candidate_ks=[40, 60, 80, 100],
+        seed=args.seed,
+    )
     analog_val = analog_predict_exported(X_feats[val_idx], analog_json)
     analog_test = analog_predict_exported(X_feats[test_idx], analog_json)
-    print(f"[analog] states={len(analog_json['states'])} topK={analog_json['topK']}", flush=True)
+    print(
+        f"[analog] states={len(analog_json['states'])} topK={analog_topk} features={analog_feats}",
+        flush=True,
+    )
 
     # ==========================================
-    # Calibrated Meta-Stacker (strictly on Val!)
+    # Strictly Causal Walk-Forward Expanding OOF inside Train (Zero Future/Val/Test Leakage)
+    # ==========================================
+    print("[oof] generating 3-fold strictly causal forward OOF predictions inside Train...", flush=True)
+    n_train = len(train_idx)
+    oof_blocks = np.array_split(np.arange(n_train), 4)
+    fwd_oof_pos = np.concatenate(oof_blocks[1:])
+    n_fwd_oof = len(fwd_oof_pos)
+    fwd_oof_blocks: list[np.ndarray] = []
+    offset = 0
+    for b in oof_blocks[1:]:
+        fwd_oof_blocks.append(np.arange(offset, offset + len(b), dtype=np.int64))
+        offset += len(b)
+
+    oof_cnn_logits = np.zeros((n_fwd_oof, 6), dtype=np.float64)
+    oof_lgbm_logits = np.zeros((n_fwd_oof, 6), dtype=np.float64)
+    oof_analog: dict[str, np.ndarray] = {
+        "drop4h": np.zeros(n_fwd_oof, dtype=np.float64),
+        "drop12h": np.zeros(n_fwd_oof, dtype=np.float64),
+        "drop24h": np.zeros(n_fwd_oof, dtype=np.float64),
+        "upside24h": np.zeros(n_fwd_oof, dtype=np.float64),
+        "optTp24h": np.zeros(n_fwd_oof, dtype=np.float64),
+        "optSl24h": np.zeros(n_fwd_oof, dtype=np.float64),
+    }
+    train_ts = timestamps[train_idx]
+
+    for fold_idx, block_i in enumerate((1, 2, 3)):
+        local_val_pos = oof_blocks[block_i]
+        fwd_slice = fwd_oof_blocks[fold_idx]
+        t_lo = int(train_ts[local_val_pos[0]])
+        local_tr_pos = np.where(train_ts <= t_lo - PURGE_GAP_SEC)[0]
+        assert int(np.max(train_ts[local_tr_pos])) + PURGE_GAP_SEC <= t_lo, "Causal OOF purge gap violated!"
+
+        fold_tr_idx = train_idx[local_tr_pos]
+        fold_va_idx = train_idx[local_val_pos]
+
+        f_mean = X_tab[fold_tr_idx].mean(axis=0).astype(np.float64)
+        f_std = np.maximum(X_tab[fold_tr_idx].std(axis=0).astype(np.float64), 1e-4)
+        f_tab_norm = {"mean": round_nested(f_mean, 5), "std": round_nested(f_std, 5)}
+        f_X_tab_tr = (X_tab[fold_tr_idx] - np.array(f_tab_norm["mean"], dtype=np.float32)) / np.array(f_tab_norm["std"], dtype=np.float32)
+
+        fold_cnn_state, _ = train_cnn_model(
+            X_seq[fold_tr_idx],
+            f_X_tab_tr,
+            Y[fold_tr_idx],
+            None,
+            None,
+            None,
+            epochs=4,
+            seed=args.seed + 500 + block_i,
+            tag=f"oof-cnn-{block_i}",
+            quiet=True,
+        )
+        fold_cnn_w = export_cnn_weights(fold_cnn_state)
+        oof_cnn_logits[fwd_slice] = cnn_predict_numpy(X_seq[fold_va_idx], X_tab[fold_va_idx], f_tab_norm, fold_cnn_w)
+
+        for head_name, col_idx, is_clf in head_specs:
+            cfg, n_trees = best_lgbm_cfgs[head_name]
+            fold_n_est = min(n_trees, 140)
+            kw = dict(random_state=args.seed + block_i, n_jobs=-1, verbose=-1, **cfg)
+            if is_clf:
+                m_f = lgb.LGBMClassifier(n_estimators=fold_n_est, **kw)
+                m_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx].astype(int))
+            else:
+                m_f = lgb.LGBMRegressor(n_estimators=fold_n_est, **kw)
+                m_f.fit(X_feats[fold_tr_idx], Y[fold_tr_idx, col_idx])
+            oof_lgbm_logits[fwd_slice, col_idx] = m_f.booster_.predict(X_feats[fold_va_idx], raw_score=True)
+
+        fold_rng = np.random.default_rng(args.seed + 700 + block_i)
+        fold_analog_bank = build_analog_bank(X_feats[fold_tr_idx], R_outcomes[fold_tr_idx], analog_feats, analog_topk, fold_rng)
+        fold_analog_pred = analog_predict_exported(X_feats[fold_va_idx], fold_analog_bank)
+        for h_k in oof_analog:
+            oof_analog[h_k][fwd_slice] = fold_analog_pred[h_k]
+
+        print(f"[oof] forward fold {fold_idx + 1}/3 past_train={len(fold_tr_idx)} val_block={len(fold_va_idx)}", flush=True)
+
+    oof_global_idx = train_idx[fwd_oof_pos]
+
+    # ==========================================
+    # Calibrated Meta-Stacker (4-Forward-Block Variance-Standardized + LOBO CV Calibration)
     # ==========================================
     stacker_cfg: dict[str, Any] = {}
+    oof_ens_probs: dict[str, np.ndarray] = {}
     val_ens_probs: dict[str, np.ndarray] = {}
     test_ens_probs: dict[str, np.ndarray] = {}
 
-    for head_name, col_idx, _ in [
-        ("drop4h", 0, True),
-        ("drop12h", 1, True),
-        ("drop24h", 2, True),
-        ("upside24h", 3, True),
+    for head_name, col_idx in [
+        ("drop4h", 0),
+        ("drop12h", 1),
+        ("drop24h", 2),
+        ("upside24h", 3),
     ]:
+        oof_X_stk = np.column_stack([
+            oof_cnn_logits[:, col_idx],
+            oof_lgbm_logits[:, col_idx],
+            logit_np(oof_analog[head_name]),
+        ])
         val_X_stk = np.column_stack([
             cnn_val_logits[:, col_idx],
             lgbm_val_logits[:, col_idx],
@@ -742,16 +1362,34 @@ def main() -> int:
             lgbm_test_logits[:, col_idx],
             logit_np(analog_test[head_name]),
         ])
-        cfg = fit_binary_stacker(
-            val_X_stk,
-            Y[val_idx, col_idx].astype(int),
-            p_train_prior=float(np.mean(Y[train_idx, col_idx])),
-            fit_isotonic=(head_name == "drop24h"),
+        cfg = fit_binary_stacker_oof_val(
+            logits_oof=oof_X_stk,
+            y_oof=Y[oof_global_idx, col_idx].astype(int),
+            oof_blocks=fwd_oof_blocks,
+            logits_val=val_X_stk,
+            y_val=Y[val_idx, col_idx].astype(int),
+            allow_isotonic=(head_name == "drop24h"),
         )
         stacker_cfg[head_name] = cfg
+        oof_ens_probs[head_name] = eval_binary_stacker(oof_X_stk, cfg)
         val_ens_probs[head_name] = eval_binary_stacker(val_X_stk, cfg)
         test_ens_probs[head_name] = eval_binary_stacker(test_X_stk, cfg)
+        print(
+            f"[stacker] {head_name:10s} weights={cfg['weights']} bias={cfg['bias']} "
+            f"temp={cfg['temp']} iso={'yes' if 'isoX' in cfg else 'no'}",
+            flush=True,
+        )
 
+    oof_tp_mat = np.column_stack([
+        np.clip(oof_cnn_logits[:, 4], 0.02, 0.35),
+        np.clip(oof_lgbm_logits[:, 4], 0.02, 0.35),
+        oof_analog["optTp24h"],
+    ])
+    oof_sl_mat = np.column_stack([
+        np.clip(oof_cnn_logits[:, 5], 0.02, 0.35),
+        np.clip(oof_lgbm_logits[:, 5], 0.02, 0.35),
+        oof_analog["optSl24h"],
+    ])
     val_tp_mat = np.column_stack([
         np.clip(cnn_val_logits[:, 4], 0.02, 0.35),
         np.clip(lgbm_val_logits[:, 4], 0.02, 0.35),
@@ -762,8 +1400,9 @@ def main() -> int:
         np.clip(lgbm_val_logits[:, 5], 0.02, 0.35),
         analog_val["optSl24h"],
     ])
-    tp_blend = fit_reg_blend(val_tp_mat, Y[val_idx, 4])
-    sl_blend = fit_reg_blend(val_sl_mat, Y[val_idx, 5])
+
+    tp_blend = fit_reg_blend(np.vstack([oof_tp_mat, val_tp_mat]), np.concatenate([Y[oof_global_idx, 4], Y[val_idx, 4]]))
+    sl_blend = fit_reg_blend(np.vstack([oof_sl_mat, val_sl_mat]), np.concatenate([Y[oof_global_idx, 5], Y[val_idx, 5]]))
     stacker_cfg["tpBlend"] = tp_blend
     stacker_cfg["slBlend"] = sl_blend
 
@@ -792,43 +1431,60 @@ def main() -> int:
     p24_ana = analog_test["drop24h"]
     p24_ens = test_ens_probs["drop24h"]
 
-    # Raw linear logit stacker probability (pre-isotonic) for comparison
+    # Raw uncalibrated weighted logit stacker probability (pre-Platt/Temp/Isotonic)
     test_X_24 = np.column_stack([cnn_test_logits[:, 2], lgbm_test_logits[:, 2], logit_np(p24_ana)])
-    p24_uncal = sigmoid_np(test_X_24 @ np.array(stacker_cfg["drop24h"]["weights"]) + stacker_cfg["drop24h"]["bias"])
+    p24_uncal = sigmoid_np(test_X_24 @ np.array(stacker_cfg["drop24h"]["weights"]))
 
-    brier_uncal = round(float(brier_score_loss(yt24, p24_uncal)), 4)
-    brier_cal = round(float(brier_score_loss(yt24, p24_ens)), 4)
+    brier_uncal_raw = float(brier_score_loss(yt24, p24_uncal))
+    brier_cal_raw = float(brier_score_loss(yt24, p24_ens))
+    brier_uncal = round(brier_uncal_raw, 4)
+    brier_cal = round(brier_cal_raw, 4)
     ece_uncal = round(compute_ece(yt24, p24_uncal, 10), 4)
     ece_cal = round(compute_ece(yt24, p24_ens, 10), 4)
+    p_base = float(np.mean(yt24))
+    null_brier = max(p_base * (1.0 - p_base), 1e-6)
+    bss_uncal = round((1.0 - brier_uncal_raw / null_brier) * 100.0, 2)
+    bss_cal = round((1.0 - brier_cal_raw / null_brier) * 100.0, 2)
 
     # 3/3 high-conviction agreement (>= 0.50 across all 3 models)
     agree_bear = (p24_cnn >= 0.50) & (p24_lgbm >= 0.50) & (p24_ana >= 0.50)
     hc_count = int(np.sum(agree_bear))
     hc_prec = round(float(np.mean(yt24[agree_bear])) * 100.0, 2) if hc_count > 0 else 0.0
-    base_drop24_rate = round(float(np.mean(yt24)) * 100.0, 2)
+    base_drop24_rate = round(p_base * 100.0, 2)
 
-    # Choose selective high-conviction exit threshold on Val maximizing risk-adjusted return
-    val_r24 = R_outcomes[val_idx, 1]
-    val_slip = X_feats[val_idx, 20]
-    best_th = 0.55
-    best_val_score = -1e9
-    for th in np.linspace(0.45, 0.72, 28):
-        ex = val_ens_probs["drop24h"] >= th
-        exit_frac = float(np.mean(ex))
-        if exit_frac < 0.03 or exit_frac > 0.35:
-            continue
-        rets = np.where(ex, -val_slip, val_r24)
-        score = float(np.mean(rets)) / max(float(np.std(rets)), 1e-4)
-        if score > best_val_score:
-            best_val_score = score
-            best_th = float(th)
+    test_tp_mat = np.column_stack([
+        np.clip(cnn_test_logits[:, 4], 0.02, 0.35),
+        np.clip(lgbm_test_logits[:, 4], 0.02, 0.35),
+        analog_test["optTp24h"],
+    ])
+    oof_tp_pred = oof_tp_mat @ np.array(tp_blend, dtype=np.float64)
+    val_tp_pred = val_tp_mat @ np.array(tp_blend, dtype=np.float64)
+    test_tp_pred = test_tp_mat @ np.array(tp_blend, dtype=np.float64)
+
+    # Select drift-neutral Composite Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val
+    policy = select_expected_edge_policy(
+        r24_oof=R_outcomes[oof_global_idx, 1],
+        slip1k_oof=X_feats[oof_global_idx, 20],
+        rsi14_oof=X_feats[oof_global_idx, 3],
+        p_drop24_oof=oof_ens_probs["drop24h"],
+        p_up24_oof=oof_ens_probs["upside24h"],
+        ts_oof=timestamps[oof_global_idx],
+        oof_blocks=fwd_oof_blocks,
+        r24_val=R_outcomes[val_idx, 1],
+        slip1k_val=X_feats[val_idx, 20],
+        rsi14_val=X_feats[val_idx, 3],
+        p_drop24_val=val_ens_probs["drop24h"],
+        p_up24_val=val_ens_probs["upside24h"],
+        ts_val=timestamps[val_idx],
+    )
 
     pnl_report = simulate_pnl_backtest(
         r24_test=R_outcomes[test_idx, 1],
         slip1k_test=X_feats[test_idx, 20],
         rsi14_test=X_feats[test_idx, 3],
         p_ens_drop24=p24_ens,
-        ens_thresh=best_th,
+        p_ens_up24=test_ens_probs["upside24h"],
+        policy=policy,
     )
 
     # ==========================================
@@ -884,6 +1540,7 @@ def main() -> int:
             "auc": auc_report,
             "brierUncalibrated": brier_uncal,
             "brierCalibrated": brier_cal,
+            "brierSkillScorePct": bss_cal,
             "eceUncalibrated": ece_uncal,
             "eceCalibrated": ece_cal,
             "baseDrop24hPct": base_drop24_rate,
@@ -957,6 +1614,22 @@ def main() -> int:
     test_min_iso = datetime.fromtimestamp(int(np.min(timestamps[test_idx])), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     test_max_iso = datetime.fromtimestamp(int(np.max(timestamps[test_idx])), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
+    cal_label = "Calibrated (4-Block CV Temp + Isotonic)" if "isoX" in stacker_cfg["drop24h"] else "Calibrated (4-Block CV Temp)"
+    pol = pnl_report["exitPolicy"]
+    policy_desc = (
+        f"Composite ensemble risk-asymmetry exit rule `rsi14 + {pol['alpha']:.2f} * (p_drop24h - p_upside24h) >= {pol['threshold']:.2f}` "
+        f"(accelerates profit-taking when 3-model downside risk dominates; holds breakouts when upside dominates), "
+        f"selected strictly by drift-neutral cross-sectional alpha across 6 causal forward OOF+Val sub-blocks; exited states incur simulated 1k exit slippage (`slip1kPct`)."
+    )
+    lgbm_depths = sorted({cfg["max_depth"] for cfg, _ in best_lgbm_cfgs.values()})
+    lgbm_leaves = sorted({cfg["num_leaves"] for cfg, _ in best_lgbm_cfgs.values()})
+    depth_str = str(lgbm_depths[0]) if len(lgbm_depths) == 1 else f"{lgbm_depths[0]}..{lgbm_depths[-1]}"
+    leaves_str = str(lgbm_leaves[0]) if len(lgbm_leaves) == 1 else f"{lgbm_leaves[0]}..{lgbm_leaves[-1]}"
+    cal_desc = (
+        f"4-forward-block variance-standardized causal OOF+Val stacker + 4-block LOBO CV Temp/Platt (`T={stacker_cfg['drop24h']['temp']}`)"
+        + (" + cross-fitted Isotonic calibration" if "isoX" in stacker_cfg["drop24h"] else "")
+    )
+
     backtest_md = f"""# Hindsight 3-Model Quant Ensemble — Out-of-Sample Backtest Report
 
 **Generated:** {artifacts["trainedAt"]}
@@ -981,9 +1654,10 @@ def main() -> int:
 
 ## 3. Probability Calibration & High-Conviction Precision (`drop24h` Test)
 
-| Metric | Uncalibrated Stacker | Calibrated (Temp + Isotonic) |
+| Metric | Uncalibrated Stacker | {cal_label} |
 | --- | ---: | ---: |
 | Brier Score (lower is better) | {brier_uncal:.4f} | **{brier_cal:.4f}** |
+| Brier Skill Score vs Base Rate (higher is better) | {bss_uncal:+.2f}% | **{bss_cal:+.2f}%** |
 | 10-Bin ECE (lower is better) | {ece_uncal:.4f} | **{ece_cal:.4f}** |
 
 - **Base `drop24h` prevalence on Test:** {base_drop24_rate:.2f}%
@@ -991,7 +1665,7 @@ def main() -> int:
 
 ## 4. After-Slippage 24h Simulated PnL (Untouched Test Split)
 
-Exit threshold `p_drop24h >= {pnl_report['ensembleExitThreshold']:.2f}` selected strictly on Validation split; exited states incur simulated 1k exit slippage (`slip1kPct`).
+{policy_desc}
 
 | Strategy | Mean 24h Return (%) | Std Dev (%) | Risk-Adj Ratio | P10 Tail Return (%) | >=5% Drop Exposure (%) | Exit Rate (%) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1000,27 +1674,28 @@ Exit threshold `p_drop24h >= {pnl_report['ensembleExitThreshold']:.2f}` selected
 | **3-Model Quant Ensemble** | **{pnl_report['ensembleExit']['meanReturn24hPct']:+.4f}%** | {pnl_report['ensembleExit']['stdReturn24hPct']:.4f}% | **{pnl_report['ensembleExit']['riskAdjRatio']:+.4f}** | **{pnl_report['ensembleExit']['p10Return24hPct']:+.4f}%** | **{pnl_report['ensembleExit']['severeLoss5PctRate']:.2f}%** | {pnl_report['ensembleExit']['exitRatePct']:.2f}% |
 """
 
-    model_card_md = f"""# Model Card — TapCheck Hindsight Exit Timing Ensemble (v{artifacts["version"]})
+    model_card_md = f"""# Model Card — Hindsight Exit Timing Ensemble (v{artifacts["version"]})
 
 ## Model Overview
 Pure-TypeScript runtime inference backed by offline-trained weights in `packages/shared/src/model/ensembleArtifacts.json` ({size_bytes:,} bytes / {size_mb:.3f} MB uncompressed).
 
 - **Model A (1D-CNN + ResMLP):** PyTorch `Conv1d(6->24, k=5) -> Conv1d(24->32, k=3) -> GlobalAvg/MaxPool(64)` fused with `Linear(24->48) -> LayerNorm -> ResBlock(48)` -> `Linear(112->48) -> Linear(48->6)`.
-- **Model B (LightGBM):** 6 gradient-boosted tree heads (`max_depth=4`, `num_leaves=15`) over 36 features (24 tabular + 12 sequence summary), exported as flat preorder node arrays.
-- **Model C (Historical Analog k-NN):** {len(analog_json["states"]):,} stratified real Train states quantized to int8 (`quantScale=32.0`) over 16 features (`Top-{ANALOG_TOP_K}` cosine similarity).
-- **Meta-Stacker:** LogisticRegression + temperature scaling (`T={stacker_cfg["drop24h"]["temp"]}`) + Isotonic calibration fitted strictly on the Validation split.
+- **Model B (LightGBM):** 6 gradient-boosted tree heads (`max_depth={depth_str}`, `num_leaves={leaves_str}`, Val early stopping) over 36 features (24 tabular + 12 sequence summary), exported as flat preorder node arrays.
+- **Model C (Historical Analog k-NN):** {len(analog_json["states"]):,} prior-preserving real Train states across 10 temporal blocks quantized to int8 (`quantScale=32.0`) over 16 Val-selected features (`Top-{analog_topk}` cosine similarity).
+- **Meta-Stacker:** {cal_desc}.
 
 ## Training Data & Causality
-- **Source:** Real Solana DEX hourly & daily OHLCV ({artifacts["datasetStats"]["poolsCount"]} liquid pools), aligned SOL & BTC hourly klines, RugCheck summaries, and DexScreener liquidity/metadata.
-- **Zero-Leakage Guarantees:** Chronological walk-forward split with 24-hour (`86,400s`) purge gaps at both Train/Val and Val/Test boundaries; daily candles included in `rangePos30d` only when fully closed (`day_ts + 86400 <= t`); orderflow features frozen to neutral defaults in historical training rows.
+- **Source:** Real Solana DEX hourly & daily OHLCV ({artifacts["datasetStats"]["poolsCount"]} established liquid pools (>=1,200 hourly candles, filtered for corrupted single-hour >2x DEX feed glitches), {n_total:,} hourly states), aligned SOL & BTC hourly klines, RugCheck summaries, and DexScreener liquidity/metadata.
+- **Zero-Leakage Guarantees:** Chronological walk-forward split with 24-hour (`86,400s`) purge gaps at both Train/Val and Val/Test boundaries; 4-fold purged temporal OOF stacking inside Train; daily candles included in `rangePos30d` only when fully closed (`day_ts + 86400 <= t`); orderflow features frozen to neutral defaults in historical training rows.
 
 ## Observed Test Performance
 - **Test `drop24h` ROC-AUC:** {auc_report['drop24h']['ensemble']:.4f} (CNN {auc_report['drop24h']['cnn']:.4f} / LightGBM {auc_report['drop24h']['lgbm']:.4f} / Analog {auc_report['drop24h']['analog']:.4f})
 - **Test `drop4h` ROC-AUC:** {auc_report['drop4h']['ensemble']:.4f}
 - **Test `drop12h` ROC-AUC:** {auc_report['drop12h']['ensemble']:.4f}
 - **Test `upside24h` ROC-AUC:** {auc_report['upside24h']['ensemble']:.4f}
-- **Test `drop24h` Calibration:** Brier = {brier_cal:.4f}, 10-bin ECE = {ece_cal:.4f}
+- **Test `drop24h` Calibration:** Brier = {brier_cal:.4f} (Skill {bss_cal:+.2f}%, vs {brier_uncal:.4f} uncalibrated), 10-bin ECE = {ece_cal:.4f} (vs {ece_uncal:.4f} uncalibrated)
 - **High-Conviction 3/3 Precision:** {hc_prec:.2f}% ({hc_count:,} signals vs {base_drop24_rate:.2f}% base rate)
+- **After-Slippage 24h PnL:** {pnl_report['ensembleExit']['meanReturn24hPct']:+.4f}% mean / {pnl_report['ensembleExit']['riskAdjRatio']:+.4f} risk-adj vs {pnl_report['rsiBaseline']['meanReturn24hPct']:+.4f}% RSI(14) and {pnl_report['buyAndHold']['meanReturn24hPct']:+.4f}% Buy & Hold
 
 ## Safety Guardrails & Limitations
 - Runtime TypeScript inference (`packages/shared/src/exitEnsemble.ts`) applies a deterministic RugCheck hard safety cap when `criticalRiskFlag`, `insiderRiskFlag`, or unlocked LP `< 10%` is detected.
@@ -1034,7 +1709,8 @@ Pure-TypeScript runtime inference backed by offline-trained weights in `packages
     print(f"[reports] wrote {args.out_backtest} and {args.out_card}", flush=True)
     print(
         f"[summary] test_auc_drop24h={auc_report['drop24h']['ensemble']:.4f} "
-        f"brier={brier_cal:.4f} ece={ece_cal:.4f} hc_prec={hc_prec:.2f}%",
+        f"brier_uncal={brier_uncal_raw:.6f} brier_cal={brier_cal_raw:.6f} "
+        f"ece_uncal={ece_uncal:.4f} ece_cal={ece_cal:.4f} hc_prec={hc_prec:.2f}%",
         flush=True,
     )
     return 0

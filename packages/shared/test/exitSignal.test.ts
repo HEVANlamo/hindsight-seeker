@@ -206,4 +206,38 @@ describe('computeExitTimingSignal', () => {
     });
     expect(noTradesSignal.buyPressurePct).toBeNull();
   });
+
+  it('keeps reason copy profit-first and free of academic jargon across all four verdicts', () => {
+    const verdicts = [
+      computeExitTimingSignal({
+        priceUsd: 1.9,
+        candles24h: baseCandles,
+        liquidityUsd: 10_000,
+        exit1kSlippagePct: 8,
+      }),
+      computeExitTimingSignal({
+        priceUsd: 1.9,
+        candles24h: baseCandles,
+        liquidityUsd: 250_000,
+        exit1kSlippagePct: 0.5,
+      }),
+      computeExitTimingSignal({
+        priceUsd: 1.1,
+        candles24h: baseCandles,
+        liquidityUsd: 250_000,
+        exit1kSlippagePct: 0.5,
+      }),
+      computeExitTimingSignal({
+        priceUsd: 1.5,
+        candles24h: baseCandles,
+        liquidityUsd: 250_000,
+        exit1kSlippagePct: 0.5,
+      }),
+    ];
+
+    for (const signal of verdicts) {
+      expect(signal.reason).not.toMatch(/\b(drawdown|Brier|AUC|isotonic|logit)\b/i);
+      expect(signal.reason.length).toBeGreaterThan(20);
+    }
+  });
 });

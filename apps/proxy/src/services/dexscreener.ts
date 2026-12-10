@@ -9,10 +9,10 @@ import {
   type ConnectorOptions,
 } from './cache';
 
-const DEXSCREENER_TOKENS_BASE = 'https://api.dexscreener.com/latest/dex/tokens';
+const DEXSCREENER_TOKENS_V1_BASE = 'https://api.dexscreener.com/tokens/v1/solana';
 const DEXSCREENER_TOKEN_PAIRS_BASE = 'https://api.dexscreener.com/token-pairs/v1/solana';
 const DEFAULT_DEXSCREENER_TIMEOUT_MS = 2500;
-const DEXSCREENER_USER_AGENT = 'TapCheck-Proxy/1.0 (+https://tapcheck.app)';
+const DEXSCREENER_USER_AGENT = 'Hindsight-Proxy/5.0';
 
 interface RawDexTxnWindow {
   buys?: unknown;
@@ -73,9 +73,19 @@ function computeSellShare(buys: number, sells: number): number | null {
   return sells / total;
 }
 
+function extractRawPairs(data: unknown): unknown[] {
+  if (Array.isArray(data)) {
+    return data;
+  }
+  if (data && typeof data === 'object' && Array.isArray((data as RawDexScreenerResponse).pairs)) {
+    return (data as RawDexScreenerResponse).pairs as unknown[];
+  }
+  return [];
+}
+
 /**
  * Aggregates Solana DEX pair liquidity, multi-window buy/sell orderflow, sell acceleration,
- * and active paid boosts from DexScreener with 2.5s timeout and 30s KV cache.
+ * and active paid boosts from DexScreener with 2.5s timeout, 90s fresh KV cache, and 15m stale fallback.
  */
 export async function fetchDexScreenerFlow(
   mint: string,
@@ -89,6 +99,7 @@ export async function fetchDexScreenerFlow(
 
   const nowMs = opts.nowMs ?? Date.now();
   const cacheKey = `dexscreener:flow:${cleanMint}`;
+  const staleCacheKey = `dexscreener:flow:stale:${cleanMint}`;
   const cached = await cacheGet<DexFlowSummary>(cacheKey, env.TAPCHECK_KV, nowMs);
   if (cached) {
     return cached;
@@ -99,8 +110,8 @@ export async function fetchDexScreenerFlow(
     Accept: 'application/json',
     'User-Agent': DEXSCREENER_USER_AGENT,
   };
-  const url = `${DEXSCREENER_TOKENS_BASE}/${encodeURIComponent(cleanMint)}`;
-  const res = await fetchJsonWithTimeout<RawDexScreenerResponse>(
+  const url = `${DEXSCREENER_TOKENS_V1_BASE}/${encodeURIComponent(cleanMint)}`;
+  const res = await fetchJsonWithTimeout<unknown[] | RawDexScreenerResponse>(
     url,
     {
       method: 'GET',
@@ -112,7 +123,20 @@ export async function fetchDexScreenerFlow(
 
   let rawPairs: unknown[] = [];
   if (res.ok && res.data && typeof res.data === 'object') {
-    rawPairs = Array.isArray(res.data.pairs) ? res.data.pairs : [];
+    rawPairs = extractRawPairs(res.data);
+  } else if (res.status === 429 || res.unavailableReason === 'RATE_LIMITED') {
+    // Do not fire a second DexScreener request on 429; return stale snapshot if present.
+    const stale = await cacheGet<DexFlowSummary>(staleCacheKey, env.TAPCHECK_KV, nowMs);
+    if (stale) {
+      return stale;
+    }
+    return buildUnavailableDexFlow('RATE_LIMITED');
+  } else if (res.unavailableReason === 'TIMEOUT') {
+    const stale = await cacheGet<DexFlowSummary>(staleCacheKey, env.TAPCHECK_KV, nowMs);
+    if (stale) {
+      return stale;
+    }
+    return buildUnavailableDexFlow('TIMEOUT');
   } else {
     const fallbackUrl = `${DEXSCREENER_TOKEN_PAIRS_BASE}/${encodeURIComponent(cleanMint)}`;
     const fallbackRes = await fetchJsonWithTimeout<unknown[] | RawDexScreenerResponse>(
@@ -124,16 +148,17 @@ export async function fetchDexScreenerFlow(
       },
       opts.fetchFn,
     );
-    if (!fallbackRes.ok || !fallbackRes.data || typeof fallbackRes.data !== 'object') {
+    if (fallbackRes.ok && fallbackRes.data && typeof fallbackRes.data === 'object') {
+      rawPairs = extractRawPairs(fallbackRes.data);
+    } else {
+      const stale = await cacheGet<DexFlowSummary>(staleCacheKey, env.TAPCHECK_KV, nowMs);
+      if (stale) {
+        return stale;
+      }
       return buildUnavailableDexFlow(
         fallbackRes.unavailableReason ?? res.unavailableReason ?? 'UPSTREAM_UNAVAILABLE',
       );
     }
-    rawPairs = Array.isArray(fallbackRes.data)
-      ? fallbackRes.data
-      : Array.isArray(fallbackRes.data.pairs)
-        ? fallbackRes.data.pairs
-        : [];
   }
   const solanaPairs: RawDexScreenerPair[] = [];
   const seenAddresses = new Set<string>();
@@ -229,6 +254,9 @@ export async function fetchDexScreenerFlow(
     primaryPairAddress,
   };
 
-  await cacheSet(cacheKey, summary, CACHE_TTLS.DEXSCREENER_SEC, env.TAPCHECK_KV, nowMs);
+  await Promise.all([
+    cacheSet(cacheKey, summary, CACHE_TTLS.DEXSCREENER_SEC, env.TAPCHECK_KV, nowMs),
+    cacheSet(staleCacheKey, summary, CACHE_TTLS.DEXSCREENER_STALE_SEC, env.TAPCHECK_KV, nowMs),
+  ]);
   return summary;
 }

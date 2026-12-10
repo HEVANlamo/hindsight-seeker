@@ -17,7 +17,69 @@ const JUPITER_QUOTE_TIMEOUT_MS = 2500;
 const JUPITER_SWAP_TIMEOUT_MS = 5000;
 const MULTI_EXIT_SIZES_USD = [1000, 5000, 25000] as const;
 
+const MAX_SOLANA_U64 = 18_446_744_073_709_551_615n;
+const POSITIVE_INT_REGEX = /^[1-9][0-9]*$/;
+
 const STABLE_MINTS = new Set<string>([SAMPLE_MINTS.USDC, SAMPLE_MINTS.USDT]);
+
+function validateAmountAtomic(amountAtomic: string): bigint {
+  if (typeof amountAtomic !== 'string' || !POSITIVE_INT_REGEX.test(amountAtomic)) {
+    throw new AppError(
+      400,
+      'INVALID_AMOUNT',
+      'amountAtomic must be a positive integer within Solana u64 bounds',
+    );
+  }
+  let parsed: bigint;
+  try {
+    parsed = BigInt(amountAtomic);
+  } catch {
+    throw new AppError(
+      400,
+      'INVALID_AMOUNT',
+      'amountAtomic must be a positive integer within Solana u64 bounds',
+    );
+  }
+  if (parsed <= 0n || parsed > MAX_SOLANA_U64) {
+    throw new AppError(
+      400,
+      'INVALID_AMOUNT',
+      'amountAtomic must be a positive integer within Solana u64 bounds',
+    );
+  }
+  return parsed;
+}
+
+function computeAtomicAmountString(sizeUsd: number, priceUsd: number, decimals: number): string | null {
+  if (
+    !Number.isFinite(sizeUsd) ||
+    sizeUsd <= 0 ||
+    !Number.isFinite(priceUsd) ||
+    priceUsd <= 0 ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > 18
+  ) {
+    return null;
+  }
+  const rawAtomic = (sizeUsd / priceUsd) * 10 ** decimals;
+  if (!Number.isFinite(rawAtomic) || rawAtomic <= 0) {
+    return null;
+  }
+  try {
+    const rounded = Math.max(1, Math.round(rawAtomic));
+    if (!Number.isSafeInteger(rounded)) {
+      return null;
+    }
+    const asBigInt = BigInt(rounded);
+    if (asBigInt <= 0n || asBigInt > MAX_SOLANA_U64) {
+      return null;
+    }
+    return asBigInt.toString();
+  } catch {
+    return null;
+  }
+}
 
 function getWellKnownDecimals(mint: string): number | null {
   if (mint === SAMPLE_MINTS.SOL) return 9;
@@ -66,7 +128,13 @@ async function fetchJupiterQuote(
       return null;
     }
     const json = (await res.json()) as JupiterQuoteResponse;
-    if (!json || typeof json.inAmount !== 'string' || typeof json.outAmount !== 'string') {
+    if (
+      !json ||
+      typeof json.inAmount !== 'string' ||
+      typeof json.outAmount !== 'string' ||
+      !POSITIVE_INT_REGEX.test(json.inAmount) ||
+      !POSITIVE_INT_REGEX.test(json.outAmount)
+    ) {
       return null;
     }
     return json;
@@ -235,14 +303,12 @@ export async function computeExitRealityMultiSize(
   const outputMint = mint === SAMPLE_MINTS.USDC ? SAMPLE_MINTS.USDT : SAMPLE_MINTS.USDC;
   const outputDecimals = 6;
 
-  const quotes = await Promise.all(
+  const quoteResults = await Promise.allSettled(
     MULTI_EXIT_SIZES_USD.map((sizeUsd) => {
-      const tokensNeeded = sizeUsd / coingeckoPriceUsd;
-      const rawAtomic = tokensNeeded * 10 ** targetDecimals;
-      if (!Number.isFinite(rawAtomic) || rawAtomic <= 0) {
+      const amountAtomic = computeAtomicAmountString(sizeUsd, coingeckoPriceUsd, targetDecimals);
+      if (!amountAtomic) {
         return Promise.resolve(null);
       }
-      const amountAtomic = BigInt(Math.max(1, Math.round(rawAtomic))).toString();
       return fetchJupiterQuote(
         {
           inputMint: mint,
@@ -256,7 +322,9 @@ export async function computeExitRealityMultiSize(
     }),
   );
 
-  const [quote1k, quote5k, quote25k] = quotes;
+  const [quote1k, quote5k, quote25k] = quoteResults.map((res) =>
+    res.status === 'fulfilled' ? res.value : null,
+  );
   const parsed1k = parseExitQuote(quote1k, targetDecimals, outputDecimals, coingeckoPriceUsd);
   const parsed5k = parseExitQuote(quote5k, targetDecimals, outputDecimals, coingeckoPriceUsd);
   const parsed25k = parseExitQuote(quote25k, targetDecimals, outputDecimals, coingeckoPriceUsd);
@@ -320,6 +388,14 @@ export async function runTradeGuard(
 
   if (req.inputMint === req.outputMint) {
     throw new AppError(400, 'SAME_INPUT_OUTPUT_MINT', 'inputMint and outputMint must differ');
+  }
+
+  validateAmountAtomic(req.amountAtomic);
+  if (
+    req.slippageBps !== undefined &&
+    (!Number.isInteger(req.slippageBps) || req.slippageBps < 1 || req.slippageBps > 5000)
+  ) {
+    throw new AppError(400, 'INVALID_SLIPPAGE', 'slippageBps must be an integer between 1 and 5000');
   }
 
   const [quote, inSnap, outSnap] = await Promise.all([
@@ -405,6 +481,16 @@ export async function runTradeGuard(
 
   const inputIsStable = STABLE_MINTS.has(req.inputMint);
   const outputIsStable = STABLE_MINTS.has(req.outputMint);
+  const sellTargetLabel =
+    req.outputMint === SAMPLE_MINTS.USDC
+      ? 'USDC'
+      : req.outputMint === SAMPLE_MINTS.USDT
+        ? 'USDT'
+        : req.outputMint === SAMPLE_MINTS.SOL
+          ? 'SOL'
+          : null;
+  const isTrueSell = !inputIsStable && sellTargetLabel !== null;
+  const actionLabel = isTrueSell && sellTargetLabel ? `Sell to ${sellTargetLabel}` : 'Swap';
 
   if (inputIsStable && outSnap.priceUsd !== null && outSnap.priceUsd > 0) {
     // Reference leg is inputMint ($1.00), target is outputMint
@@ -468,12 +554,12 @@ export async function runTradeGuard(
     allowed = false;
     if (isDeviationBlock) {
       reasons.push(
-        `Execution price deviates ${deviationBps} bps from CoinGecko market price (>${RISK_THRESHOLDS.PRICE_DEVIATION_BLOCK_BPS} bps limit).`,
+        `Blocked: ${actionLabel} price is ${deviationBps} bps off CoinGecko spot (max ${RISK_THRESHOLDS.PRICE_DEVIATION_BLOCK_BPS} bps). You could lose value to a stale or thin pool.`,
       );
     }
     if (isImpactBlock) {
       reasons.push(
-        `Estimated price impact ${priceImpactPct!.toFixed(2)}% exceeds ${RISK_THRESHOLDS.PRICE_IMPACT_BLOCK_PCT}% safety cap.`,
+        `Blocked: ${actionLabel} price impact is ${priceImpactPct!.toFixed(2)}% (max ${RISK_THRESHOLDS.PRICE_IMPACT_BLOCK_PCT}%). Split into smaller orders to protect proceeds.`,
       );
     }
   } else if (isDeviationWarn || isImpactWarn || deviationBps === null) {
@@ -481,20 +567,22 @@ export async function runTradeGuard(
     allowed = true;
     if (isDeviationWarn) {
       reasons.push(
-        `Moderate price spread (${deviationBps} bps) vs CoinGecko market price.`,
+        `Caution: ${actionLabel} spread is ${deviationBps} bps vs CoinGecko spot (${(priceImpactPct ?? 0).toFixed(2)}% price impact). Confirm before executing.`,
       );
     }
     if (isImpactWarn) {
       reasons.push(
-        `Elevated price impact (${priceImpactPct!.toFixed(2)}%); consider smaller order size.`,
+        `Caution: ${actionLabel} price impact is ${priceImpactPct!.toFixed(2)}% (spread ${deviationBps !== null ? `${deviationBps} bps` : 'n/a'}). Consider splitting your exit.`,
       );
     }
     if (deviationBps === null) {
-      reasons.push('CoinGecko reference USD price unavailable for one leg; price deviation unchecked.');
+      reasons.push(
+        `Caution: CoinGecko USD spot price unavailable for one leg; ${actionLabel.toLowerCase()} spread could not be verified (price impact ${priceImpactPct !== null ? `${priceImpactPct.toFixed(2)}%` : 'unknown'}).`,
+      );
     }
   } else {
     reasons.push(
-      `Execution price within ${deviationBps} bps of CoinGecko spot with ${(priceImpactPct ?? 0).toFixed(2)}% impact.`,
+      `${actionLabel} looks clean: ${deviationBps} bps spread vs CoinGecko spot and ${(priceImpactPct ?? 0).toFixed(2)}% price impact.`,
     );
   }
 

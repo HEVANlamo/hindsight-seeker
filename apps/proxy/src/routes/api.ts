@@ -6,6 +6,7 @@ import {
   SeekerVerifyRequestSchema,
   TradeGuardRequestSchema,
   TradeSwapRequestSchema,
+  getDefaultEnsembleArtifacts,
   type HealthResponse,
 } from '@tapcheck/shared';
 import { AppError, resolveCoingeckoMode, type Env } from '../types';
@@ -83,7 +84,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const body: HealthResponse = {
       ok: true,
       service: 'tapcheck-proxy',
-      version: env.PROXY_VERSION?.trim() || '1.0.0',
+      version: env.PROXY_VERSION?.trim() || '5.0.0',
       cluster: env.SOLANA_CLUSTER?.trim() || 'mainnet-beta',
       coingeckoMode: resolveCoingeckoMode(env),
       mainnetRpcConfigured: Boolean(env.SOLANA_MAINNET_RPC_URL?.trim()),
@@ -91,6 +92,21 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       timestamp: new Date().toISOString(),
     };
     return c.json(body, 200);
+  });
+
+  api.get('/api/model/metrics', (c) => {
+    const artifacts = getDefaultEnsembleArtifacts();
+    const testMetrics = (artifacts as { testMetrics?: unknown }).testMetrics ?? null;
+    c.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+    return c.json(
+      {
+        version: artifacts.version,
+        trainedAt: artifacts.trainedAt,
+        datasetStats: artifacts.datasetStats ?? null,
+        testMetrics,
+      },
+      200,
+    );
   });
 
   api.get('/api/radar/solana', async (c) => {

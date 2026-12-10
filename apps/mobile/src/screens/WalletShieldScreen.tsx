@@ -223,9 +223,9 @@ export function WalletShieldScreen({
         >
           <View style={styles.headerRow}>
             <View style={styles.headerTextCol}>
-              <Text style={styles.title}>Wallet Shield</Text>
+              <Text style={styles.title}>Portfolio &amp; Safety</Text>
               <Text style={styles.subtitle}>
-                Seeker SGT/SKR verification, PnL shield & risk flags
+                Seeker SGT/SKR verification, PnL shield &amp; risk flags
               </Text>
             </View>
 
@@ -464,7 +464,7 @@ export function WalletShieldScreen({
           {shieldLoading ? (
             <GlassCard style={styles.loadingCard}>
               <ActivityIndicator size="large" color={SUNLIT_COLORS.accent} />
-              <Text style={styles.cardSubtitle}>Loading Wallet Shield balances & PnL...</Text>
+              <Text style={styles.cardSubtitle}>Loading Portfolio &amp; Safety balances &amp; PnL...</Text>
             </GlassCard>
           ) : null}
 
@@ -534,7 +534,7 @@ export function WalletShieldScreen({
                           key={item.mint}
                           testID={`wallet-balance-row-${item.mint}`}
                           accessibilityRole="button"
-                          accessibilityLabel={`Inspect ${item.symbol ?? item.mint} in Risk X-Ray`}
+                          accessibilityLabel={`Inspect ${item.symbol ?? item.mint} in Forecast`}
                           onPress={() => onInspectMint?.(item.mint)}
                           style={styles.balanceRow}
                         >

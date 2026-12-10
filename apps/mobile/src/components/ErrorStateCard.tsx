@@ -30,7 +30,7 @@ const DEFAULT_COPY: Record<
   offline: {
     badge: 'OFFLINE',
     title: 'No Internet Connection',
-    message: 'Unable to reach TapCheck live data services. Check your connection and retry.',
+    message: 'Unable to reach Hindsight live data services. Check your connection and retry.',
     tone: 'warn',
   },
   rate_limited: {

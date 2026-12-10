@@ -1467,8 +1467,8 @@ describe('riskCardShare', () => {
     expect(fsWriteMock).toHaveBeenCalledOnce()
     expect(Sharing.shareAsync).not.toHaveBeenCalled()
     expect(rnShareSpy).toHaveBeenCalledWith({
-      message: expect.stringContaining('TapCheck Risk X-Ray: $JUP'),
-      title: 'TapCheck JUP Risk X-Ray',
+      message: expect.stringContaining('Hindsight Safety Receipt: $JUP'),
+      title: 'Hindsight JUP Safety Receipt',
     })
     expect(result.method).toBe('rn-share')
     expect(result.source).toBe('pngjs-fallback')

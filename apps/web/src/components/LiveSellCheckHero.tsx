@@ -5,12 +5,23 @@ import {
   Download,
   GripHorizontal,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   Terminal,
   TrendingUp,
+  X,
 } from 'lucide-react';
-import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { mediaManifest } from '../config/mediaManifest';
 import {
   buildSmoothChartPaths,
@@ -18,8 +29,11 @@ import {
   computePositionPlan,
   type EnsembleAction,
   type ExitTimingVerdict,
+  extractSolanaMintFromInput,
   formatEnsembleActionLabel,
   type TokenAuditResponse,
+  type TokenSearchItem,
+  type TokenSearchResponse,
 } from '../lib/exitSignal';
 import {
   COINGECKO_API_URL,
@@ -207,8 +221,110 @@ export function LiveSellCheckHero({
   const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
   const [customEntryInput, setCustomEntryInput] = useState<string>('');
 
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchResults, setSearchResults] = useState<TokenSearchItem[]>([]);
+  const [searchLoading, setSearchLoading] = useState<boolean>(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+
   const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingRef = useRef<boolean>(false);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2 || extractSolanaMintFromInput(trimmed) !== null) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setSearchLoading(true);
+    setSearchError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/tokens/search?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+          headers: { accept: 'application/json' },
+        });
+        if (!res.ok) {
+          throw new Error(`Search returned HTTP ${res.status}`);
+        }
+        const payload = (await res.json()) as TokenSearchResponse;
+        if (!active) return;
+        setSearchResults(Array.isArray(payload.items) ? payload.items.slice(0, 6) : []);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setSearchResults([]);
+        setSearchError('Live search unavailable — paste a mint address directly');
+      } finally {
+        if (active) {
+          setSearchLoading(false);
+        }
+      }
+    }, 200);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
+
+  const commitSearchMint = useCallback(
+    (mint: string) => {
+      selectMint(mint);
+      setSearchQuery('');
+      setSearchResults([]);
+      setSearchOpen(false);
+      setSearchError(null);
+      setSearchLoading(false);
+    },
+    [selectMint],
+  );
+
+  const handleSearchInputChange = (value: string) => {
+    const extracted = extractSolanaMintFromInput(value);
+    if (extracted) {
+      commitSearchMint(extracted);
+      return;
+    }
+    setSearchQuery(value);
+    if (value.trim().length >= 2) {
+      setSearchOpen(true);
+    } else {
+      setSearchOpen(false);
+      setSearchResults([]);
+      setSearchError(null);
+    }
+  };
+
+  const handleSearchSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const extracted = extractSolanaMintFromInput(searchQuery);
+    if (extracted) {
+      commitSearchMint(extracted);
+      return;
+    }
+    if (searchResults.length > 0) {
+      commitSearchMint(searchResults[0].mint);
+    }
+  };
 
   const selectedCoin = useMemo(() => {
     const featured = FEATURED_SOLANA_COINS.find((c) => c.mint === selectedMint);
@@ -566,14 +682,29 @@ export function LiveSellCheckHero({
     forecast?.analogSummary != null
       ? Math.round((forecast.analogSummary.dropRatePct / 100) * analogSampleCount)
       : null;
+  const evaluatedCoinSignals = audit?.historicalProof?.evaluatedSignals ?? 0;
+  const correctCoinSignals = audit?.historicalProof?.correctSignals ?? 0;
+  const hasReliableCoinHistory = Boolean(
+    audit?.historicalProof?.available &&
+      audit.historicalProof.hitRatePct !== null &&
+      evaluatedCoinSignals >= 5,
+  );
 
   const slip1k = audit?.exitReality?.exit1kSlippagePct ?? audit?.exitReality?.exitSlippagePct ?? null;
   const slip5k = audit?.exitReality?.exit5kSlippagePct ?? null;
   const slip25k = audit?.exitReality?.exit25kSlippagePct ?? null;
+  const keep1kUsd =
+    audit?.exitReality?.available && audit.exitReality.exit1kUsd !== null
+      ? audit.exitReality.exit1kUsd
+      : signal.estimatedKeep1kUsd;
 
   const rugCheck = audit?.rugCheck;
   const top10Pct = audit?.topHolders?.available ? audit.topHolders.top10Pct : null;
   const dexFlow = audit?.dexFlow;
+  const recentTrades = audit?.recentTrades?.available ? audit.recentTrades.trades : [];
+  const recentTradeBuys = recentTrades.filter((t) => t.kind === 'buy').length;
+  const recentTradeSells = recentTrades.filter((t) => t.kind === 'sell').length;
+  const recentTradeTotal = recentTrades.length;
 
   return (
     <section
@@ -696,6 +827,103 @@ export function LiveSellCheckHero({
                   {loading ? 'Syncing' : formatUpdatedTime(audit?.fetchedAt)}
                 </span>
               </button>
+            </div>
+
+            {/* Paste Any Solana Mint or Live Ticker Search */}
+            <div ref={searchBoxRef} className="relative mt-3">
+              <form onSubmit={handleSearchSubmit} className="relative flex items-center">
+                <Search
+                  className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#64748B]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  data-testid="mint-search-input"
+                  aria-label="Paste Solana mint or search ticker"
+                  value={searchQuery}
+                  onChange={(e) => handleSearchInputChange(e.target.value)}
+                  onFocus={() => {
+                    if (searchQuery.trim().length >= 2) {
+                      setSearchOpen(true);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setSearchOpen(false);
+                    }
+                  }}
+                  placeholder="Paste Solana mint, Pump.fun/DexScreener link, or search ticker..."
+                  className="w-full rounded-2xl border border-[#DCE5F2] bg-white/90 py-2 pl-8 pr-8 text-xs font-medium text-[#0B1220] placeholder:text-[#64748B] focus:border-[#007AFF] focus:outline-none"
+                />
+                {searchQuery.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="Clear token search"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchResults([]);
+                      setSearchOpen(false);
+                      setSearchError(null);
+                    }}
+                    className="absolute right-2.5 inline-flex h-5 w-5 items-center justify-center rounded-full text-[#64748B] hover:bg-[#E7EDF6] hover:text-[#0B1220]"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
+              </form>
+
+              {searchOpen && searchQuery.trim().length >= 2 && (
+                <div
+                  role="listbox"
+                  data-testid="mint-search-results"
+                  aria-label="Solana token search results"
+                  className="absolute left-0 right-0 z-30 mt-1.5 overflow-hidden rounded-2xl border border-[#DCE5F2] bg-white shadow-lg"
+                >
+                  {searchLoading && (
+                    <div className="px-3.5 py-2.5 text-xs text-[#64748B]">
+                      Searching live Solana pools...
+                    </div>
+                  )}
+                  {!searchLoading && searchError && (
+                    <div className="px-3.5 py-2.5 text-xs text-[#B45309]">{searchError}</div>
+                  )}
+                  {!searchLoading && !searchError && searchResults.length === 0 && (
+                    <div className="px-3.5 py-2.5 text-xs text-[#64748B]">
+                      No Solana tokens matched — paste a mint address directly
+                    </div>
+                  )}
+                  {!searchLoading &&
+                    !searchError &&
+                    searchResults.map((item) => (
+                      <button
+                        key={item.mint}
+                        type="button"
+                        role="option"
+                        aria-selected={item.mint === selectedMint}
+                        onClick={() => commitSearchMint(item.mint)}
+                        className="flex w-full items-center justify-between gap-3 border-b border-[#F1F5F9] px-3.5 py-2 text-left text-xs transition-colors last:border-b-0 hover:bg-[#F5F7FB]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-[#0B1220]">{item.symbol}</span>
+                            <span className="truncate text-[#64748B]">{item.name}</span>
+                          </div>
+                          <div className="truncate font-mono text-[10px] text-[#64748B]">
+                            {item.mint}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right tabular-nums">
+                          <div className="font-bold text-[#0B1220]">
+                            {formatUsd(item.priceUsd)}
+                          </div>
+                          <div className="text-[10px] text-[#64748B]">
+                            Liq {formatCompactUsd(item.liquidityUsd)}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                </div>
+              )}
             </div>
 
             {/* Loading state */}
@@ -822,14 +1050,6 @@ export function LiveSellCheckHero({
                     </div>
 
                     <div className="flex items-center gap-2 text-[11px] font-medium text-[#64748B]">
-                      {forecast && (
-                        <span
-                          data-testid="exit-verdict-badge"
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${vStyle.bg} ${vStyle.text}`}
-                        >
-                          {signal.shortBadge}
-                        </span>
-                      )}
                       <span className="tabular-nums">{signal.rangePositionPct}% of 24h range</span>
                     </div>
                   </div>
@@ -908,6 +1128,35 @@ export function LiveSellCheckHero({
                           </span>
                         </div>
                       </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Instant TP1 / TP2 / SL & $1k Keep Target Strip */}
+                {(tpZone || slZone || keep1kUsd !== null) && (
+                  <div
+                    data-testid="profit-target-strip"
+                    className="mt-3.5 flex flex-wrap items-center gap-2 rounded-2xl border border-[#DCE5F2] bg-white/90 px-3.5 py-2.5 text-xs tabular-nums"
+                  >
+                    {tpZone && (
+                      <span className="rounded-full bg-[#DCFCE7] px-2.5 py-1 font-bold text-[#15803D]">
+                        TP1 {formatUsd(tpZone.tp1Usd)} (+{tpZone.tp1Pct.toFixed(1)}%)
+                      </span>
+                    )}
+                    {tpZone && (
+                      <span className="rounded-full bg-[#F0FDF4] px-2.5 py-1 font-semibold text-[#15803D]">
+                        TP2 {formatUsd(tpZone.tp2Usd)} (+{tpZone.tp2Pct.toFixed(1)}%)
+                      </span>
+                    )}
+                    {slZone && (
+                      <span className="rounded-full bg-[#FFE4E6] px-2.5 py-1 font-bold text-[#B91C1C]">
+                        SL {formatUsd(slZone.slUsd)} (-{Math.abs(slZone.slPct).toFixed(1)}%)
+                      </span>
+                    )}
+                    {keep1kUsd !== null && (
+                      <span className="ml-auto font-semibold text-[#0B1220]">
+                        $1k Keep {formatUsd(keep1kUsd)}
+                      </span>
                     )}
                   </div>
                 )}
@@ -1347,22 +1596,28 @@ export function LiveSellCheckHero({
                         Historical Analogs
                       </span>
                       <span className="tabular-nums text-[#0B1220]">
-                        {audit.historicalProof?.available && audit.historicalProof.hitRatePct !== null
+                        {hasReliableCoinHistory && audit.historicalProof?.hitRatePct != null
                           ? `${audit.historicalProof.hitRatePct.toFixed(1)}% hit rate`
-                          : 'Analogs live'}
+                          : `Top-${analogSampleCount} Analogs`}
                       </span>
                     </div>
                     <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
-                      {audit.historicalProof?.available && audit.historicalProof.hitRatePct !== null
+                      {hasReliableCoinHistory && audit.historicalProof?.hitRatePct != null
                         ? `${audit.historicalProof.hitRatePct.toFixed(0)}% hit rate · ${analogDropCount ?? '--'}/${analogSampleCount} similar setups`
-                        : analogDropCount !== null
-                          ? `${analogDropCount}/${analogSampleCount} similar setups dropped`
+                        : forecast?.analogSummary
+                          ? `Median 24h ${formatPct(forecast.analogSummary.medianReturn24hPct)} · ${forecast.analogSummary.dropRatePct.toFixed(0)}% drop rate`
                           : 'Top-50 analog history pending'}
                     </div>
                     <div className="tabular-nums mt-0.5 text-[11px] text-[#4B5565]">
-                      {forecast?.analogSummary
-                        ? `Median 24h ${formatPct(forecast.analogSummary.medianReturn24hPct)} · ${audit.historicalProof?.correctSignals ?? 0}/${audit.historicalProof?.evaluatedSignals ?? 0} coin checks`
-                        : 'Requires 72h+ hourly candles'}
+                      {hasReliableCoinHistory && forecast?.analogSummary
+                        ? `Median 24h ${formatPct(forecast.analogSummary.medianReturn24hPct)} · ${correctCoinSignals}/${evaluatedCoinSignals} coin checks`
+                        : analogDropCount !== null
+                          ? `${analogDropCount}/${analogSampleCount} similar setups dropped${
+                              evaluatedCoinSignals > 0
+                                ? ` · ${evaluatedCoinSignals} coin checks (building sample)`
+                                : ' · Cross-pool analog baseline'
+                            }`
+                          : 'Requires 72h+ hourly candles'}
                     </div>
                   </div>
 
@@ -1435,7 +1690,7 @@ export function LiveSellCheckHero({
                     </div>
                   </div>
 
-                  {/* Tile 4: DexScreener 5m vs 1h Flow + Paid Boost badge */}
+                  {/* Tile 4: 5m vs 1h Flow (DexScreener + CoinGecko Pro fallback) + Paid Boost badge */}
                   <div
                     data-testid="proof-tile-flow"
                     className="rounded-2xl border border-[#DCE5F2] bg-white/90 p-3"
@@ -1454,14 +1709,18 @@ export function LiveSellCheckHero({
                         </span>
                       ) : (
                         <span className="text-[10px] font-semibold text-[#64748B]">
-                          DexScreener
+                          {audit.dataSource === 'coingecko_pro' ? 'CoinGecko Pro + DEX' : 'Live DEX Flow'}
                         </span>
                       )}
                     </div>
                     <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
                       {dexFlow?.available && dexFlow.buys5m !== null && dexFlow.sells5m !== null
                         ? `5m: ${dexFlow.buys5m}B / ${dexFlow.sells5m}S`
-                        : '5m flow pending'}
+                        : dexFlow?.available && dexFlow.buys1h !== null && dexFlow.sells1h !== null
+                          ? `1h: ${dexFlow.buys1h}B / ${dexFlow.sells1h}S`
+                          : recentTradeTotal > 0
+                            ? `Recent: ${recentTradeBuys}B / ${recentTradeSells}S`
+                            : `24h Vol ${formatCompactUsd(audit.token?.volume24hUsd ?? audit.primaryPool?.volume24hUsd ?? null)}`}
                     </div>
                     <div className="tabular-nums mt-0.5 text-[11px] text-[#4B5565]">
                       {dexFlow?.available && dexFlow.buys1h !== null && dexFlow.sells1h !== null
@@ -1470,9 +1729,15 @@ export function LiveSellCheckHero({
                               ? ` · ${(dexFlow.buySellRatio1h * 100).toFixed(0)}% buys`
                               : ''
                           }`
-                        : dexFlow?.unavailableReason === 'RATE_LIMITED'
-                          ? 'Live orderflow rate-limited — retrying'
-                          : 'Orderflow snapshot pending'}
+                        : dexFlow?.available && dexFlow.buys24h !== null && dexFlow.sells24h !== null
+                          ? `24h: ${dexFlow.buys24h}B / ${dexFlow.sells24h}S${
+                              dexFlow.buySellRatio24h !== null
+                                ? ` · ${(dexFlow.buySellRatio24h * 100).toFixed(0)}% buys`
+                                : ''
+                            }`
+                          : recentTradeTotal > 0
+                            ? `Live CoinGecko Pro trade tape (${recentTradeTotal} fills)`
+                            : 'Live CoinGecko Pro flow active'}
                     </div>
                   </div>
                 </div>

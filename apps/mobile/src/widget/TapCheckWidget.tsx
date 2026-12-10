@@ -2,6 +2,7 @@
 
 import {
   type AlertCondition,
+  type EnsembleAction,
   type ExitTimingShortBadge,
   formatTicker,
   type InstinctRankTier,
@@ -20,6 +21,11 @@ export interface TapCheckWidgetSnapshot {
   riskScore: number | null
   overallStatus: OverallRiskStatus | null
   exitBadge?: ExitTimingShortBadge | null
+  neuralAction?: EnsembleAction | null
+  dropProb24hPct?: number | null
+  agreementCount?: number | null
+  tp1Usd?: number | null
+  slUsd?: number | null
   exitSlippagePct?: number | null
   exit1kUsd?: number | null
   missedDeltaUsd?: number | null
@@ -127,6 +133,58 @@ function getExitBadgePalette(badge: ExitTimingShortBadge): {
   }
 }
 
+function getNeuralActionPalette(action: EnsembleAction): {
+  label: string
+  bg: HexColor
+  border: HexColor
+  text: HexColor
+  spark: HexColor
+} {
+  switch (action) {
+    case 'TAKE_PROFIT':
+      return {
+        label: 'TAKE PROFIT',
+        bg: '#DCFCE7',
+        border: '#86EFAC',
+        text: '#15803D',
+        spark: '#16A34A',
+      }
+    case 'SCALE_OUT':
+      return {
+        label: 'SCALE OUT',
+        bg: '#FEF3C7',
+        border: '#FCD34D',
+        text: '#B45309',
+        spark: '#D97706',
+      }
+    case 'STOP_LOSS_RISK':
+      return {
+        label: 'STOP-LOSS RISK',
+        bg: '#FFE4E6',
+        border: '#FDA4AF',
+        text: '#B91C1C',
+        spark: '#DC2626',
+      }
+    case 'HOLD':
+      return {
+        label: 'HOLD',
+        bg: '#EFF6FF',
+        border: '#BFDBFE',
+        text: '#1D4ED8',
+        spark: '#007AFF',
+      }
+    case 'WAIT_NO_EDGE':
+    default:
+      return {
+        label: 'WAIT',
+        bg: '#E7EDF6',
+        border: '#DCE5F2',
+        text: '#5B6475',
+        spark: '#5B6475',
+      }
+  }
+}
+
 function getStatusColors(status: OverallRiskStatus | null): {
   bg: HexColor
   border: HexColor
@@ -175,6 +233,7 @@ export function buildSparklineSvg(
   strokeColor: string,
   targetPriceUsd?: number | null,
   targetCondition?: AlertCondition | null,
+  stopLossPriceUsd?: number | null,
 ): string | null {
   const valid = prices.filter((p) => typeof p === 'number' && Number.isFinite(p) && p > 0)
   if (valid.length < 2) {
@@ -190,9 +249,16 @@ export function buildSparklineSvg(
 
   const hasTarget =
     typeof targetPriceUsd === 'number' && Number.isFinite(targetPriceUsd) && targetPriceUsd > 0
+  const hasStopLoss =
+    typeof stopLossPriceUsd === 'number' &&
+    Number.isFinite(stopLossPriceUsd) &&
+    stopLossPriceUsd > 0
 
-  const min = hasTarget ? Math.min(...valid, targetPriceUsd) : Math.min(...valid)
-  const max = hasTarget ? Math.max(...valid, targetPriceUsd) : Math.max(...valid)
+  const bounds = [...valid]
+  if (hasTarget) bounds.push(targetPriceUsd)
+  if (hasStopLoss) bounds.push(stopLossPriceUsd)
+  const min = Math.min(...bounds)
+  const max = Math.max(...bounds)
   const range = max - min
 
   const coords = valid.map((price, idx) => {
@@ -222,9 +288,22 @@ export function buildSparklineSvg(
     )
     const targetColor = targetCondition === 'below' ? '#0EA5E9' : '#16A34A'
     const rightX = Number((width - padX).toFixed(2))
-    targetOverlay =
+    targetOverlay +=
       `<line x1="${padX}" y1="${targetY}" x2="${rightX}" y2="${targetY}" stroke="${targetColor}" stroke-width="1.5" stroke-dasharray="4,3" stroke-linecap="round"/>` +
       `<circle cx="${rightX}" cy="${targetY}" r="3.2" fill="${targetColor}" stroke="#FFFFFF" stroke-width="1.2"/>`
+  }
+
+  if (hasStopLoss) {
+    const slY = Number(
+      (range === 0
+        ? height / 2
+        : padY + (1 - (stopLossPriceUsd - min) / range) * usableHeight
+      ).toFixed(2),
+    )
+    const rightX = Number((width - padX).toFixed(2))
+    targetOverlay +=
+      `<line x1="${padX}" y1="${slY}" x2="${rightX}" y2="${slY}" stroke="#DC2626" stroke-width="1.4" stroke-dasharray="3,3" stroke-linecap="round"/>` +
+      `<circle cx="${rightX}" cy="${slY}" r="2.8" fill="#DC2626" stroke="#FFFFFF" stroke-width="1"/>`
   }
 
   return (
@@ -257,6 +336,8 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
 
   const exitBadge = snapshot?.exitBadge ?? null
   const exitBadgePalette = exitBadge ? getExitBadgePalette(exitBadge) : null
+  const neuralAction = snapshot?.neuralAction ?? null
+  const neuralPalette = neuralAction ? getNeuralActionPalette(neuralAction) : null
 
   const activeTargetPriceUsd =
     typeof snapshot?.activeTargetPriceUsd === 'number' &&
@@ -265,6 +346,17 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
       ? snapshot.activeTargetPriceUsd
       : null
   const activeTargetCondition: AlertCondition = snapshot?.activeTargetCondition ?? 'above'
+  const tpRailUsd =
+    activeTargetPriceUsd ??
+    (typeof snapshot?.tp1Usd === 'number' &&
+    Number.isFinite(snapshot.tp1Usd) &&
+    snapshot.tp1Usd > 0
+      ? snapshot.tp1Usd
+      : null)
+  const slRailUsd =
+    typeof snapshot?.slUsd === 'number' && Number.isFinite(snapshot.slUsd) && snapshot.slUsd > 0
+      ? snapshot.slUsd
+      : null
 
   const targetBadgePalette: { bg: HexColor; border: HexColor; text: HexColor } | null =
     activeTargetPriceUsd !== null
@@ -290,25 +382,29 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
     }
   }
 
-  const badgePalette = targetBadgePalette
-    ? targetBadgePalette
-    : missedUsd !== null && missedUsd !== 0
-      ? statusPalette
-      : exitBadgePalette
-        ? exitBadgePalette
-        : statusPalette
+  const badgePalette = neuralPalette
+    ? neuralPalette
+    : targetBadgePalette
+      ? targetBadgePalette
+      : missedUsd !== null && missedUsd !== 0
+        ? statusPalette
+        : exitBadgePalette
+          ? exitBadgePalette
+          : statusPalette
 
-  const badgeText = targetBadgeText
-    ? targetBadgeText
-    : missedUsd !== null && missedUsd !== 0
-      ? missedUsd > 0
-        ? `+$${Math.round(missedUsd).toLocaleString('en-US')} Missed`
-        : `-$${Math.round(Math.abs(missedUsd)).toLocaleString('en-US')} Dodged`
-      : exitBadge
-        ? exitBadge
-        : snapshot?.mint
-          ? '+ SET TARGET'
-          : `${statusPalette.label} · ${scoreLabel}`
+  const badgeText = neuralPalette
+    ? neuralPalette.label
+    : targetBadgeText
+      ? targetBadgeText
+      : missedUsd !== null && missedUsd !== 0
+        ? missedUsd > 0
+          ? `+$${Math.round(missedUsd).toLocaleString('en-US')} Missed`
+          : `-$${Math.round(Math.abs(missedUsd)).toLocaleString('en-US')} Dodged`
+        : exitBadge
+          ? exitBadge
+          : snapshot?.mint
+            ? '+ SET TARGET'
+            : `${statusPalette.label} · ${scoreLabel}`
 
   const badgeClickProps = snapshot?.mint
     ? {
@@ -343,24 +439,47 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
         : `Best ${endlessBest}`
       : null
 
-  const sparklineStroke: HexColor = exitBadgePalette
-    ? exitBadgePalette.spark
-    : snapshot?.overallStatus === 'SAFE' ||
-        snapshot?.overallStatus === 'WARN' ||
-        snapshot?.overallStatus === 'DANGER'
-      ? statusPalette.spark
-      : change.color === '#DC2626'
-        ? '#DC2626'
-        : '#16A34A'
+  const sparklineStroke: HexColor = neuralPalette
+    ? neuralPalette.spark
+    : exitBadgePalette
+      ? exitBadgePalette.spark
+      : snapshot?.overallStatus === 'SAFE' ||
+          snapshot?.overallStatus === 'WARN' ||
+          snapshot?.overallStatus === 'DANGER'
+        ? statusPalette.spark
+        : change.color === '#DC2626'
+          ? '#DC2626'
+          : '#16A34A'
 
   const sparklineSvg = snapshot?.sparklinePrices
     ? buildSparklineSvg(
         snapshot.sparklinePrices,
         sparklineStroke,
-        activeTargetPriceUsd,
-        snapshot?.activeTargetCondition ?? null,
+        tpRailUsd,
+        activeTargetPriceUsd !== null ? (snapshot?.activeTargetCondition ?? null) : 'above',
+        slRailUsd,
       )
     : null
+
+  const neuralTargetSubtitle =
+    neuralAction && (tpRailUsd !== null || slRailUsd !== null)
+      ? tpRailUsd !== null && slRailUsd !== null
+        ? `TP ${formatPriceUsd(tpRailUsd)} · SL ${formatPriceUsd(slRailUsd)}`
+        : tpRailUsd !== null
+          ? `TP ${formatPriceUsd(tpRailUsd)}`
+          : `SL ${formatPriceUsd(slRailUsd)}`
+      : null
+
+  const subtitleText = snapshot?.tagline ?? neuralTargetSubtitle ?? snapshot?.name ?? 'Sell Timing Signal'
+
+  const agreementFooterText =
+    neuralPalette &&
+    typeof snapshot?.agreementCount === 'number' &&
+    Number.isFinite(snapshot.agreementCount) &&
+    typeof snapshot?.dropProb24hPct === 'number' &&
+    Number.isFinite(snapshot.dropProb24hPct)
+      ? `${Math.round(snapshot.agreementCount)}/3 Agree · ${Math.round(snapshot.dropProb24hPct)}% drop`
+      : null
 
   const mainClickProps = snapshot?.mint
     ? {
@@ -412,7 +531,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
             }}
           />
           <TextWidget
-            text={snapshot?.tagline ?? snapshot?.name ?? 'Sell Timing Signal'}
+            text={subtitleText}
             maxLines={1}
             truncate="END"
             style={{
@@ -528,6 +647,16 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
               fontSize: 10,
               fontWeight: '700',
               color: '#007AFF',
+            }}
+          />
+        ) : agreementFooterText && neuralPalette ? (
+          <TextWidget
+            text={agreementFooterText}
+            maxLines={1}
+            style={{
+              fontSize: 10,
+              fontWeight: '700',
+              color: neuralPalette.text,
             }}
           />
         ) : exitChip ? (

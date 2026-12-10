@@ -151,7 +151,7 @@ class GeckoClient:
         self.api_key = (api_key or "").strip()
         self.use_pro = bool(self.api_key)
         self.base = CG_PRO_ONCHAIN_BASE if self.use_pro else GECKO_PUBLIC_BASE
-        self.min_interval = 0.15 if self.use_pro else 3.2
+        self.min_interval = 0.15 if self.use_pro else 2.3
         self._last_req = 0.0
         self.session = requests.Session()
         self.session.headers.update(
@@ -194,58 +194,90 @@ class GeckoClient:
         return None
 
 
-def fetch_binance_klines(symbol: str, limit: int = 1000) -> dict[int, float]:
-    """Fetch hourly close prices from Binance or Binance.US."""
-    urls = [
-        f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1h&limit={limit}",
-        f"https://api.binance.us/api/v3/klines?symbol={symbol}&interval=1h&limit={limit}",
+def fetch_binance_klines(symbol: str, target_hours: int = 2500) -> dict[int, float]:
+    """Fetch paginated hourly close prices from Binance or Binance.US."""
+    max_pages = max(1, math.ceil(target_hours / 1000))
+    base_urls = [
+        "https://api.binance.com/api/v3/klines",
+        "https://api.binance.us/api/v3/klines",
     ]
-    for url in urls:
-        try:
-            resp = requests.get(url, timeout=15, headers={"User-Agent": "Hindsight-ML/1.0"})
-            if resp.status_code == 200:
+    for base_url in base_urls:
+        out: dict[int, float] = {}
+        end_time: int | None = None
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"symbol": symbol, "interval": "1h", "limit": 1000}
+            if end_time is not None:
+                params["endTime"] = end_time
+            try:
+                resp = requests.get(base_url, params=params, timeout=15, headers={"User-Agent": "Hindsight-ML/1.0"})
+                if resp.status_code != 200:
+                    break
                 rows = resp.json()
-                if isinstance(rows, list) and len(rows) >= 100:
-                    out: dict[int, float] = {}
-                    for row in rows:
-                        ts = int(row[0] // 1000)
-                        bucket = (ts // 3600) * 3600
-                        c = safe_float(row[4], 0.0)
-                        if c > 0:
-                            out[bucket] = c
-                    if len(out) >= 100:
-                        return out
-        except requests.RequestException:
-            continue
+                if not isinstance(rows, list) or not rows:
+                    break
+                earliest_ms = int(rows[0][0])
+                added = 0
+                for row in rows:
+                    ts = int(row[0] // 1000)
+                    bucket = (ts // 3600) * 3600
+                    c = safe_float(row[4], 0.0)
+                    if c > 0 and bucket not in out:
+                        out[bucket] = c
+                        added += 1
+                if len(rows) < 1000 or added == 0 or len(out) >= target_hours:
+                    break
+                end_time = earliest_ms - 1
+            except requests.RequestException:
+                break
+        if len(out) >= 200:
+            return out
     return {}
 
 
-def fetch_gecko_sol_btc_klines(gecko: GeckoClient) -> tuple[dict[int, float], dict[int, float]]:
-    """Fetch SOL and BTC hourly closes via Binance, Gate/OKX, or CoinGecko fallback."""
-    sol_map = fetch_binance_klines("SOLUSDT", 1000)
-    btc_map = fetch_binance_klines("BTCUSDT", 1000)
+def fetch_gecko_sol_btc_klines(
+    gecko: GeckoClient, target_hours: int = 2500
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Fetch paginated SOL and BTC hourly closes via Binance, Gate.io, or CoinGecko fallback."""
+    sol_map = fetch_binance_klines("SOLUSDT", target_hours=target_hours)
+    btc_map = fetch_binance_klines("BTCUSDT", target_hours=target_hours)
 
-    if len(sol_map) >= 200 and len(btc_map) >= 200:
+    min_desired = min(target_hours, 1800)
+    if len(sol_map) >= min_desired and len(btc_map) >= min_desired:
         return sol_map, btc_map
 
-    # Gate.io fallback for SOL/BTC if Binance geo-blocked (e.g. GitHub Actions US runners)
+    # Gate.io paginated fallback for SOL/BTC if Binance geo-blocked or truncated
+    max_pages = max(1, math.ceil(target_hours / 1000))
     for pair, target_map in [("SOL_USDT", sol_map), ("BTC_USDT", btc_map)]:
-        if len(target_map) >= 200:
+        if len(target_map) >= min_desired:
             continue
-        try:
-            r = requests.get(
-                f"https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={pair}&interval=1h&limit=1000",
-                timeout=15,
-                headers={"User-Agent": "Hindsight-ML/1.0"},
-            )
-            if r.status_code == 200 and isinstance(r.json(), list):
-                for row in r.json():
+        to_sec: int | None = None
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"currency_pair": pair, "interval": "1h", "limit": 1000}
+            if to_sec is not None:
+                params["to"] = to_sec
+            try:
+                r = requests.get(
+                    "https://api.gateio.ws/api/v4/spot/candlesticks",
+                    params=params,
+                    timeout=15,
+                    headers={"User-Agent": "Hindsight-ML/1.0"},
+                )
+                if r.status_code != 200 or not isinstance(r.json(), list) or not r.json():
+                    break
+                rows = r.json()
+                earliest_sec = min(int(float(row[0])) for row in rows)
+                added = 0
+                for row in rows:
                     bucket = (int(float(row[0])) // 3600) * 3600
                     c = safe_float(row[2], 0.0)
-                    if c > 0:
+                    if c > 0 and bucket not in target_map:
                         target_map[bucket] = c
-        except requests.RequestException:
-            pass
+                        added += 1
+                if len(rows) < 900 or added == 0 or len(target_map) >= target_hours:
+                    break
+                to_sec = earliest_sec - 1
+            except requests.RequestException:
+                break
 
     if len(sol_map) >= 200 and len(btc_map) >= 200:
         return sol_map, btc_map
@@ -262,7 +294,7 @@ def fetch_gecko_sol_btc_klines(gecko: GeckoClient) -> tuple[dict[int, float], di
         try:
             r = requests.get(
                 f"{cg_base}/coins/{coin_id}/market_chart",
-                params={"vs_currency": "usd", "days": "35"},
+                params={"vs_currency": "usd", "days": "90"},
                 headers=headers,
                 timeout=20,
             )
@@ -335,8 +367,8 @@ def discover_pools(gecko: GeckoClient, target_pools: int) -> list[dict[str, Any]
             for item in (resp or {}).get("data") or []:
                 add_candidate(parse_pool_record(item))
     else:
-        # 1) Fast Raydium v3 top volume Solana pools (pages 1..3 => up to 300 pools, ~1s!)
-        for page in range(1, 4):
+        # 1) Fast Raydium v3 top volume Solana pools (pages 1..5 => up to 500 pools)
+        for page in range(1, 6):
             try:
                 r = requests.get(
                     RAYDIUM_POOLS_URL,
@@ -404,7 +436,7 @@ def discover_pools(gecko: GeckoClient, target_pools: int) -> list[dict[str, Any]
             pass
 
         unique_seed_mints = list(dict.fromkeys(seed_mints))
-        for i in range(0, min(len(unique_seed_mints), 90), 30):
+        for i in range(0, min(len(unique_seed_mints), 120), 30):
             chunk = unique_seed_mints[i : i + 30]
             try:
                 r_ds = requests.get(
@@ -443,6 +475,15 @@ def discover_pools(gecko: GeckoClient, target_pools: int) -> list[dict[str, Any]
                     })
             except requests.RequestException:
                 continue
+
+        # 3) GeckoTerminal top volume & trending Solana pools (includes Orca/Meteora/PumpSwap)
+        for page in range(1, 3):
+            resp = gecko.get("networks/solana/pools", {"sort": "h24_volume_usd_desc", "page": page})
+            for item in (resp or {}).get("data") or []:
+                add_candidate(parse_pool_record(item))
+        resp_trend = gecko.get("networks/solana/trending_pools", {"page": 1})
+        for item in (resp_trend or {}).get("data") or []:
+            add_candidate(parse_pool_record(item))
 
     # Deduplicate by base_mint first (keep highest vol_24h pool per token),
     # then fill up to target_pools with top secondary pools if needed.
@@ -559,11 +600,16 @@ def fetch_rugcheck_all(mints: list[str]) -> dict[str, dict[str, float]]:
     return out
 
 
-def fetch_cex_hourly_ohlcv(symbol: str, ref_price_usd: float | None) -> list[list[float]] | None:
+def fetch_cex_hourly_ohlcv(
+    symbol: str,
+    ref_price_usd: float | None,
+    target_hours: int = 2000,
+    min_hours: int = 168,
+) -> list[list[float]] | None:
     """
-    Fetch up to 720h real hourly OHLCV from Binance -> Gate.io -> OKX for major
-    listed Solana tokens, strictly verified against DexScreener spot price
-    (within 15%) to rule out ticker collisions!
+    Fetch paginated real hourly OHLCV (up to target_hours) from Binance -> Gate.io -> OKX
+    for major listed Solana tokens, strictly verified against DexScreener spot price
+    (within 15%) to rule out ticker collisions! Keeps the longest verified history.
     """
     if not symbol or not ref_price_usd or ref_price_usd <= 0:
         return None
@@ -573,93 +619,191 @@ def fetch_cex_hourly_ohlcv(symbol: str, ref_price_usd: float | None) -> list[lis
     if not sym.isalnum() or len(sym) > 12:
         return None
 
-    def price_matches(rows: list[list[float]]) -> bool:
-        if len(rows) < 168:
-            return False
-        last_close = rows[-1][4]
+    def dedup_and_verify(rows: list[list[float]]) -> list[list[float]] | None:
+        by_ts: dict[int, list[float]] = {}
+        for r in rows:
+            by_ts[int(r[0])] = r
+        cleaned = [by_ts[k] for k in sorted(by_ts.keys())]
+        if len(cleaned) < min_hours:
+            return None
+        last_close = cleaned[-1][4]
         ratio = last_close / ref_price_usd
-        return 0.85 <= ratio <= 1.15
+        if not (0.85 <= ratio <= 1.15):
+            return None
+        return cleaned
 
-    # 1) Binance
+    best_rows: list[list[float]] | None = None
+    early_stop_len = int(target_hours * 0.95)
+
+    # 1) Binance (paginated via endTime)
+    max_pages_bin = max(1, math.ceil(target_hours / 1000))
     for base_url in ("https://api.binance.com", "https://api.binance.us"):
+        all_rows: list[list[float]] = []
+        end_time: int | None = None
+        seen_ts: set[int] = set()
+        for _ in range(max_pages_bin):
+            params: dict[str, Any] = {"symbol": f"{sym}USDT", "interval": "1h", "limit": 1000}
+            if end_time is not None:
+                params["endTime"] = end_time
+            try:
+                r = requests.get(
+                    f"{base_url}/api/v3/klines",
+                    params=params,
+                    timeout=10,
+                    headers={"User-Agent": "Hindsight-ML/1.0"},
+                )
+                if r.status_code != 200 or not isinstance(r.json(), list) or not r.json():
+                    break
+                batch = r.json()
+                earliest_ms = int(batch[0][0])
+                added = 0
+                for row in batch:
+                    ts_s = int(row[0] // 1000)
+                    if ts_s not in seen_ts:
+                        seen_ts.add(ts_s)
+                        all_rows.append([
+                            ts_s,
+                            safe_float(row[1]),
+                            safe_float(row[2]),
+                            safe_float(row[3]),
+                            safe_float(row[4]),
+                            safe_float(row[7]),  # USD quote volume
+                        ])
+                        added += 1
+                if len(batch) < 1000 or added == 0 or len(seen_ts) >= target_hours:
+                    break
+                end_time = earliest_ms - 1
+            except requests.RequestException:
+                break
+        verified = dedup_and_verify(all_rows)
+        if verified is not None:
+            if best_rows is None or len(verified) > len(best_rows):
+                best_rows = verified
+            if len(best_rows) >= early_stop_len:
+                return best_rows
+
+    # 2) Gate.io (paginated via to)
+    gate_rows: list[list[float]] = []
+    gate_seen: set[int] = set()
+    to_sec: int | None = None
+    for _ in range(max(1, math.ceil(target_hours / 1000))):
+        params = {"currency_pair": f"{sym}_USDT", "interval": "1h", "limit": 1000}
+        if to_sec is not None:
+            params["to"] = to_sec
         try:
             r = requests.get(
-                f"{base_url}/api/v3/klines?symbol={sym}USDT&interval=1h&limit=720",
-                timeout=8,
+                "https://api.gateio.ws/api/v4/spot/candlesticks",
+                params=params,
+                timeout=10,
                 headers={"User-Agent": "Hindsight-ML/1.0"},
             )
-            if r.status_code == 200 and isinstance(r.json(), list):
-                rows = [
-                    [
-                        int(row[0] // 1000),
-                        safe_float(row[1]),
-                        safe_float(row[2]),
-                        safe_float(row[3]),
-                        safe_float(row[4]),
-                        safe_float(row[7]),  # USD quote volume
-                    ]
-                    for row in r.json()
-                ]
-                rows.sort(key=lambda x: x[0])
-                if price_matches(rows):
-                    return rows
+            if r.status_code != 200 or not isinstance(r.json(), list) or not r.json():
+                break
+            batch = r.json()
+            earliest_sec = min(int(float(row[0])) for row in batch)
+            added = 0
+            for row in batch:
+                ts_s = int(float(row[0]))
+                if ts_s not in gate_seen:
+                    gate_seen.add(ts_s)
+                    gate_rows.append([
+                        ts_s,
+                        safe_float(row[5]),  # open
+                        safe_float(row[3]),  # high
+                        safe_float(row[4]),  # low
+                        safe_float(row[2]),  # close
+                        safe_float(row[1]),  # quote volume USD
+                    ])
+                    added += 1
+            if len(batch) < 900 or added == 0 or len(gate_seen) >= target_hours:
+                break
+            to_sec = earliest_sec - 1
         except requests.RequestException:
-            pass
+            break
+    verified_gate = dedup_and_verify(gate_rows)
+    if verified_gate is not None:
+        if best_rows is None or len(verified_gate) > len(best_rows):
+            best_rows = verified_gate
+        if len(best_rows) >= early_stop_len:
+            return best_rows
 
-    # 2) Gate.io
+    # 3) OKX (paginated via after, 300 candles/page)
+    okx_rows: list[list[float]] = []
+    okx_seen: set[int] = set()
+    after_param = ""
+    max_pages_okx = max(1, math.ceil(target_hours / 300))
     try:
-        r = requests.get(
-            f"https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={sym}_USDT&interval=1h&limit=720",
-            timeout=8,
-            headers={"User-Agent": "Hindsight-ML/1.0"},
-        )
-        if r.status_code == 200 and isinstance(r.json(), list):
-            rows = [
-                [
-                    int(float(row[0])),
-                    safe_float(row[5]),  # open
-                    safe_float(row[3]),  # high
-                    safe_float(row[4]),  # low
-                    safe_float(row[2]),  # close
-                    safe_float(row[1]),  # quote volume USD
-                ]
-                for row in r.json()
-            ]
-            rows.sort(key=lambda x: x[0])
-            if price_matches(rows):
-                return rows
-    except requests.RequestException:
-        pass
-
-    # 3) OKX (2 pages x 300 = 600h)
-    try:
-        all_rows: list[list[float]] = []
-        after_param = ""
-        for _ in range(3):
+        for _ in range(max_pages_okx):
             url = f"https://www.okx.com/api/v5/market/candles?instId={sym}-USDT&bar=1H&limit=300{after_param}"
-            r = requests.get(url, timeout=8, headers={"User-Agent": "Hindsight-ML/1.0"})
+            r = requests.get(url, timeout=10, headers={"User-Agent": "Hindsight-ML/1.0"})
             if r.status_code != 200:
                 break
             data = (r.json() or {}).get("data") or []
             if not data:
                 break
+            added = 0
             for row in data:
-                all_rows.append([
-                    int(row[0]) // 1000,
-                    safe_float(row[1]),
-                    safe_float(row[2]),
-                    safe_float(row[3]),
-                    safe_float(row[4]),
-                    safe_float(row[7]),  # quote vol USD
-                ])
+                ts_s = int(row[0]) // 1000
+                if ts_s not in okx_seen:
+                    okx_seen.add(ts_s)
+                    okx_rows.append([
+                        ts_s,
+                        safe_float(row[1]),
+                        safe_float(row[2]),
+                        safe_float(row[3]),
+                        safe_float(row[4]),
+                        safe_float(row[7]),  # quote vol USD
+                    ])
+                    added += 1
+            if len(data) < 250 or added == 0 or len(okx_seen) >= target_hours:
+                break
             after_param = f"&after={data[-1][0]}"
-        all_rows.sort(key=lambda x: x[0])
-        if price_matches(all_rows):
-            return all_rows
     except requests.RequestException:
         pass
+    verified_okx = dedup_and_verify(okx_rows)
+    if verified_okx is not None and (best_rows is None or len(verified_okx) > len(best_rows)):
+        best_rows = verified_okx
 
-    return None
+    return best_rows
+
+
+def fetch_gecko_hourly_ohlcv(
+    gecko: GeckoClient,
+    addr: str,
+    target_hours: int = 2000,
+    min_hours: int = 168,
+) -> list[list[float]]:
+    """Fetch paginated GeckoTerminal hourly OHLCV using before_timestamp."""
+    max_pages = max(1, math.ceil(target_hours / 1000))
+    by_ts: dict[int, list[float]] = {}
+    before_ts: int | None = None
+
+    for page in range(max_pages):
+        params: dict[str, Any] = {"aggregate": 1, "limit": 1000, "currency": "usd"}
+        if before_ts is not None:
+            params["before_timestamp"] = before_ts
+        h_resp = gecko.get(f"networks/solana/pools/{addr}/ohlcv/hour", params)
+        h_raw = ((h_resp or {}).get("data") or {}).get("attributes", {}).get("ohlcv_list") or []
+        if not h_raw:
+            break
+        added = 0
+        min_page_ts: int | None = None
+        for row in h_raw:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            t_val = int(row[0])
+            if min_page_ts is None or t_val < min_page_ts:
+                min_page_ts = t_val
+            if t_val not in by_ts:
+                by_ts[t_val] = row
+                added += 1
+        if page == 0 and len(by_ts) < min_hours:
+            return []
+        if min_page_ts is None or added < 50 or len(by_ts) >= target_hours:
+            break
+        before_ts = min_page_ts
+
+    return [by_ts[k] for k in sorted(by_ts.keys())]
 
 
 def normalize_ohlcv(raw_list: list[list[Any]]) -> np.ndarray:
@@ -812,6 +956,9 @@ def build_pool_samples(
     for t in range(48, n - 24):
         c_t = closes[t]
         if c_t <= 0:
+            continue
+        # Skip multi-hour data gaps that would distort the 48h window or 24h forward label
+        if (int(ts[t]) - int(ts[t - 47])) > 56 * 3600 or (int(ts[t + 24]) - int(ts[t])) > 28 * 3600:
             continue
 
         w_start = t - 47
@@ -978,31 +1125,34 @@ def main() -> int:
     parser.add_argument("--out", default=default_out, help="Output .npz path")
     parser.add_argument("--target-pools", type=int, default=150, help="Candidate pools to inspect (aiming for 100-150)")
     parser.add_argument("--max-kept-pools", type=int, default=110, help="Stop once this many valid >=min-hours pools are kept")
-    parser.add_argument("--min-hours", type=int, default=168, help="Minimum hourly candles per pool")
+    parser.add_argument("--min-hours", type=int, default=1200, help="Minimum hourly candles per pool (50d+ multi-regime span)")
+    parser.add_argument("--max-glitch-jumps", type=int, default=2, help="Max single-hour |log_ret| > 0.45 DEX feed glitches allowed per pool")
+    parser.add_argument("--target-hours", type=int, default=2000, help="Target hourly candles per pool via pagination")
     parser.add_argument("--always-daily", action="store_true", help="Always fetch daily OHLCV even when hourly>=680h")
     parser.add_argument("--refresh", action="store_true", help="Ignore local JSON cache")
     args = parser.parse_args()
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_dir = out_path.parent / "cache"
+    cache_dir = out_path.parent / "cache_v2"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     api_key = os.environ.get("COINGECKO_API_KEY", "").strip()
     gecko = GeckoClient(api_key=api_key)
     print(
-        f"[init] mode={'CoinGecko Pro Onchain' if gecko.use_pro else 'Public Raydium+DexScreener+CEX+GeckoTerminal'} out={out_path}",
+        f"[init] mode={'CoinGecko Pro Onchain' if gecko.use_pro else 'Public Raydium+DexScreener+CEX+GeckoTerminal'} out={out_path} target_hours={args.target_hours}",
         flush=True,
     )
 
-    print("[macro] fetching aligned SOL & BTC hourly klines...", flush=True)
-    sol_map, btc_map = fetch_gecko_sol_btc_klines(gecko)
+    macro_hours = max(args.target_hours + 240, 2500)
+    print(f"[macro] fetching aligned SOL & BTC hourly klines (target={macro_hours}h)...", flush=True)
+    sol_map, btc_map = fetch_gecko_sol_btc_klines(gecko, target_hours=macro_hours)
     print(f"[macro] sol_hours={len(sol_map)} btc_hours={len(btc_map)}", flush=True)
     if len(sol_map) < 168:
         print("ERROR: Insufficient SOL hourly klines for alignment.", file=sys.stderr)
         return 1
 
-    disc_cache = cache_dir / "discovered_pools_v2.json"
+    disc_cache = cache_dir / "discovered_pools_v3.json"
     pools: list[dict[str, Any]] | None = None
     if disc_cache.exists() and not args.refresh:
         try:
@@ -1038,7 +1188,12 @@ def main() -> int:
             ds = dex_stats_map.get(p["base_mint"]) or {}
             sym = ds.get("symbol") or p.get("symbol") or ""
             ref_p = ds.get("price_usd") or p.get("price_usd")
-            rows = fetch_cex_hourly_ohlcv(sym, ref_p)
+            rows = fetch_cex_hourly_ohlcv(
+                sym,
+                ref_p,
+                target_hours=args.target_hours,
+                min_hours=args.min_hours,
+            )
             return p["address"], rows
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
@@ -1063,19 +1218,25 @@ def main() -> int:
         cached: dict[str, Any] | None = None
         if pool_cache.exists() and not args.refresh:
             try:
-                cached = json.loads(pool_cache.read_text(encoding="utf-8"))
+                cand_cache = json.loads(pool_cache.read_text(encoding="utf-8"))
+                if (
+                    cand_cache.get("target_hours", 0) >= args.target_hours
+                    or len(cand_cache.get("hourly") or []) >= int(args.target_hours * 0.9)
+                ):
+                    cached = cand_cache
             except (OSError, json.JSONDecodeError):
                 cached = None
 
         if cached is None:
             if addr in cex_hits:
-                cached = {"hourly": cex_hits[addr], "daily": []}
+                cached = {"hourly": cex_hits[addr], "daily": [], "target_hours": args.target_hours}
             else:
-                h_resp = gecko.get(
-                    f"networks/solana/pools/{addr}/ohlcv/hour",
-                    {"aggregate": 1, "limit": 720, "currency": "usd"},
+                h_raw = fetch_gecko_hourly_ohlcv(
+                    gecko,
+                    addr,
+                    target_hours=args.target_hours,
+                    min_hours=args.min_hours,
                 )
-                h_raw = ((h_resp or {}).get("data") or {}).get("attributes", {}).get("ohlcv_list") or []
                 if len(h_raw) < args.min_hours:
                     continue
                 d_raw: list[Any] = []
@@ -1085,7 +1246,7 @@ def main() -> int:
                         {"aggregate": 1, "limit": 90, "currency": "usd"},
                     )
                     d_raw = ((d_resp or {}).get("data") or {}).get("attributes", {}).get("ohlcv_list") or []
-                cached = {"hourly": h_raw, "daily": d_raw}
+                cached = {"hourly": h_raw, "daily": d_raw, "target_hours": args.target_hours}
             try:
                 pool_cache.write_text(json.dumps(cached), encoding="utf-8")
             except OSError:
@@ -1095,6 +1256,11 @@ def main() -> int:
         daily = normalize_ohlcv(cached.get("daily") or [])
         if len(hourly) < args.min_hours:
             continue
+        raw_closes = np.array([c[4] for c in hourly], dtype=np.float64)
+        if len(raw_closes) >= 2:
+            lr_1h = np.abs(np.log(np.maximum(raw_closes[1:], 1e-12) / np.maximum(raw_closes[:-1], 1e-12)))
+            if int(np.sum(lr_1h > 0.45)) > args.max_glitch_jumps:
+                continue
 
         built = build_pool_samples(
             pool=pool,

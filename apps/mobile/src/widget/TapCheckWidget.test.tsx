@@ -480,4 +480,126 @@ describe('TapCheckWidget', () => {
     const svgB = String(treeB.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
     expect(svgB).toContain('stroke-dasharray="4,3"')
   })
+
+  it('surfaces v5 neural exit verdict badge, dual TP/SL dashed rails, and CoinGecko attribution for ensembleForecast snapshots', async () => {
+    const riskScore = computePocketRiskScore({
+      liquidityUsd: 1_500_000,
+      top10HolderPct: 24.5,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      gtScore: 86,
+      poolAgeHours: 800,
+      h1Buys: 210,
+      h1Sells: 140,
+      priceDeviationBps: 14,
+      priceChange24hPct: 6.2,
+    })
+
+    const v5Audit: TokenAuditResponse = {
+      mint: SAMPLE_MINTS.JUP,
+      found: true,
+      pooled: true,
+      token: {
+        name: 'Jupiter',
+        symbol: 'JUP',
+        decimals: 6,
+        imageUrl: null,
+        priceUsd: 1.5,
+        fdvUsd: 150_000_000,
+        marketCapUsd: 100_000_000,
+        volume24hUsd: 8_000_000,
+        priceChange24hPct: 6.2,
+        coingeckoCoinId: 'jupiter-exchange-solana',
+      },
+      primaryPool: null,
+      pools: [],
+      ohlcvHourly: {
+        available: true,
+        candles: [
+          { timestamp: 1700000000, open: 1.32, high: 1.4, low: 1.3, close: 1.36, volume: 1200 },
+          { timestamp: 1700003600, open: 1.36, high: 1.48, low: 1.35, close: 1.45, volume: 1500 },
+          { timestamp: 1700007200, open: 1.45, high: 1.52, low: 1.44, close: 1.5, volume: 1800 },
+        ],
+      },
+      recentTrades: { available: false, trades: [] },
+      topHolders: { available: false, top10Pct: null, holders: null },
+      holdersChart: { available: false, points: null },
+      security: { mintAuthorityActive: false, freezeAuthorityActive: false, gtScore: 86 },
+      jupiterSpread: { available: true, deviationBps: 14, jupiterImpliedPriceUsd: 1.502 },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 998.1,
+        exitSlippagePct: -0.19,
+        exitLossUsd: 1.9,
+        priceImpactPct: 0.19,
+      },
+      ensembleForecast: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        evaluatedAt: '2026-12-10T06:00:00.000Z',
+        currentPriceUsd: 1.5,
+        dropProb4hPct: 28,
+        dropProb12hPct: 44,
+        dropProb24hPct: 68,
+        upsideProb24hPct: 31,
+        modelBreakdown: {
+          cnnDrop24hPct: 65,
+          lgbmDrop24hPct: 71,
+          analogDrop24hPct: 66,
+          agreementCount: 3,
+          agreementLabel: '3/3 signals warn of downside',
+          convictionTier: 'HIGH',
+        },
+        analogSummary: null,
+        action: 'TAKE_PROFIT',
+        takeProfitZone: {
+          tp1Usd: 1.62,
+          tp2Usd: 1.8,
+          tp1Pct: 8,
+          tp2Pct: 20,
+        },
+        stopLossZone: {
+          slUsd: 1.35,
+          slPct: 10,
+        },
+        plainSummary: 'Strong zone to lock in profit.',
+        safetyCapApplied: false,
+        receiptSha256: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+      },
+      riskScore,
+      dataSource: 'coingecko_pro',
+      cached: false,
+      fetchedAt: '2026-12-10T06:00:00.000Z',
+      warnings: [],
+    }
+
+    const snap = snapshotFromTokenAudit(v5Audit)
+    expect(snap).toMatchObject({
+      neuralAction: 'TAKE_PROFIT',
+      dropProb24hPct: 68,
+      agreementCount: 3,
+      tp1Usd: 1.62,
+      slUsd: 1.35,
+    })
+
+    const saved = await savePinnedWidgetSnapshot(snap)
+    expect(await getPinnedWidgetSnapshot()).toEqual(saved)
+
+    const tree = expandElementTree(React.createElement(TapCheckWidget, { snapshot: saved }))
+    const textNodes = tree.filter((n) => typeof n.props.text === 'string')
+    const texts = textNodes.map((n) => n.props.text)
+    expect(texts).toContain('TAKE PROFIT')
+    expect(texts).toContain('TP $1.62 · SL $1.35')
+    expect(texts).toContain('3/3 Agree · 68% drop')
+
+    const svgStr = String(tree.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
+    expect(svgStr).toContain('stroke-dasharray="4,3"')
+    expect(svgStr).toContain('stroke-dasharray="3,3"')
+    expect(svgStr).toContain('stroke="#DC2626"')
+
+    const cgNode = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
+    expect(cgNode?.props.clickAction).toBe('OPEN_URI')
+    expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
+  })
 })

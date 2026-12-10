@@ -492,6 +492,48 @@ export function PreTradeGuardSheet({
     [amountInput, sellDecimals],
   )
 
+  const enteredQuantity = useMemo(() => {
+    const cleaned = amountInput.trim().replace(/,/g, '')
+    if (!cleaned) return null
+    const parsed = Number(cleaned)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  }, [amountInput])
+
+  const effectiveUnitPriceUsd = useMemo(() => {
+    if (
+      guardResult?.jupiterImpliedPriceUsd !== null &&
+      guardResult?.jupiterImpliedPriceUsd !== undefined &&
+      Number.isFinite(guardResult.jupiterImpliedPriceUsd) &&
+      guardResult.jupiterImpliedPriceUsd > 0
+    ) {
+      return guardResult.jupiterImpliedPriceUsd
+    }
+    if (
+      guardResult?.coingeckoPriceUsd !== null &&
+      guardResult?.coingeckoPriceUsd !== undefined &&
+      Number.isFinite(guardResult.coingeckoPriceUsd) &&
+      guardResult.coingeckoPriceUsd > 0
+    ) {
+      return guardResult.coingeckoPriceUsd
+    }
+    return typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0
+      ? priceUsd
+      : null
+  }, [guardResult, priceUsd])
+
+  const estimatedGrossUsd =
+    enteredQuantity !== null && effectiveUnitPriceUsd !== null
+      ? enteredQuantity * effectiveUnitPriceUsd
+      : null
+
+  const estimatedNetProceedsUsd =
+    estimatedGrossUsd !== null &&
+    guardResult?.priceImpactPct !== null &&
+    guardResult?.priceImpactPct !== undefined &&
+    Number.isFinite(guardResult.priceImpactPct)
+      ? estimatedGrossUsd * Math.max(0, 1 - Math.abs(guardResult.priceImpactPct) / 100)
+      : null
+
   const handleConnect = async (preferred: 'seeker' | 'mwa') => {
     setBusy(true)
     setErrorMessage(null)
@@ -721,7 +763,7 @@ export function PreTradeGuardSheet({
             <GlassCard style={styles.connectBox}>
               <Text style={styles.connectTitle}>Wallet Required to Sign</Text>
               <Text style={styles.connectHint}>
-                Connect Seeker or an MWA wallet to sign on Solana.
+                Connect Seeker or a mobile wallet to sign on Solana.
               </Text>
               <View style={styles.connectButtons}>
                 <GlassPill
@@ -748,7 +790,7 @@ export function PreTradeGuardSheet({
           ) : (
             <View style={styles.walletPill}>
               <Text style={styles.walletPillText}>
-                Connected: {shortenAddress(String(wallet.account?.address ?? ''))} ({transportLabel}) • Cluster: {clusterLabel}
+                Connected: {shortenAddress(String(wallet.account?.address ?? ''))} ({transportLabel}) • {clusterLabel}
               </Text>
             </View>
           )}
@@ -887,7 +929,7 @@ export function PreTradeGuardSheet({
                 Sell {symbol} -&gt; {outputLabel} • Mainnet Safe Sell
               </Text>
               <Text style={styles.panelDesc} numberOfLines={2}>
-                Verifies Jupiter exit quote vs CoinGecko spot • Blocks &gt;300 bps or &gt;5% impact.
+                Checks live Jupiter quote vs CoinGecko spot • Blocks &gt;3.0% spread or &gt;5% impact.
               </Text>
 
               <View style={styles.outputRow}>
@@ -938,25 +980,43 @@ export function PreTradeGuardSheet({
                     ? tokenBalanceLoading
                       ? `Checking ${symbol} balance...`
                       : tokenBalance !== null
-                        ? `Wallet Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}`
+                        ? `Wallet: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0 ? ` (~${formatUsd(tokenBalance * priceUsd)})` : ''}`
                         : `Wallet Balance: unavailable (${symbol})`
                     : `Exit Sizing (${symbol})`}
                 </Text>
               </View>
 
               <View style={styles.sizePresetRow}>
-                {SELL_SIZE_PRESETS.map((preset) => (
-                  <GlassPill
-                    key={preset.testID}
-                    testID={preset.testID}
-                    tone="neutral"
-                    disabled={busy}
-                    onPress={() => handleApplySellPreset(preset.pct)}
-                    style={styles.sizePresetPill}
-                  >
-                    <Text style={styles.sizePresetText}>{preset.label}</Text>
-                  </GlassPill>
-                ))}
+                {SELL_SIZE_PRESETS.map((preset) => {
+                  const presetMatches =
+                    tokenBalance !== null &&
+                    tokenBalance > 0 &&
+                    amountInput.trim() ===
+                      formatTokenQuantityInput(
+                        preset.pct >= 1 ? tokenBalance : tokenBalance * preset.pct,
+                        sellDecimals,
+                      )
+                  return (
+                    <GlassPill
+                      key={preset.testID}
+                      testID={preset.testID}
+                      tone={presetMatches ? 'accent' : 'neutral'}
+                      active={presetMatches}
+                      disabled={busy}
+                      onPress={() => handleApplySellPreset(preset.pct)}
+                      style={styles.sizePresetPill}
+                    >
+                      <Text
+                        style={[
+                          styles.sizePresetText,
+                          presetMatches ? styles.sizePresetTextActive : undefined,
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </GlassPill>
+                  )
+                })}
               </View>
 
               {quoteSizeNote ? (
@@ -981,6 +1041,14 @@ export function PreTradeGuardSheet({
                 />
               </View>
 
+              <Text testID="sell-estimated-usd" style={styles.estimatedUsdText}>
+                {estimatedNetProceedsUsd !== null
+                  ? `Est. Net Proceeds: ~${formatUsd(estimatedNetProceedsUsd)} in ${outputLabel}`
+                  : estimatedGrossUsd !== null
+                    ? `Est. Sell Value: ~${formatUsd(estimatedGrossUsd)} -> ${outputLabel}`
+                    : `Enter a ${symbol} amount to preview ${outputLabel} exit.`}
+              </Text>
+
               <GlassPill
                 testID="run-trade-guard-button"
                 tone="neutral"
@@ -989,7 +1057,7 @@ export function PreTradeGuardSheet({
                 style={styles.fullPill}
               >
                 <Text style={styles.secondaryBtnText}>
-                  {busy ? 'Checking Exit Spread...' : 'Check Pre-Trade Price Guard'}
+                  {busy ? 'Checking Exit Quote...' : 'Check Exit Quote & Guard'}
                 </Text>
               </GlassPill>
 
@@ -1005,25 +1073,29 @@ export function PreTradeGuardSheet({
                   ]}
                 >
                   <View style={styles.guardHeader}>
-                    <Text style={[styles.guardBadge, { color: guardPalette.fg }]}>
-                      GUARD: {guardResult.severity}
-                    </Text>
+                    <View
+                      testID="trade-guard-severity-pill"
+                      style={[
+                        styles.guardSeverityPill,
+                        { backgroundColor: guardPalette.bg, borderColor: guardPalette.border },
+                      ]}
+                    >
+                      <Text style={[styles.guardBadge, { color: guardPalette.fg }]}>
+                        {guardResult.severity}
+                      </Text>
+                    </View>
                     <Text style={styles.guardMetric}>
-                      Deviation:{' '}
-                      {guardResult.deviationBps !== null
-                        ? `${guardResult.deviationBps} bps`
-                        : '--'}
+                      {`Spread: ${guardResult.deviationBps !== null ? `${(guardResult.deviationBps / 100).toFixed(2)}%` : '--'} · Impact: ${guardResult.priceImpactPct !== null ? `${guardResult.priceImpactPct.toFixed(2)}%` : '--'}`}
                     </Text>
                   </View>
+                  {estimatedNetProceedsUsd !== null ? (
+                    <Text testID="trade-guard-net-proceeds" style={styles.guardProceedsText}>
+                      {`Est. Receive: ~${formatUsd(estimatedNetProceedsUsd)} (${outputLabel})`}
+                    </Text>
+                  ) : null}
                   <Text style={styles.guardDetail}>
-                    CoinGecko Spot: {formatUsd(guardResult.coingeckoPriceUsd)} • Jupiter Implied:{' '}
+                    CoinGecko Spot: {formatUsd(guardResult.coingeckoPriceUsd)} • Jupiter Route:{' '}
                     {formatUsd(guardResult.jupiterImpliedPriceUsd)}
-                  </Text>
-                  <Text style={styles.guardDetail}>
-                    Est. Impact:{' '}
-                    {guardResult.priceImpactPct !== null
-                      ? `${guardResult.priceImpactPct.toFixed(2)}%`
-                      : '--'}
                   </Text>
                   {guardResult.reasons.map((r, i) => (
                     <Text key={`${i}-${r}`} style={styles.guardReason}>
@@ -1050,7 +1122,7 @@ export function PreTradeGuardSheet({
                     {overrideWarn ? <Text style={styles.checkmark}>✓</Text> : null}
                   </View>
                   <Text style={styles.overrideText}>
-                    Override & Sell Anyway (acknowledge moderate spread warning)
+                    Sell anyway (accept moderate spread warning)
                   </Text>
                 </SpringPressable>
               ) : null}
@@ -1065,7 +1137,7 @@ export function PreTradeGuardSheet({
               >
                 <Text style={isBlocked ? styles.dangerBtnText : styles.accentBtnText}>
                   {isBlocked
-                    ? 'Blocked by Price Guard (>300 bps)'
+                    ? 'Blocked by Price Guard (>3% spread)'
                     : busy
                       ? 'Building & Signing Sell...'
                       : `Sign & Sell ${symbol} -> ${outputLabel}`}
@@ -1258,6 +1330,16 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
+  sizePresetTextActive: {
+    color: SUNLIT_COLORS.accent,
+  },
+  estimatedUsdText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    textAlign: 'right',
+    ...TABULAR_NUMS_STYLE,
+  },
   quoteNoteText: {
     fontSize: 11,
     color: SUNLIT_COLORS.textSecondary,
@@ -1312,10 +1394,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+  },
+  guardSeverityPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
   },
   guardBadge: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  guardProceedsText: {
     fontSize: 13,
     fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
   },
   guardMetric: {
     fontSize: 12,

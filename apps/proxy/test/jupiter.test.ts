@@ -487,5 +487,114 @@ describe('jupiter pre-trade guard & swap service', () => {
         { fetchFn: sellFetch },
       ),
     ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
+
+    // Plain-English profit-first messages across SAFE, WARN, and BLOCK verdicts for Token -> USDC & Token -> SOL
+    expect(sellUsdcGuard.reasons[0]).toContain('Sell to USDC');
+    expect(sellUsdcGuard.reasons[0]).toContain('10 bps');
+    expect(sellUsdcGuard.reasons[0]).toContain('0.10%');
+
+    const warnUsdcGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '1000000000',
+      },
+      env,
+      { fetchFn: sellFetch },
+    );
+    expect(warnUsdcGuard.severity).toBe('WARN');
+    expect(warnUsdcGuard.reasons[0]).toContain('Sell to USDC');
+    expect(warnUsdcGuard.reasons[0]).toContain('250 bps');
+
+    const blockSolGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.SOL,
+        amountAtomic: '5000000000',
+      },
+      env,
+      { fetchFn: sellFetch },
+    );
+    expect(blockSolGuard.severity).toBe('BLOCK');
+    expect(blockSolGuard.reasons[0]).toContain('Sell to SOL');
+    expect(blockSolGuard.reasons[0]).toContain('2000 bps');
+  });
+
+  it('gracefully degrades computeExitRealityMultiSize when $25k or $5k/$25k routes throw timeout errors', async () => {
+    const partialTimeoutFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      const amount = parsed.searchParams.get('amount');
+      if (amount === '5000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '5000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '980000000', // 2% slippage
+          priceImpactPct: '0.02',
+        });
+      }
+      if (amount === '25000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '25000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '4500000000', // 10% slippage
+          priceImpactPct: '0.10',
+        });
+      }
+      throw new Error('AbortError: Jupiter $25k quote timed out');
+    };
+
+    const partial = await computeExitRealityMultiSize(
+      SAMPLE_MINTS.JUP,
+      0.2,
+      6,
+      env,
+      partialTimeoutFetch,
+    );
+    expect(ExitRealitySchema.safeParse(partial).success).toBe(true);
+    expect(partial.available).toBe(true);
+    expect(partial.exit1kUsd).toBe(980);
+    expect(partial.exit5kUsd).toBe(4500);
+    expect(partial.exit25kUsd).toBeNull();
+    expect(partial.exit25kSlippagePct).toBeNull();
+    expect(partial.liquidityCliffRatio).toBe(5);
+
+    const only1kFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      if (parsed.searchParams.get('amount') === '5000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '5000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '990000000',
+          priceImpactPct: '0.01',
+        });
+      }
+      throw new Error('timeout');
+    };
+
+    const only1k = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, only1kFetch);
+    expect(only1k.available).toBe(true);
+    expect(only1k.exit1kUsd).toBe(990);
+    expect(only1k.exit5kUsd).toBeNull();
+    expect(only1k.exit25kUsd).toBeNull();
+    expect(only1k.liquidityCliffRatio).toBeNull();
+  });
+
+  it('rejects zero, negative, non-integer, and u64-overflow amountAtomic in runTradeGuard', async () => {
+    const invalidAmounts = ['0', '-5', '1.5', 'abc', '18446744073709551616'];
+    for (const amountAtomic of invalidAmounts) {
+      await expect(
+        runTradeGuard(
+          {
+            inputMint: SAMPLE_MINTS.SOL,
+            outputMint: SAMPLE_MINTS.JUP,
+            amountAtomic,
+          },
+          env,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: 'INVALID_AMOUNT' });
+    }
   });
 });

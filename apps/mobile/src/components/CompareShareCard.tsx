@@ -145,8 +145,8 @@ export const CompareShareCard = React.forwardRef<React.ComponentRef<typeof View>
     return (
       <View ref={ref} collapsable={false} testID="compare-share-card" style={styles.canvas}>
         <View style={styles.headerRow}>
-          <Text style={styles.kicker}>TAPCHECK VS BATTLE</Text>
-          <Text style={styles.subKicker}>SOLANA RISK X-RAY</Text>
+          <Text style={styles.kicker}>HINDSIGHT COMPARE</Text>
+          <Text style={styles.subKicker}>SOLANA EXIT INTELLIGENCE</Text>
         </View>
 
         <View style={styles.matchupRow}>

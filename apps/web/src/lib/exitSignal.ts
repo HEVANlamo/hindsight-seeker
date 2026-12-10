@@ -1,5 +1,175 @@
 import { formatUsd } from './tokens';
 
+const SOLANA_MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const QUOTE_FALLBACK_MINTS = new Set([
+  'So11111111111111111111111111111111111111112',
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+]);
+
+function stripTrailingPunctuation(segment: string): string {
+  return segment.replace(/[?#&/.,;:!?)>\]}'"`]+$/g, '').trim();
+}
+
+function pickPreferredMintFromPair(pairSegment: string): string | null {
+  const parts = pairSegment.split(/[-_]/).map((p) => stripTrailingPunctuation(p));
+  const validMints = parts.filter((p) => isValidSolanaMint(p));
+  if (validMints.length === 0) {
+    return null;
+  }
+  const nonQuote = validMints.find((m) => !QUOTE_FALLBACK_MINTS.has(m));
+  return nonQuote ?? validMints[0];
+}
+
+function parseQueryParam(queryString: string, targetKey: string): string | null {
+  const pairs = queryString.split('&');
+  for (const pair of pairs) {
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = pair.slice(0, eqIdx).trim().toLowerCase();
+    if (key === targetKey.toLowerCase()) {
+      const rawVal = pair.slice(eqIdx + 1).trim();
+      try {
+        return decodeURIComponent(rawVal);
+      } catch {
+        return rawVal;
+      }
+    }
+  }
+  return null;
+}
+
+export function isValidSolanaMint(value: string): boolean {
+  return typeof value === 'string' && SOLANA_MINT_RE.test(value.trim());
+}
+
+/**
+ * Extracts a valid Base58 Solana mint from raw mint text, Solana Pay URIs,
+ * or Pump.fun / DexScreener / Birdeye / Jupiter / Solscan / GeckoTerminal URLs.
+ */
+export function extractSolanaMintFromInput(raw: string): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = stripTrailingPunctuation(raw.trim());
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  if (isValidSolanaMint(trimmed)) {
+    return trimmed;
+  }
+
+  const solanaUriMatch = trimmed.match(/solana:([^\s?#]+)(?:\?([^\s#]+))?/i);
+  if (solanaUriMatch) {
+    const recipient = stripTrailingPunctuation(solanaUriMatch[1] ?? '');
+    const query = solanaUriMatch[2] ?? '';
+    if (query) {
+      const splTokenRaw = parseQueryParam(query, 'spl-token');
+      const splToken = splTokenRaw ? stripTrailingPunctuation(splTokenRaw) : null;
+      if (splToken && isValidSolanaMint(splToken)) {
+        return splToken;
+      }
+    }
+    if (isValidSolanaMint(recipient)) {
+      return recipient;
+    }
+  }
+
+  const urlPatterns: Array<{ regex: RegExp; isPair?: boolean }> = [
+    { regex: /(?:https?:\/\/)?(?:www\.)?dexscreener\.com\/solana\/([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?birdeye\.so\/token\/([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?pump\.fun\/(?:coin\/)?([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?solscan\.io\/token\/([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?geckoterminal\.com\/solana\/(?:tokens|pools)\/([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?jup\.ag\/tokens\/([^\s/?#]+)/i },
+    { regex: /(?:https?:\/\/)?(?:www\.)?jup\.ag\/swap\/([^\s/?#]+)/i, isPair: true },
+  ];
+
+  for (const pattern of urlPatterns) {
+    const match = trimmed.match(pattern.regex);
+    if (match && match[1]) {
+      const candidate = stripTrailingPunctuation(match[1]);
+      if (pattern.isPair) {
+        const pairMint = pickPreferredMintFromPair(candidate);
+        if (pairMint) {
+          return pairMint;
+        }
+      } else if (isValidSolanaMint(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface TokenSearchItem {
+  mint: string;
+  symbol: string;
+  name: string;
+  priceUsd: number | null;
+  liquidityUsd: number | null;
+}
+
+export interface TokenSearchResponse {
+  query: string;
+  items: TokenSearchItem[];
+  updatedAt: string;
+  stale?: boolean;
+}
+
+export interface ModelAucBreakdown {
+  cnn: number;
+  lgbm: number;
+  analog: number;
+  ensemble: number;
+}
+
+export interface ModelPnlStrategyMetrics {
+  meanReturn24hPct: number;
+  stdReturn24hPct: number;
+  riskAdjRatio: number;
+  p10Return24hPct: number;
+  severeLoss5PctRate: number;
+  exitRatePct: number;
+}
+
+export interface ModelMetricsResponse {
+  version: string;
+  trainedAt: string;
+  datasetStats: {
+    poolsCount: number;
+    samplesTotal: number;
+    trainCount: number;
+    valCount: number;
+    testCount: number;
+    purgeGapHours: number;
+  } | null;
+  testMetrics: {
+    auc: {
+      drop4h: ModelAucBreakdown;
+      drop12h: ModelAucBreakdown;
+      drop24h: ModelAucBreakdown;
+      upside24h: ModelAucBreakdown;
+    };
+    brierUncalibrated: number;
+    brierCalibrated: number;
+    eceUncalibrated: number;
+    eceCalibrated: number;
+    baseDrop24hPct: number;
+    highConviction3of3Count: number;
+    highConviction3of3PrecisionPct: number;
+    pnlBacktest: {
+      testStates: number;
+      ensembleExitThreshold: number;
+      buyAndHold: ModelPnlStrategyMetrics;
+      rsiBaseline: ModelPnlStrategyMetrics;
+      ensembleExit: ModelPnlStrategyMetrics;
+    };
+  } | null;
+}
+
 export interface OhlcvCandle {
   timestamp: number;
   open: number;

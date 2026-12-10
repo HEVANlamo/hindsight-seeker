@@ -133,7 +133,7 @@ export async function fetchJsonWithBackoff<T>(
         method: 'GET',
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'TapCheck-Proxy/1.0 (+https://tapcheck.app)',
+          'User-Agent': 'Hindsight-Proxy/5.0',
           ...headers,
         },
       });
@@ -265,6 +265,134 @@ function mapPoolSummary(raw: any, targetMint: string, nowMs: number): PoolSummar
     h1Sells: toFiniteNumber(h1?.sells),
     baseTokenAddress: baseAddr,
     quoteTokenAddress: quoteAddr,
+  };
+}
+
+function computePoolBuyShare(buys: number | null, sells: number | null): number | null {
+  if (buys === null || sells === null) return null;
+  const total = buys + sells;
+  if (total <= 0) return null;
+  return Number((buys / total).toFixed(4));
+}
+
+function computePoolSellShare(buys: number | null, sells: number | null): number | null {
+  if (buys === null || sells === null) return null;
+  const total = buys + sells;
+  if (total <= 0) return null;
+  return sells / total;
+}
+
+/**
+ * Builds a DexFlowSummary from CoinGecko Pro / GeckoTerminal raw pool transaction windows
+ * (`m5`, `h1`, `h6`, `h24`) and reserve liquidity when DexScreener is rate-limited or unavailable.
+ */
+export function buildCoinGeckoDexFlowFallback(
+  rawPools: readonly any[],
+  pools: readonly PoolSummary[],
+): DexFlowSummary | null {
+  if (!Array.isArray(rawPools) || rawPools.length === 0) {
+    return null;
+  }
+
+  const seenAddresses = new Set<string>();
+  let crossPoolLiquidityUsd = 0;
+  let hasLiquidity = false;
+  let bestPrimaryAddress: string | null = null;
+  let bestReserve = -1;
+  let bestVolume24h = -1;
+
+  const totals = {
+    m5: { hasData: false, buys: 0, sells: 0 },
+    h1: { hasData: false, buys: 0, sells: 0 },
+    h6: { hasData: false, buys: 0, sells: 0 },
+    h24: { hasData: false, buys: 0, sells: 0 },
+  };
+  const windows = ['m5', 'h1', 'h6', 'h24'] as const;
+
+  for (const raw of rawPools) {
+    const attrs = raw?.attributes;
+    if (!attrs || typeof attrs !== 'object') continue;
+
+    const rawAddress =
+      typeof attrs.address === 'string'
+        ? attrs.address.trim()
+        : (extractAddressFromRelationshipId(raw?.id) ?? '');
+    if (rawAddress) {
+      if (seenAddresses.has(rawAddress)) continue;
+      seenAddresses.add(rawAddress);
+    }
+
+    const reserve = toFiniteNumber(attrs.reserve_in_usd);
+    if (reserve !== null && reserve >= 0) {
+      crossPoolLiquidityUsd += reserve;
+      hasLiquidity = true;
+    }
+
+    const vol24 = toFiniteNumber(attrs.volume_usd?.h24) ?? 0;
+    const poolReserve = reserve ?? 0;
+    if (
+      rawAddress &&
+      (poolReserve > bestReserve || (poolReserve === bestReserve && vol24 > bestVolume24h))
+    ) {
+      bestReserve = poolReserve;
+      bestVolume24h = vol24;
+      bestPrimaryAddress = rawAddress;
+    }
+
+    const txns = attrs.transactions;
+    if (!txns || typeof txns !== 'object') continue;
+
+    for (const win of windows) {
+      const entry = txns[win];
+      if (!entry || typeof entry !== 'object') continue;
+      const b = toFiniteNumber(entry.buys);
+      const s = toFiniteNumber(entry.sells);
+      if (b === null && s === null) continue;
+      totals[win].hasData = true;
+      totals[win].buys += Math.max(0, b ?? 0);
+      totals[win].sells += Math.max(0, s ?? 0);
+    }
+  }
+
+  if (!totals.m5.hasData && !totals.h1.hasData && !totals.h6.hasData && !totals.h24.hasData) {
+    return null;
+  }
+
+  const buys5m = totals.m5.hasData ? totals.m5.buys : null;
+  const sells5m = totals.m5.hasData ? totals.m5.sells : null;
+  const buys1h = totals.h1.hasData ? totals.h1.buys : null;
+  const sells1h = totals.h1.hasData ? totals.h1.sells : null;
+  const buys6h = totals.h6.hasData ? totals.h6.buys : null;
+  const sells6h = totals.h6.hasData ? totals.h6.sells : null;
+  const buys24h = totals.h24.hasData ? totals.h24.buys : null;
+  const sells24h = totals.h24.hasData ? totals.h24.sells : null;
+
+  const sellShare5m = computePoolSellShare(buys5m, sells5m);
+  const sellShare1h = computePoolSellShare(buys1h, sells1h);
+  const sellAccel5mVs1h =
+    sellShare5m !== null && sellShare1h !== null
+      ? Number((sellShare5m - sellShare1h).toFixed(4))
+      : null;
+
+  return {
+    available: true,
+    crossPoolLiquidityUsd: hasLiquidity ? Number(crossPoolLiquidityUsd.toFixed(2)) : null,
+    buys5m,
+    sells5m,
+    buys1h,
+    sells1h,
+    buys6h,
+    sells6h,
+    buys24h,
+    sells24h,
+    buySellRatio5m: computePoolBuyShare(buys5m, sells5m),
+    buySellRatio1h: computePoolBuyShare(buys1h, sells1h),
+    buySellRatio6h: computePoolBuyShare(buys6h, sells6h),
+    buySellRatio24h: computePoolBuyShare(buys24h, sells24h),
+    sellAccel5mVs1h,
+    paidBoostCount: 0,
+    paidPromotionFlag: false,
+    primaryPairAddress: pools[0]?.address ?? bestPrimaryAddress ?? null,
   };
 }
 
@@ -850,7 +978,7 @@ export async function getTokenAudit(
   const randomFn = opts.randomFn ?? defaultRandom;
   const httpOpts = { fetchFn, sleepFn, randomFn };
 
-  const cacheKey = `token_audit:v6:${mode}:${mint}`;
+  const cacheKey = `token_audit:v7:${mode}:${mint}`;
   const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV);
   if (cachedAudit) {
     return { ...cachedAudit, cached: true };
@@ -1258,6 +1386,13 @@ export async function getTokenAudit(
   );
 
   await Promise.all(poolExtrasPromises);
+
+  if (!dexFlow.available && rawPools.length > 0) {
+    const cgDexFlow = buildCoinGeckoDexFlowFallback(rawPools, pools);
+    if (cgDexFlow) {
+      dexFlow = cgDexFlow;
+    }
+  }
 
   const infoAttrs = infoRes.ok ? infoRes.data?.data?.attributes : null;
   const gtScore = toFiniteNumber(infoAttrs?.gt_score);

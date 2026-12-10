@@ -182,7 +182,7 @@ export function AlertsScreen({
     if (atFreeLimit) {
       setFormIsError(true)
       setFormMessage(
-        `Free tier allows up to ${maxRules} alerts. Verify Seeker SGT in Wallet Shield for unlimited alerts.`,
+        `Free tier allows up to ${maxRules} alerts. Verify Seeker SGT in Wallet & Seeker for unlimited alerts.`,
       )
       return
     }
@@ -236,10 +236,10 @@ export function AlertsScreen({
       await triggerLocalAlertNotification({
         mint,
         symbol,
-        body: `${symbol} alert triggered — tap to open Risk X-Ray.`,
+        body: `${symbol} alert triggered — tap to open Forecast.`,
       })
       setPushStatus(
-        `Scheduled test alert notification for ${symbol} (/xray?mint=${shortenAddress(mint)}).`,
+        `Scheduled test alert notification for ${symbol} (Forecast · ${shortenAddress(mint)}).`,
       )
     } catch {
       setPushStatus(`Notification preview ready for ${symbol}.`)
@@ -310,7 +310,7 @@ export function AlertsScreen({
           {atFreeLimit ? (
             <View testID="alert-limit-banner" style={styles.limitBanner}>
               <Text style={styles.limitText}>
-                Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet Shield to unlock unlimited alerts.
+                Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet & Seeker to unlock unlimited alerts.
               </Text>
             </View>
           ) : null}
@@ -330,7 +330,7 @@ export function AlertsScreen({
                     )
                   }
                 >
-                  <Text style={styles.openXrayLink}>Open in Risk X-Ray →</Text>
+                  <Text style={styles.openXrayLink}>Open in Forecast →</Text>
                 </SpringPressable>
               ) : null}
             </View>
@@ -412,7 +412,7 @@ export function AlertsScreen({
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
           title="Create Alert"
-          subtitle="Monitor price, liquidity, or TapCheck risk score"
+          subtitle="Monitor price, liquidity, or Hindsight risk score"
           testID="create-alert-sheet"
           maxHeightRatio={0.88}
         >
@@ -475,7 +475,7 @@ export function AlertsScreen({
             {atFreeLimit ? (
               <View testID="create-alert-limit-banner" style={styles.modalLimitBanner}>
                 <Text style={styles.limitText}>
-                  Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet Shield to unlock unlimited alerts.
+                  Free alert limit reached ({maxRules}/{maxRules}). Verify Seeker SGT in Wallet & Seeker to unlock unlimited alerts.
                 </Text>
               </View>
             ) : null}

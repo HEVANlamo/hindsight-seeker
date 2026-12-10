@@ -108,6 +108,76 @@ function sanitizePlainCopy(text: string): string {
     .replace(/\bDiamond Vault\b/gi, 'On-Chain Lock')
     .replace(/Hindsight #\d+/gi, 'Hindsight')
     .replace(/\bFake Wallet\b/gi, 'Wallet')
+    .replace(/\bTapCheck\b/gi, 'Hindsight')
+}
+
+function formatSignedPctShort(pct: number): string {
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`
+}
+
+function computeDeltaPct(levelUsd: number, spotUsd: number | null, fallbackPct: number): number {
+  if (spotUsd !== null && Number.isFinite(spotUsd) && spotUsd > 0) {
+    return ((levelUsd - spotUsd) / spotUsd) * 100
+  }
+  return fallbackPct
+}
+
+interface ResolvedLiveFlow {
+  buys5m: number | null
+  sells5m: number | null
+  buyShare5mPct: number | null
+  buys1h: number | null
+  sells1h: number | null
+  buyShare1hPct: number | null
+  sourceLabel: string
+}
+
+function computeBuySharePct(buys: number | null, sells: number | null): number | null {
+  if (buys === null && sells === null) return null
+  const b = buys ?? 0
+  const s = sells ?? 0
+  const total = b + s
+  return total > 0 ? Math.round((b / total) * 100) : null
+}
+
+function resolveLiveFlow(
+  dexFlow: TokenAuditResponse['dexFlow'],
+  primaryPool: TokenAuditResponse['primaryPool'],
+): ResolvedLiveFlow {
+  const has5m =
+    Boolean(dexFlow?.available) && (dexFlow?.buys5m !== null || dexFlow?.sells5m !== null)
+  const buys5m = has5m ? (dexFlow?.buys5m ?? 0) : null
+  const sells5m = has5m ? (dexFlow?.sells5m ?? 0) : null
+
+  const hasDex1h =
+    Boolean(dexFlow?.available) && (dexFlow?.buys1h !== null || dexFlow?.sells1h !== null)
+  const hasPool1h =
+    primaryPool !== null &&
+    primaryPool !== undefined &&
+    (primaryPool.h1Buys !== null || primaryPool.h1Sells !== null)
+
+  const buys1h = hasDex1h ? (dexFlow?.buys1h ?? 0) : hasPool1h ? (primaryPool?.h1Buys ?? 0) : null
+  const sells1h = hasDex1h
+    ? (dexFlow?.sells1h ?? 0)
+    : hasPool1h
+      ? (primaryPool?.h1Sells ?? 0)
+      : null
+
+  const sourceLabel = hasDex1h
+    ? 'DexScreener + CoinGecko'
+    : hasPool1h
+      ? 'CoinGecko Pro'
+      : 'CoinGecko Pro'
+
+  return {
+    buys5m,
+    sells5m,
+    buyShare5mPct: computeBuySharePct(buys5m, sells5m),
+    buys1h,
+    sells1h,
+    buyShare1hPct: computeBuySharePct(buys1h, sells1h),
+    sourceLabel,
+  }
 }
 
 function getActionMeta(action: EnsembleAction): {
@@ -592,9 +662,20 @@ export function ForecastScreen({
   const analogDroppedCount = forecast?.analogSummary
     ? Math.round((forecast.analogSummary.dropRatePct / 100) * analogSampleCount)
     : null
+  const analogMedian24h = forecast?.analogSummary?.medianReturn24hPct ?? null
+  const evaluatedSignals = activeAudit?.historicalProof?.available
+    ? activeAudit.historicalProof.evaluatedSignals
+    : 0
+  const correctSignals = activeAudit?.historicalProof?.available
+    ? activeAudit.historicalProof.correctSignals
+    : 0
   const tokenHitRate = activeAudit?.historicalProof?.available
     ? activeAudit.historicalProof.hitRatePct
     : null
+  const hasReliableTokenSample =
+    activeAudit?.historicalProof?.available === true &&
+    evaluatedSignals >= 5 &&
+    tokenHitRate !== null
 
   const exit1k = activeAudit?.exitReality?.available ? activeAudit.exitReality.exit1kUsd : null
   const exit1kSlip = activeAudit?.exitReality?.available
@@ -610,9 +691,27 @@ export function ForecastScreen({
   const exit25kSlip = activeAudit?.exitReality?.available
     ? (activeAudit.exitReality.exit25kSlippagePct ?? null)
     : null
+  const thin1kExit = exit1kSlip !== null && Math.abs(exit1kSlip) >= 2
 
   const rugCheck = activeAudit?.rugCheck
   const dexFlow = activeAudit?.dexFlow
+  const liveFlow = resolveLiveFlow(dexFlow, activeAudit?.primaryPool ?? null)
+
+  const tp1Usd = forecast?.takeProfitZone?.tp1Usd ?? null
+  const tp2Usd = forecast?.takeProfitZone?.tp2Usd ?? null
+  const slUsd = forecast?.stopLossZone?.slUsd ?? null
+  const tp1DeltaPct =
+    tp1Usd !== null
+      ? computeDeltaPct(tp1Usd, spotPrice, forecast?.takeProfitZone?.tp1Pct ?? 0)
+      : null
+  const tp2DeltaPct =
+    tp2Usd !== null
+      ? computeDeltaPct(tp2Usd, spotPrice, forecast?.takeProfitZone?.tp2Pct ?? 0)
+      : null
+  const slDeltaPct =
+    slUsd !== null
+      ? computeDeltaPct(slUsd, spotPrice, -(forecast?.stopLossZone?.slPct ?? 0))
+      : null
 
   return (
     <AmbientBackdrop>
@@ -838,15 +937,30 @@ export function ForecastScreen({
                         <Ionicons name="analytics" size={13} color={SUNLIT_COLORS.accent} />
                         <Text style={styles.agreementText}>{formatAgreementBadge(forecast)}</Text>
                       </View>
-                      {forecast.safetyCapApplied && forecast.safetyCapReason ? (
-                        <View testID="forecast-safety-cap-badge" style={styles.safetyCapBadge}>
-                          <Ionicons name="warning" size={12} color={SUNLIT_COLORS.dangerFg} />
-                          <Text style={styles.safetyCapText} numberOfLines={1}>
-                            {sanitizePlainCopy(forecast.safetyCapReason)}
-                          </Text>
-                        </View>
-                      ) : null}
                     </View>
+
+                    {forecast.safetyCapApplied ? (
+                      <View testID="forecast-safety-cap-banner" style={styles.safetyCapBanner}>
+                        <View style={styles.safetyCapBannerHeader}>
+                          <View testID="forecast-safety-cap-badge" style={styles.safetyCapBadge}>
+                            <Ionicons name="warning" size={12} color={SUNLIT_COLORS.dangerFg} />
+                            <Text style={styles.safetyCapBadgeTitle}>CONTRACT SAFETY OVERRIDE</Text>
+                          </View>
+                        </View>
+                        <Text testID="forecast-safety-cap-reason" style={styles.safetyCapReasonText}>
+                          {sanitizePlainCopy(
+                            forecast.safetyCapReason?.trim() ||
+                              'Critical contract or liquidity risk flagged.',
+                          )}
+                        </Text>
+                        <Text
+                          testID="forecast-safety-cap-distinction"
+                          style={styles.safetyCapDistinctionText}
+                        >
+                          {`Contract safety override — supersedes the 3-model technical votes (${formatAgreementBadge(forecast)}).`}
+                        </Text>
+                      </View>
+                    ) : null}
 
                     <View testID="forecast-horizons-row" style={styles.horizonsRow}>
                       <View style={styles.horizonChip}>
@@ -886,6 +1000,61 @@ export function ForecastScreen({
                     <Text testID="forecast-plain-summary" style={styles.plainSummary}>
                       {sanitizePlainCopy(forecast.plainSummary)}
                     </Text>
+
+                    {tp1Usd !== null || slUsd !== null ? (
+                      <View testID="forecast-exit-levels-strip" style={styles.exitLevelsStrip}>
+                        {tp1Usd !== null && tp1DeltaPct !== null ? (
+                          <SpringPressable
+                            testID="forecast-level-tp1"
+                            haptic={false}
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setManualTarget({ mint: selectedMint, priceUsd: tp1Usd })
+                              void triggerSelectionHaptic()
+                            }}
+                            style={[styles.exitLevelPill, styles.exitLevelPillTp]}
+                          >
+                            <Text style={styles.exitLevelTextTp}>
+                              {`TP1 ${formatUsd(tp1Usd)} (${formatSignedPctShort(tp1DeltaPct)})`}
+                            </Text>
+                          </SpringPressable>
+                        ) : null}
+
+                        {tp2Usd !== null && tp2DeltaPct !== null ? (
+                          <SpringPressable
+                            testID="forecast-level-tp2"
+                            haptic={false}
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setManualTarget({ mint: selectedMint, priceUsd: tp2Usd })
+                              void triggerSelectionHaptic()
+                            }}
+                            style={[styles.exitLevelPill, styles.exitLevelPillTp]}
+                          >
+                            <Text style={styles.exitLevelTextTp}>
+                              {`TP2 ${formatUsd(tp2Usd)} (${formatSignedPctShort(tp2DeltaPct)})`}
+                            </Text>
+                          </SpringPressable>
+                        ) : null}
+
+                        {slUsd !== null && slDeltaPct !== null ? (
+                          <SpringPressable
+                            testID="forecast-level-sl"
+                            haptic={false}
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setManualTarget({ mint: selectedMint, priceUsd: slUsd })
+                              void triggerSelectionHaptic()
+                            }}
+                            style={[styles.exitLevelPill, styles.exitLevelPillSl]}
+                          >
+                            <Text style={styles.exitLevelTextSl}>
+                              {`SL ${formatUsd(slUsd)} (${formatSignedPctShort(slDeltaPct)})`}
+                            </Text>
+                          </SpringPressable>
+                        ) : null}
+                      </View>
+                    ) : null}
                   </>
                 ) : null}
 
@@ -966,8 +1135,32 @@ export function ForecastScreen({
                   onPress={() => setGuardSheetOpen(true)}
                   style={styles.sellNowBtn}
                 >
-                  <Ionicons name="swap-horizontal" size={17} color="#FFFFFF" />
-                  <Text style={styles.sellNowBtnText}>Sell Now (Jupiter Guard)</Text>
+                  <View style={styles.sellNowLeft}>
+                    <Ionicons name="swap-horizontal" size={17} color="#FFFFFF" />
+                    <Text style={styles.sellNowBtnText}>Sell Now</Text>
+                  </View>
+                  {exit1k !== null ? (
+                    <View
+                      testID="forecast-sell-net-keep"
+                      style={[
+                        styles.sellNetKeepPill,
+                        thin1kExit ? styles.sellNetKeepPillWarn : undefined,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.sellNetKeepText,
+                          thin1kExit ? styles.sellNetKeepTextWarn : undefined,
+                        ]}
+                      >
+                        {`~${formatUsd(exit1k)} kept / $1k`}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={styles.sellNetKeepPill}>
+                      <Text style={styles.sellNetKeepText}>Jupiter Guard</Text>
+                    </View>
+                  )}
                 </SpringPressable>
 
                 <SpringPressable
@@ -998,13 +1191,29 @@ export function ForecastScreen({
                         color={SUNLIT_COLORS.textSecondary}
                       />
                     </View>
-                    <Text style={styles.proofPrimaryLine}>
-                      {`${tokenHitRate !== null ? `${Math.round(tokenHitRate)}%` : '--'} hit rate on this coin · ${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} similar setups dropped`}
+                    <Text testID="proof-analogs-headline" style={styles.proofPrimaryLine}>
+                      {hasReliableTokenSample
+                        ? `${Math.round(tokenHitRate)}% hit rate on this coin · ${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} similar setups dropped`
+                        : forecast?.analogSummary
+                          ? `Top-${analogSampleCount} similar setups: median ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'}, ${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped`
+                          : `Collecting historical setups for ${formatTicker(symbol)}`}
+                    </Text>
+                    <Text testID="proof-analogs-subline" style={styles.proofSubLine}>
+                      {hasReliableTokenSample
+                        ? `${correctSignals}/${evaluatedSignals} coin checks${analogMedian24h !== null ? ` · Top-${analogSampleCount} median 24h: ${formatSignedPctShort(analogMedian24h)}` : ''}`
+                        : evaluatedSignals > 0
+                          ? `${correctSignals}/${evaluatedSignals} coin ${evaluatedSignals === 1 ? 'check' : 'checks'} so far (needs 5+ for coin hit rate)`
+                          : `0 coin checks so far · backed by Top-${analogSampleCount} Solana analogs`}
                     </Text>
                   </SpringPressable>
 
                   {analogsExpanded ? (
                     <View testID="proof-analogs-expanded" style={styles.expandedBlock}>
+                      {forecast?.safetyCapApplied ? (
+                        <Text style={styles.safetyOverrideNote}>
+                          Technical model votes (overridden by contract safety cap):
+                        </Text>
+                      ) : null}
                       {forecast?.modelBreakdown ? (
                         <View style={styles.modelBreakdownRow}>
                           <Text style={styles.modelItem}>
@@ -1149,18 +1358,57 @@ export function ForecastScreen({
                 {/* 4. Live Flow (DexScreener + CoinGecko) */}
                 <GlassCard testID="proof-tile-flow" style={styles.proofTile}>
                   <View style={styles.proofTileHeader}>
-                    <Text style={styles.proofTileTitle}>Live Flow (DexScreener + CoinGecko)</Text>
-                    {dexFlow?.paidPromotionFlag ? (
-                      <View testID="proof-paid-boost-badge" style={styles.paidBoostBadge}>
-                        <Text style={styles.paidBoostText}>Paid Boost</Text>
-                      </View>
-                    ) : null}
+                    <Text style={styles.proofTileTitle}>Live Flow</Text>
+                    <View style={styles.flowBadgesRow}>
+                      {liveFlow.buyShare1hPct !== null ? (
+                        <View
+                          testID="proof-flow-buy-share"
+                          style={[
+                            styles.flowShareBadge,
+                            {
+                              backgroundColor:
+                                liveFlow.buyShare1hPct >= 55
+                                  ? SUNLIT_COLORS.safeBg
+                                  : liveFlow.buyShare1hPct <= 45
+                                    ? SUNLIT_COLORS.dangerBg
+                                    : SUNLIT_COLORS.recessedTrack,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.flowShareText,
+                              {
+                                color:
+                                  liveFlow.buyShare1hPct >= 55
+                                    ? SUNLIT_COLORS.safeFg
+                                    : liveFlow.buyShare1hPct <= 45
+                                      ? SUNLIT_COLORS.dangerFg
+                                      : SUNLIT_COLORS.textSecondary,
+                              },
+                            ]}
+                          >
+                            {`${liveFlow.buyShare1hPct}% Buys`}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {dexFlow?.paidPromotionFlag ? (
+                        <View testID="proof-paid-boost-badge" style={styles.paidBoostBadge}>
+                          <Text style={styles.paidBoostText}>Paid Boost</Text>
+                        </View>
+                      ) : null}
+                    </View>
                   </View>
 
-                  <Text style={styles.proofPrimaryLine}>
-                    {dexFlow?.available
-                      ? `5m: ${dexFlow.buys5m ?? 0}B / ${dexFlow.sells5m ?? 0}S · 1h: ${dexFlow.buys1h ?? 0}B / ${dexFlow.sells1h ?? 0}S`
-                      : `1h: ${activeAudit.primaryPool?.h1Buys ?? 0} Buys / ${activeAudit.primaryPool?.h1Sells ?? 0} Sells`}
+                  <Text testID="proof-flow-primary" style={styles.proofPrimaryLine}>
+                    {liveFlow.buys5m !== null && liveFlow.buys1h !== null
+                      ? `5m: ${liveFlow.buys5m}B / ${liveFlow.sells5m ?? 0}S${liveFlow.buyShare5mPct !== null ? ` (${liveFlow.buyShare5mPct}% buys)` : ''} · 1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S${liveFlow.buyShare1hPct !== null ? ` (${liveFlow.buyShare1hPct}% buys)` : ''}`
+                      : liveFlow.buys1h !== null
+                        ? `1h: ${liveFlow.buys1h} Buys / ${liveFlow.sells1h ?? 0} Sells${liveFlow.buyShare1hPct !== null ? ` · ${liveFlow.buyShare1hPct}% buy share` : ''}`
+                        : 'No recent DEX buys/sells reported in the last hour.'}
+                  </Text>
+                  <Text testID="proof-flow-subline" style={styles.proofSubLine}>
+                    {`${liveFlow.buyShare1hPct !== null ? (liveFlow.buyShare1hPct >= 55 ? 'Buyers leading' : liveFlow.buyShare1hPct <= 45 ? 'Sellers leading' : 'Balanced order flow') : 'Order flow'} · ${liveFlow.sourceLabel}`}
                   </Text>
                 </GlassCard>
               </View>
@@ -1532,21 +1780,46 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: SUNLIT_COLORS.accent,
   },
+  safetyCapBanner: {
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: 'rgba(220, 38, 38, 0.34)',
+    backgroundColor: SUNLIT_COLORS.dangerBg,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  safetyCapBannerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
   safetyCapBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
     borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.dangerBg,
-    maxWidth: '100%',
+    backgroundColor: 'rgba(255, 255, 255, 0.72)',
   },
-  safetyCapText: {
-    fontSize: 11,
-    fontWeight: '700',
+  safetyCapBadgeTitle: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
     color: SUNLIT_COLORS.dangerFg,
-    flexShrink: 1,
+  },
+  safetyCapReasonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 17,
+    color: SUNLIT_COLORS.dangerFg,
+  },
+  safetyCapDistinctionText: {
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 15,
+    color: SUNLIT_COLORS.textSecondary,
   },
   horizonsRow: {
     flexDirection: 'row',
@@ -1584,6 +1857,37 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     lineHeight: 19,
     color: SUNLIT_COLORS.textPrimary,
+  },
+  exitLevelsStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  exitLevelPill: {
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  exitLevelPillTp: {
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    borderColor: 'rgba(22, 163, 74, 0.34)',
+  },
+  exitLevelPillSl: {
+    backgroundColor: SUNLIT_COLORS.dangerBg,
+    borderColor: 'rgba(220, 38, 38, 0.34)',
+  },
+  exitLevelTextTp: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.safeFg,
+    ...TABULAR_NUMS_STYLE,
+  },
+  exitLevelTextSl: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.dangerFg,
+    ...TABULAR_NUMS_STYLE,
   },
   positionBlock: {
     gap: 8,
@@ -1646,14 +1950,38 @@ const styles = StyleSheet.create({
     backgroundColor: SUNLIT_COLORS.accent,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
     gap: 8,
     boxShadow: SUNLIT_SHADOWS.raised,
+  },
+  sellNowLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   sellNowBtnText: {
     fontSize: 14,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+  sellNetKeepPill: {
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  sellNetKeepPillWarn: {
+    backgroundColor: SUNLIT_COLORS.warnBg,
+  },
+  sellNetKeepText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    ...TABULAR_NUMS_STYLE,
+  },
+  sellNetKeepTextWarn: {
+    color: SUNLIT_COLORS.warnFg,
   },
   setAlertBtn: {
     minHeight: 44,
@@ -1797,6 +2125,26 @@ const styles = StyleSheet.create({
   safetyBadgeText: {
     fontSize: 10,
     fontWeight: '800',
+  },
+  safetyOverrideNote: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.dangerFg,
+  },
+  flowBadgesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  flowShareBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+  },
+  flowShareText: {
+    fontSize: 10,
+    fontWeight: '800',
+    ...TABULAR_NUMS_STYLE,
   },
   paidBoostBadge: {
     paddingHorizontal: 8,

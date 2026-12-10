@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import {
   SAMPLE_MINTS,
   TrackRecordResponseSchema,
+  sha256Hex as sharedSha256Hex,
   type TokenAuditResponse,
 } from '@tapcheck/shared';
 import { createApp, runScheduledMaintenance } from '../src/index';
@@ -13,12 +14,14 @@ import {
 } from '../src/services/alerts';
 import { clearMemoryCache } from '../src/services/cache';
 import {
+  WIF_MINT,
   clearTrackRecordMemoryStore,
   getTrackRecord,
   gradePendingPredictions,
   lockPrediction,
   lockScheduledPredictions,
   recordUserPrediction,
+  sha256Hex as trackRecordSha256Hex,
 } from '../src/services/trackRecord';
 import type { Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
@@ -222,7 +225,7 @@ describe('Track Record Ledger & Auto-Grading', () => {
     expect(second.trackRecord.totalLocked).toBe(1);
   });
 
-  it('lockScheduledPredictions locks JUP/BONK/SOL + top 2 Radar mints and enforces 4h dedup window', async () => {
+  it('lockScheduledPredictions locks SOL/JUP/BONK/WIF + top 2 Radar mints and enforces 4h dedup window', async () => {
     const kv = createMockKv();
     const env: Env = { TAPCHECK_KV: kv };
     let nowMs = Date.parse('2026-12-05T12:00:00.000Z');
@@ -353,13 +356,15 @@ describe('Track Record Ledger & Auto-Grading', () => {
       auditFn: mockAuditFn,
       radarFn: mockRadarFn,
     });
-    expect(firstLock.lockedCount).toBe(5);
+    expect(firstLock.lockedCount).toBe(6);
+    expect(auditedMints).toContain(SAMPLE_MINTS.SOL);
     expect(auditedMints).toContain(SAMPLE_MINTS.JUP);
     expect(auditedMints).toContain(SAMPLE_MINTS.BONK);
-    expect(auditedMints).toContain(SAMPLE_MINTS.SOL);
+    expect(auditedMints).toContain(WIF_MINT);
     expect(auditedMints).toContain(SAMPLE_MINTS.LONG_TAIL_SAMPLE);
+    expect(auditedMints).toContain(WALLET_B);
 
-    // 1 hour later (< 4h): should NOT re-lock any of the 5 mints
+    // 1 hour later (< 4h): should NOT re-lock any of the 6 mints
     nowMs += 3600_000;
     const secondLock = await lockScheduledPredictions(env, {
       nowFn: () => nowMs,
@@ -367,6 +372,112 @@ describe('Track Record Ledger & Auto-Grading', () => {
       radarFn: mockRadarFn,
     });
     expect(secondLock.lockedCount).toBe(0);
+  });
+
+  it('re-exports sha256Hex directly from @tapcheck/shared with identical output', () => {
+    expect(trackRecordSha256Hex).toBe(sharedSha256Hex);
+    expect(trackRecordSha256Hex('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+  });
+
+  it('excludes WAIT_NO_EDGE NEUTRAL grades from directional win rates and grades resiliently via batch lookup', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-02T00:00:00.000Z');
+
+    await lockPrediction(
+      {
+        mint: WIF_MINT,
+        symbol: 'WIF',
+        entryPriceUsd: 2.0,
+        action: 'WAIT_NO_EDGE',
+        dropProb4hPct: 50,
+        dropProb24hPct: 50,
+        upsideProb24hPct: 50,
+        agreementCount: 1,
+        convictionTier: 'LOW_NO_EDGE',
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    // Batch lookup returns WIF price directly from /simple/token_price/solana
+    const t24h = t0 + 24 * 3600_000 + 60_000;
+    const batchOnlyFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/simple/token_price/solana')) {
+        return jsonResponse({ [WIF_MINT]: { usd: 2.3 } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const neutralGraded = await gradePendingPredictions(env, {
+      fetchFn: batchOnlyFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => t24h,
+    });
+    expect(neutralGraded.graded4hCount).toBe(1);
+    expect(neutralGraded.graded24hCount).toBe(1);
+
+    const neutralOnlySummary = await getTrackRecord(env, {
+      nowFn: () => t24h,
+      autoSeedIfEmpty: false,
+    });
+    expect(neutralOnlySummary.totalLocked).toBe(1);
+    expect(neutralOnlySummary.graded4hCount).toBe(0);
+    expect(neutralOnlySummary.graded24hCount).toBe(0);
+    expect(neutralOnlySummary.winRate4hPct).toBeNull();
+    expect(neutralOnlySummary.winRate24hPct).toBeNull();
+    expect(neutralOnlySummary.overallWinRatePct).toBeNull();
+
+    // Add a directional HOLD HIT alongside NEUTRAL; only the directional entry enters the denominator
+    await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        entryPriceUsd: 100,
+        action: 'HOLD',
+        dropProb4hPct: 20,
+        dropProb24hPct: 25,
+        upsideProb24hPct: 75,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    // Partial failure: /simple/token_price/solana returns 500, fallback snapshot returns SOL price
+    const fallbackFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/simple/token_price/solana')) {
+        return jsonResponse({ error: 'rate limited' }, 500);
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+        return jsonResponse({ data: { attributes: { price_usd: '112', decimals: 9, symbol: 'SOL' } } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    await gradePendingPredictions(env, {
+      fetchFn: fallbackFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => t24h,
+    });
+
+    const mixedSummary = await getTrackRecord(env, {
+      nowFn: () => t24h,
+      autoSeedIfEmpty: false,
+    });
+    expect(mixedSummary.totalLocked).toBe(2);
+    expect(mixedSummary.graded4hCount).toBe(1);
+    expect(mixedSummary.graded24hCount).toBe(1);
+    expect(mixedSummary.hits4h).toBe(1);
+    expect(mixedSummary.hits24h).toBe(1);
+    expect(mixedSummary.winRate4hPct).toBe(100);
+    expect(mixedSummary.winRate24hPct).toBe(100);
+    expect(mixedSummary.overallWinRatePct).toBe(100);
   });
 });
 
@@ -443,7 +554,7 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(run1.skippedCooldownCount).toBe(0);
     expect(pushRequests).toHaveLength(1);
     expect(pushRequests[0].body.to).toBe(EXPO_TOKEN);
-    expect(pushRequests[0].body.title).toContain('JUP');
+    expect(pushRequests[0].body.title).toBe('Hindsight TP/SL Alert: JUP');
     expect(pushRequests[0].headers.get('Content-Type')).toBe('application/json');
 
     // 10 minutes later: still within 30m cooldown -> skipped!
@@ -548,5 +659,83 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(maint.alerts.status).toBe('fulfilled');
     expect(maint.graded.status).toBe('fulfilled');
     expect(maint.locked.status).toBe('fulfilled');
+  });
+
+  it('uses Hindsight Safety Score branding, ignores malformed KV rules, and clears DeviceNotRegistered tokens', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const nowMs = Date.parse('2026-12-06T12:00:00.000Z');
+    const pushPayloads: Array<{ title: string; body: string }> = [];
+
+    await registerPushToken(WALLET_A, EXPO_TOKEN, env);
+    await kv.put('alerts:active_wallets', JSON.stringify([WALLET_A, 'invalid-wallet']));
+    await kv.put(
+      `alerts:${WALLET_A}`,
+      JSON.stringify([
+        null,
+        { id: '', walletAddress: WALLET_A }, // malformed entry should be filtered out
+        {
+          id: 'rule-safety-1',
+          walletAddress: WALLET_A,
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          metric: 'risk_score',
+          condition: 'below',
+          threshold: 55,
+          active: true,
+          createdAt: '2026-12-06T11:00:00.000Z',
+          lastTriggeredAt: null,
+        },
+      ]),
+    );
+
+    const safetyFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({
+          data: { attributes: { name: 'Jupiter', symbol: 'JUP', decimals: 6, price_usd: '0.20' } },
+          included: [],
+        });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse({
+          data: { attributes: { gt_score: 30, mint_authority: 'yes', freeze_authority: 'yes' } },
+        });
+      }
+      if (url.includes('/ohlcv/hour') || url.includes('/trades')) {
+        return jsonResponse({ data: [] });
+      }
+      if (url.includes('/swap/v1/quote') || url.includes('solana.com')) {
+        return jsonResponse({}, 404);
+      }
+      if (url === 'https://exp.host/--/api/v2/push/send') {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { title: string; body: string };
+        pushPayloads.push(parsed);
+        return jsonResponse({
+          data: {
+            status: 'error',
+            message: 'not registered',
+            details: { error: 'DeviceNotRegistered' },
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const evalRes = await evaluateActiveAlertsAndPush(env, {
+      fetchFn: safetyFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+
+    expect(evalRes.evaluatedRules).toBe(1);
+    expect(evalRes.triggeredCount).toBe(1);
+    expect(evalRes.sentPushCount).toBe(0);
+    expect(evalRes.errors.some((e) => e.includes('DeviceNotRegistered'))).toBe(true);
+    expect(pushPayloads).toHaveLength(1);
+    expect(pushPayloads[0].title).toBe('Hindsight Safety Alert: JUP');
+    expect(pushPayloads[0].body).toContain('Safety Score');
+    expect(pushPayloads[0].body).not.toContain('Pocket Risk Score');
+    expect(await kv.get(`push_token:${WALLET_A}`)).toBeNull();
   });
 });

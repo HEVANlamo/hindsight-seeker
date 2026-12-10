@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PositionPlanSchema,
+  SAMPLE_MINTS,
   extractEnsembleFeatures,
   getDefaultEnsembleArtifacts,
   inferEnsembleFromFeatures,
@@ -260,28 +262,235 @@ describe('exitEnsemble pure TS engine', () => {
     expect(thinPoolForecast.action).not.toBe('HOLD');
   });
 
-  it('computes positionPlan accurately for 1-tap presets (-20%, Even, +50%, 2x, Custom)', () => {
+  it('computes positionPlan accurately for 1-tap presets (-20%, Even, +50%, 2x, Custom) with suggestedSellPct and riskRewardRatio', () => {
     const candles = makeHourlySeries(80, 1.0, 0.001);
-    const forecast = runEnsembleExitForecast({
-      mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+    const logit = (p: number) => Math.log(p / (1 - p));
+
+    // Bullish HOLD fixture (drop24 = 25%, upside24 = 62%)
+    const holdFixture = makeFixtureArtifacts();
+    holdFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.15), temp: 1 };
+    holdFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.2), temp: 1 };
+    holdFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.25), temp: 1 };
+    holdFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.62), temp: 1 };
+
+    const holdForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
       currentPriceUsd: 2.0,
       candlesHourly: candles,
-      artifacts: makeFixtureArtifacts(),
+      artifacts: holdFixture,
     });
+    expect(holdForecast.action).toBe('HOLD');
 
-    const p2x = positionPlan(forecast, 2.0, 1.0, '2x');
-    expect(p2x.unrealizedPnlPct).toBe(100);
-    expect(p2x.presetLabel).toBe('2x');
-    expect(p2x.tp1Usd!).toBeGreaterThan(2.0);
-    expect(p2x.slUsd!).toBeLessThan(2.0);
-
-    const pLoss = positionPlan(forecast, 2.0, 2.5, '-20%');
-    expect(pLoss.unrealizedPnlPct).toBe(-20);
-    expect(pLoss.presetLabel).toBe('-20%');
-
-    const pEven = positionPlan(forecast, 2.0, 2.0);
+    const pEven = positionPlan(holdForecast, 2.0, 2.0);
     expect(pEven.unrealizedPnlPct).toBe(0);
     expect(pEven.presetLabel).toBe('Even');
+    expect(pEven.suggestedSellPct).toBe(0);
+    expect(pEven.riskRewardRatio).toBeGreaterThan(0);
+    expect(PositionPlanSchema.safeParse(pEven).success).toBe(true);
+
+    const pPlus50 = positionPlan(holdForecast, 2.0, 2.0 / 1.5, '+50%');
+    expect(pPlus50.unrealizedPnlPct).toBe(50);
+    expect(pPlus50.presetLabel).toBe('+50%');
+    expect(pPlus50.slUsd!).toBeGreaterThanOrEqual(Number(((2.0 / 1.5) * 1.15).toFixed(6)) - 1e-6);
+    expect(pPlus50.riskRewardRatio).toBeGreaterThan(0);
+    expect(PositionPlanSchema.safeParse(pPlus50).success).toBe(true);
+
+    // Bearish STOP_LOSS_RISK fixture (drop24 = 72%, drop4 = 60%, upside24 = 22%)
+    const bearishFixture = makeFixtureArtifacts();
+    bearishFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.6), temp: 1 };
+    bearishFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.66), temp: 1 };
+    bearishFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.72), temp: 1 };
+    bearishFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.22), temp: 1 };
+
+    const bearishForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      artifacts: bearishFixture,
+    });
+    expect(bearishForecast.action).toBe('STOP_LOSS_RISK');
+
+    const pLoss = positionPlan(bearishForecast, 2.0, 2.5, '-20%');
+    expect(pLoss.unrealizedPnlPct).toBe(-20);
+    expect(pLoss.presetLabel).toBe('-20%');
+    expect(pLoss.recommendation).toBe('STOP_LOSS_RISK');
+    expect(pLoss.suggestedSellPct).toBe(100);
+    expect(pLoss.riskRewardRatio).toBeGreaterThan(0);
+    expect(pLoss.plainSummary).not.toMatch(/\b(drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit)\b/i);
+    expect(PositionPlanSchema.safeParse(pLoss).success).toBe(true);
+
+    const p2x = positionPlan(bearishForecast, 2.0, 1.0, '2x');
+    expect(p2x.unrealizedPnlPct).toBe(100);
+    expect(p2x.presetLabel).toBe('2x');
+    expect(p2x.recommendation).toBe('TAKE_PROFIT');
+    expect(p2x.suggestedSellPct).toBe(50);
+    expect(p2x.tp1Usd!).toBeGreaterThan(2.0);
+    expect(p2x.slUsd!).toBeLessThan(2.0);
+    expect(p2x.riskRewardRatio).toBe(
+      Number(((p2x.tp1Usd! - 2.0) / (2.0 - p2x.slUsd!)).toFixed(2)),
+    );
+    expect(p2x.plainSummary).toContain('Lock 50%');
+    expect(p2x.plainSummary).not.toMatch(/\b(drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit)\b/i);
+    expect(PositionPlanSchema.safeParse(p2x).success).toBe(true);
+  });
+
+  it('emits WAIT_NO_EDGE (never HOLD) on low-drop + low-upside chop and avoids false HOLD spam in causal proof', () => {
+    const candles = makeHourlySeries(140, 1.0, 0.001);
+    const logit = (p: number) => Math.log(p / (1 - p));
+
+    // Mimic WIF/BONK low-conviction chop: drop24 = 17.1%, upside24 = 15.3%
+    const chopFixture = makeFixtureArtifacts();
+    chopFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.12), temp: 1 };
+    chopFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.15), temp: 1 };
+    chopFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.171), temp: 1 };
+    chopFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.153), temp: 1 };
+
+    const chopForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: chopFixture,
+    });
+    expect(chopForecast.available).toBe(true);
+    expect(chopForecast.action).toBe('WAIT_NO_EDGE');
+    expect(chopForecast.modelBreakdown?.convictionTier).toBe('LOW_NO_EDGE');
+    expect(chopForecast.plainSummary).toContain('Low-conviction chop');
+
+    const proof = runTokenCausalProof(candles, {
+      mint: SAMPLE_MINTS.BONK,
+      artifacts: chopFixture,
+    });
+    expect(proof.available).toBe(false);
+    expect(proof.evaluatedSignals).toBe(0);
+    expect(proof.unavailableReason).toBe('NO_DIRECTIONAL_SIGNALS_IN_WINDOW');
+
+    // Two-way split (drop24 = 55%, upside24 = 55%) must also stay WAIT_NO_EDGE
+    const splitFixture = makeFixtureArtifacts();
+    splitFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.25), temp: 1 };
+    splitFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.4), temp: 1 };
+    splitFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.55), temp: 1 };
+    splitFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.55), temp: 1 };
+
+    const splitForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: splitFixture,
+    });
+    expect(splitForecast.action).toBe('WAIT_NO_EDGE');
+    expect(splitForecast.modelBreakdown?.convictionTier).toBe('LOW_NO_EDGE');
+  });
+
+  it('updates modelBreakdown.agreementLabel and convictionTier coherently when safetyCapApplied triggers', () => {
+    const candles = makeHourlySeries(80, 1.5, 0.005);
+    const logit = (p: number) => Math.log(p / (1 - p));
+    const bullishFixture = makeFixtureArtifacts();
+    // Make all 3 sub-models < 50% drop (would otherwise say "3/3 signals see steady support")
+    bullishFixture.cnn.head.weight = bullishFixture.cnn.head.weight.map(() =>
+      Array.from({ length: 48 }, () => 0),
+    );
+    bullishFixture.cnn.head.bias = [-2, -2, -2, 2, 0.08, 0.05];
+    bullishFixture.lgbm.heads.drop24h = { baseScore: -2, trees: [[[-1, 0, 0, 0]]] };
+    bullishFixture.analog.states = bullishFixture.analog.states.map((s) => ({
+      ...s,
+      r24: 15,
+      md24: -10,
+      mg24: 60,
+    }));
+    bullishFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.15), temp: 1 };
+    bullishFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.2), temp: 1 };
+    bullishFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.25), temp: 1 };
+    bullishFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.68), temp: 1 };
+
+    const clean = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: bullishFixture,
+    });
+    expect(clean.action).toBe('HOLD');
+    expect(clean.modelBreakdown?.agreementLabel).toBe('3/3 signals see steady support');
+
+    const capped = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 3000,
+        rugScoreNormalized: 0.9,
+        lpLockedPct: 50,
+        lpBurned: false,
+        mintAuthorityActive: true,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: true,
+        topRiskFlags: ['Mint authority active'],
+      },
+      artifacts: bullishFixture,
+    });
+    expect(capped.safetyCapApplied).toBe(true);
+    expect(capped.action).toBe('STOP_LOSS_RISK');
+    expect(capped.modelBreakdown?.agreementLabel).toBe(
+      'Safety override — contract/LP risk detected',
+    );
+    expect(capped.modelBreakdown?.agreementLabel).not.toContain('steady support');
+    expect(capped.modelBreakdown?.convictionTier).toBe('HIGH');
+  });
+
+  it('never false-triggers unlockedLpRisk on Wrapped SOL or clean deep-liquidity tokens', () => {
+    const candles = makeHourlySeries(80, 150, 0.002);
+    const logit = (p: number) => Math.log(p / (1 - p));
+    const fixture = makeFixtureArtifacts();
+    fixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.28), temp: 1 };
+    fixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.6), temp: 1 };
+
+    const wrappedSolForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.SOL,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.SOL,
+        rugScore: 1500,
+        rugScoreNormalized: 0.4,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: false,
+        topRiskFlags: [],
+      },
+      liquidityUsd: null,
+      artifacts: fixture,
+    });
+    expect(wrappedSolForecast.safetyCapApplied).toBe(false);
+    expect(wrappedSolForecast.action).toBe('HOLD');
+
+    const deepCleanForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 400,
+        rugScoreNormalized: 0.35,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: false,
+        topRiskFlags: [],
+      },
+      liquidityUsd: 2_500_000,
+      artifacts: fixture,
+    });
+    expect(deepCleanForecast.safetyCapApplied).toBe(false);
+    expect(deepCleanForecast.action).toBe('HOLD');
   });
 
   it('steps runTokenCausalProof causally every 4h with zero lookahead', () => {

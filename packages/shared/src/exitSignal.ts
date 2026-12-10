@@ -118,22 +118,22 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
     verdict = 'THIN_LIQUIDITY_EXIT';
     shortBadge = 'SPLIT SELL';
     headline = 'Thin Pool — Split Your Sell';
-    reason = `Price is at ${rangePositionPct}% of its 24h range in thin liquidity ${keepPhrase}.`;
+    reason = `Thin pool at ${rangePositionPct}% of today's range (${keepPhrase}) — split your sell into smaller clips to protect proceeds.`;
   } else if (rangePositionPct >= 75) {
     verdict = 'TAKE_PROFIT_ZONE';
     shortBadge = 'SELL ZONE';
     headline = 'Good Zone to Take Profit';
-    reason = `Price is at ${rangePositionPct}% of its 24h range near the peak ${keepPhrase}.`;
+    reason = `Near today's high (${rangePositionPct}% of 24h range, ${keepPhrase}) — strong spot to lock in profit or trim size.`;
   } else if (rangePositionPct <= 25) {
     verdict = 'HOLD_NEAR_DIP';
     shortBadge = 'HOLD DIP';
     headline = "Hold — Near Today's Low";
-    reason = `Price is at ${rangePositionPct}% of its 24h range near today's dip ${keepPhrase}.`;
+    reason = `Near today's low (${rangePositionPct}% of 24h range, ${keepPhrase}) — hold for a bounce or guard below your stop.`;
   } else {
     verdict = 'BALANCED_HOLD';
     shortBadge = 'SET TARGET';
     headline = 'Balanced — Set Your Sell Target';
-    reason = `Price is at ${rangePositionPct}% of its 24h range ${keepPhrase}.`;
+    reason = `Mid-range at ${rangePositionPct}% of today's range (${keepPhrase}) — wait for a cleaner setup or set TP/SL alerts.`;
   }
 
   return {

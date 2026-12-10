@@ -178,6 +178,9 @@ export function DraggableTargetChart({
     lastPoint,
     tpZoneRect,
     slZoneRect,
+    validTp1,
+    validTp2,
+    validSl,
     usableWidth,
   } = useMemo(() => {
     if (!hasCandles || spotPrice <= 0) {
@@ -191,15 +194,18 @@ export function DraggableTargetChart({
         lastPoint: null as { x: number; y: number } | null,
         tpZoneRect: null as { y: number; height: number } | null,
         slZoneRect: null as { y: number; height: number } | null,
+        validTp1: null as number | null,
+        validTp2: null as number | null,
+        validSl: null as number | null,
         usableWidth: Math.max(40, chartWidth - PAD_HORIZONTAL * 2),
       }
     }
 
-    const validTp1 =
+    const nextValidTp1 =
       typeof tp1Usd === 'number' && Number.isFinite(tp1Usd) && tp1Usd > 0 ? tp1Usd : null
-    const validTp2 =
+    const nextValidTp2 =
       typeof tp2Usd === 'number' && Number.isFinite(tp2Usd) && tp2Usd > 0 ? tp2Usd : null
-    const validSl =
+    const nextValidSl =
       typeof slUsd === 'number' && Number.isFinite(slUsd) && slUsd > 0 ? slUsd : null
 
     const clampZone = (p: number) => Math.max(spotPrice * 0.55, Math.min(spotPrice * 1.75, p))
@@ -207,13 +213,13 @@ export function DraggableTargetChart({
     const rawMin = Math.min(
       ...closes,
       spotPrice,
-      ...(validSl !== null ? [clampZone(validSl)] : []),
+      ...(nextValidSl !== null ? [clampZone(nextValidSl)] : []),
     )
     const rawMax = Math.max(
       ...closes,
       spotPrice,
-      ...(validTp1 !== null ? [clampZone(validTp1)] : []),
-      ...(validTp2 !== null ? [clampZone(validTp2)] : []),
+      ...(nextValidTp1 !== null ? [clampZone(nextValidTp1)] : []),
+      ...(nextValidTp2 !== null ? [clampZone(nextValidTp2)] : []),
     )
     const computedMin = rawMin * 0.85
     const computedMax = rawMax * 1.15
@@ -238,21 +244,21 @@ export function DraggableTargetChart({
     const last = points[points.length - 1]
 
     let nextTpZoneRect: { y: number; height: number } | null = null
-    if (validTp1 !== null) {
-      const tpHighPrice = Math.max(validTp1, validTp2 ?? validTp1 * 1.04)
-      const tp1Y = priceToPlotY(validTp1, computedMin, computedMax)
+    if (nextValidTp1 !== null) {
+      const tpHighPrice = Math.max(nextValidTp1, nextValidTp2 ?? nextValidTp1 * 1.04)
+      const tp1Y = priceToPlotY(nextValidTp1, computedMin, computedMax)
       const tp2Y = priceToPlotY(tpHighPrice, computedMin, computedMax)
       const topY = Math.min(tp1Y, tp2Y)
-      const height = Math.max(14, Math.abs(tp1Y - tp2Y))
+      const height = Math.max(16, Math.abs(tp1Y - tp2Y))
       nextTpZoneRect = { y: topY, height }
     }
 
     let nextSlZoneRect: { y: number; height: number } | null = null
-    if (validSl !== null) {
-      const slY = priceToPlotY(validSl, computedMin, computedMax)
+    if (nextValidSl !== null) {
+      const slY = priceToPlotY(nextValidSl, computedMin, computedMax)
       const bottomY = PLOT_TOP + PLOT_HEIGHT
-      const rectY = Math.min(slY, bottomY - 14)
-      const height = Math.max(14, bottomY - rectY)
+      const rectY = Math.min(slY, bottomY - 16)
+      const height = Math.max(16, bottomY - rectY)
       nextSlZoneRect = { y: rectY, height }
     }
 
@@ -266,6 +272,9 @@ export function DraggableTargetChart({
       lastPoint: last ? { x: last.x, y: last.y } : null,
       tpZoneRect: nextTpZoneRect,
       slZoneRect: nextSlZoneRect,
+      validTp1: nextValidTp1,
+      validTp2: nextValidTp2,
+      validSl: nextValidSl,
       usableWidth: widthAvail,
     }
   }, [chartWidth, effectiveTarget, hasCandles, slUsd, spotPrice, tp1Usd, tp2Usd, validCandles])
@@ -488,7 +497,17 @@ export function DraggableTargetChart({
     ? keepEst !== null && absSlip !== null
       ? `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · $1,000 → keep ~${formatUsd(keepEst)} (-${absSlip.toFixed(1)}% slip)`
       : `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Set sell alarm`
-    : `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Alert if price dips here`
+    : keepEst !== null && absSlip !== null
+      ? `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · keep ~${formatUsd(keepEst)} (-${absSlip.toFixed(1)}% slip) · Alert if price dips here`
+      : `Buy-Back / Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Alert if price dips here`
+
+  const tpZoneLabelText =
+    validTp1 !== null && validTp2 !== null && Math.abs(validTp2 - validTp1) > 1e-12
+      ? `TP ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
+      : validTp1 !== null
+        ? `TP1 ${formatUsd(validTp1)}`
+        : 'TP'
+  const slZoneLabelText = validSl !== null ? `SL ${formatUsd(validSl)}` : 'SL'
 
   const railColor = isAboveOrEqual ? SUNLIT_COLORS.safe : SKY_BLUE
   const railTextColor = isAboveOrEqual ? SUNLIT_COLORS.safeFg : SKY_BLUE_DARK
@@ -539,9 +558,9 @@ export function DraggableTargetChart({
                 width={usableWidth}
                 height={tpZoneRect.height}
                 rx={4}
-                fill="rgba(22, 163, 74, 0.13)"
-                stroke="rgba(22, 163, 74, 0.28)"
-                strokeWidth={1}
+                fill="rgba(22, 163, 74, 0.16)"
+                stroke="rgba(22, 163, 74, 0.42)"
+                strokeWidth={1.2}
                 strokeDasharray="3,3"
               />
             ) : null}
@@ -554,9 +573,9 @@ export function DraggableTargetChart({
                 width={usableWidth}
                 height={slZoneRect.height}
                 rx={4}
-                fill="rgba(220, 38, 38, 0.12)"
-                stroke="rgba(220, 38, 38, 0.26)"
-                strokeWidth={1}
+                fill="rgba(220, 38, 38, 0.15)"
+                stroke="rgba(220, 38, 38, 0.38)"
+                strokeWidth={1.2}
                 strokeDasharray="3,3"
               />
             ) : null}
@@ -600,9 +619,13 @@ export function DraggableTargetChart({
             <View
               pointerEvents="none"
               testID="chart-tp-label"
-              style={[styles.zoneBadge, styles.zoneBadgeTp, { top: tpZoneRect.y + 3 }]}
+              style={[
+                styles.zoneBadge,
+                styles.zoneBadgeTp,
+                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, tpZoneRect.y + 3)) },
+              ]}
             >
-              <Text style={styles.zoneTextTp}>TP</Text>
+              <Text style={styles.zoneTextTp}>{tpZoneLabelText}</Text>
             </View>
           ) : null}
 
@@ -610,9 +633,13 @@ export function DraggableTargetChart({
             <View
               pointerEvents="none"
               testID="chart-sl-label"
-              style={[styles.zoneBadge, styles.zoneBadgeSl, { top: slZoneRect.y + 3 }]}
+              style={[
+                styles.zoneBadge,
+                styles.zoneBadgeSl,
+                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, slZoneRect.y + 3)) },
+              ]}
             >
-              <Text style={styles.zoneTextSl}>SL</Text>
+              <Text style={styles.zoneTextSl}>{slZoneLabelText}</Text>
             </View>
           ) : null}
 
@@ -638,13 +665,14 @@ export function DraggableTargetChart({
             style={[styles.railOverlay, railAnimatedStyle]}
           >
             <View
+              testID="draggable-target-rail-badge"
               style={[
                 styles.railBadge,
                 { borderColor: isAboveOrEqual ? 'rgba(22, 163, 74, 0.36)' : 'rgba(14, 165, 233, 0.36)' },
               ]}
             >
               <Text style={[styles.railBadgeText, { color: railTextColor }]} numberOfLines={1}>
-                {isAboveOrEqual ? 'Sell Target' : 'Buy-Back'}
+                {isAboveOrEqual ? `Sell +${deltaPct.toFixed(1)}%` : `Stop ${deltaPct.toFixed(1)}%`}
               </Text>
             </View>
 

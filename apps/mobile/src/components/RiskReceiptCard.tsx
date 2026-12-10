@@ -42,7 +42,7 @@ export const RiskReceiptCard = React.forwardRef<React.ComponentRef<typeof View>,
         <View style={[styles.topAccentBar, { backgroundColor: palette.fg }]} />
 
         <View style={styles.headerRow}>
-          <Text style={styles.kicker}>TAPCHECK RISK X-RAY</Text>
+          <Text style={styles.kicker}>HINDSIGHT SAFETY RECEIPT</Text>
           <Text style={styles.timestampText} numberOfLines={1}>
             {audit.fetchedAt}
           </Text>

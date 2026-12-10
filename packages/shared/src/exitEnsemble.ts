@@ -1,4 +1,5 @@
 import rawArtifacts from './model/ensembleArtifacts.json';
+import { SAMPLE_MINTS } from './constants';
 import type {
   ConvictionTier,
   DexFlowSummary,
@@ -1447,21 +1448,24 @@ function buildPlainSummary(params: {
   const sl = formatUsdPrice(params.slUsd);
 
   if (params.safetyCapReason) {
-    return `Safety alert: ${params.safetyCapReason}. Risk of a sudden drop is high — protect your funds near ${sl} or exit before liquidity thins.`;
+    return `Safety alert: ${params.safetyCapReason}. Sudden drop risk is high — exit or protect your funds near ${sl} before liquidity thins.`;
   }
 
   switch (params.action) {
     case 'STOP_LOSS_RISK':
-      return `Downside risk is elevated (${params.dropProb24hPct}% chance of a 5%+ drop in 24h). Tighten your stop near ${sl} or take cash off the table.`;
+      return `High drop risk (${params.dropProb24hPct}% chance of a 5%+ drop in 24h). Tighten your stop near ${sl} or take cash off the table.`;
     case 'TAKE_PROFIT':
-      return `Strong zone to lock in profit (${params.dropProb24hPct}% pullback risk in 24h). Consider selling into strength around ${tp1}.`;
+      return `Strong zone to lock in profit (${params.dropProb24hPct}% drop risk in 24h). Take profit into strength around ${tp1} and trail your stop at ${sl}.`;
     case 'SCALE_OUT':
-      return `Selling pressure is building (${params.dropProb24hPct}% 24h drop risk). Trim partial size near ${tp1} and guard ${sl}.`;
+      return `Selling pressure is building (${params.dropProb24hPct}% 24h drop risk). Trim partial size near ${tp1} and protect below ${sl}.`;
     case 'HOLD':
-      return `Support looks steady (${params.upsideProb24hPct}% odds of a +5% push in 24h). Hold with profit targets at ${tp1} / ${tp2} and stop at ${sl}.`;
+      return `Upside odds lead (${params.upsideProb24hPct}% chance of a +5% push vs ${params.dropProb24hPct}% drop risk). Hold with targets at ${tp1} / ${tp2} and stop at ${sl}.`;
     case 'WAIT_NO_EDGE':
     default:
-      return `Signals are mixed right now (${params.dropProb24hPct}% drop vs ${params.upsideProb24hPct}% upside odds). Wait for a cleaner setup before sizing up.`;
+      if (params.dropProb24hPct < 52 && params.upsideProb24hPct < 50) {
+        return `Low-conviction chop — wait for a cleaner setup or set TP/SL alerts (${tp1} target / ${sl} stop).`;
+      }
+      return `Signals are split (${params.dropProb24hPct}% drop vs ${params.upsideProb24hPct}% upside odds) — wait for a cleaner setup or set TP/SL alerts at ${tp1} / ${sl}.`;
   }
 }
 
@@ -1532,48 +1536,81 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
   const lgbmDrop24hPct = clamp(round1(raw.lgbmDrop24h * 100), 0, 100);
   const analogDrop24hPct = clamp(round1(raw.analogDrop24h * 100), 0, 100);
 
-  const bearishConsensus = dropProb24hPct >= 50;
   const votes = [cnnDrop24hPct, lgbmDrop24hPct, analogDrop24hPct];
-  const agreementCount = votes.filter((p) => (bearishConsensus ? p >= 50 : p < 50)).length;
+  const downsideEdge = dropProb24hPct - upsideProb24hPct;
+  const upsideEdge = upsideProb24hPct - dropProb24hPct;
 
+  const isBearishSignal =
+    (dropProb24hPct >= 52 && downsideEdge >= 8) ||
+    (dropProb4hPct >= 60 && dropProb24hPct >= 48 && downsideEdge >= 12);
+  const isBullishSignal =
+    !isBearishSignal &&
+    upsideProb24hPct >= 50 &&
+    upsideEdge >= 10 &&
+    dropProb24hPct <= 42;
+
+  let agreementCount: number;
   let convictionTier: ConvictionTier = 'LOW_NO_EDGE';
-  if (
-    agreementCount === 3 &&
-    (dropProb24hPct >= 62 || (dropProb24hPct <= 35 && upsideProb24hPct >= 58))
-  ) {
-    convictionTier = 'HIGH';
-  } else if (
-    agreementCount >= 2 &&
-    (dropProb24hPct >= 54 || upsideProb24hPct >= 52 || dropProb24hPct <= 40)
-  ) {
-    convictionTier = 'MEDIUM';
-  }
-
-  const agreementLabel =
-    agreementCount === 3
-      ? bearishConsensus
-        ? '3/3 signals warn of downside'
-        : '3/3 signals see steady support'
-      : agreementCount === 2
-        ? bearishConsensus
-          ? '2/3 signals lean cautious'
-          : '2/3 signals favor holding'
-        : 'Signals split — no clear consensus';
-
+  let agreementLabel: string;
   let action: EnsembleAction;
-  if (dropProb24hPct >= 66 && (dropProb4hPct >= 48 || convictionTier !== 'LOW_NO_EDGE')) {
-    action = dropProb4hPct >= 55 ? 'STOP_LOSS_RISK' : 'TAKE_PROFIT';
-  } else if (dropProb24hPct >= 56) {
-    action = 'SCALE_OUT';
-  } else if (upsideProb24hPct >= 55 && dropProb24hPct <= 42) {
+
+  if (isBearishSignal) {
+    agreementCount = votes.filter((p) => p >= 50).length;
+    if (
+      agreementCount === 3 &&
+      (dropProb24hPct >= 62 || dropProb4hPct >= 60) &&
+      downsideEdge >= 12
+    ) {
+      convictionTier = 'HIGH';
+    } else if (agreementCount >= 2 && (dropProb24hPct >= 54 || dropProb4hPct >= 60)) {
+      convictionTier = 'MEDIUM';
+    }
+
+    if (
+      (dropProb24hPct >= 66 && (dropProb4hPct >= 48 || convictionTier !== 'LOW_NO_EDGE')) ||
+      (dropProb4hPct >= 60 && dropProb24hPct >= 52)
+    ) {
+      action = dropProb4hPct >= 55 ? 'STOP_LOSS_RISK' : 'TAKE_PROFIT';
+    } else {
+      action = 'SCALE_OUT';
+    }
+
+    agreementLabel =
+      agreementCount === 3
+        ? '3/3 signals warn of downside'
+        : agreementCount === 2
+          ? '2/3 signals lean cautious'
+          : 'Signals split — watch downside risk';
+  } else if (isBullishSignal) {
+    agreementCount = votes.filter((p) => p < 50).length;
+    if (
+      agreementCount === 3 &&
+      dropProb24hPct <= 35 &&
+      upsideProb24hPct >= 58 &&
+      upsideEdge >= 20
+    ) {
+      convictionTier = 'HIGH';
+    } else if (agreementCount >= 2) {
+      convictionTier = 'MEDIUM';
+    }
+
     action = 'HOLD';
-  } else if (
-    convictionTier === 'LOW_NO_EDGE' ||
-    (dropProb24hPct > 42 && dropProb24hPct < 56 && upsideProb24hPct < 55)
-  ) {
-    action = 'WAIT_NO_EDGE';
+    agreementLabel =
+      agreementCount === 3
+        ? '3/3 signals see steady support'
+        : agreementCount === 2
+          ? '2/3 signals favor holding'
+          : 'Signals split — upside leads';
   } else {
-    action = 'HOLD';
+    // Low-volatility chop or two-way coin-flip: never fall through to HOLD
+    const bearishVotes = votes.filter((p) => p >= 50).length;
+    agreementCount = bearishVotes === 1 || bearishVotes === 2 ? 1 : 0;
+    convictionTier = 'LOW_NO_EDGE';
+    action = 'WAIT_NO_EDGE';
+    agreementLabel =
+      dropProb24hPct < 52 && upsideProb24hPct < 50
+        ? 'No clear directional edge — low-conviction chop'
+        : 'Signals split — no clear consensus';
   }
 
   // RugCheck Hard Safety Cap
@@ -1581,11 +1618,23 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
   let safetyCapReason: string | undefined;
   const rc = input.rugCheck;
   if (rc?.available) {
-    const effectiveLiquidityUsd = input.liquidityUsd ?? input.dexFlow?.crossPoolLiquidityUsd ?? null;
+    const effectiveLiquidityUsd =
+      input.liquidityUsd ??
+      input.dexFlow?.crossPoolLiquidityUsd ??
+      input.proBoosters?.birdeye?.liquidityUsd ??
+      null;
+    const isWrappedSol = input.mint === SAMPLE_MINTS.SOL;
+    const isDeepLiquidClean =
+      effectiveLiquidityUsd !== null &&
+      effectiveLiquidityUsd >= 2_000_000 &&
+      (rc.rugScore === null || rc.rugScore < 1000) &&
+      !rc.criticalRiskFlag;
     const highRugScore =
       (rc.rugScoreNormalized !== null && rc.rugScoreNormalized >= 0.25) ||
       (rc.rugScore !== null && rc.rugScore >= 1000);
     const unlockedLpRisk =
+      !isWrappedSol &&
+      !isDeepLiquidClean &&
       rc.lpLockedPct !== null &&
       rc.lpLockedPct < 10 &&
       rc.lpBurned !== true &&
@@ -1602,9 +1651,18 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
       dropProb24hPct = Math.max(dropProb24hPct, 65);
       dropProb12hPct = Math.max(dropProb12hPct, 55);
       dropProb4hPct = Math.max(dropProb4hPct, 45);
-      if (action === 'HOLD' || action === 'WAIT_NO_EDGE') {
-        action = rc.criticalRiskFlag ? 'STOP_LOSS_RISK' : 'TAKE_PROFIT';
+      if (rc.criticalRiskFlag) {
+        action = 'STOP_LOSS_RISK';
+      } else if (action === 'HOLD' || action === 'WAIT_NO_EDGE') {
+        action = 'TAKE_PROFIT';
       }
+      agreementCount = votes.filter((p) => p >= 50).length;
+      agreementLabel = 'Safety override — contract/LP risk detected';
+      convictionTier = rc.criticalRiskFlag
+        ? 'HIGH'
+        : convictionTier === 'LOW_NO_EDGE'
+          ? 'MEDIUM'
+          : convictionTier;
     }
   }
 
@@ -1710,6 +1768,8 @@ export function positionPlan(
       tp1Usd: null,
       tp2Usd: null,
       slUsd: null,
+      suggestedSellPct: null,
+      riskRewardRatio: null,
       plainSummary: `Your position is ${unrealizedPnlPct >= 0 ? `up +${unrealizedPnlPct}%` : `down ${unrealizedPnlPct}%`}. Live exit targets need at least 48h of hourly chart data.`,
     };
   }
@@ -1722,7 +1782,15 @@ export function positionPlan(
   const drop24 = forecast.dropProb24hPct ?? 50;
 
   if (!forecast.safetyCapApplied) {
-    if (unrealizedPnlPct >= 50) {
+    if (unrealizedPnlPct >= 100) {
+      const profitFloor = Math.min(safeEntry * 1.25, safeCurrent * 0.985);
+      slUsd = Math.max(slUsd, profitFloor);
+      if (drop24 >= 45 || forecast.action === 'SCALE_OUT' || forecast.action === 'TAKE_PROFIT') {
+        recommendation = 'TAKE_PROFIT';
+      } else if (forecast.action === 'WAIT_NO_EDGE') {
+        recommendation = 'SCALE_OUT';
+      }
+    } else if (unrealizedPnlPct >= 50) {
       // Protect big unrealized gains with trailing stop at least slightly above entry when possible
       const profitFloor = safeEntry * 1.15;
       if (profitFloor < safeCurrent) {
@@ -1738,6 +1806,23 @@ export function positionPlan(
     }
   }
 
+  const reward = tp1Usd - safeCurrent;
+  const risk = safeCurrent - slUsd;
+  const riskRewardRatio = risk > 0 && reward >= 0 ? round2(reward / risk) : null;
+
+  let suggestedSellPct: number;
+  if (forecast.safetyCapApplied) {
+    suggestedSellPct = recommendation === 'STOP_LOSS_RISK' ? 100 : 75;
+  } else if (recommendation === 'STOP_LOSS_RISK') {
+    suggestedSellPct = unrealizedPnlPct <= -15 ? 100 : 75;
+  } else if (recommendation === 'TAKE_PROFIT') {
+    suggestedSellPct = unrealizedPnlPct >= 50 ? 50 : 40;
+  } else if (recommendation === 'SCALE_OUT') {
+    suggestedSellPct = unrealizedPnlPct >= 100 ? 50 : unrealizedPnlPct >= 50 ? 35 : 30;
+  } else {
+    suggestedSellPct = 0;
+  }
+
   const pnlPhrase =
     unrealizedPnlPct > 0.5
       ? `up +${unrealizedPnlPct}% from entry`
@@ -1747,20 +1832,22 @@ export function positionPlan(
 
   const tp1Str = formatUsdPrice(tp1Usd);
   const slStr = formatUsdPrice(slUsd);
+  const rrPhrase =
+    riskRewardRatio !== null ? ` (${riskRewardRatio.toFixed(1)}:1 reward-to-risk)` : '';
 
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `You're ${pnlPhrase}, and token safety flags are active. Protect yourself near ${slStr} or exit now rather than holding into risk.`;
+    plainSummary = `You're ${pnlPhrase}, and token safety flags are active. Exit ${suggestedSellPct}% now or protect your funds at ${slStr} rather than holding into risk.`;
   } else if (recommendation === 'TAKE_PROFIT') {
-    plainSummary = `You're ${pnlPhrase} with ${drop24}% 24h pullback risk. Lock in gains around ${tp1Str} and trail your stop at ${slStr}.`;
+    plainSummary = `You're ${pnlPhrase} with ${drop24}% 24h drop risk. Lock ${suggestedSellPct}% near ${tp1Str} and trail your stop at ${slStr}${rrPhrase}.`;
   } else if (recommendation === 'SCALE_OUT') {
-    plainSummary = `You're ${pnlPhrase}. Trim a slice toward ${tp1Str} to de-risk while keeping a stop near ${slStr}.`;
+    plainSummary = `You're ${pnlPhrase}. Trim ${suggestedSellPct}% near ${tp1Str} to bank profit and guard the rest at ${slStr}${rrPhrase}.`;
   } else if (recommendation === 'STOP_LOSS_RISK') {
-    plainSummary = `You're ${pnlPhrase} with elevated drop pressure (${drop24}%). Respect a hard stop at ${slStr} to cap further drawdown.`;
+    plainSummary = `You're ${pnlPhrase} with heavy drop risk (${drop24}%). Cut ${suggestedSellPct}% or respect a hard stop at ${slStr} to cap further losses${rrPhrase}.`;
   } else if (recommendation === 'HOLD') {
-    plainSummary = `You're ${pnlPhrase} with steady support. Target ${tp1Str} (${formatUsdPrice(tp2Usd)} stretch) and protect below ${slStr}.`;
+    plainSummary = `You're ${pnlPhrase} with steady upside odds. Hold with targets at ${tp1Str} / ${formatUsdPrice(tp2Usd)} and stop at ${slStr}${rrPhrase}.`;
   } else {
-    plainSummary = `You're ${pnlPhrase}, and short-term direction is coin-flip. Watch ${tp1Str} upside vs ${slStr} support before acting.`;
+    plainSummary = `You're ${pnlPhrase} in low-conviction chop. Wait for a cleaner setup or set TP at ${tp1Str} and stop at ${slStr}${rrPhrase}.`;
   }
 
   return {
@@ -1772,6 +1859,8 @@ export function positionPlan(
     tp1Usd,
     tp2Usd,
     slUsd,
+    suggestedSellPct,
+    riskRewardRatio,
     plainSummary,
   };
 }
@@ -1836,7 +1925,7 @@ export function runTokenCausalProof(
       artifacts,
     });
 
-    if (!forecast.available) continue;
+    if (!forecast.available || stepCandle.close <= 0) continue;
 
     const outcome24hPct = round2(
       ((futureCandle.close - stepCandle.close) / stepCandle.close) * 100,

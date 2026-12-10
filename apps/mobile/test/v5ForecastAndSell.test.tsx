@@ -12,6 +12,7 @@ import React from 'react'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
+import { WalletSeekerSheet } from '@/src/components/WalletSeekerSheet'
 import { ForecastScreen } from '@/src/screens/ForecastScreen'
 import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
 import {
@@ -696,5 +697,177 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     await fireEvent.press(screen.getByTestId('track-filter-all'))
     await fireEvent.press(screen.getByTestId('track-record-press-pred-graded-1'))
     expect(onSelectMint).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
+  })
+
+  it('ForecastScreen renders TP1/TP2/SL price strip above chart, 1-tap target snap, and Net $1k Exit Keep near Sell CTA', async () => {
+    const onSetTpSlAlert = vi.fn()
+    const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
+
+    const exitStrip = await screen.findByTestId('forecast-exit-levels-strip')
+    expect(within(exitStrip).getByText('TP1 $1.62 (+8.0%)')).toBeTruthy()
+    expect(within(exitStrip).getByText('TP2 $1.80 (+20.0%)')).toBeTruthy()
+    expect(within(exitStrip).getByText('SL $1.35 (-10.0%)')).toBeTruthy()
+
+    // Net $1k Exit Keep pill sits right inside Sell Now CTA
+    const sellBtn = screen.getByTestId('forecast-sell-now-btn')
+    expect(within(sellBtn).getByTestId('forecast-sell-net-keep')).toBeTruthy()
+    expect(within(sellBtn).getByText('~$998.10 kept / $1k')).toBeTruthy()
+
+    // Tapping SL pill snaps interactive chart target & alert target to SL ($1.35)
+    await fireEvent.press(screen.getByTestId('forecast-level-sl'))
+    await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
+    expect(onSetTpSlAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        targetPriceUsd: 1.35,
+        condition: 'below',
+      }),
+    )
+  })
+
+  it('ForecastScreen avoids misleading low-sample hit rates (<5 checks) and displays CoinGecko Pro 1h live flow cleanly', async () => {
+    const base = buildV5Audit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+    const lowSampleAudit: TokenAuditResponse = {
+      ...base,
+      historicalProof: {
+        available: true,
+        evaluatedSignals: 2,
+        correctSignals: 0,
+        hitRatePct: 0,
+        recentSignals: [],
+      },
+      dexFlow: {
+        available: false,
+        crossPoolLiquidityUsd: null,
+        buys5m: null,
+        sells5m: null,
+        buys1h: null,
+        sells1h: null,
+        buys6h: null,
+        sells6h: null,
+        buys24h: null,
+        sells24h: null,
+        buySellRatio5m: null,
+        buySellRatio1h: null,
+        buySellRatio6h: null,
+        buySellRatio24h: null,
+        sellAccel5mVs1h: null,
+        paidBoostCount: 0,
+        paidPromotionFlag: false,
+        unavailableReason: 'RATE_LIMITED',
+      },
+    }
+    mocks.getTokenAudit.mockResolvedValueOnce(lowSampleAudit)
+
+    const screen = await wrapSafe(<ForecastScreen />)
+    const analogsTile = await screen.findByTestId('proof-tile-analogs')
+    expect(within(analogsTile).queryByText(/0% hit rate/i)).toBeNull()
+    expect(
+      within(analogsTile).getByText('Top-50 similar setups: median -6.4%, 34/50 dropped'),
+    ).toBeTruthy()
+    expect(
+      within(analogsTile).getByText('0/2 coin checks so far (needs 5+ for coin hit rate)'),
+    ).toBeTruthy()
+
+    const flowTile = screen.getByTestId('proof-tile-flow')
+    expect(within(flowTile).queryByText(/rate.?limited/i)).toBeNull()
+    expect(within(flowTile).getByText('1h: 210 Buys / 140 Sells · 60% buy share')).toBeTruthy()
+    expect(within(flowTile).getByText('60% Buys')).toBeTruthy()
+    expect(within(flowTile).getByText('Buyers leading · CoinGecko Pro')).toBeTruthy()
+  })
+
+  it('ForecastScreen renders coherent Contract Safety Override banner distinguishing safety cap from 3-model votes', async () => {
+    const base = buildV5Audit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+    const cappedAudit: TokenAuditResponse = {
+      ...base,
+      ensembleForecast: {
+        ...base.ensembleForecast!,
+        action: 'STOP_LOSS_RISK',
+        safetyCapApplied: true,
+        safetyCapReason: 'Mint authority active & RugCheck critical risk',
+        modelBreakdown: {
+          cnnDrop24hPct: 22,
+          lgbmDrop24hPct: 25,
+          analogDrop24hPct: 28,
+          agreementCount: 3,
+          agreementLabel: '3/3 models neutral',
+          convictionTier: 'LOW_NO_EDGE',
+        },
+      },
+    }
+    mocks.getTokenAudit.mockResolvedValueOnce(cappedAudit)
+
+    const screen = await wrapSafe(<ForecastScreen />)
+    const banner = await screen.findByTestId('forecast-safety-cap-banner')
+    expect(within(banner).getByText('CONTRACT SAFETY OVERRIDE')).toBeTruthy()
+    expect(within(banner).getByText('Mint authority active & RugCheck critical risk')).toBeTruthy()
+    expect(
+      within(banner).getByText(
+        'Contract safety override — supersedes the 3-model technical votes (3/3 Models Agree).',
+      ),
+    ).toBeTruthy()
+  })
+
+  it('PreTradeGuardSheet shows live USD proceeds, SAFE/WARN/BLOCK guard pills with zero bps jargon, and zero legacy TapCheck text', async () => {
+    mocks.walletState.connected = true
+    mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker' }
+
+    const safeGuard: TradeGuardResponse = {
+      available: true,
+      allowed: true,
+      severity: 'SAFE',
+      deviationBps: 25,
+      thresholdBps: 300,
+      priceImpactPct: 0.4,
+      coingeckoPriceUsd: 1.5,
+      jupiterImpliedPriceUsd: 1.5,
+      quote: {},
+      reasons: [],
+      checkedAt: '2026-12-10T06:00:00.000Z',
+    }
+    mocks.precheckTradeGuard.mockResolvedValueOnce(safeGuard)
+
+    const sheetScreen = await wrapSafe(
+      <PreTradeGuardSheet
+        visible
+        mint={SAMPLE_MINTS.JUP}
+        symbol="JUP"
+        riskScore={88}
+        decimals={6}
+        priceUsd={1.5}
+        onClose={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(mocks.getWalletShield).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
+    })
+
+    await fireEvent.press(sheetScreen.getByTestId('sell-size-50'))
+    expect(sheetScreen.getByTestId('sell-estimated-usd').props.children).toBe(
+      'Est. Sell Value: ~$150.00 -> USDC',
+    )
+
+    await fireEvent.press(sheetScreen.getByTestId('run-trade-guard-button'))
+    const guardCard = await sheetScreen.findByTestId('trade-guard-result')
+    expect(within(guardCard).getByTestId('trade-guard-severity-pill')).toBeTruthy()
+    expect(within(guardCard).getByText('SAFE')).toBeTruthy()
+    expect(within(guardCard).getByText('Spread: 0.25% · Impact: 0.40%')).toBeTruthy()
+    expect(within(guardCard).getByTestId('trade-guard-net-proceeds').props.children).toBe(
+      'Est. Receive: ~$149.40 (USDC)',
+    )
+    expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/bps/i)
+    expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/TapCheck/i)
+
+    const walletSheet = await wrapSafe(
+      <WalletSeekerSheet
+        visible
+        onClose={vi.fn()}
+        verification={null}
+        onVerificationChange={vi.fn()}
+      />,
+    )
+    expect(JSON.stringify(walletSheet.toJSON())).not.toMatch(/TapCheck/i)
   })
 })

@@ -209,7 +209,7 @@ export function CompareTokenSheet({
     if (!rightAudit || shareBusy) return
     setShareBusy(true)
     setShareNotice(null)
-    const summary = `TapCheck VS Battle: $${leftSymbol} (${baseAudit.riskScore.totalScore}/100) vs $${rightSymbol} (${rightAudit.riskScore.totalScore}/100) | Data powered by CoinGecko`
+    const summary = `Hindsight Token Compare: $${leftSymbol} (${baseAudit.riskScore.totalScore}/100) vs $${rightSymbol} (${rightAudit.riskScore.totalScore}/100) | Data powered by CoinGecko`
 
     try {
       let uri: string | undefined
@@ -249,7 +249,7 @@ export function CompareTokenSheet({
 
       await Share.share({
         message: summary,
-        title: `TapCheck VS: $${leftSymbol} vs $${rightSymbol}`,
+        title: `Hindsight Token Compare: $${leftSymbol} vs $${rightSymbol}`,
       })
       setShareNotice('VS Battle summary shared.')
     } catch {

@@ -1,4 +1,4 @@
-import { isValidSolanaAddress, type RugCheckSummary } from '@tapcheck/shared';
+import { SAMPLE_MINTS, isValidSolanaAddress, type RugCheckSummary } from '@tapcheck/shared';
 import type { Env } from '../types';
 import {
   CACHE_TTLS,
@@ -12,6 +12,11 @@ import {
 const RUGCHECK_SUMMARY_BASE = 'https://api.rugcheck.xyz/v1/tokens';
 const DEFAULT_RUGCHECK_TIMEOUT_MS = 2500;
 const CRITICAL_RISK_PATTERN = /(rug|unlocked|insider|honeypot)/i;
+const CANONICAL_NATIVE_OR_STABLE_MINTS = new Set<string>([
+  SAMPLE_MINTS.SOL,
+  SAMPLE_MINTS.USDC,
+  SAMPLE_MINTS.USDT,
+]);
 
 interface RawRugCheckRisk {
   name?: unknown;
@@ -117,7 +122,7 @@ export async function fetchRugCheckSummary(
   }
 
   const nowMs = opts.nowMs ?? Date.now();
-  const cacheKey = `rugcheck:summary:${cleanMint}`;
+  const cacheKey = `rugcheck:summary:v2:${cleanMint}`;
   const cached = await cacheGet<RugCheckSummary>(cacheKey, env.TAPCHECK_KV, nowMs);
   if (cached) {
     return cached;
@@ -130,7 +135,7 @@ export async function fetchRugCheckSummary(
       method: 'GET',
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'TapCheck-Proxy/1.0 (+https://tapcheck.app)',
+        'User-Agent': 'Hindsight-Proxy/5.0',
       },
       timeoutMs: opts.timeoutMs ?? DEFAULT_RUGCHECK_TIMEOUT_MS,
     },
@@ -150,10 +155,23 @@ export async function fetchRugCheckSummary(
     : [];
 
   const rugScore = toFiniteNumber(raw.score);
-  const rawNorm = toFiniteNumber(raw.score_normalised ?? raw.scoreNormalized);
+  const rawSnakeNorm = toFiniteNumber(raw.score_normalised);
+  const rawCamelNorm = toFiniteNumber(raw.scoreNormalized);
   let rugScoreNormalized: number | null = null;
-  if (rawNorm !== null) {
-    const scaled = rawNorm > 1 ? rawNorm / 100 : rawNorm;
+  if (rawSnakeNorm !== null) {
+    // RugCheck API `score_normalised` is always on a 0..100 scale (e.g. 1 => 0.01, 100 => 1.0).
+    const scaled = rawSnakeNorm / 100;
+    rugScoreNormalized = Number(Math.min(1, Math.max(0, scaled)).toFixed(4));
+  } else if (rawCamelNorm !== null) {
+    let scaled: number;
+    if (rawCamelNorm > 1) {
+      scaled = rawCamelNorm / 100;
+    } else if (rawCamelNorm === 1) {
+      // Only treat camelCase scoreNormalized === 1 as 100% risk if rugScore confirms >= 1000.
+      scaled = rugScore !== null && rugScore >= 1000 ? 1 : 0.01;
+    } else {
+      scaled = rawCamelNorm;
+    }
     rugScoreNormalized = Number(Math.min(1, Math.max(0, scaled)).toFixed(4));
   } else if (rugScore !== null) {
     rugScoreNormalized = Number(Math.min(1, Math.max(0, rugScore / 5000)).toFixed(4));
@@ -221,7 +239,9 @@ export async function fetchRugCheckSummary(
     return /(\blp\b|liquidity)/i.test(text);
   });
 
+  const isCanonicalAsset = CANONICAL_NATIVE_OR_STABLE_MINTS.has(cleanMint);
   const unlockedLpWithRisk =
+    !isCanonicalAsset &&
     lpLockedPct !== null &&
     lpLockedPct < 10 &&
     lpBurned !== true &&

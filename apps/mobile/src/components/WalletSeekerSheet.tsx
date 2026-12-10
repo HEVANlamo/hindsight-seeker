@@ -211,14 +211,14 @@ export function WalletSeekerSheet({
       visible={visible}
       onClose={onClose}
       title="Wallet & Seeker"
-      subtitle="Connect Seeker / MWA, verify SGT, and switch network cluster"
+      subtitle="Connect Seeker or mobile wallet, verify SGT, and switch network"
       testID="wallet-seeker-sheet"
       maxHeightRatio={0.88}
       contentStyle={styles.sheetBody}
     >
       <LiquidSegmentedControl
         testID="wallet-cluster-segmented"
-        accessibilityLabel={`Switch network cluster, active ${clusterLabel}`}
+        accessibilityLabel={`Switch network, active ${clusterLabel}`}
         options={CLUSTER_OPTIONS}
         value={wallet.cluster}
         onChange={(nextCluster) => wallet.setCluster(nextCluster)}

@@ -9,7 +9,8 @@ import {
   Server,
   Terminal,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ModelMetricsResponse } from '../lib/exitSignal';
 import { COINGECKO_API_URL } from '../lib/tokens';
 
 interface ProofItem {
@@ -19,65 +20,89 @@ interface ProofItem {
   readonly icon: 'brain' | 'key' | 'server' | 'memo';
 }
 
-const PROOF_ITEMS: readonly ProofItem[] = [
-  {
-    title: '3-Model Quant Ensemble',
-    detail:
-      'PyTorch 1D-CNN + ResMLP, LightGBM (153–165 trees/head), and Top-50 Historical Analogs (1,600 states) fused via a calibrated meta-stacker.',
-    stack: 'drop4h AUC 0.7517 · upside24h AUC 0.7097 · 3/3 precision 64.67%',
-    icon: 'brain',
+const FALLBACK_MODEL_METRICS: ModelMetricsResponse = {
+  version: '1.0.0',
+  trainedAt: '2026-12-10T08:46:02.697384+00:00',
+  datasetStats: {
+    poolsCount: 94,
+    samplesTotal: 174582,
+    trainCount: 118784,
+    valCount: 25844,
+    testCount: 25783,
+    purgeGapHours: 24,
   },
-  {
-    title: 'Multi-Source Edge Fusion',
-    detail:
-      'CoinGecko Pro Onchain OHLCV, Jupiter $1k/$5k/$25k quotes, RugCheck LP safety, and DexScreener 5m/1h flow run in < 15ms on Cloudflare Workers.',
-    stack: 'Cloudflare Workers · KV Stale Fallback · 5m Grading Cron',
-    icon: 'server',
+  testMetrics: {
+    auc: {
+      drop4h: { cnn: 0.7438, lgbm: 0.7672, analog: 0.7179, ensemble: 0.7655 },
+      drop12h: { cnn: 0.7139, lgbm: 0.7188, analog: 0.6924, ensemble: 0.7182 },
+      drop24h: { cnn: 0.6745, lgbm: 0.6937, analog: 0.6618, ensemble: 0.6908 },
+      upside24h: { cnn: 0.7581, lgbm: 0.7853, analog: 0.7557, ensemble: 0.7814 },
+    },
+    brierUncalibrated: 0.1929,
+    brierCalibrated: 0.1925,
+    eceUncalibrated: 0.0412,
+    eceCalibrated: 0.0359,
+    baseDrop24hPct: 31.34,
+    highConviction3of3Count: 2079,
+    highConviction3of3PrecisionPct: 65.9,
+    pnlBacktest: {
+      testStates: 25783,
+      ensembleExitThreshold: 0.71,
+      buyAndHold: {
+        meanReturn24hPct: 0.1361,
+        stdReturn24hPct: 9.3822,
+        riskAdjRatio: 0.0145,
+        p10Return24hPct: -7.8942,
+        severeLoss5PctRate: 16.42,
+        exitRatePct: 0,
+      },
+      rsiBaseline: {
+        meanReturn24hPct: 0.1826,
+        stdReturn24hPct: 9.1718,
+        riskAdjRatio: 0.0199,
+        p10Return24hPct: -7.5334,
+        severeLoss5PctRate: 15.57,
+        exitRatePct: 3.27,
+      },
+      ensembleExit: {
+        meanReturn24hPct: 0.1941,
+        stdReturn24hPct: 9.1585,
+        riskAdjRatio: 0.0212,
+        p10Return24hPct: -7.5108,
+        severeLoss5PctRate: 15.46,
+        exitRatePct: 4.32,
+      },
+    },
   },
-  {
-    title: '0 Leaked Secrets in APK',
-    detail:
-      'Built on the official Solana Mobile Expo Kit with MWA + Seeker SGT SIWS; automated scanner verifies zero private keys or RPC secrets ship in the binary.',
-    stack: 'scripts/verify_no_leaked_keys.mjs · @solana/kit v8',
-    icon: 'key',
-  },
-  {
-    title: 'SHA-256 + Solana Memo Proof',
-    detail:
-      'Every forecast locks a deterministic SHA-256 receipt with optional Solana Memo attestation and 300 bps Jupiter Mainnet Safe Sell spread protection.',
-    stack: '@solana-program/memo · Verifiable Solscan Receipts',
-    icon: 'memo',
-  },
-];
+};
+
+function isValidModelMetrics(value: unknown): value is ModelMetricsResponse {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<ModelMetricsResponse>;
+  return Boolean(
+    candidate.datasetStats &&
+      typeof candidate.datasetStats.poolsCount === 'number' &&
+      typeof candidate.datasetStats.samplesTotal === 'number' &&
+      candidate.testMetrics &&
+      candidate.testMetrics.auc &&
+      typeof candidate.testMetrics.auc.drop4h?.ensemble === 'number' &&
+      typeof candidate.testMetrics.auc.drop24h?.ensemble === 'number' &&
+      typeof candidate.testMetrics.auc.upside24h?.ensemble === 'number' &&
+      typeof candidate.testMetrics.highConviction3of3PrecisionPct === 'number' &&
+      typeof candidate.testMetrics.pnlBacktest?.ensembleExit?.meanReturn24hPct === 'number',
+  );
+}
+
+function formatSignedPct(val: number, decimals = 4): string {
+  const sign = val >= 0 ? '+' : '';
+  return `${sign}${val.toFixed(decimals)}%`;
+}
 
 interface BacktestHighlight {
   readonly label: string;
   readonly value: string;
   readonly note: string;
 }
-
-const BACKTEST_HIGHLIGHTS: readonly BacktestHighlight[] = [
-  {
-    label: '4h Drop ROC-AUC',
-    value: '0.7517',
-    note: 'Untouched out-of-sample test split (24h purge gap)',
-  },
-  {
-    label: '24h Upside ROC-AUC',
-    value: '0.7097',
-    note: 'Stacked ensemble across 93 real Solana pools (58,873 states)',
-  },
-  {
-    label: '3/3 High-Conviction Precision',
-    value: '64.67%',
-    note: '433 signals vs 18.41% base 24h drop rate (3.5x lift)',
-  },
-  {
-    label: 'After-Slippage 24h PnL',
-    value: '+1.37%',
-    note: '+1.3709% ensemble vs +1.2863% (+1.29%) Buy & Hold',
-  },
-];
 
 interface EndpointOption {
   readonly id: string;
@@ -92,6 +117,13 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     label: '/health',
     path: '/health',
     description: 'Live proxy status, CoinGecko tier, RPC binding, and Workers KV health.',
+  },
+  {
+    id: 'model-metrics',
+    label: '/api/model/metrics',
+    path: '/api/model/metrics',
+    description:
+      'Live deployed 3-model ensemble dataset stats, out-of-sample ROC-AUC, calibration, and after-slippage PnL backtest JSON.',
   },
   {
     id: 'jup-audit',
@@ -131,6 +163,9 @@ function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
 }
 
 export function ArchitectureProofStrip() {
+  const [modelMetrics, setModelMetrics] = useState<ModelMetricsResponse>(FALLBACK_MODEL_METRICS);
+  const [metricsSyncedLive, setMetricsSyncedLive] = useState<boolean>(false);
+
   const [selectedEndpoint, setSelectedEndpoint] = useState<EndpointOption | null>(null);
   const [loading, setLoading] = useState(false);
   const [statusCode, setStatusCode] = useState<number | null>(null);
@@ -144,6 +179,34 @@ export function ArchitectureProofStrip() {
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    async function loadModelMetrics() {
+      try {
+        const res = await fetch('/api/model/metrics', {
+          signal: controller.signal,
+          headers: { accept: 'application/json' },
+        });
+        if (!res.ok) return;
+        const readable = typeof res.clone === 'function' ? res.clone() : res;
+        const payload = (await readable.json()) as unknown;
+        if (!active || !isValidModelMetrics(payload)) return;
+        setModelMetrics(payload);
+        setMetricsSyncedLive(true);
+      } catch {
+        // Keep verified baseline fallback constants when endpoint is unavailable.
+      }
+    }
+
+    void loadModelMetrics();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
       if (copyTimerRef.current !== null) {
@@ -151,6 +214,81 @@ export function ArchitectureProofStrip() {
       }
     };
   }, []);
+
+  const datasetStats = modelMetrics.datasetStats ?? FALLBACK_MODEL_METRICS.datasetStats!;
+  const testMetrics = modelMetrics.testMetrics ?? FALLBACK_MODEL_METRICS.testMetrics!;
+
+  const backtestHighlights: readonly BacktestHighlight[] = useMemo(() => {
+    const drop4h = testMetrics.auc.drop4h.ensemble;
+    const drop24h = testMetrics.auc.drop24h.ensemble;
+    const upside24h = testMetrics.auc.upside24h.ensemble;
+    const precision = testMetrics.highConviction3of3PrecisionPct;
+    const count = testMetrics.highConviction3of3Count;
+    const baseRate = testMetrics.baseDrop24hPct;
+    const lift = baseRate > 0 ? precision / baseRate : 0;
+    const brierCal = testMetrics.brierCalibrated;
+    const eceCal = testMetrics.eceCalibrated;
+    const ensMean = testMetrics.pnlBacktest.ensembleExit.meanReturn24hPct;
+    const bhMean = testMetrics.pnlBacktest.buyAndHold.meanReturn24hPct;
+    const rsiMean = testMetrics.pnlBacktest.rsiBaseline.meanReturn24hPct;
+
+    return [
+      {
+        label: '4h Drop ROC-AUC',
+        value: drop4h.toFixed(4),
+        note: `drop24h AUC ${drop24h.toFixed(4)} · ${datasetStats.purgeGapHours}h purge gap (${datasetStats.testCount.toLocaleString('en-US')} test states)`,
+      },
+      {
+        label: '24h Upside ROC-AUC',
+        value: upside24h.toFixed(4),
+        note: `Stacked ensemble across ${datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools (${datasetStats.samplesTotal.toLocaleString('en-US')} states)`,
+      },
+      {
+        label: '3/3 High-Conviction Precision',
+        value: `${precision.toFixed(2)}%`,
+        note: `${count.toLocaleString('en-US')} signals vs ${baseRate.toFixed(2)}% base (${lift.toFixed(1)}x lift) · Calibrated Brier ${brierCal.toFixed(4)} · ECE ${eceCal.toFixed(4)}`,
+      },
+      {
+        label: 'After-Slippage 24h PnL',
+        value: formatSignedPct(ensMean, 2),
+        note: `${formatSignedPct(ensMean, 4)} ensemble vs ${formatSignedPct(bhMean, 4)} Buy & Hold & ${formatSignedPct(rsiMean, 4)} RSI(14)`,
+      },
+    ];
+  }, [datasetStats, testMetrics]);
+
+  const proofItems: readonly ProofItem[] = useMemo(
+    () => [
+      {
+        title: '3-Model Quant Ensemble',
+        detail:
+          'PyTorch 1D-CNN + ResMLP, LightGBM, and Top-50 Historical Analogs fused via a calibrated meta-stacker.',
+        stack: `drop4h AUC ${testMetrics.auc.drop4h.ensemble.toFixed(4)} · upside24h AUC ${testMetrics.auc.upside24h.ensemble.toFixed(4)} · 3/3 precision ${testMetrics.highConviction3of3PrecisionPct.toFixed(2)}%`,
+        icon: 'brain',
+      },
+      {
+        title: 'Multi-Source Edge Fusion',
+        detail:
+          'CoinGecko Pro Onchain OHLCV, Jupiter $1k/$5k/$25k quotes, RugCheck LP safety, and DexScreener 5m/1h flow run in < 15ms on Cloudflare Workers.',
+        stack: 'Cloudflare Workers · KV Stale Fallback · 5m Grading Cron',
+        icon: 'server',
+      },
+      {
+        title: '0 Leaked Secrets in APK',
+        detail:
+          'Built on the official Solana Mobile Expo Kit with MWA + Seeker SGT SIWS; automated scanner verifies zero private keys or RPC secrets ship in the binary.',
+        stack: 'scripts/verify_no_leaked_keys.mjs · @solana/kit v8',
+        icon: 'key',
+      },
+      {
+        title: 'SHA-256 + Solana Memo Proof',
+        detail:
+          'Every forecast locks a deterministic SHA-256 receipt with optional Solana Memo attestation and 300 bps Jupiter Mainnet Safe Sell spread protection.',
+        stack: '@solana-program/memo · Verifiable Solscan Receipts',
+        icon: 'memo',
+      },
+    ],
+    [testMetrics],
+  );
 
   const inspectEndpoint = useCallback(async (endpoint: EndpointOption) => {
     abortRef.current?.abort();
@@ -223,22 +361,33 @@ export function ArchitectureProofStrip() {
     <section id="architecture" className="scroll-mt-16 border-t border-[#DCE5F2]/80 py-16 sm:py-24">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="max-w-[68ch]">
-          <h2 className="font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
-            3-Model Quant Ensemble & verifiable edge architecture.
-          </h2>
-          <p className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]">
-            Trained with strict 24-hour purged walk-forward splits on 93 real Solana pools and
-            58,873 hourly market states — zero lookahead, zero client keys, and inspectable live
-            below.
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-[family-name:var(--font-display)] text-[30px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[38px]">
+              3-Model Quant Ensemble & verifiable edge architecture.
+            </h2>
+          </div>
+          <p
+            data-testid="architecture-dataset-summary"
+            className="mt-3.5 text-[16px] leading-[1.65] text-[#4B5565]"
+          >
+            Trained with strict {datasetStats.purgeGapHours}-hour purged walk-forward splits on{' '}
+            {datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools and{' '}
+            {datasetStats.samplesTotal.toLocaleString('en-US')} hourly market states — zero
+            lookahead, zero client keys, and inspectable live below.
+            {metricsSyncedLive && (
+              <span className="ml-2 inline-flex items-center rounded-full bg-[#DCFCE7] px-2 py-0.5 text-[11px] font-semibold text-[#15803D]">
+                Live Model Sync · v{modelMetrics.version}
+              </span>
+            )}
           </p>
         </div>
 
-        {/* Out-of-Sample Backtest Strip (verbatim from eval/BACKTEST_REPORT.md) */}
+        {/* Out-of-Sample Backtest Strip (auto-synced from /api/model/metrics) */}
         <div
           data-testid="backtest-metrics-strip"
           className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
         >
-          {BACKTEST_HIGHLIGHTS.map((item) => (
+          {backtestHighlights.map((item) => (
             <div key={item.label} className="sunlit-glass rounded-[22px] p-5">
               <div className="text-xs font-semibold text-[#64748B]">{item.label}</div>
               <div className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-2xl font-extrabold text-[#0B1220]">
@@ -251,7 +400,7 @@ export function ArchitectureProofStrip() {
 
         {/* 4 Architecture & Safety Cards */}
         <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {PROOF_ITEMS.map((item) => (
+          {proofItems.map((item) => (
             <div
               key={item.title}
               className="sunlit-glass flex flex-col justify-between rounded-[22px] p-5"

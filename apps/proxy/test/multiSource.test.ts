@@ -143,6 +143,107 @@ describe('multi-source Phase 1 connectors', () => {
       expect(timeoutRes.available).toBe(false);
       expect(timeoutRes.unavailableReason).toBe('TIMEOUT');
     });
+
+    it('normalizes score_normalised: 1 as 0.01 (not 1.0) and prevents false criticalRiskFlag for SOL and WIF', async () => {
+      const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
+
+      for (const mint of [SAMPLE_MINTS.SOL, WIF_MINT]) {
+        clearMemoryCache();
+        const res = await fetchRugCheckSummary(mint, {}, {
+          fetchFn: async () =>
+            jsonResponse({
+              score: 1,
+              score_normalised: 1,
+              lpLockedPct: 0,
+              lpBurned: false,
+              risks: [],
+            }),
+        });
+        expect(RugCheckSummarySchema.safeParse(res).success).toBe(true);
+        expect(res.available).toBe(true);
+        expect(res.rugScore).toBe(1);
+        expect(res.rugScoreNormalized).toBe(0.01);
+        expect(res.criticalRiskFlag).toBe(false);
+      }
+    });
+
+    it('protects canonical SOL, USDC, and USDT from unlockedLpWithRisk false positives while preserving real rug risk', async () => {
+      for (const mint of [SAMPLE_MINTS.SOL, SAMPLE_MINTS.USDC, SAMPLE_MINTS.USDT]) {
+        clearMemoryCache();
+        const canonical = await fetchRugCheckSummary(mint, {}, {
+          fetchFn: async () =>
+            jsonResponse({
+              score: 1,
+              score_normalised: 1,
+              lpLockedPct: 0,
+              lpBurned: false,
+              risks: [{ name: 'Low Liquidity warning', level: 'warn', score: 1 }],
+            }),
+        });
+        expect(canonical.rugScoreNormalized).toBe(0.01);
+        expect(canonical.criticalRiskFlag).toBe(false);
+      }
+
+      clearMemoryCache();
+      const realRug = await fetchRugCheckSummary(SAMPLE_MINTS.LONG_TAIL_SAMPLE, {}, {
+        fetchFn: async () =>
+          jsonResponse({
+            score: 5000,
+            score_normalised: 100,
+            lpLockedPct: 0,
+            lpBurned: false,
+            risks: [{ name: 'Rug Pull Alert', level: 'danger', score: 5000 }],
+          }),
+      });
+      expect(realRug.rugScoreNormalized).toBe(1);
+      expect(realRug.criticalRiskFlag).toBe(true);
+    });
+
+    it('handles camelCase scoreNormalized safely and uses v2 KV cache key with Hindsight-Proxy/5.0 User-Agent', async () => {
+      const camelFraction = await fetchRugCheckSummary(SAMPLE_MINTS.JUP, {}, {
+        fetchFn: async () => jsonResponse({ score: 420, scoreNormalized: 0.42 }),
+      });
+      expect(camelFraction.rugScoreNormalized).toBe(0.42);
+
+      clearMemoryCache();
+      const camelOneLowScore = await fetchRugCheckSummary(SAMPLE_MINTS.JUP, {}, {
+        fetchFn: async () => jsonResponse({ score: 1, scoreNormalized: 1 }),
+      });
+      expect(camelOneLowScore.rugScoreNormalized).toBe(0.01);
+
+      clearMemoryCache();
+      const camelOneHighScore = await fetchRugCheckSummary(SAMPLE_MINTS.JUP, {}, {
+        fetchFn: async () => jsonResponse({ score: 5000, scoreNormalized: 1 }),
+      });
+      expect(camelOneHighScore.rugScoreNormalized).toBe(1);
+
+      clearMemoryCache();
+      const kv = createMockKv();
+      // Seed poisoned legacy v1 entry that should be ignored by v2 cache key
+      await kv.put(
+        `rugcheck:summary:${SAMPLE_MINTS.SOL}`,
+        JSON.stringify({
+          value: { available: true, mint: SAMPLE_MINTS.SOL, rugScoreNormalized: 1, criticalRiskFlag: true },
+          expiresAt: 9_999_999_999_999,
+        }),
+      );
+      let seenUa: string | null = null;
+      const fresh = await fetchRugCheckSummary(
+        SAMPLE_MINTS.SOL,
+        { TAPCHECK_KV: kv },
+        {
+          nowMs: 1_000_000,
+          fetchFn: async (_input, init) => {
+            seenUa = new Headers(init?.headers).get('User-Agent');
+            return jsonResponse({ score: 1, score_normalised: 1, lpLockedPct: 0 });
+          },
+        },
+      );
+      expect(seenUa).toBe('Hindsight-Proxy/5.0');
+      expect(fresh.rugScoreNormalized).toBe(0.01);
+      expect(fresh.criticalRiskFlag).toBe(false);
+      expect(await kv.get(`rugcheck:summary:v2:${SAMPLE_MINTS.SOL}`)).not.toBeNull();
+    });
   });
 
   describe('DexScreener connector', () => {
@@ -230,16 +331,16 @@ describe('multi-source Phase 1 connectors', () => {
       expect(res.paidPromotionFlag).toBe(false);
     });
 
-    it('sends User-Agent and falls back to /token-pairs/v1/solana on 429 from /latest/dex/tokens', async () => {
+    it('sends Hindsight-Proxy/5.0 User-Agent, prefers /tokens/v1/solana, and falls back to /token-pairs/v1/solana on non-429 errors', async () => {
       const seenUrls: string[] = [];
       const fallbackFetch: typeof fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input.toString();
         seenUrls.push(url);
         const headers = new Headers(init?.headers);
-        expect(headers.get('User-Agent')).toContain('TapCheck-Proxy');
+        expect(headers.get('User-Agent')).toBe('Hindsight-Proxy/5.0');
 
-        if (url.includes('/latest/dex/tokens/')) {
-          return jsonResponse({ error: 'rate limited' }, 429);
+        if (url.includes(`/tokens/v1/solana/${SAMPLE_MINTS.JUP}`)) {
+          return jsonResponse({ error: 'upstream error' }, 503);
         }
         if (url.includes(`/token-pairs/v1/solana/${SAMPLE_MINTS.JUP}`)) {
           return jsonResponse([
@@ -268,6 +369,59 @@ describe('multi-source Phase 1 connectors', () => {
       expect(flow.primaryPairAddress).toBe('FallbackJupPool999');
       expect(flow.crossPoolLiquidityUsd).toBe(950_000);
       expect(flow.sellAccel5mVs1h).toBeCloseTo(0.1, 4);
+    });
+
+    it('does NOT double-request on 429 RATE_LIMITED and falls back to stale KV cache when available', async () => {
+      const kv = createMockKv();
+      const env: Env = { TAPCHECK_KV: kv };
+
+      // 1. Cold cache + 429 -> single request only, returns RATE_LIMITED
+      const coldUrls: string[] = [];
+      const coldRes = await fetchDexScreenerFlow(SAMPLE_MINTS.SOL, env, {
+        nowMs: 1_000_000,
+        fetchFn: async (input) => {
+          coldUrls.push(typeof input === 'string' ? input : input.toString());
+          return jsonResponse({ error: 'rate limited' }, 429);
+        },
+      });
+      expect(coldUrls).toHaveLength(1);
+      expect(coldRes.available).toBe(false);
+      expect(coldRes.unavailableReason).toBe('RATE_LIMITED');
+
+      // 2. Seed fresh + stale cache via successful fetch at t=2_000_000
+      const seedRes = await fetchDexScreenerFlow(SAMPLE_MINTS.JUP, env, {
+        nowMs: 2_000_000,
+        fetchFn: async () =>
+          jsonResponse([
+            {
+              chainId: 'solana',
+              pairAddress: 'StaleFallbackPool111',
+              liquidity: { usd: 1_200_000 },
+              txns: {
+                m5: { buys: 30, sells: 20 },
+                h1: { buys: 300, sells: 200 },
+                h6: { buys: 1200, sells: 900 },
+                h24: { buys: 5000, sells: 4000 },
+              },
+            },
+          ]),
+      });
+      expect(seedRes.available).toBe(true);
+      expect(await kv.get(`dexscreener:flow:stale:${SAMPLE_MINTS.JUP}`)).not.toBeNull();
+
+      // 3. After 90s fresh TTL expires (t + 120s), 429 fires only 1 request and returns stale snapshot
+      const staleHitUrls: string[] = [];
+      const staleRes = await fetchDexScreenerFlow(SAMPLE_MINTS.JUP, env, {
+        nowMs: 2_120_000,
+        fetchFn: async (input) => {
+          staleHitUrls.push(typeof input === 'string' ? input : input.toString());
+          return jsonResponse({ error: 'rate limited' }, 429);
+        },
+      });
+      expect(staleHitUrls).toHaveLength(1);
+      expect(staleRes.available).toBe(true);
+      expect(staleRes.primaryPairAddress).toBe('StaleFallbackPool111');
+      expect(staleRes.buys5m).toBe(30);
     });
   });
 
