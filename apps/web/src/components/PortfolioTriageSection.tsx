@@ -22,7 +22,7 @@ import {
 import { formatUpdatedTime, formatUsd } from '../lib/tokens';
 
 export interface PortfolioTriageSectionProps {
-  onSelectMint?: (mint: string) => void;
+  onSelectMint?: (mint: string, holdingUsd?: number | null) => void;
 }
 
 interface WatchPreset {
@@ -34,11 +34,12 @@ interface WatchPreset {
 
 const NATIVE_SOL_SYSTEM_MINT = '11111111111111111111111111111111';
 const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+const WALLET_FETCH_TIMEOUT_MS = 12_000;
 
 const WATCH_PRESETS: readonly WatchPreset[] = [
   {
     id: 'toly-pub',
-    label: 'Toly Public',
+    label: 'Try Sample Wallet',
     address: '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY',
     subtitle: '86xC…2MMY',
   },
@@ -78,15 +79,22 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
   const [data, setData] = useState<WalletTriageResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedBlinkMint, setCopiedBlinkMint] = useState<string | null>(null);
+  const [copyBlinkState, setCopyBlinkState] = useState<{
+    mint: string;
+    status: 'copied' | 'failed';
+  } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const timeoutRef = useRef<number | null>(null);
   const requestSeqRef = useRef<number>(0);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      if (timeoutRef.current !== null) {
+        window.clearTimeout(timeoutRef.current);
+      }
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -96,14 +104,25 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
   const runTriageScan = useCallback(async (rawAddress: string) => {
     const trimmed = rawAddress.trim();
     if (!isValidWalletOrSkrInput(trimmed)) {
-      setValidationError('Enter a valid Solana wallet address or .skr domain.');
+      setValidationError('Enter a valid Solana wallet address or wallet name.');
       return;
     }
 
     abortRef.current?.abort();
+    if (timeoutRef.current !== null) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++requestSeqRef.current;
+    let timedOut = false;
+
+    timeoutRef.current = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, WALLET_FETCH_TIMEOUT_MS);
 
     setValidationError(null);
     setError(null);
@@ -117,7 +136,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
       });
 
       if (!response.ok) {
-        let serverMessage = `Wallet scan returned HTTP ${response.status}`;
+        let serverMessage = `Wallet check returned HTTP ${response.status}`;
         try {
           const errJson = (await response.json()) as { message?: unknown };
           if (typeof errJson?.message === 'string' && errJson.message.trim().length > 0) {
@@ -130,18 +149,29 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
       }
 
       const payload = (await response.json()) as WalletTriageResponse;
-      if (seq !== requestSeqRef.current) return;
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setData(payload);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (timedOut) {
+        setData(null);
+        setError('Wallet check timed out after 12 seconds. Please try again.');
+        return;
+      }
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setData(null);
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to reach live wallet triage scanner. Retry when online.',
+          : 'Unable to reach live wallet checker. Retry when online.',
       );
     } finally {
+      if (timeoutRef.current !== null) {
+        window.clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
       if (seq === requestSeqRef.current) {
         setLoading(false);
       }
@@ -158,30 +188,28 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
     void runTriageScan(preset.address);
   };
 
-  const handleInspectMint = (rawMint: string) => {
-    onSelectMint?.(resolveInspectableMint(rawMint));
-    const heroEl = document.querySelector('#live-sell-check');
-    if (heroEl && typeof heroEl.scrollIntoView === 'function') {
-      heroEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+  const handleInspectMint = (rawMint: string, holdingUsd: number | null) => {
+    onSelectMint?.(resolveInspectableMint(rawMint), holdingUsd);
   };
 
   const handleCopyBlink = async (rawMint: string) => {
     const inspectableMint = resolveInspectableMint(rawMint);
     const blinkUrl = buildExitBlinkUrl(inspectableMint);
+    let nextStatus: 'copied' | 'failed' = 'failed';
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(blinkUrl);
+        nextStatus = 'copied';
       } catch {
-        // Ignore clipboard errors in restricted environments while updating visual confirmation.
+        nextStatus = 'failed';
       }
     }
-    setCopiedBlinkMint(rawMint);
+    setCopyBlinkState({ mint: rawMint, status: nextStatus });
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
     }
     copyTimerRef.current = window.setTimeout(() => {
-      setCopiedBlinkMint(null);
+      setCopyBlinkState(null);
     }, 2000);
   };
 
@@ -199,11 +227,10 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="max-w-[58ch]">
             <h2 className="font-[family-name:var(--font-display)] text-[26px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[32px]">
-              Portfolio Radar
+              Check a Wallet
             </h2>
             <p className="mt-2 text-[15px] leading-[1.55] text-[#475569]">
-              Rank every bag in a Solana wallet or <span className="font-semibold text-[#0B1220]">.skr</span> domain
-              by exit urgency and net Jupiter receive.
+              See which coins in any Solana wallet need attention first and how much cash you would get out.
             </p>
           </div>
         </div>
@@ -218,13 +245,13 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
               <input
                 type="text"
                 data-testid="portfolio-wallet-input"
-                aria-label="Solana wallet address or .skr domain"
+                aria-label="Wallet address or name"
                 value={walletInput}
                 onChange={(e) => {
                   setWalletInput(e.target.value);
                   if (validationError) setValidationError(null);
                 }}
-                placeholder="Paste Solana wallet or .skr domain..."
+                placeholder="Paste a wallet address or name"
                 className="w-full rounded-full border border-[#E2E8F0] bg-white py-2.5 pl-10 pr-10 text-sm font-medium text-[#0B1220] placeholder:text-[#64748B] focus:border-[#007AFF] focus:outline-none"
               />
               {walletInput.length > 0 && (
@@ -251,19 +278,18 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
               {loading ? (
                 <>
                   <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Scanning...</span>
+                  <span>Checking...</span>
                 </>
               ) : (
                 <>
                   <Radar className="h-4 w-4" aria-hidden="true" />
-                  <span>Scan Wallet</span>
+                  <span>Check Wallet</span>
                 </>
               )}
             </button>
           </form>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-[#64748B]">Try live wallet:</span>
             {WATCH_PRESETS.map((preset) => {
               const isSelected = activeTarget === preset.address;
               return (
@@ -301,9 +327,9 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
             data-testid="portfolio-empty-prompt"
             className="mt-5 rounded-2xl border border-dashed border-[#DCE5F2] bg-white px-5 py-4 text-center text-sm text-[#475569]"
           >
-            Paste any Solana address or <span className="font-semibold text-[#0B1220]">.skr</span>{' '}
-            domain — or click <span className="font-semibold text-[#0B1220]">Toly Public</span> — to
-            rank bags from Exit Risk to Hold.
+            Paste a wallet address or name — or click{' '}
+            <span className="font-semibold text-[#0B1220]">Try Sample Wallet</span> — to see which
+            coins need attention.
           </div>
         )}
 
@@ -325,10 +351,10 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
               <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" aria-hidden="true" />
               <div>
                 <h3 className="text-sm font-bold text-[#0B1220]">
-                  Could not scan wallet holdings
+                  Could not check wallet holdings
                 </h3>
                 <p className="mt-1 text-sm text-[#475569]">
-                  {error}. Holdings and risk metrics are never fabricated when live RPC or market
+                  {error} Holdings and risk metrics are never fabricated when live RPC or market
                   data is unavailable.
                 </p>
                 {activeTarget && (
@@ -338,7 +364,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                     className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#0B1220] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1E293B]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Retry scan</span>
+                    <span>Retry check</span>
                   </button>
                 )}
               </div>
@@ -365,7 +391,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                 </div>
 
                 <div>
-                  <div className="text-[11px] font-semibold text-[#64748B]">Est. Net Exit</div>
+                  <div className="text-[11px] font-semibold text-[#64748B]">Est. Cash Out</div>
                   <div
                     data-testid="triage-net-exit-value"
                     className="tabular-nums font-[family-name:var(--font-display)] text-lg font-extrabold text-[#15803D]"
@@ -385,7 +411,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                 </div>
 
                 <div>
-                  <div className="text-[11px] font-semibold text-[#64748B]">Urgent Bags</div>
+                  <div className="text-[11px] font-semibold text-[#64748B]">Needs Attention</div>
                   <div
                     data-testid="triage-urgent-count"
                     className="tabular-nums font-[family-name:var(--font-display)] text-lg font-extrabold text-[#0B1220]"
@@ -419,16 +445,19 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                 {sortedHoldings.map((holding) => {
                   const urgencyLabel = formatTriageUrgencyLabel(holding.urgency, holding.action);
                   const badgeCls = urgencyBadgeStyle(holding.urgency, holding.action);
-                  const isCopied = copiedBlinkMint === holding.mint;
+                  const isCopied =
+                    copyBlinkState?.mint === holding.mint && copyBlinkState.status === 'copied';
+                  const isCopyFailed =
+                    copyBlinkState?.mint === holding.mint && copyBlinkState.status === 'failed';
                   const subParts: string[] = [];
                   if (holding.dropProb24hPct !== null) {
-                    subParts.push(`24h Risk ${holding.dropProb24hPct.toFixed(1)}%`);
+                    subParts.push(`24h dip chance ${holding.dropProb24hPct.toFixed(1)}%`);
                   }
                   if (holding.exitSlippagePct !== null) {
-                    subParts.push(`Slippage ${holding.exitSlippagePct.toFixed(2)}%`);
+                    subParts.push(`Est. cost ${Math.max(0, holding.exitSlippagePct).toFixed(2)}%`);
                   }
                   if (holding.slUsd !== null) {
-                    subParts.push(`Stop ${formatUsd(holding.slUsd)}`);
+                    subParts.push(`Safety floor ${formatUsd(holding.slUsd)}`);
                   }
 
                   return (
@@ -441,7 +470,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => handleInspectMint(holding.mint)}
+                            onClick={() => handleInspectMint(holding.mint, holding.valueUsd ?? null)}
                             className="inline-flex items-center gap-1 font-[family-name:var(--font-display)] text-[15px] font-extrabold text-[#0B1220] transition-colors hover:text-[#007AFF]"
                           >
                             <span>{holding.symbol}</span>
@@ -463,7 +492,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
 
                           {holding.safetyCapApplied && (
                             <span className="rounded-full bg-[#FFE4E6] px-2 py-0.5 text-[10px] font-bold text-[#B91C1C]">
-                              Safety Cap
+                              Contract Warning
                             </span>
                           )}
                         </div>
@@ -481,13 +510,13 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                               → {formatUsd(holding.estimatedNetExitUsd)}
                             </span>
                           </div>
-                          <div className="text-[11px] text-[#64748B]">Est. net exit</div>
+                          <div className="text-[11px] text-[#64748B]">Est. cash out</div>
                         </div>
 
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => handleInspectMint(holding.mint)}
+                            onClick={() => handleInspectMint(holding.mint, holding.valueUsd ?? null)}
                             className="inline-flex items-center gap-1 rounded-full bg-[#007AFF] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC]"
                           >
                             <span>Inspect</span>
@@ -497,15 +526,29 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                             type="button"
                             data-testid={`triage-copy-blink-${holding.symbol}`}
                             aria-label={
-                              isCopied
-                                ? 'Copied Blink URL'
-                                : `Copy Blink URL for ${holding.symbol}`
+                              isCopyFailed
+                                ? 'Copy failed'
+                                : isCopied
+                                  ? 'Copied share link'
+                                  : `Copy share link for ${holding.symbol}`
                             }
-                            title={isCopied ? 'Copied Blink URL' : 'Copy Blink URL'}
+                            title={
+                              isCopyFailed
+                                ? 'Copy failed'
+                                : isCopied
+                                  ? 'Copied share link'
+                                  : 'Copy share link'
+                            }
                             onClick={() => void handleCopyBlink(holding.mint)}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#DCE5F2] bg-white text-[#475569] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+                            className={`inline-flex items-center justify-center rounded-full border transition-colors ${
+                              isCopyFailed
+                                ? 'h-8 border-[#DC2626]/30 bg-[#FFE4E6] px-2.5 text-[11px] font-semibold text-[#B91C1C]'
+                                : 'h-8 w-8 border-[#DCE5F2] bg-white text-[#475569] hover:border-[#007AFF]/40 hover:text-[#007AFF]'
+                            }`}
                           >
-                            {isCopied ? (
+                            {isCopyFailed ? (
+                              <span>Copy failed</span>
+                            ) : isCopied ? (
                               <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
                             ) : (
                               <Copy className="h-3.5 w-3.5" aria-hidden="true" />

@@ -16,6 +16,7 @@ import {
 import { clearMemoryCache } from '../src/services/cache';
 import {
   WIF_MINT,
+  buildPredictionReceiptHash,
   clearTrackRecordMemoryStore,
   getTrackRecord,
   gradePendingPredictions,
@@ -24,7 +25,7 @@ import {
   recordUserPrediction,
   sha256Hex as trackRecordSha256Hex,
 } from '../src/services/trackRecord';
-import type { Env } from '../src/types';
+import { AppError, type Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
 
 const WALLET_A = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
@@ -32,6 +33,122 @@ const WALLET_B = '9XLcx4qeRMef4S1uMTsyv5Uv8SAXpo8aE9d97NDxYRvL';
 const EXPO_TOKEN = 'ExponentPushToken[tapcheck-seeker-test-123]';
 const MOCK_MEMO_SIG =
   '5xJ7Z8vYk8K3V5pN4qT2R8wM6nL1xB9cD4fG7hJ2kL5mN8pQ3rS6tU9vW2xY5zA8bC1dE4fG7hJ2kL5mN8pQ3';
+
+function buildMockAuditForRecord(
+  mint: string,
+  opts: {
+    found?: boolean;
+    symbol?: string;
+    priceUsd?: number | null;
+    poolPriceUsd?: number | null;
+    forecastAvailable?: boolean;
+    action?: 'HOLD' | 'WAIT_NO_EDGE' | 'SCALE_OUT' | 'TAKE_PROFIT' | 'STOP_LOSS_RISK';
+    dropProb4hPct?: number;
+    dropProb24hPct?: number;
+    upsideProb24hPct?: number;
+    agreementCount?: number;
+    convictionTier?: 'HIGH' | 'MEDIUM' | 'LOW_NO_EDGE';
+    tp1Usd?: number | null;
+    slUsd?: number | null;
+  } = {},
+): TokenAuditResponse {
+  const priceUsd = opts.priceUsd === undefined ? 0.62 : opts.priceUsd;
+  const poolPriceUsd = opts.poolPriceUsd === undefined ? priceUsd : opts.poolPriceUsd;
+  const symbol = opts.symbol ?? 'JUP';
+  return {
+    mint,
+    found: opts.found ?? true,
+    pooled: true,
+    token: {
+      name: `${symbol} Token`,
+      symbol,
+      decimals: 6,
+      imageUrl: null,
+      priceUsd,
+      fdvUsd: null,
+      marketCapUsd: null,
+      volume24hUsd: 1_000_000,
+      priceChange24hPct: 2.5,
+      coingeckoCoinId: null,
+    },
+    primaryPool:
+      poolPriceUsd === null
+        ? null
+        : {
+            address: mint,
+            name: `${symbol} / USDC`,
+            dexId: 'raydium',
+            reserveUsd: 1_000_000,
+            volume24hUsd: 500_000,
+            priceUsd: poolPriceUsd,
+            priceChange24hPct: 2.5,
+            createdAt: '2024-01-01T00:00:00Z',
+            poolAgeHours: 5000,
+            h1Buys: 50,
+            h1Sells: 40,
+            baseTokenAddress: mint,
+            quoteTokenAddress: SAMPLE_MINTS.USDC,
+          },
+    pools: [],
+    ohlcvHourly: { available: true, candles: [] },
+    recentTrades: { available: false, trades: [] },
+    topHolders: { available: false, top10Pct: null, holders: null },
+    holdersChart: { available: false, points: null },
+    security: { mintAuthorityActive: false, freezeAuthorityActive: false, gtScore: 85 },
+    jupiterSpread: { available: false, deviationBps: null, jupiterImpliedPriceUsd: null },
+    exitReality: {
+      available: false,
+      tradeSizeUsd: 1000,
+      exit1kUsd: null,
+      exitSlippagePct: null,
+      exitLossUsd: null,
+      priceImpactPct: null,
+    },
+    riskScore: {
+      totalScore: 80,
+      overallStatus: 'SAFE',
+      isPartial: false,
+      availableMaxScore: 100,
+      rawScore: 80,
+      factors: [
+        { id: 'liquidity_depth', label: 'Liquidity', score: 20, maxScore: 25, available: true, status: 'SAFE', rawMetric: '$1M', explanation: 'ok' },
+        { id: 'holder_concentration', label: 'Holders', score: 15, maxScore: 20, available: true, status: 'SAFE', rawMetric: '20%', explanation: 'ok' },
+        { id: 'token_security', label: 'Security', score: 20, maxScore: 20, available: true, status: 'SAFE', rawMetric: 'ok', explanation: 'ok' },
+        { id: 'pool_age_sell_pressure', label: 'Age', score: 15, maxScore: 20, available: true, status: 'SAFE', rawMetric: 'old', explanation: 'ok' },
+        { id: 'market_integrity', label: 'Market', score: 10, maxScore: 15, available: true, status: 'SAFE', rawMetric: 'ok', explanation: 'ok' },
+      ],
+    },
+    ensembleForecast: {
+      available: opts.forecastAvailable ?? true,
+      mint,
+      evaluatedAt: '2026-12-05T12:00:00.000Z',
+      currentPriceUsd: poolPriceUsd ?? priceUsd,
+      dropProb4hPct: opts.dropProb4hPct ?? 58,
+      dropProb12hPct: 60,
+      dropProb24hPct: opts.dropProb24hPct ?? 63,
+      upsideProb24hPct: opts.upsideProb24hPct ?? 29,
+      modelBreakdown: {
+        cnnDrop24hPct: 61,
+        lgbmDrop24hPct: 63,
+        analogDrop24hPct: 65,
+        agreementCount: opts.agreementCount ?? 2,
+        agreementLabel: '2/3 signals see downside pressure',
+        convictionTier: opts.convictionTier ?? 'MEDIUM',
+      },
+      analogSummary: null,
+      action: opts.action ?? 'SCALE_OUT',
+      takeProfitZone: { tp1Usd: opts.tp1Usd ?? 0.67, tp2Usd: 0.72, tp1Pct: 8, tp2Pct: 16 },
+      stopLossZone: { slUsd: opts.slUsd ?? 0.58, slPct: 6.45 },
+      plainSummary: 'Authoritative audit forecast.',
+      safetyCapApplied: false,
+      receiptSha256: 'b'.repeat(64),
+    },
+    dataSource: 'geckoterminal_public',
+    cached: false,
+    fetchedAt: '2026-12-05T12:00:00.000Z',
+    warnings: [],
+  };
+}
 
 describe('Track Record Ledger & Auto-Grading', () => {
   beforeEach(() => {
@@ -180,6 +297,7 @@ describe('Track Record Ledger & Auto-Grading', () => {
   it('records user predictions with Solana Memo tx signature and deduplicates repeat submissions', async () => {
     const kv = createMockKv();
     const env: Env = { TAPCHECK_KV: kv };
+    const getTokenAuditFn = async (mint: string) => buildMockAuditForRecord(mint);
 
     const first = await recordUserPrediction(
       {
@@ -198,10 +316,12 @@ describe('Track Record Ledger & Auto-Grading', () => {
         memoTxSignature: MOCK_MEMO_SIG,
       },
       env,
+      { getTokenAuditFn },
     );
 
     expect(first.ok).toBe(true);
     expect(first.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(first.entry.memoCluster).toBe('devnet');
     expect(first.entry.walletAddress).toBe(WALLET_A);
     expect(first.trackRecord.totalLocked).toBe(1);
 
@@ -220,10 +340,118 @@ describe('Track Record Ledger & Auto-Grading', () => {
         memoTxSignature: MOCK_MEMO_SIG,
       },
       env,
+      { getTokenAuditFn },
     );
 
     expect(second.entry.id).toBe(first.entry.id);
     expect(second.trackRecord.totalLocked).toBe(1);
+  });
+
+  it('ignores spoofed client prediction fields, recomputes authoritative server audit + canonical receiptSha256, and stores memoCluster', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-10T10:00:00.000Z');
+    const getTokenAuditFn = async (mint: string) =>
+      buildMockAuditForRecord(mint, {
+        symbol: 'JUP',
+        poolPriceUsd: 0.84,
+        priceUsd: 0.85,
+        action: 'HOLD',
+        dropProb4hPct: 18.25,
+        dropProb24hPct: 24.5,
+        upsideProb24hPct: 61.75,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.96,
+        slUsd: 0.77,
+      });
+
+    const recorded = await recordUserPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'SPOOF',
+        walletAddress: WALLET_A,
+        entryPriceUsd: 999999,
+        action: 'STOP_LOSS_RISK',
+        dropProb4hPct: 99,
+        dropProb24hPct: 99,
+        upsideProb24hPct: 1,
+        agreementCount: 1,
+        convictionTier: 'LOW_NO_EDGE',
+        tp1Usd: 123456,
+        slUsd: 1,
+        receiptSha256: 'deadbeef'.repeat(8),
+        memoTxSignature: MOCK_MEMO_SIG,
+        memoCluster: 'mainnet-beta',
+      },
+      env,
+      { nowFn: () => t0, getTokenAuditFn },
+    );
+
+    expect(recorded.entry.symbol).toBe('JUP');
+    expect(recorded.entry.entryPriceUsd).toBe(0.84);
+    expect(recorded.entry.action).toBe('HOLD');
+    expect(recorded.entry.dropProb4hPct).toBe(18.25);
+    expect(recorded.entry.dropProb24hPct).toBe(24.5);
+    expect(recorded.entry.upsideProb24hPct).toBe(61.75);
+    expect(recorded.entry.agreementCount).toBe(3);
+    expect(recorded.entry.convictionTier).toBe('HIGH');
+    expect(recorded.entry.tp1Usd).toBe(0.96);
+    expect(recorded.entry.slUsd).toBe(0.77);
+    expect(recorded.entry.memoCluster).toBe('mainnet-beta');
+
+    const expectedReceipt = buildPredictionReceiptHash({
+      mint: SAMPLE_MINTS.JUP,
+      lockedAt: new Date(t0).toISOString(),
+      entryPriceUsd: 0.84,
+      action: 'HOLD',
+      dropProb4hPct: 18.25,
+      dropProb24hPct: 24.5,
+      upsideProb24hPct: 61.75,
+    });
+    expect(recorded.entry.receiptSha256).toBe(expectedReceipt);
+    expect(recorded.entry.receiptSha256).not.toBe('deadbeef'.repeat(8));
+
+    // When memoTxSignature & memoCluster are omitted, memoCluster defaults to null
+    const noMemo = await recordUserPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        entryPriceUsd: 0.84,
+        action: 'HOLD',
+        dropProb4hPct: 20,
+        dropProb24hPct: 20,
+        upsideProb24hPct: 60,
+        agreementCount: 2,
+        convictionTier: 'MEDIUM',
+      },
+      env,
+      { nowFn: () => t0 + 1000, getTokenAuditFn },
+    );
+    expect(noMemo.entry.memoCluster).toBeNull();
+
+    // Unavailable live audit / forecast rejects with 422 AUDIT_UNAVAILABLE
+    await expect(
+      recordUserPrediction(
+        {
+          mint: SAMPLE_MINTS.JUP,
+          entryPriceUsd: 0.84,
+          action: 'HOLD',
+          dropProb4hPct: 20,
+          dropProb24hPct: 20,
+          upsideProb24hPct: 60,
+          agreementCount: 2,
+          convictionTier: 'MEDIUM',
+        },
+        env,
+        {
+          getTokenAuditFn: async (mint) =>
+            buildMockAuditForRecord(mint, { forecastAvailable: false }),
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: 'AUDIT_UNAVAILABLE',
+    });
   });
 
   it('lockScheduledPredictions locks SOL/JUP/BONK/WIF + top 2 Radar mints and enforces 4h dedup window', async () => {
@@ -586,8 +814,25 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
   it('serves GET /api/predictions/track-record, POST /api/predictions/record, POST /api/alerts/push-token and runScheduledMaintenance', async () => {
     const kv = createMockKv();
     const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-06T10:00:00.000Z');
     const app = createApp({
-      trackRecordOpts: { autoSeedIfEmpty: false },
+      trackRecordOpts: {
+        autoSeedIfEmpty: false,
+        nowFn: () => t0,
+        getTokenAuditFn: async (mint) =>
+          buildMockAuditForRecord(mint, {
+            symbol: 'JUP',
+            poolPriceUsd: 0.75,
+            action: 'TAKE_PROFIT',
+            dropProb4hPct: 64,
+            dropProb24hPct: 71,
+            upsideProb24hPct: 24,
+            agreementCount: 3,
+            convictionTier: 'HIGH',
+            tp1Usd: 0.81,
+            slUsd: 0.70,
+          }),
+      },
     });
 
     // 1. Register push token via HTTP
@@ -608,7 +853,7 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(pushJson.ok).toBe(true);
     expect(pushJson.expoPushToken).toBe(EXPO_TOKEN);
 
-    // 2. Record prediction with Memo tx signature via HTTP
+    // 2. Record prediction with Memo tx signature via HTTP (spoofed values overridden server-side)
     const recRes = await app.request(
       'http://localhost/api/predictions/record',
       {
@@ -616,18 +861,20 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mint: SAMPLE_MINTS.JUP,
-          symbol: 'JUP',
+          symbol: 'FAKE',
           walletAddress: WALLET_A,
-          entryPriceUsd: 0.75,
-          action: 'TAKE_PROFIT',
-          dropProb4hPct: 64,
-          dropProb24hPct: 71,
-          upsideProb24hPct: 24,
-          agreementCount: 3,
-          convictionTier: 'HIGH',
-          tp1Usd: 0.81,
-          slUsd: 0.70,
+          entryPriceUsd: 999,
+          action: 'HOLD',
+          dropProb4hPct: 5,
+          dropProb24hPct: 5,
+          upsideProb24hPct: 95,
+          agreementCount: 1,
+          convictionTier: 'LOW_NO_EDGE',
+          tp1Usd: 1000,
+          slUsd: 1,
+          receiptSha256: '0'.repeat(64),
           memoTxSignature: MOCK_MEMO_SIG,
+          memoCluster: 'devnet',
         }),
       },
       env,
@@ -635,11 +882,35 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(recRes.status).toBe(201);
     const recJson = (await recRes.json()) as {
       ok: boolean;
-      entry: { memoTxSignature: string };
+      entry: {
+        symbol: string;
+        entryPriceUsd: number;
+        action: string;
+        dropProb24hPct: number;
+        receiptSha256: string;
+        memoTxSignature: string;
+        memoCluster: string;
+      };
       trackRecord: { totalLocked: number };
     };
     expect(recJson.ok).toBe(true);
+    expect(recJson.entry.symbol).toBe('JUP');
+    expect(recJson.entry.entryPriceUsd).toBe(0.75);
+    expect(recJson.entry.action).toBe('TAKE_PROFIT');
+    expect(recJson.entry.dropProb24hPct).toBe(71);
+    expect(recJson.entry.receiptSha256).toBe(
+      buildPredictionReceiptHash({
+        mint: SAMPLE_MINTS.JUP,
+        lockedAt: new Date(t0).toISOString(),
+        entryPriceUsd: 0.75,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 64,
+        dropProb24hPct: 71,
+        upsideProb24hPct: 24,
+      }),
+    );
     expect(recJson.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(recJson.entry.memoCluster).toBe('devnet');
     expect(recJson.trackRecord.totalLocked).toBe(1);
 
     // 3. GET /api/predictions/track-record returns valid TrackRecordResponse

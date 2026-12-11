@@ -219,6 +219,7 @@ export async function buildSellActionTransaction(
     body: unknown;
     pct?: string;
     output?: string;
+    confirmWarn?: boolean;
   },
   env: Env,
   opts: BlinksServiceOptions = {},
@@ -317,7 +318,7 @@ export async function buildSellActionTransaction(
       outputMint,
       amountAtomic: sellAtomic.toString(),
       slippageBps: 100,
-      overrideWarn: true,
+      overrideWarn: params.confirmWarn === true,
     },
     env,
     opts,

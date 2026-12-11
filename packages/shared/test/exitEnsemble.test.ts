@@ -4,6 +4,7 @@ import {
   OhlcvCandleSchema,
   PositionPlanSchema,
   SAMPLE_MINTS,
+  TokenCausalProofSchema,
   extractEnsembleFeatures,
   formatTraderActionLabel,
   getDefaultEnsembleArtifacts,
@@ -209,8 +210,9 @@ describe('exitEnsemble pure TS engine', () => {
 
     expect(capped.safetyCapApplied).toBe(true);
     expect(capped.safetyCapReason).toBeTruthy();
-    expect(capped.upsideProb24hPct!).toBeLessThanOrEqual(25);
-    expect(capped.dropProb24hPct!).toBeGreaterThanOrEqual(65);
+    // Probabilities remain pure calibrated stacker outputs (never overwritten by safety cap)
+    expect(capped.upsideProb24hPct).toBeGreaterThan(25);
+    expect(capped.dropProb24hPct).toBeLessThan(65);
     expect(capped.action).not.toBe('HOLD');
     expect(capped.action).not.toBe('WAIT_NO_EDGE');
     expect(capped.receiptSha256).toMatch(/^[0-9a-f]{64}$/);
@@ -260,8 +262,8 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(thinPoolForecast.available).toBe(true);
     expect(thinPoolForecast.safetyCapApplied).toBe(true);
-    expect(thinPoolForecast.upsideProb24hPct!).toBeLessThanOrEqual(25);
-    expect(thinPoolForecast.dropProb24hPct!).toBeGreaterThanOrEqual(65);
+    expect(thinPoolForecast.upsideProb24hPct).toBe(deepPoolForecast.upsideProb24hPct);
+    expect(thinPoolForecast.dropProb24hPct).toBe(deepPoolForecast.dropProb24hPct);
     expect(thinPoolForecast.action).not.toBe('HOLD');
   });
 
@@ -1002,5 +1004,140 @@ describe('exitEnsemble pure TS engine', () => {
         volume: Number.POSITIVE_INFINITY,
       }).success,
     ).toBe(false);
+  });
+
+  it('never mutates calibrated probabilities under safetyCapApplied', () => {
+    const candles = makeHourlySeries(80, 1.5, 0.005);
+    const logit = (p: number) => Math.log(p / (1 - p));
+    const fixedFixture = makeFixtureArtifacts();
+    fixedFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.18), temp: 1 };
+    fixedFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.24), temp: 1 };
+    fixedFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.31), temp: 1 };
+    fixedFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.64), temp: 1 };
+
+    const clean = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: fixedFixture,
+    });
+    const capped = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 3000,
+        rugScoreNormalized: 0.9,
+        lpLockedPct: 2,
+        lpBurned: false,
+        mintAuthorityActive: true,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: true,
+        criticalRiskFlag: true,
+        topRiskFlags: ['Mint authority active'],
+      },
+      artifacts: fixedFixture,
+    });
+
+    expect(clean.safetyCapApplied).toBe(false);
+    expect(clean.action).toBe('HOLD');
+    expect(capped.safetyCapApplied).toBe(true);
+    expect(capped.action).toBe('STOP_LOSS_RISK');
+    expect(capped.dropProb4hPct).toBe(clean.dropProb4hPct);
+    expect(capped.dropProb12hPct).toBe(clean.dropProb12hPct);
+    expect(capped.dropProb24hPct).toBe(clean.dropProb24hPct);
+    expect(capped.upsideProb24hPct).toBe(clean.upsideProb24hPct);
+  });
+
+  it('keeps runTokenCausalProof strictly lookahead-invariant across current-day metadata mutations and reports friction-adjusted outcomes', () => {
+    const candles = makeHourlySeries(140, 1.0, 0.002);
+    const logit = (p: number) => Math.log(p / (1 - p));
+    const directionalFixture = makeFixtureArtifacts();
+    directionalFixture.stacker.drop4h = { weights: [0, 0, 0], bias: logit(0.2), temp: 1 };
+    directionalFixture.stacker.drop12h = { weights: [0, 0, 0], bias: logit(0.25), temp: 1 };
+    directionalFixture.stacker.drop24h = { weights: [0, 0, 0], bias: logit(0.28), temp: 1 };
+    directionalFixture.stacker.upside24h = { weights: [0, 0, 0], bias: logit(0.62), temp: 1 };
+
+    const baselineProof = runTokenCausalProof(candles, {
+      mint: SAMPLE_MINTS.JUP,
+      artifacts: directionalFixture,
+    });
+    const mutatedProof = runTokenCausalProof(candles, {
+      mint: SAMPLE_MINTS.JUP,
+      artifacts: directionalFixture,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 5000,
+        rugScoreNormalized: 0.99,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: true,
+        freezeAuthorityActive: true,
+        insiderRiskFlag: true,
+        criticalRiskFlag: true,
+        topRiskFlags: ['Critical rug'],
+      },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 100,
+        exitSlippagePct: 90,
+        exitLossUsd: 900,
+        priceImpactPct: 90,
+        exit5kSlippagePct: 98,
+      },
+      top10HolderPct: 99,
+      poolAgeHours: 0.5,
+      liquidityUsd: 100,
+    });
+
+    expect(mutatedProof).toEqual(baselineProof);
+    expect(TokenCausalProofSchema.parse(baselineProof)).toBeTruthy();
+    expect(baselineProof.available).toBe(true);
+    expect(baselineProof.evaluatedSignals).toBeGreaterThan(0);
+    expect(baselineProof.frictionBpsAssumed).toBe(50);
+    expect(baselineProof.frictionAdjustedCorrectSignals).toBeLessThanOrEqual(
+      baselineProof.correctSignals,
+    );
+    expect(baselineProof.recentSignals[0].frictionAdjustedOutcome24hPct).toBeTypeOf('number');
+    expect(baselineProof.recentSignals[0].frictionAdjustedHit).toBeTypeOf('boolean');
+  });
+
+  it('clamps negative exit slippage to 0% in extractEnsembleFeatures instead of using Math.abs', () => {
+    const candles = makeHourlySeries(80, 1.5, 0.002);
+    const negSlipFeats = extractEnsembleFeatures({
+      candlesHourly: candles,
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 1030,
+        exitSlippagePct: -3.0,
+        exitLossUsd: -30,
+        priceImpactPct: -3.0,
+        exit1kSlippagePct: -3.0,
+        exit5kSlippagePct: -1.0,
+      },
+    });
+    const zeroSlipFeats = extractEnsembleFeatures({
+      candlesHourly: candles,
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 1000,
+        exitSlippagePct: 0,
+        exitLossUsd: 0,
+        priceImpactPct: 0,
+        exit1kSlippagePct: 0,
+        exit5kSlippagePct: 0,
+      },
+    });
+    expect(negSlipFeats).not.toBeNull();
+    expect(zeroSlipFeats).not.toBeNull();
+    expect(negSlipFeats!.tab[20]).toBe(0);
+    expect(negSlipFeats!.tab[20]).toBe(zeroSlipFeats!.tab[20]);
+    expect(negSlipFeats!.tab[21]).toBe(zeroSlipFeats!.tab[21]);
   });
 });

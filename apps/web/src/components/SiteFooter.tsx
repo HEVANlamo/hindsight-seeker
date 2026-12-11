@@ -6,6 +6,8 @@ export interface SiteFooterProps {
 }
 
 export function SiteFooter({ onNavigate }: SiteFooterProps) {
+  const githubRepoUrl = mediaManifest.githubRepoUrl.trim();
+
   return (
     <footer className="border-t border-[#E2E8F0] bg-white">
       <div className="mx-auto flex max-w-6xl flex-col gap-5 px-4 py-8 sm:px-6 md:flex-row md:items-center md:justify-between lg:px-8">
@@ -45,14 +47,16 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
         </div>
 
         <nav aria-label="Footer" className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#475569]">
-          <a
-            href={mediaManifest.githubRepoUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="transition-colors hover:text-[#0B1220]"
-          >
-            GitHub
-          </a>
+          {githubRepoUrl && (
+            <a
+              href={githubRepoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="transition-colors hover:text-[#0B1220]"
+            >
+              GitHub
+            </a>
+          )}
           <a
             href="/privacy"
             onClick={(e) => {

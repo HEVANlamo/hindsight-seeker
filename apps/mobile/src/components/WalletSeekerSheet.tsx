@@ -1,15 +1,20 @@
+import { AppConfig } from '@/constants/app-config'
 import { Ionicons } from '@expo/vector-icons'
 import Clipboard from '@react-native-clipboard/clipboard'
+import { type Address, createSolanaRpc } from '@solana/kit'
 import {
   formatTicker,
   isValidSolanaAddress,
+  SAMPLE_MINTS,
   type SeekerVerifyResponse,
   type SolanaCluster,
   type WalletShieldResponse,
 } from '@tapcheck/shared'
+import * as WebBrowser from 'expo-web-browser'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
+  Linking,
   ScrollView,
   StyleSheet,
   Text,
@@ -26,6 +31,14 @@ import {
 import { SpringPressable } from '@/src/components/SpringPressable'
 import { apiClient } from '@/src/services/apiClient'
 import { triggerSuccessHaptic } from '@/src/services/haptics'
+import {
+  buildRiskAttestationMemoText,
+  type DevnetRiskMemoResult,
+  isDevnetFaucetFallbackError,
+  requestDevnetAirdropSol,
+  sendDevnetRiskAttestationMemo,
+  SOLANA_FAUCET_URL,
+} from '@/src/services/solanaTx'
 import {
   fetchWalletTriage,
   formatTriageErrorMessage,
@@ -49,6 +62,9 @@ const CLUSTER_OPTIONS: readonly LiquidSegmentOption<SolanaCluster>[] = [
   { value: 'mainnet-beta', label: 'Mainnet', testID: 'wallet-cluster-mainnet' },
   { value: 'devnet', label: 'Devnet', testID: 'wallet-cluster-devnet' },
 ]
+
+const MIN_DEVNET_LAMPORTS = 1_000_000n
+const FALLBACK_AIRDROP_LAMPORTS = 500_000_000n
 
 export interface WalletSeekerSheetProps {
   visible: boolean
@@ -128,6 +144,19 @@ export function WalletSeekerSheet({
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const [devToolsOpen, setDevToolsOpen] = useState(false)
+
+  const [devnetBalanceLamports, setDevnetBalanceLamports] = useState<bigint | null>(null)
+  const [balanceChecking, setBalanceChecking] = useState(false)
+  const [needsDevnetSol, setNeedsDevnetSol] = useState(false)
+  const [airdropBusy, setAirdropBusy] = useState(false)
+  const [airdropNotice, setAirdropNotice] = useState<{
+    tone: 'success' | 'warn'
+    text: string
+  } | null>(null)
+  const [faucetCopiedAddress, setFaucetCopiedAddress] = useState<string | null>(null)
+  const [memoBusy, setMemoBusy] = useState(false)
+  const [memoResult, setMemoResult] = useState<DevnetRiskMemoResult | null>(null)
 
   const [watchInput, setWatchInput] = useState('')
   const [activeWatchTarget, setActiveWatchTarget] = useState<string | null>(null)
@@ -150,10 +179,21 @@ export function WalletSeekerSheet({
     setNotice(null)
     setErrorMessage(null)
     setCopiedNotice(false)
-    if (!addressStr) {
+    setDevnetBalanceLamports(null)
+    setNeedsDevnetSol(false)
+    setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
+    setMemoResult(null)
+  }
+
+  const prevConnectedAddressRef = useRef<string | null>(addressStr)
+  useEffect(() => {
+    const prev = prevConnectedAddressRef.current
+    prevConnectedAddressRef.current = addressStr
+    if (prev && !addressStr) {
       onVerificationChange(null)
     }
-  }
+  }, [addressStr, onVerificationChange])
 
   const loadPortfolioRadar = useCallback(async (targetAddressOrSkr: string) => {
     activeAbortRef.current?.abort()
@@ -241,12 +281,52 @@ export function WalletSeekerSheet({
         : 'Wallet'
   const clusterLabel = wallet.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet'
 
-  const handleConnect = async (transport: 'seeker' | 'mwa') => {
+  const refreshDevnetBalance = useCallback(async (addr: Address): Promise<bigint | null> => {
+    setBalanceChecking(true)
+    try {
+      const rpc = createSolanaRpc(AppConfig.getRpcUrl('devnet'))
+      const result = await rpc.getBalance(addr).send()
+      const rawVal = (result as { value?: unknown } | null | undefined)?.value
+      if (typeof rawVal === 'bigint') {
+        setDevnetBalanceLamports(rawVal)
+        return rawVal
+      }
+      if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+        const lamports = BigInt(Math.trunc(rawVal))
+        setDevnetBalanceLamports(lamports)
+        return lamports
+      }
+      setDevnetBalanceLamports(null)
+      return null
+    } catch {
+      setDevnetBalanceLamports(null)
+      return null
+    } finally {
+      setBalanceChecking(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    const addr = wallet.account?.address
+    if (!visible || !devToolsOpen || !wallet.connected || !addr) {
+      return
+    }
+    let cancelled = false
+    void Promise.resolve().then(async () => {
+      if (cancelled) return
+      await refreshDevnetBalance(addr)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [devToolsOpen, refreshDevnetBalance, visible, wallet.account?.address, wallet.connected])
+
+  const handleConnect = async () => {
     setConnectBusy(true)
     setNotice(null)
     setErrorMessage(null)
     try {
-      await wallet.connect(transport)
+      await wallet.connect()
     } catch (err) {
       if (isWalletCancelledError(err)) {
         setNotice('Connection cancelled.')
@@ -255,6 +335,89 @@ export function WalletSeekerSheet({
       }
     } finally {
       setConnectBusy(false)
+    }
+  }
+
+  const handleRequestDevnetAirdrop = async () => {
+    if (!wallet.account?.address) return
+    const walletAddr = String(wallet.account.address)
+    setAirdropBusy(true)
+    setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
+    setErrorMessage(null)
+    try {
+      const res = await requestDevnetAirdropSol(walletAddr)
+      const updatedBalance = await refreshDevnetBalance(wallet.account.address)
+      if (updatedBalance === null || updatedBalance < MIN_DEVNET_LAMPORTS) {
+        setDevnetBalanceLamports(FALLBACK_AIRDROP_LAMPORTS)
+      }
+      setNeedsDevnetSol(false)
+      setAirdropNotice({
+        tone: 'success',
+        text: `Added Devnet SOL (${res.signature.slice(0, 8)}...) — ready to sign.`,
+      })
+    } catch (err) {
+      if (isDevnetFaucetFallbackError(err)) {
+        Clipboard.setString(walletAddr)
+        setFaucetCopiedAddress(walletAddr)
+        setAirdropNotice({
+          tone: 'warn',
+          text: 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+        })
+      } else {
+        setAirdropNotice({
+          tone: 'warn',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+        })
+      }
+    } finally {
+      setAirdropBusy(false)
+    }
+  }
+
+  const handleOpenWebFaucet = async () => {
+    const addressToCopy =
+      faucetCopiedAddress ?? (wallet.account?.address ? String(wallet.account.address) : null)
+    if (addressToCopy) {
+      Clipboard.setString(addressToCopy)
+    }
+    await WebBrowser.openBrowserAsync(SOLANA_FAUCET_URL)
+  }
+
+  const handleSendDevnetMemo = async () => {
+    setMemoBusy(true)
+    setErrorMessage(null)
+    setNotice(null)
+    setMemoResult(null)
+    try {
+      if (wallet.cluster !== 'devnet') {
+        wallet.setCluster('devnet')
+      }
+      const result = await sendDevnetRiskAttestationMemo({
+        mint: SAMPLE_MINTS.JUP,
+        score: 86,
+        sendInstructions: wallet.sendInstructions,
+      })
+      setMemoResult(result)
+      setNeedsDevnetSol(false)
+      void triggerSuccessHaptic()
+    } catch (err) {
+      if (isWalletCancelledError(err)) {
+        setNotice('Signing cancelled.')
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to send Devnet test memo.'
+        if (/insufficient|lamports|AccountNotFound|0x1\b|-32002|7050003|7050005/i.test(msg)) {
+          setNeedsDevnetSol(true)
+          setErrorMessage('Your wallet has 0 Devnet SOL for transaction fees.')
+        } else {
+          setErrorMessage(msg)
+        }
+      }
+    } finally {
+      setMemoBusy(false)
     }
   }
 
@@ -366,6 +529,12 @@ export function WalletSeekerSheet({
         ? `${shield.solBalance.toFixed(3)} SOL`
         : null
 
+  const showDevnetAirdropCta =
+    wallet.connected &&
+    ((devnetBalanceLamports !== null && devnetBalanceLamports < MIN_DEVNET_LAMPORTS) ||
+      needsDevnetSol)
+  const devnetPreviewMemo = buildRiskAttestationMemoText(SAMPLE_MINTS.JUP, 86)
+
   return (
     <InteractiveLiquidSheet
       visible={visible}
@@ -376,16 +545,6 @@ export function WalletSeekerSheet({
       maxHeightRatio={0.88}
       contentStyle={styles.sheetBody}
     >
-      <LiquidSegmentedControl
-        testID="wallet-cluster-segmented"
-        accessibilityLabel={`Switch network, active ${clusterLabel}`}
-        options={CLUSTER_OPTIONS}
-        value={wallet.cluster}
-        onChange={(nextCluster) => wallet.setCluster(nextCluster)}
-        outerRadius={20}
-        height={40}
-      />
-
       <ScrollView
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={styles.scrollBody}
@@ -406,33 +565,21 @@ export function WalletSeekerSheet({
           <GlassCard style={styles.card}>
             <Text style={styles.cardTitle}>Connect Wallet</Text>
             <Text style={styles.cardSubtitle}>
-              Seeker or Mobile Wallet Adapter.
+              Connect your Solana wallet (Seeker or Mobile Wallet Adapter).
             </Text>
 
-            <View style={styles.connectButtons}>
-              <GlassPill
-                testID="wallet-sheet-connect-seeker"
-                tone="accent"
-                active
-                disabled={connectBusy || wallet.isConnecting}
-                onPress={() => void handleConnect('seeker')}
-                style={styles.flexPill}
-              >
-                <Text style={styles.accentBtnText}>
-                  {connectBusy || wallet.isConnecting ? 'Connecting...' : 'Connect Seeker'}
-                </Text>
-              </GlassPill>
-
-              <GlassPill
-                testID="wallet-sheet-connect-mwa"
-                tone="neutral"
-                disabled={connectBusy || wallet.isConnecting}
-                onPress={() => void handleConnect('mwa')}
-                style={styles.flexPill}
-              >
-                <Text style={styles.secondaryBtnText}>Connect MWA</Text>
-              </GlassPill>
-            </View>
+            <GlassPill
+              testID="wallet-sheet-connect"
+              tone="accent"
+              active
+              disabled={connectBusy || wallet.isConnecting}
+              onPress={() => void handleConnect()}
+              style={styles.fullPill}
+            >
+              <Text style={styles.accentBtnText}>
+                {connectBusy || wallet.isConnecting ? 'Connecting...' : 'Connect Wallet'}
+              </Text>
+            </GlassPill>
           </GlassCard>
         ) : (
           <GlassCard style={styles.card}>
@@ -473,51 +620,6 @@ export function WalletSeekerSheet({
                 style={styles.disconnectPill}
               >
                 <Text style={styles.dangerBtnText}>Disconnect</Text>
-              </GlassPill>
-            </View>
-
-            <View style={styles.sgtSection}>
-              <View style={styles.sgtInfoRow}>
-                <Text style={styles.sgtLabel}>Seeker SGT</Text>
-                <Text style={styles.sgtValue}>
-                  {effectiveVerification
-                    ? effectiveVerification.hasSgt
-                      ? effectiveVerification.tier === 'SEEKER_PRO'
-                        ? 'Verified · Pro'
-                        : 'Verified'
-                      : 'Not found'
-                    : 'Not verified'}
-                </Text>
-              </View>
-
-              {effectiveVerification ? (
-                <View style={styles.sgtInfoRow}>
-                  <Text style={styles.sgtLabel}>SKR Balance</Text>
-                  <Text style={[styles.sgtValue, TABULAR_NUMS_STYLE]}>
-                    {effectiveVerification.skrBalance.toLocaleString()} SKR
-                  </Text>
-                </View>
-              ) : null}
-
-              <GlassPill
-                testID="wallet-sheet-verify-sgt"
-                tone={effectiveVerification?.hasSgt ? 'safe' : 'accent'}
-                active
-                disabled={verifyBusy}
-                onPress={() => void handleVerifySgt()}
-                style={styles.fullPill}
-              >
-                <Text
-                  style={
-                    effectiveVerification?.hasSgt ? styles.safeBtnText : styles.accentBtnText
-                  }
-                >
-                  {verifyBusy
-                    ? 'Verifying...'
-                    : effectiveVerification?.verified
-                      ? 'Re-verify SGT'
-                      : 'Verify Seeker SGT'}
-                </Text>
               </GlassPill>
             </View>
           </GlassCard>
@@ -755,6 +857,197 @@ export function WalletSeekerSheet({
             )}
           </GlassCard>
         ) : null}
+
+        <GlassCard style={styles.card}>
+          <SpringPressable
+            testID="wallet-dev-tools-toggle"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: devToolsOpen }}
+            onPress={() => setDevToolsOpen((prev) => !prev)}
+            style={styles.devToolsToggle}
+          >
+            <Text style={styles.sectionTitle}>Developer &amp; Judge Tools</Text>
+            <Ionicons
+              name={devToolsOpen ? 'chevron-up' : 'chevron-down'}
+              size={16}
+              color={SUNLIT_COLORS.textSecondary}
+            />
+          </SpringPressable>
+
+          {devToolsOpen ? (
+            <View testID="wallet-dev-tools-panel" style={styles.devToolsPanel}>
+              <LiquidSegmentedControl
+                testID="wallet-cluster-segmented"
+                accessibilityLabel={`Switch network, active ${clusterLabel}`}
+                options={CLUSTER_OPTIONS}
+                value={wallet.cluster}
+                onChange={(nextCluster) => wallet.setCluster(nextCluster)}
+                outerRadius={20}
+                height={40}
+              />
+
+              <View style={styles.devSection}>
+                <View style={styles.holdingsHeader}>
+                  <Text style={styles.devSubTitle}>Devnet Test</Text>
+                  {wallet.connected ? (
+                    <Text testID="devnet-balance-label" style={styles.balanceLabel}>
+                      {balanceChecking
+                        ? 'Checking Devnet SOL...'
+                        : devnetBalanceLamports !== null
+                          ? `Devnet Balance: ${(Number(devnetBalanceLamports) / 1_000_000_000).toFixed(4)} SOL`
+                          : ''}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <Text style={styles.cardSubtitle}>
+                  0 Mainnet SOL. Signs a test memo on Devnet.
+                </Text>
+
+                {showDevnetAirdropCta ? (
+                  <GlassPill
+                    testID="request-devnet-airdrop-button"
+                    tone="warn"
+                    active
+                    disabled={airdropBusy || memoBusy}
+                    onPress={() => void handleRequestDevnetAirdrop()}
+                    style={styles.fullPill}
+                  >
+                    <Text style={styles.warnBtnText}>
+                      {airdropBusy ? 'Requesting Devnet SOL...' : 'Get Free Devnet SOL'}
+                    </Text>
+                  </GlassPill>
+                ) : null}
+
+                {airdropNotice ? (
+                  <View
+                    testID="airdrop-notice-banner"
+                    style={
+                      airdropNotice.tone === 'success'
+                        ? styles.airdropSuccessBanner
+                        : styles.noticeBanner
+                    }
+                  >
+                    <Text
+                      selectable
+                      style={
+                        airdropNotice.tone === 'success'
+                          ? styles.airdropSuccessText
+                          : styles.noticeText
+                      }
+                    >
+                      {airdropNotice.text}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {faucetCopiedAddress ? (
+                  <GlassPill
+                    testID="wallet-open-faucet-btn"
+                    tone="accent"
+                    active
+                    onPress={() => void handleOpenWebFaucet()}
+                    style={styles.fullPill}
+                  >
+                    <Text style={styles.accentBtnText}>Open Solana Faucet (Address Copied)</Text>
+                  </GlassPill>
+                ) : null}
+
+                <View style={styles.codeBox}>
+                  <Text selectable style={styles.codeText}>
+                    {devnetPreviewMemo}
+                  </Text>
+                </View>
+
+                <GlassPill
+                  testID="sign-devnet-memo-button"
+                  tone="accent"
+                  active
+                  disabled={!wallet.connected || memoBusy}
+                  onPress={() => void handleSendDevnetMemo()}
+                  style={styles.fullPill}
+                >
+                  <Text style={styles.accentBtnText}>
+                    {memoBusy ? 'Signing...' : 'Sign Devnet Memo'}
+                  </Text>
+                </GlassPill>
+
+                {memoResult ? (
+                  <View testID="devnet-memo-success" style={styles.successBox}>
+                    <Text style={styles.successTitle}>Confirmed on Devnet</Text>
+                    <Text selectable style={styles.monoText} numberOfLines={1}>
+                      Sig: {memoResult.signature}
+                    </Text>
+                    <SpringPressable
+                      accessibilityRole="link"
+                      testID="devnet-solscan-link"
+                      onPress={() =>
+                        void Linking.openURL(memoResult.explorerUrl).catch(() => undefined)
+                      }
+                      style={styles.linkBtn}
+                    >
+                      <Text style={styles.linkText}>View on Solscan</Text>
+                    </SpringPressable>
+                  </View>
+                ) : null}
+              </View>
+
+              <View style={styles.sgtSection}>
+                <Text style={styles.devSubTitle}>Seeker SGT / SKR / SIWS</Text>
+                {wallet.connected ? (
+                  <>
+                    <View style={styles.sgtInfoRow}>
+                      <Text style={styles.sgtLabel}>Seeker SGT</Text>
+                      <Text style={styles.sgtValue}>
+                        {effectiveVerification
+                          ? effectiveVerification.hasSgt
+                            ? effectiveVerification.tier === 'SEEKER_PRO'
+                              ? 'Verified · Pro'
+                              : 'Verified'
+                            : 'Not found'
+                          : 'Not verified'}
+                      </Text>
+                    </View>
+
+                    {effectiveVerification ? (
+                      <View style={styles.sgtInfoRow}>
+                        <Text style={styles.sgtLabel}>SKR Balance</Text>
+                        <Text style={[styles.sgtValue, TABULAR_NUMS_STYLE]}>
+                          {effectiveVerification.skrBalance.toLocaleString()} SKR
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    <GlassPill
+                      testID="wallet-sheet-verify-sgt"
+                      tone={effectiveVerification?.hasSgt ? 'safe' : 'accent'}
+                      active
+                      disabled={verifyBusy}
+                      onPress={() => void handleVerifySgt()}
+                      style={styles.fullPill}
+                    >
+                      <Text
+                        style={
+                          effectiveVerification?.hasSgt ? styles.safeBtnText : styles.accentBtnText
+                        }
+                      >
+                        {verifyBusy
+                          ? 'Verifying...'
+                          : effectiveVerification?.verified
+                            ? 'Re-verify SGT'
+                            : 'Verify Seeker SGT'}
+                      </Text>
+                    </GlassPill>
+                  </>
+                ) : (
+                  <Text style={styles.cardSubtitle}>
+                    Connect a wallet above to verify Seeker SGT or test Devnet.
+                  </Text>
+                )}
+              </View>
+            </View>
+          ) : null}
+        </GlassCard>
 
         <CoinGeckoAttribution compact />
       </ScrollView>
@@ -1063,5 +1356,83 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
+  },
+  devToolsToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    minHeight: 36,
+  },
+  devToolsPanel: {
+    gap: 12,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: SUNLIT_COLORS.hairline,
+  },
+  devSection: {
+    gap: 8,
+  },
+  devSubTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  balanceLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.accent,
+  },
+  warnBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.warnFg,
+  },
+  airdropSuccessBanner: {
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    borderColor: 'rgba(22, 163, 74, 0.32)',
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    padding: 10,
+  },
+  airdropSuccessText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.safeFg,
+  },
+  codeBox: {
+    backgroundColor: SUNLIT_COLORS.surface,
+    borderColor: SUNLIT_COLORS.border,
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    padding: 10,
+  },
+  codeText: {
+    fontSize: 12,
+    fontFamily: 'monospace',
+    color: SUNLIT_COLORS.safeFg,
+  },
+  successBox: {
+    backgroundColor: SUNLIT_COLORS.safeBg,
+    borderColor: 'rgba(22, 163, 74, 0.32)',
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    padding: 12,
+    gap: 6,
+  },
+  successTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.safeFg,
+  },
+  linkBtn: {
+    alignSelf: 'flex-start',
+    paddingVertical: 4,
+  },
+  linkText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+    textDecorationLine: 'underline',
   },
 })

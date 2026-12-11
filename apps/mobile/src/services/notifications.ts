@@ -143,18 +143,34 @@ export function extractDeepLinkRouteFromNotificationResponse(
   return extractDeepLinkRouteFromData(data)
 }
 
+export interface RegisterPushTokenOptions {
+  api?: Pick<typeof apiClient, 'registerPushToken'>
+  alertToken?: string
+}
+
 /**
  * Requests notification permissions, resolves the Expo Push Token (failing gracefully
  * on emulators/non-FCM devices), and registers it with the Hindsight backend for walletAddress.
  */
 export async function getAndRegisterExpoPushToken(
   walletAddress: string,
-  api: Pick<typeof apiClient, 'registerPushToken'> = apiClient,
+  apiOrOpts?: Pick<typeof apiClient, 'registerPushToken'> | RegisterPushTokenOptions,
+  extraOpts?: { alertToken?: string },
 ): Promise<string | null> {
   const trimmedWallet = walletAddress.trim()
   if (!trimmedWallet || !isValidSolanaAddress(trimmedWallet)) {
     return null
   }
+
+  const isLegacyApiArg =
+    apiOrOpts !== undefined &&
+    typeof (apiOrOpts as Pick<typeof apiClient, 'registerPushToken'>).registerPushToken === 'function'
+  const api = isLegacyApiArg
+    ? (apiOrOpts as Pick<typeof apiClient, 'registerPushToken'>)
+    : ((apiOrOpts as RegisterPushTokenOptions | undefined)?.api ?? apiClient)
+  const alertToken = isLegacyApiArg
+    ? extraOpts?.alertToken
+    : ((apiOrOpts as RegisterPushTokenOptions | undefined)?.alertToken ?? extraOpts?.alertToken)
 
   try {
     const granted = await ensureNotificationPermissions()
@@ -177,10 +193,21 @@ export async function getAndRegisterExpoPushToken(
       return null
     }
 
-    await api.registerPushToken({
-      walletAddress: trimmedWallet,
-      expoPushToken,
-    })
+    const trimmedToken = alertToken?.trim()
+    if (trimmedToken) {
+      await api.registerPushToken(
+        {
+          walletAddress: trimmedWallet,
+          expoPushToken,
+        },
+        { alertToken: trimmedToken },
+      )
+    } else {
+      await api.registerPushToken({
+        walletAddress: trimmedWallet,
+        expoPushToken,
+      })
+    }
 
     return expoPushToken
   } catch {

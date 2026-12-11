@@ -968,6 +968,121 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(solRes.status).toBe(200);
       expect(capturedSwaps[1]).toBe(`${SAMPLE_MINTS.SOL}:3000000`);
     });
+
+    it('rejects WARN quotes by default (409), accepts only with ?confirmWarn=1, and never bypasses >300 bps BLOCK (422)', async () => {
+      const buildBlinkGuardFetch = (impliedPriceUsd: number, priceImpactPct = '0.005'): typeof fetch => {
+        return async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes(`/tokens/${MINT_WIF}`)) {
+            return jsonResponse({
+              data: { attributes: { price_usd: '2.00', decimals: 6, symbol: 'WIF' } },
+            });
+          }
+          if (url.includes('/swap/v1/quote')) {
+            // 50 tokens (50_000_000 atomic, 6 dec) sold for impliedPriceUsd * 50 USDC (6 dec)
+            const outAmount = Math.round(50 * impliedPriceUsd * 1_000_000).toString();
+            return jsonResponse({
+              inputMint: MINT_WIF,
+              inAmount: '50000000',
+              outputMint: SAMPLE_MINTS.USDC,
+              outAmount,
+              otherAmountThreshold: outAmount,
+              priceImpactPct,
+            });
+          }
+          if (url.includes('/swap/v1/swap')) {
+            return jsonResponse({
+              swapTransaction: 'AQIDBAUGBwgJ',
+              lastValidBlockHeight: 777888,
+            });
+          }
+          return jsonResponse({}, 404);
+        };
+      };
+
+      // WARN quote: spot=$2.00, implied=$1.97 (150 bps >= 100 bps WARN, <= 300 bps BLOCK)
+      const warnApp = createApp({
+        blinksOpts: {
+          getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
+          fetchFn: buildBlinkGuardFetch(1.97),
+        },
+      });
+
+      const defaultWarnRes = await warnApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(defaultWarnRes.status).toBe(409);
+      expect(defaultWarnRes.headers.get('X-Action-Version')).toBe('2.2');
+      const defaultWarnBody = (await defaultWarnRes.json()) as { error: string };
+      expect(defaultWarnBody.error).toBe('TRADE_GUARD_WARN_CONFIRM_REQUIRED');
+
+      const falseConfirmRes = await warnApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC&confirmWarn=0`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(falseConfirmRes.status).toBe(409);
+
+      const confirmedWarnRes = await warnApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC&confirmWarn=1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(confirmedWarnRes.status).toBe(200);
+      const confirmedWarnBody = (await confirmedWarnRes.json()) as {
+        type: string;
+        transaction: string;
+      };
+      expect(confirmedWarnBody.type).toBe('transaction');
+      expect(confirmedWarnBody.transaction).toBe('AQIDBAUGBwgJ');
+
+      // BLOCK quote: spot=$2.00, implied=$1.90 (500 bps > 300 bps BLOCK) — unbypassable even with ?confirmWarn=1
+      const blockApp = createApp({
+        blinksOpts: {
+          getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
+          fetchFn: buildBlinkGuardFetch(1.90),
+        },
+      });
+
+      const defaultBlockRes = await blockApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(defaultBlockRes.status).toBe(422);
+      expect(((await defaultBlockRes.json()) as { error: string }).error).toBe('TRADE_GUARD_BLOCKED');
+
+      const bypassAttemptRes = await blockApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC&confirmWarn=1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(bypassAttemptRes.status).toBe(422);
+      expect(bypassAttemptRes.headers.get('X-Action-Version')).toBe('2.2');
+      expect(((await bypassAttemptRes.json()) as { error: string }).error).toBe('TRADE_GUARD_BLOCKED');
+    });
   });
 
   describe('Model-Risk Push Alerts (drop_prob_4h & drop_prob_24h)', () => {

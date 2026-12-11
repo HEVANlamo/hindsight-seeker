@@ -86,13 +86,13 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
     }
   }
 
-  const absSlip =
+  const positiveSlip =
     typeof input.exit1kSlippagePct === 'number' && Number.isFinite(input.exit1kSlippagePct)
-      ? Math.abs(input.exit1kSlippagePct)
+      ? Math.max(0, input.exit1kSlippagePct)
       : null;
 
   const estimatedKeep1kUsd =
-    absSlip !== null ? Number(Math.max(0, 1000 * (1 - absSlip / 100)).toFixed(2)) : null;
+    positiveSlip !== null ? Number(Math.max(0, 1000 * (1 - positiveSlip / 100)).toFixed(2)) : null;
 
   const buyPressure = input.recentTrades ? computeTradePressure(input.recentTrades) : null;
   const buyPressurePct = buyPressure?.available ? buyPressure.buyRatioPct : null;
@@ -107,7 +107,7 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
       : null;
 
   const isThinLiquidity =
-    (absSlip !== null && absSlip >= HIGH_SLIPPAGE_PCT_THRESHOLD) ||
+    (positiveSlip !== null && positiveSlip >= HIGH_SLIPPAGE_PCT_THRESHOLD) ||
     (validLiquidity !== null && validLiquidity < THIN_LIQUIDITY_USD_THRESHOLD);
 
   const estReceive =

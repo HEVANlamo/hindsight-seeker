@@ -91,7 +91,7 @@ describe('computeExitTimingSignal', () => {
       priceUsd: 1.95, // 95% range -> would otherwise be TAKE_PROFIT_ZONE
       candles24h: baseCandles,
       liquidityUsd: 200_000,
-      exit1kSlippagePct: -5.0,
+      exit1kSlippagePct: 5.0,
     });
 
     expect(highSlippage.verdict).toBe('THIN_LIQUIDITY_EXIT');
@@ -101,6 +101,16 @@ describe('computeExitTimingSignal', () => {
     expect(highSlippage.estimatedKeep1kUsd).toBe(950);
     expect(highSlippage.reason).toContain('95% of 24h range');
     expect(highSlippage.reason).toContain('Est. receive $950 / $1k');
+
+    // Negative quote spread clamps to 0% instead of showing as fake loss
+    const favorableSpread = computeExitTimingSignal({
+      priceUsd: 1.95,
+      candles24h: baseCandles,
+      liquidityUsd: 200_000,
+      exit1kSlippagePct: -5.0,
+    });
+    expect(favorableSpread.verdict).toBe('TAKE_PROFIT_ZONE');
+    expect(favorableSpread.estimatedKeep1kUsd).toBe(1000);
 
     const shallowPool = computeExitTimingSignal({
       priceUsd: 1.9,

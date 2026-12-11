@@ -1,19 +1,21 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { buildPredictionReceiptHash } from '@tapcheck/shared/src/receiptHash';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import workerEntry, { shouldProxyPath } from '../../worker/index';
 import { ArchitectureProofStrip } from '../components/ArchitectureProofStrip';
 import { DemoVideoTheater } from '../components/DemoVideoTheater';
 import { LiveTrackRecordSection } from '../components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from '../components/PortfolioTriageSection';
-import { ProductWalkthrough } from '../components/ProductWalkthrough';
 import { SiteFooter } from '../components/SiteFooter';
 import { TopNav } from '../components/TopNav';
 import { mediaManifest } from '../config/mediaManifest';
-import type {
-  PortfolioTriageHolding,
-  PredictionLedgerEntry,
-  TrackRecordResponse,
-  WalletTriageResponse,
+import {
+  buildExitBlinkUrl,
+  type EnsembleAction,
+  type PortfolioTriageHolding,
+  type PredictionLedgerEntry,
+  type TrackRecordResponse,
+  type WalletTriageResponse,
 } from '../lib/exitSignal';
 import { COINGECKO_API_URL } from '../lib/tokens';
 
@@ -98,7 +100,7 @@ function buildMockTriageResponse(
       riskScore: 79,
       tp1Usd: 0.54,
       slUsd: 0.45,
-      reason: '4h drop risk 62% · 12.0% exit slippage',
+      reason: '4h drop risk 62% · 12.0% exit cost',
       auditAvailable: true,
       blinkUrl: '/api/actions/sell/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
     },
@@ -124,7 +126,7 @@ function buildMockTriageResponse(
       riskScore: 42,
       tp1Usd: 1.65,
       slUsd: 1.38,
-      reason: '24h drop risk 68% · 5.0% exit slippage',
+      reason: '24h drop risk 68% · 5.0% exit cost',
       auditAvailable: true,
       blinkUrl: '/api/actions/sell/EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
     },
@@ -146,27 +148,51 @@ function buildMockTriageResponse(
   };
 }
 
-function buildMockTrackRecord(count = 8): TrackRecordResponse {
+type MockLedgerEntry = PredictionLedgerEntry & {
+  memoCluster?: 'devnet' | 'mainnet-beta' | string | null;
+};
+
+function buildMockTrackRecord(
+  count = 8,
+  overrides: Partial<TrackRecordResponse> = {},
+): TrackRecordResponse {
   const symbols = ['JUP', 'BONK', 'WIF', 'POPCAT', 'SOL', 'RAY', 'PYTH', 'ORCA'];
-  const entries: PredictionLedgerEntry[] = Array.from({ length: count }, (_, idx) => {
+  const entries: MockLedgerEntry[] = Array.from({ length: count }, (_, idx) => {
     const symbol = symbols[idx % symbols.length];
     const graded = idx % 2 === 0;
+    const mint = `MintAddress${idx + 1}1111111111111111111111111111111`;
+    const lockedAt = `2026-12-09T0${idx % 9}:00:00.000Z`;
+    const entryPriceUsd = 0.85 + idx * 0.1;
+    const action: EnsembleAction = graded ? 'TAKE_PROFIT' : 'HOLD';
+    const dropProb4hPct = 52.0;
+    const dropProb24hPct = 69.0;
+    const upsideProb24hPct = 21.0;
+
     return {
       id: `entry-${idx + 1}`,
-      mint: `MintAddress${idx + 1}1111111111111111111111111111111`,
+      mint,
       symbol,
-      lockedAt: `2026-12-09T0${idx % 9}:00:00.000Z`,
-      entryPriceUsd: 0.85 + idx * 0.1,
-      action: graded ? 'TAKE_PROFIT' : 'HOLD',
-      dropProb4hPct: 52.0,
-      dropProb24hPct: 69.0,
-      upsideProb24hPct: 21.0,
+      lockedAt,
+      entryPriceUsd,
+      action,
+      dropProb4hPct,
+      dropProb24hPct,
+      upsideProb24hPct,
       agreementCount: 3,
       convictionTier: 'HIGH',
       tp1Usd: 0.91,
       slUsd: 0.79,
-      receiptSha256: `d5d66f2ca1b${idx}c3d4e5f678901234567890abcdef1234567890abcdef12345678`,
+      receiptSha256: buildPredictionReceiptHash({
+        mint,
+        lockedAt,
+        entryPriceUsd,
+        action,
+        dropProb4hPct,
+        dropProb24hPct,
+        upsideProb24hPct,
+      }),
       memoTxSignature: idx === 0 ? '5xMemoSigExampleForJup111111111111111111111111111' : null,
+      memoCluster: idx === 0 ? 'devnet' : null,
       status: graded ? 'GRADED' : 'LOCKED',
       grade4h: graded
         ? {
@@ -179,7 +205,7 @@ function buildMockTrackRecord(count = 8): TrackRecordResponse {
       grade24h: graded
         ? {
             grade: 'HIT',
-            realizedPct: -4.71,
+            realizedPct: -5.4,
             resolvedPriceUsd: 0.81,
             gradedAt: '2026-12-10T00:00:00.000Z',
           }
@@ -195,9 +221,10 @@ function buildMockTrackRecord(count = 8): TrackRecordResponse {
     hits24h: 3,
     winRate4hPct: 75.0,
     winRate24hPct: 75.0,
-    overallWinRatePct: 75.0,
+    overallWinRatePct: 99.9,
     updatedAt: '2026-12-10T02:05:00.000Z',
     recentEntries: entries,
+    ...overrides,
   };
 }
 
@@ -293,8 +320,10 @@ describe('DemoVideoTheater & mediaManifest v5.0.0', () => {
     vi.unstubAllGlobals();
   });
 
-  it('uses v5.0.0 in mediaManifest and renders nothing (null) when no video is configured', () => {
+  it('clears broken 404 private repo links, uses v5.0.0 in mediaManifest, and renders nothing when no video is configured', () => {
     expect(mediaManifest.appVersion).toBe('v5.0.0');
+    expect(mediaManifest.apkDownloadUrl).toBe('');
+    expect(mediaManifest.githubRepoUrl).toBe('');
     expect(mediaManifest.localVideoPath).toBe('');
 
     const { container } = render(<DemoVideoTheater />);
@@ -329,36 +358,48 @@ describe('DemoVideoTheater & mediaManifest v5.0.0', () => {
   });
 });
 
-describe('Slim TopNav (4 links + Download APK)', () => {
-  it('renders 4 clean nav links (Check, Portfolio, Track Record, Proof) and omits Demo', () => {
+describe('Plain TopNav (Check, Check a Wallet, Track Record & gated Download APK)', () => {
+  it('renders 3 plain-English nav links and hides broken Download APK button in desktop and mobile menus', () => {
     render(<TopNav currentPath="/" onNavigate={vi.fn()} />);
     const primaryNav = screen.getByRole('navigation', { name: 'Primary' });
     const links = within(primaryNav).getAllByRole('link');
     expect(links.map((a) => a.textContent)).toEqual([
       'Check',
-      'Portfolio',
+      'Check a Wallet',
       'Track Record',
-      'Proof',
     ]);
-    expect(screen.queryByRole('link', { name: 'Demo' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Download APK/i })).toHaveAttribute(
-      'href',
-      mediaManifest.apkDownloadUrl,
-    );
+    expect(links.map((a) => a.getAttribute('href'))).toEqual([
+      '/#live-sell-check',
+      '/#portfolio-triage',
+      '/#track-record',
+    ]);
+    expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Open navigation menu/i }));
+    const mobileNav = screen.getByRole('navigation', { name: 'Mobile navigation' });
+    expect(within(mobileNav).getAllByRole('link').map((a) => a.textContent)).toEqual([
+      'Check',
+      'Check a Wallet',
+      'Track Record',
+    ]);
+    expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
   });
 });
 
-describe('Decluttered PortfolioTriageSection (Verified Presets & Native SOL Normalization)', () => {
+describe('PortfolioTriageSection (Check a Wallet)', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  it('exposes only verified Toly Public preset, renders compact 1-bar summary + scannable rows, and maps native SOL to wSOL on Inspect & Copy Blink', async () => {
+  it('uses plain Check a Wallet labels, passes holding USD on Inspect without double scroll, and copies share link cleanly', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
       configurable: true,
     });
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
 
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(buildMockTriageResponse()), {
@@ -371,24 +412,24 @@ describe('Decluttered PortfolioTriageSection (Verified Presets & Native SOL Norm
 
     render(<PortfolioTriageSection onSelectMint={onSelectMint} />);
 
-    // Broken presets must not exist
+    expect(screen.getByRole('heading', { name: 'Check a Wallet' })).toBeInTheDocument();
+    expect(screen.getByTestId('portfolio-wallet-input')).toHaveAttribute(
+      'placeholder',
+      'Paste a wallet address or name',
+    );
     expect(screen.queryByTestId('portfolio-preset-toly-skr')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('portfolio-preset-ecosystem')).not.toBeInTheDocument();
 
     const presetBtn = screen.getByTestId('portfolio-preset-toly-pub');
-    expect(presetBtn).toHaveTextContent('Toly Public');
+    expect(presetBtn).toHaveTextContent('Try Sample Wallet');
     fireEvent.click(presetBtn);
 
     await waitFor(() => {
       expect(screen.getByTestId('triage-summary-bar')).toBeInTheDocument();
     });
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/wallet/86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY/triage',
-      expect.any(Object),
-    );
-
     const summaryBar = screen.getByTestId('triage-summary-bar');
+    expect(summaryBar).toHaveTextContent('Needs Attention');
+    expect(summaryBar).toHaveTextContent('Est. Cash Out');
     expect(summaryBar).toHaveTextContent('$3,300.00');
     expect(summaryBar).toHaveTextContent('$5,590.00');
     expect(summaryBar).toHaveTextContent('$5,900.00');
@@ -403,25 +444,86 @@ describe('Decluttered PortfolioTriageSection (Verified Presets & Native SOL Norm
       'triage-holding-BONK',
     ]);
 
-    // Native SOL (11111111111111111111111111111111) normalizes to wSOL on Inspect & Copy Blink
+    // Inspect passes normalized wSOL mint AND holding USD value (600) without calling scrollIntoView directly
     const solRow = screen.getByTestId('triage-holding-SOL');
     fireEvent.click(within(solRow).getByRole('button', { name: 'Inspect' }));
-    expect(onSelectMint).toHaveBeenCalledWith('So11111111111111111111111111111111111111112');
+    expect(onSelectMint).toHaveBeenCalledWith('So11111111111111111111111111111111111111112', 600);
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId('triage-copy-blink-SOL'));
+    await waitFor(() => {
+      expect(screen.getByTestId('triage-copy-blink-SOL')).toHaveAttribute(
+        'aria-label',
+        'Copied share link',
+      );
+    });
     expect(writeText).toHaveBeenCalledWith(
-      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/So11111111111111111111111111111111111111112',
+      buildExitBlinkUrl('So11111111111111111111111111111111111111112'),
     );
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
   });
+
+  it('aborts stalled wallet check after 12s timeout and shows Retry, and shows Copy failed on clipboard error', async () => {
+    vi.useFakeTimers();
+
+    const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          });
+        });
+      })
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(buildMockTriageResponse()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<PortfolioTriageSection />);
+
+    fireEvent.click(screen.getByTestId('portfolio-preset-toly-pub'));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_050);
+    });
+
+    const errBanner = screen.getByTestId('portfolio-triage-error');
+    expect(errBanner).toHaveTextContent(/timed out after 12 seconds/i);
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry check/i }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('triage-holdings-list')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('triage-copy-blink-SOL'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('triage-copy-blink-SOL')).toHaveTextContent('Copy failed');
+  });
 });
 
-describe('Simplified LiveTrackRecordSection (5-row cap + Show all + CoinGecko link)', () => {
+describe('Honest LiveTrackRecordSection', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('caps initial rows to 5, expands on Show all (8), filters cleanly, and preserves clickable CoinGecko link', async () => {
+  it('suppresses headline % when N < 10, separates 24h vs 4h accuracy when N >= 10, never renders overallWinRatePct, and preserves CoinGecko link', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(
@@ -433,11 +535,17 @@ describe('Simplified LiveTrackRecordSection (5-row cap + Show all + CoinGecko li
     );
     const onSelectMint = vi.fn();
 
-    render(<LiveTrackRecordSection onSelectMint={onSelectMint} />);
+    const { unmount } = render(<LiveTrackRecordSection onSelectMint={onSelectMint} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('track-record-win-rate')).toHaveTextContent('75.0%');
+      expect(screen.getByTestId('track-record-accuracy-24h')).toHaveTextContent(
+        'Building sample (4 graded)',
+      );
     });
+    expect(screen.getByTestId('track-record-accuracy-4h')).toHaveTextContent(
+      'Building sample (4 graded)',
+    );
+    expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('99.9%');
 
     const list = screen.getByTestId('track-record-list');
     expect(within(list).getAllByRole('article')).toHaveLength(5);
@@ -463,36 +571,279 @@ describe('Simplified LiveTrackRecordSection (5-row cap + Show all + CoinGecko li
     // Clicking first entry selects mint
     fireEvent.click(within(within(list).getAllByRole('article')[0]).getByRole('button', { name: 'JUP' }));
     expect(onSelectMint).toHaveBeenCalledWith('MintAddress11111111111111111111111111111111');
+    unmount();
+
+    // Now verify N >= 10 shows separate 24h and 4h percentages while NEVER rendering pooled overallWinRatePct
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify(
+            buildMockTrackRecord(4, {
+              totalLocked: 30,
+              graded24hCount: 12,
+              hits24h: 9,
+              winRate24hPct: 75.0,
+              graded4hCount: 15,
+              hits4h: 10,
+              winRate4hPct: 66.7,
+              overallWinRatePct: 70.4,
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    );
+
+    render(<LiveTrackRecordSection />);
+    await waitFor(() => {
+      expect(screen.getByTestId('track-record-accuracy-24h')).toHaveTextContent('75.0%');
+    });
+    expect(screen.getByTestId('track-record-accuracy-4h')).toHaveTextContent('66.7%');
+    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('9/12 right (N=12)');
+    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('10/15 right (N=15)');
+    expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('70.4%');
+  });
+
+  it('renders plain-English outcome phrasing and verifies SHA-256 receipts + devnet Solscan links inside Verify receipt toggle', async () => {
+    const validMint = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
+    const validLockedAt = '2026-12-09T00:00:00.000Z';
+    const validEntryPrice = 0.85;
+    const validAction: EnsembleAction = 'TAKE_PROFIT';
+    const validHash = buildPredictionReceiptHash({
+      mint: validMint,
+      lockedAt: validLockedAt,
+      entryPriceUsd: validEntryPrice,
+      action: validAction,
+      dropProb4hPct: 52.0,
+      dropProb24hPct: 69.0,
+      upsideProb24hPct: 21.0,
+    });
+
+    const entries: MockLedgerEntry[] = [
+      {
+        id: 'row-bearish-hit',
+        mint: validMint,
+        symbol: 'JUP',
+        lockedAt: validLockedAt,
+        entryPriceUsd: validEntryPrice,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 52.0,
+        dropProb24hPct: 69.0,
+        upsideProb24hPct: 21.0,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.91,
+        slUsd: 0.79,
+        receiptSha256: validHash,
+        memoTxSignature: '5xDevnetMemoSig11111111111111111111111111111111111',
+        memoCluster: 'devnet',
+        status: 'GRADED',
+        grade4h: {
+          grade: 'MISS',
+          realizedPct: 5.4,
+          resolvedPriceUsd: 0.896,
+          gradedAt: '2026-12-09T04:00:00.000Z',
+        },
+        grade24h: {
+          grade: 'HIT',
+          realizedPct: -5.4,
+          resolvedPriceUsd: 0.804,
+          gradedAt: '2026-12-10T00:00:00.000Z',
+        },
+      },
+      {
+        id: 'row-bullish-tampered',
+        mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+        symbol: 'BONK',
+        lockedAt: '2026-12-09T01:00:00.000Z',
+        entryPriceUsd: 0.00002,
+        action: 'HOLD',
+        dropProb4hPct: 18.0,
+        dropProb24hPct: 24.0,
+        upsideProb24hPct: 66.0,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        tp1Usd: 0.000024,
+        slUsd: 0.000018,
+        receiptSha256: '000000000000000000000000000000000000000000000000000000000000dead',
+        memoTxSignature: '5xMainnetMemoSig1111111111111111111111111111111111',
+        memoCluster: 'mainnet-beta',
+        status: 'GRADED',
+        grade4h: {
+          grade: 'MISS',
+          realizedPct: -3.2,
+          resolvedPriceUsd: 0.00001936,
+          gradedAt: '2026-12-09T05:00:00.000Z',
+        },
+        grade24h: {
+          grade: 'HIT',
+          realizedPct: 6.1,
+          resolvedPriceUsd: 0.00002122,
+          gradedAt: '2026-12-10T01:00:00.000Z',
+        },
+      },
+      {
+        id: 'row-neutral',
+        mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
+        symbol: 'WIF',
+        lockedAt: '2026-12-09T02:00:00.000Z',
+        entryPriceUsd: 1.5,
+        action: 'WAIT_NO_EDGE',
+        dropProb4hPct: 31.0,
+        dropProb24hPct: 35.0,
+        upsideProb24hPct: 35.0,
+        agreementCount: 1,
+        convictionTier: 'LOW_NO_EDGE',
+        tp1Usd: null,
+        slUsd: null,
+        receiptSha256: 'abc123',
+        memoTxSignature: null,
+        status: 'GRADED',
+        grade4h: null,
+        grade24h: {
+          grade: 'NEUTRAL',
+          realizedPct: 0.1,
+          resolvedPriceUsd: 1.5015,
+          gradedAt: '2026-12-10T02:00:00.000Z',
+        },
+      },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify(
+            buildMockTrackRecord(3, {
+              recentEntries: entries,
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    );
+
+    render(<LiveTrackRecordSection />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('track-entry-JUP')).toBeInTheDocument();
+    });
+
+    const jupCard = screen.getByTestId('track-entry-JUP');
+    expect(jupCard).toHaveTextContent('Warned of drop → fell 5.4% (Right)');
+    expect(jupCard).toHaveTextContent('Warned of drop → rose 5.4% (Missed)');
+    expect(jupCard).not.toHaveTextContent('24h HIT');
+
+    const bonkCard = screen.getByTestId('track-entry-BONK');
+    expect(bonkCard).toHaveTextContent('Expected rise → rose 6.1% (Right)');
+    expect(bonkCard).toHaveTextContent('Expected rise → fell 3.2% (Missed)');
+
+    expect(screen.getByTestId('track-entry-WIF')).toHaveTextContent('Flat move (Neutral)');
+
+    // Receipt drawer collapsed by default
+    expect(screen.queryByTestId('verify-receipt-panel-row-bearish-hit')).not.toBeInTheDocument();
+
+    // Expand JUP receipt -> Verified match + ?cluster=devnet Solscan link
+    fireEvent.click(screen.getByTestId('verify-receipt-toggle-row-bearish-hit'));
+    expect(screen.getByTestId('receipt-verify-status-row-bearish-hit')).toHaveTextContent(
+      'Verified match',
+    );
+    expect(
+      within(screen.getByTestId('verify-receipt-panel-row-bearish-hit')).getByRole('link', {
+        name: /Solscan/i,
+      }),
+    ).toHaveAttribute(
+      'href',
+      'https://solscan.io/tx/5xDevnetMemoSig11111111111111111111111111111111111?cluster=devnet',
+    );
+
+    // Expand tampered BONK receipt -> Hash mismatch + mainnet Solscan link
+    fireEvent.click(screen.getByTestId('verify-receipt-toggle-row-bullish-tampered'));
+    expect(screen.getByTestId('receipt-verify-status-row-bullish-tampered')).toHaveTextContent(
+      'Hash mismatch',
+    );
+    expect(
+      within(screen.getByTestId('verify-receipt-panel-row-bullish-tampered')).getByRole('link', {
+        name: /Solscan/i,
+      }),
+    ).toHaveAttribute(
+      'href',
+      'https://solscan.io/tx/5xMainnetMemoSig1111111111111111111111111111111111',
+    );
+  });
+
+  it('guards loadTrackRecord with requestSeqRef + signal.aborted so slow stale fetches never overwrite newer state', async () => {
+    let resolveSlowFirst!: (value: Response) => void;
+    const slowFirstPromise = new Promise<Response>((resolve) => {
+      resolveSlowFirst = resolve;
+    });
+
+    const stalePayload = buildMockTrackRecord(1, {
+      totalLocked: 1,
+      recentEntries: [
+        {
+          ...buildMockTrackRecord(1).recentEntries[0],
+          id: 'stale-entry',
+          symbol: 'STALE',
+        },
+      ],
+    });
+    const freshPayload = buildMockTrackRecord(1, {
+      totalLocked: 25,
+      recentEntries: [
+        {
+          ...buildMockTrackRecord(1).recentEntries[0],
+          id: 'fresh-entry',
+          symbol: 'FRESH',
+        },
+      ],
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockReturnValueOnce(slowFirstPromise)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(freshPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LiveTrackRecordSection />);
+
+    // Trigger second fetch before first completes
+    fireEvent.click(screen.getByRole('button', { name: /Syncing/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('track-record-total-count')).toHaveTextContent('25');
+    });
+    expect(screen.getByTestId('track-entry-FRESH')).toBeInTheDocument();
+
+    // Now resolve the stale first fetch (even though its AbortController was aborted, mock ignores signal)
+    await act(async () => {
+      resolveSlowFirst(
+        new Response(JSON.stringify(stalePayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('track-record-total-count')).toHaveTextContent('25');
+    expect(screen.getByTestId('track-entry-FRESH')).toBeInTheDocument();
+    expect(screen.queryByTestId('track-entry-STALE')).not.toBeInTheDocument();
   });
 });
 
-describe('Tabbed ProductWalkthrough (1 mobile showcase, zero 404 img probes)', () => {
-  it('switches across Check, Track Record, and Alerts tabs without rendering 404 image tags', () => {
-    render(<ProductWalkthrough />);
-
-    expect(document.querySelectorAll('img')).toHaveLength(0);
-    expect(screen.getByTestId('walkthrough-panel-forecast')).toBeInTheDocument();
-    expect(screen.getByTestId('v5-preview-label-forecast')).toHaveTextContent('Illustrative UI Preview');
-    expect(screen.queryByTestId('walkthrough-panel-trackRecord')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId('walkthrough-tab-trackRecord'));
-    expect(screen.getByTestId('walkthrough-panel-trackRecord')).toBeInTheDocument();
-    expect(screen.queryByTestId('walkthrough-panel-forecast')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId('walkthrough-tab-alerts'));
-    expect(screen.getByTestId('walkthrough-panel-alerts')).toBeInTheDocument();
-    expect(within(screen.getByTestId('v5-device-frame-alerts')).getByText('Seeker Home Widget')).toBeInTheDocument();
-
-    expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
-  });
-});
-
-describe('Progressive-Disclosure ArchitectureProofStrip & SiteFooter', () => {
+describe('Collapsed Judges Proof Drawer (ArchitectureProofStrip) & SiteFooter', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('shows 4-metric backtest strip, syncs /api/model/metrics, keeps judge drawer collapsed by default, and opens inspector on toggle', async () => {
+  it('keeps all proof metrics, pipeline, and API inspector collapsed inside Verify Data & Model (For Judges), and hides broken GitHub link in SiteFooter', async () => {
     const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/api/model/metrics')) {
@@ -576,18 +927,21 @@ describe('Progressive-Disclosure ArchitectureProofStrip & SiteFooter', () => {
       </>,
     );
 
+    // Entire proof strip collapsed by default
+    const toggle = screen.getByTestId('judge-proof-drawer-toggle');
+    expect(toggle).toHaveTextContent('Verify Data & Model (For Judges)');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('judge-proof-drawer-content')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('backtest-metrics-strip')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('architecture-dataset-summary')).not.toBeInTheDocument();
+
+    // Expand drawer -> reveals live hydrated metrics, pipeline & inspector
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
     await waitFor(() => {
       expect(screen.getByTestId('backtest-metrics-strip')).toHaveTextContent('0.7842');
     });
-
-    // Judge drawer collapsed by default
-    const toggle = screen.getByTestId('judge-proof-drawer-toggle');
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByTestId('judge-proof-drawer-content')).not.toBeInTheDocument();
-
-    // Expand drawer -> reveals pipeline, cards & inspector
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTestId('model-pipeline-flow')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
@@ -595,7 +949,8 @@ describe('Progressive-Disclosure ArchitectureProofStrip & SiteFooter', () => {
       expect(screen.getByTestId('endpoint-inspector-panel')).toHaveTextContent('"pro_analyst"');
     });
 
-    // Footer keeps clickable CoinGecko attribution
+    // Footer hides GitHub link when githubRepoUrl is empty and keeps clickable CoinGecko attribution
+    expect(screen.queryByRole('link', { name: 'GitHub' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Data powered by CoinGecko' })).toHaveAttribute(
       'href',
       COINGECKO_API_URL,

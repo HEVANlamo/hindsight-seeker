@@ -6,6 +6,31 @@
  */
 
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function encodeBase58(bytes) {
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros += 1;
+  const digits = [0];
+  for (let i = zeros; i < bytes.length; i += 1) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  let out = '1'.repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    out += BASE58_ALPHABET[digits[i]];
+  }
+  return out;
+}
 
 const DEFAULT_API_URL = 'https://tapcheck-proxy.tapcheck-proxy.workers.dev';
 const DEFAULT_WEB_URL = 'https://hindsight.tapcheck-proxy.workers.dev';
@@ -172,12 +197,17 @@ async function main() {
     `  [PASS] GET /api/wallet/:addr/shield -> solBalance=${shield.json.solBalance}, balances=${shield.json.balances.available} (${shield.json.balances.items?.length ?? 0}), pnl=${shield.json.pnl.available}, trades=${shield.json.recentTrades.available}, source=${shield.json.dataSource}`,
   );
 
-  // 8. Alerts KV round-trip (POST -> GET -> DELETE)
+  // 8. Alerts KV round-trip (isolated guest Base58 owner + X-Alert-Token auth: POST -> 401 -> GET -> DELETE)
+  const guestAlertWallet = encodeBase58(randomBytes(32));
+  const smokeAlertToken = randomBytes(32).toString('hex');
   const createAlert = await fetchJson('/api/alerts', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': smokeAlertToken,
+    },
     body: JSON.stringify({
-      walletAddress: TEST_WALLET,
+      walletAddress: guestAlertWallet,
       mint: JUP_MINT,
       symbol: 'JUP',
       metric: 'price_usd',
@@ -188,16 +218,22 @@ async function main() {
   assert.equal(createAlert.status, 201, 'POST /api/alerts must return 201');
   const ruleId = createAlert.json.rule.id;
 
-  const listAlerts = await fetchJson(`/api/alerts?wallet=${TEST_WALLET}`);
+  const unauthAlerts = await fetchJson(`/api/alerts?wallet=${guestAlertWallet}`);
+  assert.equal(unauthAlerts.status, 401, 'GET /api/alerts without X-Alert-Token must return 401');
+
+  const listAlerts = await fetchJson(`/api/alerts?wallet=${guestAlertWallet}`, {
+    headers: { 'X-Alert-Token': smokeAlertToken },
+  });
   assert.equal(listAlerts.status, 200);
   assert.ok(listAlerts.json.rules.some((r) => r.id === ruleId), 'Created alert must persist in KV');
 
-  const delAlert = await fetchJson(`/api/alerts/${ruleId}?wallet=${TEST_WALLET}`, {
+  const delAlert = await fetchJson(`/api/alerts/${ruleId}?wallet=${guestAlertWallet}`, {
     method: 'DELETE',
+    headers: { 'X-Alert-Token': smokeAlertToken },
   });
   assert.equal(delAlert.status, 200);
   assert.equal(delAlert.json.deleted, true);
-  console.log(`  [PASS] /api/alerts CRUD -> created & deleted rule ${ruleId} in live KV`);
+  console.log(`  [PASS] /api/alerts CRUD (isolated guest + X-Alert-Token) -> created & deleted rule ${ruleId} in live KV`);
 
   // 9. Devnet JSON-RPC Relay (getLatestBlockhash)
   const devnetBlockhash = await fetchJson('/api/rpc/devnet', {

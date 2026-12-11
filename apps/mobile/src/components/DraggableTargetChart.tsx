@@ -518,27 +518,27 @@ export function DraggableTargetChart({
   const isAboveOrEqual = effectiveTarget >= spotPrice
   const deltaPct = ((effectiveTarget - spotPrice) / spotPrice) * 100
   const hasSlip = exit1kSlippagePct !== null && Number.isFinite(exit1kSlippagePct)
-  const absSlip = hasSlip ? Math.abs(exit1kSlippagePct) : null
+  const clampedSlip = hasSlip ? Math.max(0, exit1kSlippagePct) : null
   const keepEst =
-    absSlip !== null ? (effectiveTarget / spotPrice) * 1000 * (1 - absSlip / 100) : null
+    clampedSlip !== null ? (effectiveTarget / spotPrice) * 1000 * (1 - clampedSlip / 100) : null
 
   const readoutText = isAboveOrEqual
     ? keepEst !== null
-      ? `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
-      : `Target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%)`
+      ? `Sell target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
+      : `Sell target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%)`
     : keepEst !== null
-      ? `Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
-      : `Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%)`
+      ? `Safety floor ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
+      : `Safety floor ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%)`
 
   const tpZoneLabelText =
     validTp1 !== null &&
     validTp2 !== null &&
     Math.abs(validTp2 - validTp1) > Math.max(1e-18, validTp1 * 1e-6)
-      ? `Target ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
+      ? `Sell target ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
       : validTp1 !== null
-        ? `Target ${formatUsd(validTp1)}`
-        : 'Target'
-  const slZoneLabelText = validSl !== null ? `Stop ${formatUsd(validSl)}` : 'Stop'
+        ? `Sell target ${formatUsd(validTp1)}`
+        : 'Sell target'
+  const slZoneLabelText = validSl !== null ? `Safety floor ${formatUsd(validSl)}` : 'Safety floor'
 
   const badgeMaxWidth = Math.max(110, Math.round(usableWidth * 0.56))
   const tpLabelTop = tpZoneRect
@@ -753,6 +753,21 @@ export function DraggableTargetChart({
             />
           ) : null}
 
+          <View
+            pointerEvents="none"
+            testID="chart-now-label"
+            style={[
+              styles.nowBadge,
+              {
+                top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, spotY - 9)),
+              },
+            ]}
+          >
+            <Text style={styles.nowBadgeText} numberOfLines={1}>
+              Now
+            </Text>
+          </View>
+
           <Animated.View
             testID="draggable-target-rail"
             pointerEvents="none"
@@ -766,7 +781,7 @@ export function DraggableTargetChart({
               ]}
             >
               <Text style={[styles.railBadgeText, { color: railTextColor }]} numberOfLines={1}>
-                {isAboveOrEqual ? `Target +${deltaPct.toFixed(1)}%` : `Stop ${deltaPct.toFixed(1)}%`}
+                {isAboveOrEqual ? `Sell target +${deltaPct.toFixed(1)}%` : `Safety floor ${deltaPct.toFixed(1)}%`}
               </Text>
             </View>
 
@@ -785,7 +800,7 @@ export function DraggableTargetChart({
 
       <View testID="draggable-target-legend" style={styles.legendRow}>
         <Text style={styles.legendText}>
-          {validEntry !== null ? '● Live · ○ Target · ┈ Entry' : '● Live · ○ Target'}
+          {validEntry !== null ? '● Now · ○ Sell target · ┈ Entry' : '● Now · ○ Sell target'}
         </Text>
       </View>
 
@@ -920,6 +935,22 @@ const styles = StyleSheet.create({
     height: 20,
     borderRadius: 10,
     borderWidth: 2,
+  },
+  nowBadge: {
+    position: 'absolute',
+    right: PAD_HORIZONTAL + 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 6,
+    borderWidth: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.90)',
+    borderColor: SUNLIT_COLORS.border,
+  },
+  nowBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
   },
   legendRow: {
     alignItems: 'center',

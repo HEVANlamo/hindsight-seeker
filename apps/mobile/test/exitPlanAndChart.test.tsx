@@ -2,9 +2,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import { act, fireEvent, render, within } from '@testing-library/react-native'
 import {
   CLASSIC_RADAR_TOKENS,
+  computeExitLadderPlan,
   computePocketRiskScore,
   type EnsembleExitForecast,
   type ExitReality,
+  interpolateExitSlippagePct,
   type OhlcvCandle,
   SAMPLE_MINTS,
   type TokenAuditResponse,
@@ -16,7 +18,6 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DraggableTargetChart } from '@/src/components/DraggableTargetChart'
 import { ForecastScreen } from '@/src/screens/ForecastScreen'
-import { computeExitLadderPlan, estimateSlippagePct } from '@/src/utils/exitPlanMath'
 
 const safeAreaInitialMetrics = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -155,28 +156,28 @@ const DEEP_EXIT_REALITY: ExitReality = {
   available: true,
   tradeSizeUsd: 1000,
   exit1kUsd: 998,
-  exitSlippagePct: -0.2,
+  exitSlippagePct: 0.2,
   exitLossUsd: 2,
   priceImpactPct: 0.2,
-  exit1kSlippagePct: -0.2,
+  exit1kSlippagePct: 0.2,
   exit5kUsd: 4982.5,
-  exit5kSlippagePct: -0.35,
+  exit5kSlippagePct: 0.35,
   exit25kUsd: 24750,
-  exit25kSlippagePct: -1.0,
+  exit25kSlippagePct: 1.0,
 }
 
 const THIN_CLIFF_EXIT_REALITY: ExitReality = {
   available: true,
   tradeSizeUsd: 1000,
   exit1kUsd: 992,
-  exitSlippagePct: -0.8,
+  exitSlippagePct: 0.8,
   exitLossUsd: 8,
   priceImpactPct: 0.8,
-  exit1kSlippagePct: -0.8,
+  exit1kSlippagePct: 0.8,
   exit5kUsd: 4895,
-  exit5kSlippagePct: -2.1,
+  exit5kSlippagePct: 2.1,
   exit25kUsd: 22600,
-  exit25kSlippagePct: -9.6,
+  exit25kSlippagePct: 9.6,
 }
 
 const SAMPLE_CANDLES: OhlcvCandle[] = [
@@ -304,18 +305,26 @@ function buildAudit(mint: string, symbol: string, name: string): TokenAuditRespo
   }
 }
 
-describe('exitPlanMath', () => {
-  it('interpolates slippage accurately across 0, $1k, $5k, and $25k anchors', () => {
-    expect(estimateSlippagePct(0, THIN_CLIFF_EXIT_REALITY)).toBe(0)
-    expect(estimateSlippagePct(500, THIN_CLIFF_EXIT_REALITY)).toBe(0.4)
-    expect(estimateSlippagePct(1000, THIN_CLIFF_EXIT_REALITY)).toBe(0.8)
-    expect(estimateSlippagePct(3000, THIN_CLIFF_EXIT_REALITY)).toBe(1.45)
-    expect(estimateSlippagePct(5000, THIN_CLIFF_EXIT_REALITY)).toBe(2.1)
-    expect(estimateSlippagePct(25000, THIN_CLIFF_EXIT_REALITY)).toBe(9.6)
-    expect(estimateSlippagePct(5000, null)).toBe(0)
+describe('shared exitLadder math', () => {
+  it('interpolates slippage across 0, $1k, $5k, and $25k anchors and clamps negative spreads to 0%', () => {
+    expect(interpolateExitSlippagePct(0, THIN_CLIFF_EXIT_REALITY)).toBe(0)
+    expect(interpolateExitSlippagePct(500, THIN_CLIFF_EXIT_REALITY)).toBe(0.4)
+    expect(interpolateExitSlippagePct(1000, THIN_CLIFF_EXIT_REALITY)).toBe(0.8)
+    expect(interpolateExitSlippagePct(3000, THIN_CLIFF_EXIT_REALITY)).toBe(1.45)
+    expect(interpolateExitSlippagePct(5000, THIN_CLIFF_EXIT_REALITY)).toBe(2.1)
+    expect(interpolateExitSlippagePct(25000, THIN_CLIFF_EXIT_REALITY)).toBe(9.6)
+    expect(interpolateExitSlippagePct(5000, null)).toBeNull()
+
+    expect(
+      interpolateExitSlippagePct(1000, {
+        ...DEEP_EXIT_REALITY,
+        exit1kSlippagePct: -0.8,
+        exitSlippagePct: -0.8,
+      }),
+    ).toBe(0)
   })
 
-  it('computes underwater (-20%) HOLD plan without House-Money or round-trip alert', () => {
+  it('computes underwater (-20%) HOLD plan without starting-cash recovery or round-trip warning', () => {
     const plan = computeExitLadderPlan({
       currentPriceUsd: 1.2,
       entryPriceUsd: 1.5, // -20%
@@ -330,16 +339,14 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(plan.houseMoney.inProfit).toBe(false)
-    expect(plan.houseMoney.initialsRecoverySellPct).toBeNull()
-    expect(plan.houseMoney.headline).toBeNull()
-    expect(plan.tranches.map((t) => t.sellPct)).toEqual([0, 60, 40])
-    expect(plan.tranches[0].netUsd).toBe(0)
-    expect(plan.roundTripAlert.active).toBe(false)
-    expect(plan.clipSplit.recommended).toBe(false)
+    expect(plan.initialsRecoverySellPct).toBeNull()
+    expect(plan.tranches.map((t) => t.sellPct)).toEqual([0, 45, 35])
+    expect(plan.tranches[0].netReceiveUsd).toBe(0)
+    expect(plan.roundTripWarning).toBeNull()
+    expect(plan.clipSplit).toBeNull()
   })
 
-  it('computes +50% profit House-Money recovery (67% sell) and trailing stop floor', () => {
+  it('computes +50% profit net-of-slippage starting-cash recovery and plain-English copy', () => {
     const plan = computeExitLadderPlan({
       currentPriceUsd: 1.5,
       entryPriceUsd: 1.0, // +50%
@@ -351,19 +358,20 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(plan.houseMoney.inProfit).toBe(true)
-    expect(plan.houseMoney.unrealizedPnlPct).toBe(50)
-    expect(plan.houseMoney.initialsRecoverySellPct).toBe(67)
-    expect(plan.houseMoney.remainingRunnerPct).toBe(33)
-    expect(plan.houseMoney.remainingRunnerUsd).toBe(330)
-    expect(plan.houseMoney.headline).toContain('Sell 67% to pull initials')
-    // Trailing stop raised from $1.35 to entry * 1.15 = $1.15 -> max(1.35, 1.15) = 1.35
-    expect(plan.stopPriceUsd).toBe(1.35)
-    expect(plan.roundTripAlert.active).toBe(true)
-    expect(plan.roundTripAlert.severity).toBe('warn')
+    expect(plan.unrealizedPnlPct).toBe(50)
+    expect(plan.initialsRecoverySellPct).toBeCloseTo(66.75, 2)
+    expect(plan.stopFloorUsd).toBe(1.35)
+    expect(plan.roundTripWarning).toContain('get your starting cash back')
+    expect(plan.tranches[0].netReceiveUsd).toBeGreaterThan(0)
+    const copyText = [
+      plan.plainSummary,
+      plan.roundTripWarning ?? '',
+      ...plan.tranches.map((t) => t.rationale),
+    ].join(' ')
+    expect(copyText).not.toMatch(/House-Money|Pull initials|runner/i)
   })
 
-  it('computes 2x profit House-Money (50/30/20), trailing stop floor, and danger round-trip alert', () => {
+  it('computes 2x profit starting-cash recovery, trailing stop floor, and round-trip warning', () => {
     const plan = computeExitLadderPlan({
       currentPriceUsd: 2.0,
       entryPriceUsd: 1.0, // 2x (+100%)
@@ -377,18 +385,14 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(plan.houseMoney.inProfit).toBe(true)
-    expect(plan.houseMoney.initialsRecoverySellPct).toBe(50)
-    expect(plan.houseMoney.remainingRunnerPct).toBe(50)
-    expect(plan.houseMoney.remainingRunnerUsd).toBe(2500)
-    expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 30, 20])
-    expect(plan.stopPriceUsd).toBe(1.25) // raised from 1.10 to min(1.25, 2.0 * 0.985)
-    expect(plan.roundTripAlert.active).toBe(true)
-    expect(plan.roundTripAlert.severity).toBe('danger')
-    expect(plan.roundTripAlert.message).toContain('Round-trip risk')
+    expect(plan.initialsRecoverySellPct).toBeCloseTo(50.13, 2)
+    expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 20, 15])
+    expect(plan.stopFloorUsd).toBe(1.25) // raised from 1.10 to min(1.25, 2.0 * 0.985)
+    expect(plan.roundTripWarning).toContain('68% 24h drop odds')
+    expect(plan.roundTripWarning).toContain('get your starting cash back')
   })
 
-  it('enforces 80/15/5 safety-cap allocation when safetyCapApplied is true', () => {
+  it('enforces full safety-cap exit when safetyCapApplied is true with STOP_LOSS_RISK', () => {
     const plan = computeExitLadderPlan({
       currentPriceUsd: 1.5,
       entryPriceUsd: 0.75,
@@ -401,43 +405,42 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(plan.tranches.map((t) => t.sellPct)).toEqual([80, 15, 5])
-    expect(plan.roundTripAlert.active).toBe(true)
-    expect(plan.roundTripAlert.severity).toBe('danger')
+    expect(plan.tranches.map((t) => t.sellPct)).toEqual([100, 0, 0])
+    expect(plan.roundTripWarning).toContain('safety warning active')
   })
 
-  it('detects thin-liquidity slippage cliff (>= 2x) and single-shot >= 2% impact', () => {
+  it('emits zero fake clip-split savings and an honest large-order liquidity-impact notice', () => {
     const cliffPlan = computeExitLadderPlan({
       currentPriceUsd: 1.5,
       entryPriceUsd: 1.5,
       positionUsd: 5000,
       forecast: makeForecast(),
-      exitReality: THIN_CLIFF_EXIT_REALITY, // 0.8% @1k vs 2.1% @5k (>= 2x)
+      exitReality: THIN_CLIFF_EXIT_REALITY,
     })
 
-    expect(cliffPlan.clipSplit.recommended).toBe(true)
-    expect(cliffPlan.clipSplit.hasSlippageCliff).toBe(true)
-    expect(cliffPlan.clipSplit.clipsCount).toBe(5)
-    expect(cliffPlan.clipSplit.perClipUsd).toBe(1000)
-    expect(cliffPlan.clipSplit.estimatedSavingsUsd).toBe(65)
-    expect(cliffPlan.clipSplit.message).toContain('split into 5 clips of $1,000')
+    expect(cliffPlan.clipSplit).not.toBeNull()
+    expect(cliffPlan.clipSplit?.estimatedSlippageSavedUsd).toBe(0)
+    expect(cliffPlan.clipSplit?.clipAdvice).toMatch(
+      /Large sale moves price ~2\.1% — expect ~\$4,895 cash/,
+    )
 
     const singleShotHighPlan = computeExitLadderPlan({
       currentPriceUsd: 1.5,
       entryPriceUsd: 1.5,
-      positionUsd: 1000,
+      positionUsd: 2000,
       forecast: makeForecast(),
       exitReality: {
         ...DEEP_EXIT_REALITY,
-        exit1kSlippagePct: -2.4,
-        exit5kSlippagePct: -3.0, // < 2x cliff, but single-shot >= 2%
+        exit1kSlippagePct: 2.4,
+        exit5kSlippagePct: 3.0,
       },
     })
 
-    expect(singleShotHighPlan.clipSplit.recommended).toBe(true)
-    expect(singleShotHighPlan.clipSplit.hasSlippageCliff).toBe(false)
-    expect(singleShotHighPlan.clipSplit.clipsCount).toBe(3)
-    expect(singleShotHighPlan.clipSplit.message).toContain('split into 3 clips')
+    expect(singleShotHighPlan.clipSplit).not.toBeNull()
+    expect(singleShotHighPlan.clipSplit?.estimatedSlippageSavedUsd).toBe(0)
+    expect(singleShotHighPlan.clipSplit?.clipAdvice).toMatch(
+      /Large sale moves price ~2\.5% — expect ~\$1,949 cash/,
+    )
   })
 
   it('handles tiny memecoin prices (1e-8) without precision collapse or NaN', () => {
@@ -455,13 +458,12 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(plan.houseMoney.inProfit).toBe(true)
-    expect(plan.houseMoney.unrealizedPnlPct).toBe(100)
-    expect(plan.houseMoney.initialsRecoverySellPct).toBe(50)
-    expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 30, 20])
-    expect(plan.tranches[1].priceUsd).toBeCloseTo(2.3e-8, 12)
-    expect(plan.tranches[2].priceUsd).toBeCloseTo(2.8e-8, 12)
-    expect(plan.stopPriceUsd).toBeCloseTo(1.7e-8, 12)
+    expect(plan.unrealizedPnlPct).toBe(100)
+    expect(plan.initialsRecoverySellPct).toBeCloseTo(50.05, 2)
+    expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 20, 15])
+    expect(plan.tranches[1].targetPriceUsd).toBeCloseTo(2.3e-8, 12)
+    expect(plan.tranches[2].targetPriceUsd).toBeCloseTo(2.8e-8, 12)
+    expect(plan.stopFloorUsd).toBeCloseTo(1.7e-8, 12)
     expect(JSON.stringify(plan)).not.toContain('NaN')
   })
 
@@ -476,10 +478,9 @@ describe('exitPlanMath', () => {
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(zeroPlan.currentPriceUsd).toBe(0)
-    expect(zeroPlan.tranches.every((t) => t.netUsd === 0 && Number.isFinite(t.priceUsd))).toBe(true)
-    expect(zeroPlan.stopPriceUsd).toBe(0)
-    expect(zeroPlan.stopNetUsd).toBe(0)
+    expect(zeroPlan.currentPriceUsd).toBe(1)
+    expect(zeroPlan.tranches.every((t) => t.netReceiveUsd === null && Number.isFinite(t.targetPriceUsd))).toBe(true)
+    expect(zeroPlan.stopFloorUsd).toBeCloseTo(0.9, 6)
     expect(JSON.stringify(zeroPlan)).not.toContain('NaN')
 
     const invertedSlPlan = computeExitLadderPlan({
@@ -488,13 +489,13 @@ describe('exitPlanMath', () => {
       positionUsd: 1000,
       forecast: makeForecast({
         dropProb24hPct: Number.NaN,
-        stopLossZone: { slUsd: 2.1, slPct: 10 }, // invalid sl >= spot
+        stopLossZone: { slUsd: 2.1, slPct: 10 },
       }),
       exitReality: DEEP_EXIT_REALITY,
     })
 
-    expect(invertedSlPlan.stopPriceUsd).toBeCloseTo(1.35, 6)
-    expect(invertedSlPlan.roundTripAlert.active).toBe(false)
+    expect(invertedSlPlan.stopFloorUsd).toBeCloseTo(1.35, 6)
+    expect(invertedSlPlan.roundTripWarning).toBeNull()
     expect(JSON.stringify(invertedSlPlan)).not.toContain('NaN')
   })
 })
@@ -519,7 +520,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
           tp2Usd={1.45}
           slUsd={1.08}
           entryPriceUsd={0.6}
-          exit1kSlippagePct={-0.3}
+          exit1kSlippagePct={0.3}
           onTargetPriceChange={onTargetPriceChange}
         />,
       )
@@ -527,7 +528,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
       expect(screen.getByTestId('chart-entry-line')).toBeTruthy()
       const entryLabel = screen.getByTestId('chart-entry-label')
       expect(within(entryLabel).getByText('Entry $0.6000')).toBeTruthy()
-      expect(screen.getByText('● Live · ○ Target · ┈ Entry')).toBeTruthy()
+      expect(screen.getByText('● Now · ○ Sell target · ┈ Entry')).toBeTruthy()
 
       await fireEvent(screen.getByTestId('draggable-target-canvas'), 'layout', {
         nativeEvent: { layout: { width: 340, height: 200 } },
@@ -561,14 +562,14 @@ describe('DraggableTargetChart entryPriceUsd', () => {
         currentPriceUsd={1.2}
         targetPriceUsd={1.32}
         entryPriceUsd={1.205}
-        exit1kSlippagePct={-0.3}
+        exit1kSlippagePct={0.3}
         onTargetPriceChange={vi.fn()}
       />,
     )
 
     expect(nearEvenScreen.queryByTestId('chart-entry-line')).toBeNull()
     expect(nearEvenScreen.queryByTestId('chart-entry-label')).toBeNull()
-    expect(nearEvenScreen.getByText('● Live · ○ Target')).toBeTruthy()
+    expect(nearEvenScreen.getByText('● Now · ○ Sell target')).toBeTruthy()
 
     const extremeEntryScreen = await wrapSafe(
       <DraggableTargetChart
@@ -577,7 +578,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
         currentPriceUsd={1.2}
         targetPriceUsd={1.32}
         entryPriceUsd={0.05}
-        exit1kSlippagePct={-0.3}
+        exit1kSlippagePct={0.3}
         onTargetPriceChange={vi.fn()}
       />,
     )
@@ -604,7 +605,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
         tp2Usd={0.000024}
         slUsd={0.0000212}
         entryPriceUsd={0.0000216}
-        exit1kSlippagePct={-0.4}
+        exit1kSlippagePct={0.4}
         onTargetPriceChange={vi.fn()}
       />,
     )
@@ -628,7 +629,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
   })
 })
 
-describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink', () => {
+describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     await AsyncStorage.clear()
@@ -640,43 +641,37 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
     })
   })
 
-  it('defaults to calm 2-second view (icon Share Blink, 3 hero stats, collapsed Exit Plan & Details)', async () => {
+  it('defaults to plain 2-second view (icon Share Sell Link, 3-slot money readout, collapsed More Details)', async () => {
     const onSetTpSlAlert = vi.fn()
     const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
 
     const hero = await screen.findByTestId('forecast-hero-card')
-    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take Profit')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take profit')).toBeTruthy()
     expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
-    // Compact icon-only Share Blink pill in header
+    // Compact icon-only Share Sell Link pill in header
     const shareBtn = screen.getByTestId('forecast-share-blink-btn')
-    expect(shareBtn.props.accessibilityLabel).toBe('Share Exit Blink')
-    expect(screen.queryByText('Share Blink')).toBeNull()
+    expect(shareBtn.props.accessibilityLabel).toBe('Share Sell Link')
 
-    // 3 essential stats only (24h Risk, Target, Stop); no 24h Upside, TP2 chip, or agreement badge above the fold
+    // Clean 3-slot money readout above the fold
     const statsStrip = screen.getByTestId('forecast-exit-levels-strip')
-    expect(within(statsStrip).getByText('24h Risk')).toBeTruthy()
-    expect(within(statsStrip).getByText('Target')).toBeTruthy()
-    expect(within(statsStrip).getByText('Stop')).toBeTruthy()
-    expect(within(statsStrip).queryByText('24h Upside')).toBeNull()
+    expect(within(statsStrip).getByText('Chance of 5% dip (24h)')).toBeTruthy()
+    expect(within(statsStrip).getByText('35% chance of 5% rise')).toBeTruthy()
+    expect(within(statsStrip).getByText('Sell target / Safety floor')).toBeTruthy()
+    expect(within(statsStrip).getByText('Cash out $1,000')).toBeTruthy()
     expect(within(hero).queryByTestId('forecast-level-tp2')).toBeNull()
     expect(screen.queryByTestId('forecast-agreement-badge')).toBeNull()
 
     // Primary Actions Row
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
     expect(within(sellBtn).getByText('Sell')).toBeTruthy()
-    expect(within(sellBtn).getByText('Est. $992 / $1k')).toBeTruthy()
+    expect(within(sellBtn).getByText('~$992')).toBeTruthy()
     expect(screen.getByTestId('forecast-set-alert-btn')).toBeTruthy()
 
-    // Exit Plan & Ladder collapsed by default with clean teaser
-    expect(screen.getByTestId('forecast-exit-ladder')).toBeTruthy()
-    expect(screen.getByTestId('exit-ladder-teaser').props.children).toBe('Entry Even · 3-step targets')
-    expect(screen.queryByTestId('exit-ladder-body')).toBeNull()
-
-    // Market & Safety Details collapsed by default with 1-line health summary
+    // Single collapsed More Details drawer with 1-line summary
     expect(screen.getByTestId('forecast-proof-strip')).toBeTruthy()
     expect(screen.getByTestId('forecast-details-summary').props.children).toBe(
-      'Safe · $992/$1k · 60% Buys',
+      'Safe · Exit plan · ~$992/$1k · 60% Buys',
     )
     expect(screen.queryByTestId('forecast-details-body')).toBeNull()
 
@@ -685,9 +680,10 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
     expect(treeJson).not.toMatch(/1-Tap/i)
     expect(treeJson).not.toMatch(/Neural Ensemble/i)
     expect(treeJson).not.toMatch(/Causal Proof/i)
+    expect(treeJson).not.toMatch(/House-Money|Pull initials/i)
   })
 
-  it('expands Exit Plan & Ladder for Entry presets, House-Money, $5k clip-split, chart snap, and updates teaser', async () => {
+  it('expands More Details for Exit Plan, starting-cash recovery, $5k depth notice, chart snap, and canonical share link', async () => {
     const onSetTpSlAlert = vi.fn()
     const shareSpy = vi
       .spyOn(Share, 'share')
@@ -695,27 +691,27 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
 
     try {
       const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
-      await screen.findByTestId('forecast-exit-ladder')
+      await screen.findByTestId('forecast-details-toggle')
 
-      // Expand Exit Plan & Ladder drawer
-      await fireEvent.press(screen.getByTestId('exit-ladder-toggle'))
-      expect(screen.getByTestId('exit-ladder-body')).toBeTruthy()
+      await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
+      expect(screen.getByTestId('forecast-details-body')).toBeTruthy()
+      expect(screen.getByTestId('forecast-exit-ladder')).toBeTruthy()
       expect(screen.getByTestId('forecast-position-plan')).toBeTruthy()
 
-      // Initially Even -> no Entry line or House-Money banner
+      // Initially Even -> no Entry line or starting-cash banner
       expect(screen.queryByTestId('chart-entry-label')).toBeNull()
-      expect(screen.queryByTestId('exit-ladder-house-money')).toBeNull()
+      expect(screen.queryByTestId('exit-ladder-starting-cash')).toBeNull()
 
-      // Select 2x preset -> entry = $0.75 -> Entry line + House-Money + Round-Trip Alert appear
+      // Select 2x preset -> entry = $0.75 -> Entry line + starting-cash recovery + round-trip alert appear
       await fireEvent.press(screen.getByTestId('pos-preset-2x'))
       expect(screen.getByTestId('chart-entry-label')).toBeTruthy()
       expect(
         within(screen.getByTestId('chart-entry-label')).getByText('Entry $0.7500'),
       ).toBeTruthy()
-      expect(screen.getByTestId('exit-ladder-house-money')).toBeTruthy()
+      expect(screen.getByTestId('exit-ladder-starting-cash')).toBeTruthy()
       expect(
-        within(screen.getByTestId('exit-ladder-house-money')).getByText(
-          /Up \+100% · Sell 50% to pull initials, ride 50% risk-free/,
+        within(screen.getByTestId('exit-ladder-starting-cash')).getByText(
+          /Up \+100% · Sell \d+% to get your starting cash back/,
         ),
       ).toBeTruthy()
       expect(screen.getByTestId('exit-ladder-roundtrip-alert')).toBeTruthy()
@@ -724,44 +720,39 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
       expect(screen.getByTestId('exit-ladder-row-tp2')).toBeTruthy()
       expect(screen.getByTestId('exit-ladder-row-stop')).toBeTruthy()
 
-      // Switch Exit Ladder position size to $5k -> thin-pool cliff clip-split appears
+      // Switch size to $5k -> honest large-order liquidity-impact notice appears
       await fireEvent.press(screen.getByTestId('ladder-size-5k'))
       const clipSplit = screen.getByTestId('exit-ladder-clip-split')
-      expect(within(clipSplit).getByText(/Thin pool: split into 5 clips of \$1,000/)).toBeTruthy()
-      expect(within(screen.getByTestId('exit-ladder-row-now')).getByText('Est. $2,468')).toBeTruthy()
+      expect(within(clipSplit).getByText(/Large sale moves price ~2\.1%/)).toBeTruthy()
 
-      // Tap Target 2 row -> snaps chart target & Alert prefill to $1.80
+      // Tap Target 2 row -> snaps chart target & Alert prefill to ~$1.80
       await fireEvent.press(screen.getByTestId('exit-ladder-row-tp2'))
       await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
-      expect(onSetTpSlAlert).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          mint: SAMPLE_MINTS.JUP,
-          targetPriceUsd: 1.8,
-          condition: 'above',
-        }),
-      )
+      expect(onSetTpSlAlert).toHaveBeenCalledTimes(1)
+      const alertCall = onSetTpSlAlert.mock.calls[0]?.[0] as {
+        mint: string
+        targetPriceUsd: number
+        condition: string
+      }
+      expect(alertCall.mint).toBe(SAMPLE_MINTS.JUP)
+      expect(alertCall.condition).toBe('above')
+      expect(alertCall.targetPriceUsd).toBeCloseTo(1.8, 6)
 
-      // Collapse drawer -> House-Money teaser surfaces in collapsed header
-      await fireEvent.press(screen.getByTestId('exit-ladder-toggle'))
-      expect(screen.queryByTestId('exit-ladder-body')).toBeNull()
-      expect(screen.getByTestId('exit-ladder-teaser').props.children).toBe(
-        'Up +100% · Pull 50% initials',
-      )
-
-      // Press Share Blink button -> calls Share.share with Blink Actions URL
+      // Press Share button -> uses canonical hindsight.app URL
       await fireEvent.press(screen.getByTestId('forecast-share-blink-btn'))
       expect(shareSpy).toHaveBeenCalledTimes(1)
       const shareArg = shareSpy.mock.calls[0]?.[0] as { message?: string; url?: string }
-      const expectedBlinkUrl = `https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/${SAMPLE_MINTS.JUP}`
+      const expectedBlinkUrl = `https://hindsight.app/api/actions/sell/${SAMPLE_MINTS.JUP}`
       expect(shareArg.url).toBe(expectedBlinkUrl)
       expect(shareArg.message).toContain(expectedBlinkUrl)
+      expect(shareArg.message).not.toContain('tapcheck-proxy.tapcheck-proxy.workers.dev')
       expect(shareArg.message).toContain('$JUP')
     } finally {
       shareSpy.mockRestore()
     }
   })
 
-  it('expands Market & Safety Details to show Est. Receive, Safety, Order Flow, Upside, and Model Breakdown, and flags High Risk when collapsed', async () => {
+  it('expands More Details to show Cash Out by Size, Safety, Recent Trading, Model & History, and flags High Risk when collapsed', async () => {
     const screen = await wrapSafe(<ForecastScreen />)
     await screen.findByTestId('forecast-details-toggle')
 
@@ -772,16 +763,15 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
     expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
     expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
     expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3')).toBeTruthy()
-    expect(screen.getByText('24h Upside: 35%')).toBeTruthy()
+    expect(screen.getByText('24h Rise: 35%')).toBeTruthy()
     expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
-    expect(screen.getByText('4h Risk: 24%')).toBeTruthy()
-    expect(screen.getByText('12h Risk: 40%')).toBeTruthy()
-    expect(screen.getByText('24h Risk: 62%')).toBeTruthy()
+    expect(screen.getByText('4h Dip: 24%')).toBeTruthy()
+    expect(screen.getByText('12h Dip: 40%')).toBeTruthy()
+    expect(screen.getByText('24h Dip: 62%')).toBeTruthy()
     expect(screen.getByText('1D-CNN: 60%')).toBeTruthy()
     expect(screen.getByText('LightGBM: 64%')).toBeTruthy()
     expect(screen.getByText('Analogs: 62%')).toBeTruthy()
 
-    // High-risk token shows "High Risk" in collapsed details summary bar
     const base = buildAudit(SAMPLE_MINTS.BONK, 'BONK', 'Bonk')
     mocks.getTokenAudit.mockResolvedValueOnce({
       ...base,
@@ -793,7 +783,7 @@ describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink',
     await fireEvent.press(screen.getByTestId('forecast-coin-pill-BONK'))
     expect(
       await within(await screen.findByTestId('forecast-details-toggle')).findByText(
-        /High Risk · \$992\/\$1k · 60% Buys/,
+        /High Risk · Exit plan · .* · 60% Buys/,
       ),
     ).toBeTruthy()
   })

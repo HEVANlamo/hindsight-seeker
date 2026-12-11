@@ -25,7 +25,7 @@ const TAB_META: Record<
   { label: string; iconKind: AnimatedTabIconKind }
 > = {
   index: {
-    label: 'Forecast',
+    label: 'Check',
     iconKind: 'forecast',
   },
   shield: {

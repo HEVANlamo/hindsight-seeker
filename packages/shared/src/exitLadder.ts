@@ -66,13 +66,13 @@ function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAncho
 
   let s1k: number | null = null;
   if (typeof exitReality.exit1kSlippagePct === 'number' && Number.isFinite(exitReality.exit1kSlippagePct)) {
-    s1k = clamp(Math.abs(exitReality.exit1kSlippagePct), 0, 99);
+    s1k = clamp(Math.max(0, exitReality.exit1kSlippagePct), 0, 99);
   } else if (typeof exitReality.exitSlippagePct === 'number' && Number.isFinite(exitReality.exitSlippagePct)) {
-    s1k = clamp(Math.abs(exitReality.exitSlippagePct), 0, 99);
+    s1k = clamp(Math.max(0, exitReality.exitSlippagePct), 0, 99);
   } else if (typeof exitReality.exit1kUsd === 'number' && Number.isFinite(exitReality.exit1kUsd)) {
     s1k = clamp(Math.max(0, ((1000 - exitReality.exit1kUsd) / 1000) * 100), 0, 99);
   } else if (typeof exitReality.priceImpactPct === 'number' && Number.isFinite(exitReality.priceImpactPct)) {
-    s1k = clamp(Math.abs(exitReality.priceImpactPct), 0, 99);
+    s1k = clamp(Math.max(0, exitReality.priceImpactPct), 0, 99);
   }
 
   if (s1k === null) {
@@ -81,7 +81,7 @@ function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAncho
 
   let s5k: number | null = null;
   if (typeof exitReality.exit5kSlippagePct === 'number' && Number.isFinite(exitReality.exit5kSlippagePct)) {
-    s5k = clamp(Math.abs(exitReality.exit5kSlippagePct), 0, 99);
+    s5k = clamp(Math.max(0, exitReality.exit5kSlippagePct), 0, 99);
   } else if (typeof exitReality.exit5kUsd === 'number' && Number.isFinite(exitReality.exit5kUsd)) {
     s5k = clamp(Math.max(0, ((5000 - exitReality.exit5kUsd) / 5000) * 100), 0, 99);
   } else if (
@@ -98,7 +98,7 @@ function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAncho
 
   let s25k: number | null = null;
   if (typeof exitReality.exit25kSlippagePct === 'number' && Number.isFinite(exitReality.exit25kSlippagePct)) {
-    s25k = clamp(Math.abs(exitReality.exit25kSlippagePct), 0, 99);
+    s25k = clamp(Math.max(0, exitReality.exit25kSlippagePct), 0, 99);
   } else if (typeof exitReality.exit25kUsd === 'number' && Number.isFinite(exitReality.exit25kUsd)) {
     s25k = clamp(Math.max(0, ((25000 - exitReality.exit25kUsd) / 25000) * 100), 0, 99);
   }
@@ -229,17 +229,13 @@ function buildClipSplitRecommendation(
     interpolateExitSlippagePct(clipSizeUsd, exitReality) ?? singleShotSlippagePct;
   const perClipSlippagePct = Math.min(singleShotSlippagePct, rawClipSlippagePct);
   const slippageReductionPct = singleShotSlippagePct - perClipSlippagePct;
-  if (slippageReductionPct < 0.05) {
+  if (!highSingleShotSlip && slippageReductionPct < 0.05) {
     return null;
   }
-  const estimatedSlippageSavedUsd = round2(
-    Math.max(0, positionUsd * (slippageReductionPct / 100)),
-  );
-
-  const clipAdvice =
-    estimatedSlippageSavedUsd >= 1
-      ? `Split into ${recommendedClips} clips (~${formatUsdAmount(clipSizeUsd)} each) to avoid ${singleShotSlippagePct.toFixed(1)}% single-shot slippage and save ~${formatUsdAmount(estimatedSlippageSavedUsd)}.`
-      : `Split into ${recommendedClips} clips (~${formatUsdAmount(clipSizeUsd)} each) near the $1k depth tier to reduce market impact from ${singleShotSlippagePct.toFixed(1)}% to ~${perClipSlippagePct.toFixed(1)}%.`;
+  // Splitting AMM trades into clips does not bypass constant-product price impact; never claim fake savings.
+  const estimatedSlippageSavedUsd = 0;
+  const expectedNetUsd = Math.max(0, positionUsd * (1 - singleShotSlippagePct / 100));
+  const clipAdvice = `Large sale moves price ~${singleShotSlippagePct.toFixed(1)}% — expect ~${formatUsdAmount(expectedNetUsd)} cash.`;
 
   return {
     recommendedClips,
@@ -249,6 +245,78 @@ function buildClipSplitRecommendation(
     estimatedSlippageSavedUsd,
     clipAdvice,
   };
+}
+
+function computeInitialsRecoverySellPct(
+  safeEntry: number,
+  safeCurrent: number,
+  safePositionUsd: number | null,
+  exitReality?: ExitReality | null,
+): number | null {
+  if (safeCurrent <= safeEntry * 1.15 || safeCurrent <= 0) {
+    return null;
+  }
+
+  if (exitReality?.available) {
+    const raw1k =
+      exitReality.exit1kSlippagePct ?? exitReality.exitSlippagePct ?? exitReality.priceImpactPct;
+    const approxRecoveryUsd =
+      safePositionUsd !== null ? safePositionUsd * (safeEntry / safeCurrent) : null;
+    if (safePositionUsd === null) {
+      if (typeof raw1k === 'number' && Number.isFinite(raw1k) && raw1k >= 100) {
+        return null;
+      }
+    } else if (approxRecoveryUsd !== null) {
+      if (
+        approxRecoveryUsd >= 1000 &&
+        typeof raw1k === 'number' &&
+        Number.isFinite(raw1k) &&
+        raw1k >= 100
+      ) {
+        return null;
+      }
+      if (
+        approxRecoveryUsd >= 5000 &&
+        typeof exitReality.exit5kSlippagePct === 'number' &&
+        Number.isFinite(exitReality.exit5kSlippagePct) &&
+        exitReality.exit5kSlippagePct >= 100
+      ) {
+        return null;
+      }
+      if (
+        approxRecoveryUsd >= 25000 &&
+        typeof exitReality.exit25kSlippagePct === 'number' &&
+        Number.isFinite(exitReality.exit25kSlippagePct) &&
+        exitReality.exit25kSlippagePct >= 100
+      ) {
+        return null;
+      }
+    }
+  }
+
+  const anchors = extractSlippageAnchors(exitReality);
+  let estimatedSlipPct = 0;
+  if (anchors) {
+    estimatedSlipPct =
+      safePositionUsd !== null
+        ? (interpolateExitSlippagePct(safePositionUsd * (safeEntry / safeCurrent), exitReality) ??
+          anchors.s1k)
+        : anchors.s1k;
+  }
+
+  const slip = clamp(estimatedSlipPct / 100, 0, 1);
+  if (slip >= 1) {
+    return null;
+  }
+  const denom = safeCurrent * (1 - slip);
+  if (!Number.isFinite(denom) || denom <= 0) {
+    return null;
+  }
+  const rawPct = (safeEntry / denom) * 100;
+  if (!Number.isFinite(rawPct) || rawPct > 95) {
+    return null;
+  }
+  return round2(clamp(rawPct, 1, 95));
 }
 
 function deriveEffectiveRecommendation(
@@ -330,7 +398,7 @@ function buildTranche(
 }
 
 /**
- * Computes a House-Money Exit Ladder, Jupiter slippage clip-splitter, and 3-tranche profit/risk plan.
+ * Computes a starting-cash recovery plan, large-order depth notice, and 3-tranche profit/risk plan.
  */
 export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   const safeCurrent = isPositiveFinite(input.currentPriceUsd) ? input.currentPriceUsd : 1;
@@ -344,10 +412,12 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   const unrealizedPnlPct = Number.isFinite(rawPnlPct)
     ? round2(clamp(rawPnlPct, -100, 1e9))
     : 1e9;
-  const initialsRecoverySellPct =
-    safeCurrent > safeEntry * 1.15
-      ? round2(clamp((safeEntry / safeCurrent) * 100, 1, 95))
-      : null;
+  const initialsRecoverySellPct = computeInitialsRecoverySellPct(
+    safeEntry,
+    safeCurrent,
+    safePositionUsd,
+    exitReality,
+  );
   const initialsRecoverySellUsd =
     safePositionUsd !== null && initialsRecoverySellPct !== null
       ? Math.min(safePositionUsd, round2(safePositionUsd * (initialsRecoverySellPct / 100)))
@@ -365,11 +435,11 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   if (unrealizedPnlPct >= 30 && (drop24 >= 45 || forecast.safetyCapApplied)) {
     const gainText = `+${Math.round(unrealizedPnlPct)}%`;
     if (forecast.safetyCapApplied) {
-      roundTripWarning = `Up ${gainText} with a safety warning active (${forecast.safetyCapReason ?? 'contract/liquidity risk'}). Pull principal or exit before liquidity thins.`;
+      roundTripWarning = `Up ${gainText} with a safety warning active (${forecast.safetyCapReason ?? 'contract/liquidity risk'}). Get your starting cash back or sell before depth thins.`;
     } else if (initialsRecoverySellPct !== null) {
-      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Sell ${initialsRecoverySellPct.toFixed(0)}% now to recover initial capital and eliminate round-trip risk.`;
+      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Sell ${initialsRecoverySellPct.toFixed(0)}% now to get your starting cash back and protect against giving back gains.`;
     } else {
-      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Lock in partial profits to avoid round-tripping the gain.`;
+      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h drop odds. Lock in partial profits to avoid giving back the gain.`;
     }
   }
 
@@ -406,8 +476,8 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       clipSplit,
       plainSummary:
         initialsRecoverySellPct !== null
-          ? `Up +${unrealizedPnlPct.toFixed(0)}% · Sell ${initialsRecoverySellPct.toFixed(0)}% to recover initials · Needs 48h history for full targets.`
-          : 'Needs 48h of hourly price history for exit ladder targets.',
+          ? `Up +${unrealizedPnlPct.toFixed(0)}% · Sell ${initialsRecoverySellPct.toFixed(0)}% to get your starting cash back · Needs 48h history for full targets.`
+          : 'Needs 48h of hourly price history for exit plan targets.',
     };
   }
 
@@ -460,14 +530,14 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       t2Pct = 0;
       nowRationale = `Safety cap (${forecast.safetyCapReason ?? 'critical risk'}): exit full position now.`;
       t1Rationale = 'No upside hold recommended while safety cap is active.';
-      t2Rationale = 'No moonbag recommended under critical contract or LP risk.';
+      t2Rationale = 'No extended hold recommended under critical contract or liquidity risk.';
     } else {
       nowPct = 75;
       t1Pct = 15;
       t2Pct = 0;
-      nowRationale = `Safety cap (${forecast.safetyCapReason ?? 'elevated risk'}): lock out 75% immediately.`;
-      t1Rationale = 'Unload remaining 15% on any bounce into Target 1.';
-      t2Rationale = 'Keep exposure capped; avoid holding a large runner.';
+      nowRationale = `Safety cap (${forecast.safetyCapReason ?? 'elevated risk'}): sell 75% immediately.`;
+      t1Rationale = 'Sell remaining 15% on any bounce into Target 1.';
+      t2Rationale = 'Keep exposure capped; avoid holding a large remaining position.';
     }
   } else if (recommendation === 'STOP_LOSS_RISK') {
     if (unrealizedPnlPct <= -15) {
@@ -475,14 +545,14 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       t1Pct = 25;
       t2Pct = 0;
       nowRationale = `High short-term drop risk (${Math.round(drop24)}% 24h): cut 75% now to protect capital.`;
-      t1Rationale = 'Exit remaining 25% on bounce toward Target 1 or if stop floor breaks.';
+      t1Rationale = 'Exit remaining 25% on bounce toward Target 1 or if safety floor breaks.';
       t2Rationale = 'No Target 2 allocation while downside risk dominates.';
     } else {
       nowPct = 60;
       t1Pct = 25;
       t2Pct = 0;
       nowRationale = `Downside risk elevated (${Math.round(drop24)}% 24h): reduce 60% now.`;
-      t1Rationale = 'Exit 25% into resistance at Target 1; guard stop floor on remainder.';
+      t1Rationale = 'Exit 25% into resistance at Target 1; guard safety floor on remainder.';
       t2Rationale = 'Hold only 15% residual until trend stabilizes.';
     }
   } else if (initialsRecoverySellPct !== null) {
@@ -490,53 +560,53 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       nowPct = clamp(Math.round(initialsRecoverySellPct), 35, 55);
       t1Pct = 20;
       t2Pct = 15;
-      nowRationale = `Sell ${nowPct}% now to pull initial capital (${initialsRecoverySellPct.toFixed(0)}% exact breakeven clip) into safety.`;
-      t1Rationale = `Scale 20% at Target 1 (+${tp1Pct.toFixed(1)}%) to bank house-money gains.`;
-      t2Rationale = `Take 15% at Target 2 (+${tp2Pct.toFixed(1)}%) while leaving a ${100 - nowPct - t1Pct - t2Pct}% runner.`;
+      nowRationale = `Sell ${nowPct}% now to get your starting cash back (${initialsRecoverySellPct.toFixed(0)}% breakeven sale).`;
+      t1Rationale = `Sell 20% at Target 1 (+${tp1Pct.toFixed(1)}%) to lock in gains.`;
+      t2Rationale = `Sell 15% at Target 2 (+${tp2Pct.toFixed(1)}%) and keep a ${100 - nowPct - t1Pct - t2Pct}% remaining position.`;
     } else if (recommendation === 'SCALE_OUT') {
       nowPct = clamp(Math.round(initialsRecoverySellPct * 0.7), 20, 45);
       t1Pct = 25;
       t2Pct = 15;
-      nowRationale = `Trim ${nowPct}% now toward your ${initialsRecoverySellPct.toFixed(0)}% initials-recovery mark.`;
-      t1Rationale = `Sell 25% at Target 1 (+${tp1Pct.toFixed(1)}%) to finish locking principal + profit.`;
-      t2Rationale = `Take 15% at Target 2 (+${tp2Pct.toFixed(1)}%) and ride a ${100 - nowPct - t1Pct - t2Pct}% house-money runner.`;
+      nowRationale = `Sell ${nowPct}% now toward your ${initialsRecoverySellPct.toFixed(0)}% starting-cash mark.`;
+      t1Rationale = `Sell 25% at Target 1 (+${tp1Pct.toFixed(1)}%) to finish locking in starting cash and profit.`;
+      t2Rationale = `Sell 15% at Target 2 (+${tp2Pct.toFixed(1)}%) and keep ${100 - nowPct - t1Pct - t2Pct}% invested.`;
     } else if (unrealizedPnlPct >= 100) {
       nowPct = Math.min(25, Math.round(initialsRecoverySellPct));
       t1Pct = 30;
       t2Pct = 25;
-      nowRationale = `Up +${unrealizedPnlPct.toFixed(0)}%: skim ${nowPct}% now toward principal recovery while trend holds.`;
+      nowRationale = `Up +${unrealizedPnlPct.toFixed(0)}%: sell ${nowPct}% now toward getting your starting cash back while the trend holds.`;
       t1Rationale = `Sell 30% at Target 1 (+${tp1Pct.toFixed(1)}%) into strength.`;
-      t2Rationale = `Sell 25% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving ${100 - nowPct - t1Pct - t2Pct}% free-roll runner.`;
+      t2Rationale = `Sell 25% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping ${100 - nowPct - t1Pct - t2Pct}% invested.`;
     } else {
       nowPct = 0;
       t1Pct = 40;
       t2Pct = 30;
-      nowRationale = `Hold current spot; protect gains with trailing stop at ${formatUsdPrice(stopFloorUsd)}.`;
-      t1Rationale = `Recover initials + profit by selling 40% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Scale 30% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping a 30% runner.`;
+      nowRationale = `Hold for now; protect gains with a safety floor at ${formatUsdPrice(stopFloorUsd)}.`;
+      t1Rationale = `Get your starting cash back plus profit by selling 40% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Sell 30% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 30% invested.`;
     }
   } else {
     if (recommendation === 'TAKE_PROFIT') {
       nowPct = 40;
       t1Pct = 30;
       t2Pct = 20;
-      nowRationale = `Bearish signal (${Math.round(drop24)}% 24h drop odds): take 40% off now.`;
+      nowRationale = `Bearish signal (${Math.round(drop24)}% 24h drop odds): sell 40% now.`;
       t1Rationale = `Sell 30% into Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 10% runner.`;
+      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 10% invested.`;
     } else if (recommendation === 'SCALE_OUT') {
       nowPct = 30;
       t1Pct = 30;
       t2Pct = 20;
-      nowRationale = 'Trim 30% now to reduce downside exposure.';
-      t1Rationale = `Scale 30% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Scale 20% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving 20% runner.`;
+      nowRationale = 'Sell 30% now to reduce downside exposure.';
+      t1Rationale = `Sell 30% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 20% invested.`;
     } else {
       nowPct = 0;
       t1Pct = 45;
       t2Pct = 35;
-      nowRationale = `Hold spot; respect stop floor at ${formatUsdPrice(stopFloorUsd)}.`;
-      t1Rationale = `Take 45% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Take 35% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving 20% runner.`;
+      nowRationale = `Hold for now; watch the safety floor at ${formatUsdPrice(stopFloorUsd)}.`;
+      t1Rationale = `Sell 45% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
+      t2Rationale = `Sell 35% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 20% invested.`;
     }
   }
 
@@ -589,13 +659,13 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   const tp1Str = formatUsdPrice(tp1Usd);
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `Safety cap: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, stop floor ${stopStr}.`;
+    plainSummary = `Safety cap: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, safety floor ${stopStr}.`;
   } else if (initialsRecoverySellPct !== null) {
-    plainSummary = `House-money plan: sell ${nowPct}% now (${initialsRecoverySellPct.toFixed(0)}% recovers initials), ${t1Pct}% at ${tp1Str}, keep ${moonbagPct.toFixed(0)}% runner · Stop ${stopStr}.`;
+    plainSummary = `Get your starting cash back: sell ${nowPct}% now (${initialsRecoverySellPct.toFixed(0)}% recovers starting cash), ${t1Pct}% at ${tp1Str}, keep ${moonbagPct.toFixed(0)}% invested · Safety floor ${stopStr}.`;
   } else if (nowPct > 0) {
-    plainSummary = `Exit ladder: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, ${t2Pct}% at ${formatUsdPrice(tp2Usd)} · Stop ${stopStr}.`;
+    plainSummary = `Exit plan: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, ${t2Pct}% at ${formatUsdPrice(tp2Usd)} · Safety floor ${stopStr}.`;
   } else {
-    plainSummary = `Exit ladder: hold spot, scale ${t1Pct}% at ${tp1Str} and ${t2Pct}% at ${formatUsdPrice(tp2Usd)} · Stop ${stopStr}.`;
+    plainSummary = `Exit plan: hold for now, sell ${t1Pct}% at ${tp1Str} and ${t2Pct}% at ${formatUsdPrice(tp2Usd)} · Safety floor ${stopStr}.`;
   }
 
   return {

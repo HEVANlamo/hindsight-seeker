@@ -346,6 +346,200 @@ describe('Hono API routes', () => {
     expect(listProJson.rules).toHaveLength(4);
   });
 
+  it('isolates watch-only random 32-byte Base58 guest alert buckets via X-Alert-Token and enforces 401/403 ownership', async () => {
+    const app = createApp();
+    const env: Env = { TAPCHECK_KV: createMockKv() };
+
+    // Deterministic 32-byte Base58 guest owner ID (passes SolanaAddressSchema with zero 400s)
+    const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    const encodeBase58 = (bytes: Uint8Array): string => {
+      const digits = [0];
+      for (let i = 0; i < bytes.length; i += 1) {
+        let carry = bytes[i];
+        for (let j = 0; j < digits.length; j += 1) {
+          carry += digits[j] << 8;
+          digits[j] = carry % 58;
+          carry = (carry / 58) | 0;
+        }
+        while (carry > 0) {
+          digits.push(carry % 58);
+          carry = (carry / 58) | 0;
+        }
+      }
+      return digits.reverse().map((d) => BASE58_ALPHABET[d]).join('');
+    };
+
+    const guestOwnerA = encodeBase58(Uint8Array.from({ length: 32 }, (_, i) => (i + 17) & 0xff));
+    const guestOwnerB = encodeBase58(Uint8Array.from({ length: 32 }, (_, i) => (i + 91) & 0xff));
+    const tokenA = 'guest-alert-secret-token-alpha-32bytes';
+    const wrongToken = 'guest-alert-secret-token-wrong-32bytes';
+
+    // 1. Guest A creates an alert with X-Alert-Token (binds bucket auth)
+    const createRes = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': tokenA,
+        },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          metric: 'price_usd',
+          condition: 'above',
+          threshold: 1.5,
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const createdJson = (await createRes.json()) as {
+      rule: { id: string; walletAddress: string };
+      list: { rules: unknown[] };
+    };
+    expect(createdJson.rule.walletAddress).toBe(guestOwnerA);
+    const ruleId = createdJson.rule.id;
+
+    // 2. Owner with matching X-Alert-Token (and Authorization: Bearer fallback) reads cleanly
+    const listOk = await app.request(
+      `http://localhost/api/alerts?wallet=${guestOwnerA}`,
+      { headers: { 'X-Alert-Token': tokenA } },
+      env,
+    );
+    expect(listOk.status).toBe(200);
+    expect(((await listOk.json()) as { rules: unknown[] }).rules).toHaveLength(1);
+
+    const listBearerOk = await app.request(
+      `http://localhost/api/alerts?wallet=${guestOwnerA}`,
+      { headers: { Authorization: `Bearer ${tokenA}` } },
+      env,
+    );
+    expect(listBearerOk.status).toBe(200);
+
+    // 3. Missing X-Alert-Token -> 401 across GET, POST, push-token, DELETE
+    const getUnauth = await app.request(`http://localhost/api/alerts?wallet=${guestOwnerA}`, {}, env);
+    expect(getUnauth.status).toBe(401);
+    expect(((await getUnauth.json()) as { error: string }).error).toBe('UNAUTHORIZED');
+
+    const postUnauth = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          mint: SAMPLE_MINTS.SOL,
+          metric: 'price_usd',
+          condition: 'below',
+          threshold: 100,
+        }),
+      },
+      env,
+    );
+    expect(postUnauth.status).toBe(401);
+
+    const pushUnauth = await app.request(
+      'http://localhost/api/alerts/push-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          expoPushToken: 'ExponentPushToken[hijack-attempt]',
+        }),
+      },
+      env,
+    );
+    expect(pushUnauth.status).toBe(401);
+
+    const delUnauth = await app.request(
+      `http://localhost/api/alerts/${ruleId}?wallet=${guestOwnerA}`,
+      { method: 'DELETE' },
+      env,
+    );
+    expect(delUnauth.status).toBe(401);
+
+    // 4. Wrong X-Alert-Token -> 403 across GET, POST, push-token, DELETE
+    const getWrong = await app.request(
+      `http://localhost/api/alerts?wallet=${guestOwnerA}`,
+      { headers: { 'X-Alert-Token': wrongToken } },
+      env,
+    );
+    expect(getWrong.status).toBe(403);
+    expect(((await getWrong.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+    const postWrong = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': wrongToken },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          mint: SAMPLE_MINTS.SOL,
+          metric: 'price_usd',
+          condition: 'below',
+          threshold: 100,
+        }),
+      },
+      env,
+    );
+    expect(postWrong.status).toBe(403);
+
+    const pushWrong = await app.request(
+      'http://localhost/api/alerts/push-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': wrongToken },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          expoPushToken: 'ExponentPushToken[hijack-attempt]',
+        }),
+      },
+      env,
+    );
+    expect(pushWrong.status).toBe(403);
+
+    const delWrong = await app.request(
+      `http://localhost/api/alerts/${ruleId}?wallet=${guestOwnerA}`,
+      { method: 'DELETE', headers: { 'X-Alert-Token': wrongToken } },
+      env,
+    );
+    expect(delWrong.status).toBe(403);
+
+    // 5. Deleting Guest A's rule with mismatched ?wallet=guestOwnerB -> 403 FORBIDDEN even with Guest B's token
+    const delMismatchWallet = await app.request(
+      `http://localhost/api/alerts/${ruleId}?wallet=${guestOwnerB}`,
+      { method: 'DELETE', headers: { 'X-Alert-Token': tokenA } },
+      env,
+    );
+    expect(delMismatchWallet.status).toBe(403);
+
+    // 6. Owner with valid token can register push token and delete its own alert cleanly
+    const pushOk = await app.request(
+      'http://localhost/api/alerts/push-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': tokenA },
+        body: JSON.stringify({
+          walletAddress: guestOwnerA,
+          expoPushToken: 'ExponentPushToken[guest-a-valid]',
+        }),
+      },
+      env,
+    );
+    expect(pushOk.status).toBe(200);
+
+    const delOk = await app.request(
+      `http://localhost/api/alerts/${ruleId}?wallet=${guestOwnerA}`,
+      { method: 'DELETE', headers: { 'X-Alert-Token': tokenA } },
+      env,
+    );
+    expect(delOk.status).toBe(200);
+    expect(((await delOk.json()) as { deleted: boolean }).deleted).toBe(true);
+  });
+
   it('resolveDevnetRpcUrls orders and deduplicates configured, official, and Ankr URLs', () => {
     expect(resolveDevnetRpcUrls({})).toEqual([
       'https://api.devnet.solana.com',

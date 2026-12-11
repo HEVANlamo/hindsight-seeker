@@ -76,6 +76,15 @@ export interface ApiClientOptions {
   timeoutMs?: number
 }
 
+export interface AlertAuthOptions {
+  alertToken?: string
+}
+
+function buildAlertHeaders(opts?: AlertAuthOptions): Record<string, string> | undefined {
+  const token = opts?.alertToken?.trim()
+  return token ? { 'X-Alert-Token': token } : undefined
+}
+
 export interface DeleteAlertResponse {
   deleted: boolean
   id: string
@@ -325,21 +334,24 @@ export function createApiClient(options: ApiClientOptions = {}) {
         body: JSON.stringify(payload),
       })
     },
-    listAlerts(walletAddress: string): Promise<AlertsListResponse> {
+    listAlerts(walletAddress: string, opts?: AlertAuthOptions): Promise<AlertsListResponse> {
       return request<AlertsListResponse>(`/api/alerts?wallet=${encodeURIComponent(walletAddress.trim())}`, {
         method: 'GET',
+        headers: buildAlertHeaders(opts),
       })
     },
-    createAlert(payload: CreateAlertRequest): Promise<CreateAlertResponse> {
+    createAlert(payload: CreateAlertRequest, opts?: AlertAuthOptions): Promise<CreateAlertResponse> {
       return request<CreateAlertResponse>('/api/alerts', {
         method: 'POST',
+        headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
     },
-    deleteAlert(id: string, walletAddress?: string): Promise<DeleteAlertResponse> {
+    deleteAlert(id: string, walletAddress?: string, opts?: AlertAuthOptions): Promise<DeleteAlertResponse> {
       const query = walletAddress ? `?wallet=${encodeURIComponent(walletAddress.trim())}` : ''
       return request<DeleteAlertResponse>(`/api/alerts/${encodeURIComponent(id.trim())}${query}`, {
         method: 'DELETE',
+        headers: buildAlertHeaders(opts),
       })
     },
     getTrackRecord(): Promise<TrackRecordResponse> {
@@ -358,9 +370,11 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
     registerPushToken(
       payload: RegisterPushTokenRequest,
+      opts?: AlertAuthOptions,
     ): Promise<{ ok: true; walletAddress: string }> {
       return request<{ ok: true; walletAddress: string }>('/api/alerts/push-token', {
         method: 'POST',
+        headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
     },

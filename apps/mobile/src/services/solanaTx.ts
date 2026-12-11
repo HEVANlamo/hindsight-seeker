@@ -2,19 +2,27 @@ import { AppConfig } from '@/constants/app-config'
 import { getAddMemoInstruction } from '@solana-program/memo'
 import {
   assertIsSignature,
+  type Base64EncodedWireTransaction,
   createSolanaRpc,
+  getBase64Decoder,
   getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
   type GetBlockHeightApi,
   type GetLatestBlockhashApi,
   type GetSignatureStatusesApi,
+  getTransactionDecoder,
   type Instruction,
   type Rpc,
+  type SimulateTransactionApi,
 } from '@solana/kit'
 import type { SolanaCluster, TradeGuardResponse, TradeSwapResponse } from '@tapcheck/shared'
 import { apiClient, createApiClient } from './apiClient'
 
 export type ConfirmationRpc = Rpc<GetBlockHeightApi & GetSignatureStatusesApi>
-export type SolanaTxRpc = Rpc<GetBlockHeightApi & GetSignatureStatusesApi & GetLatestBlockhashApi>
+export type SimulateRpc = Rpc<SimulateTransactionApi>
+export type SolanaTxRpc = Rpc<
+  GetBlockHeightApi & GetSignatureStatusesApi & GetLatestBlockhashApi & SimulateTransactionApi
+>
 
 export interface ConfirmSignatureParams {
   signature: string
@@ -297,6 +305,72 @@ export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uin
   return new Uint8Array(getBase64Encoder().encode(swapTransactionBase64))
 }
 
+export async function verifyAndSimulateTransactionBytes(params: {
+  txBytes: Uint8Array
+  expectedFeePayer: string
+  rpc: SimulateRpc
+  txBase64?: string
+}): Promise<void> {
+  const expectedPayer = params.expectedFeePayer.trim()
+  if (!expectedPayer || params.txBytes.length === 0) {
+    throw new Error(
+      'Transaction safety check failed: unexpected fee payer or malformed transaction. Signing was blocked.',
+    )
+  }
+
+  let decodedFeePayer: string | undefined
+  let instructionCount = 0
+  let staticAccountCount = 0
+  try {
+    const decodedTx = getTransactionDecoder().decode(params.txBytes)
+    const compiledMsg = getCompiledTransactionMessageDecoder().decode(decodedTx.messageBytes)
+    staticAccountCount = Array.isArray(compiledMsg.staticAccounts)
+      ? compiledMsg.staticAccounts.length
+      : 0
+    instructionCount =
+      'instructions' in compiledMsg && Array.isArray(compiledMsg.instructions)
+        ? compiledMsg.instructions.length
+        : 0
+    decodedFeePayer =
+      staticAccountCount > 0 ? String(compiledMsg.staticAccounts[0]).trim() : undefined
+  } catch {
+    throw new Error(
+      'Transaction safety check failed: unexpected fee payer or malformed transaction. Signing was blocked.',
+    )
+  }
+
+  if (
+    staticAccountCount === 0 ||
+    instructionCount === 0 ||
+    !decodedFeePayer ||
+    decodedFeePayer !== expectedPayer
+  ) {
+    throw new Error(
+      'Transaction safety check failed: unexpected fee payer or malformed transaction. Signing was blocked.',
+    )
+  }
+
+  const base64Tx = (params.txBase64?.trim() ||
+    getBase64Decoder().decode(params.txBytes)) as Base64EncodedWireTransaction
+
+  let simResult: { value?: { err?: unknown } | null } | null | undefined
+  try {
+    simResult = await params.rpc
+      .simulateTransaction(base64Tx, {
+        encoding: 'base64',
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+      })
+      .send()
+  } catch {
+    throw new Error('Transaction simulation failed — signing was blocked to protect your funds.')
+  }
+
+  if (!simResult?.value || (simResult.value.err !== null && simResult.value.err !== undefined)) {
+    throw new Error('Transaction simulation failed — signing was blocked to protect your funds.')
+  }
+}
+
 export function getSolscanTxUrl(signature: string, cluster: SolanaCluster): string {
   return cluster === 'devnet'
     ? `https://solscan.io/tx/${signature}?cluster=devnet`
@@ -423,8 +497,14 @@ export async function executeMainnetSafeSwap({
     overrideWarn,
   })
 
-  // Step 3: Decode serialized transaction and submit via active wallet adapter on target cluster
+  // Step 3: Decode serialized transaction, verify fee payer + simulate, then submit via active wallet adapter
   const txBytes = decodeBase64TransactionBytes(swap.swapTransactionBase64)
+  await verifyAndSimulateTransactionBytes({
+    txBytes,
+    expectedFeePayer: userPublicKey,
+    rpc,
+    txBase64: swap.swapTransactionBase64,
+  })
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster,
   })

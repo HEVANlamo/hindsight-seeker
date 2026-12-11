@@ -1,5 +1,16 @@
+import { getAddMemoInstruction } from '@solana-program/memo'
+import {
+  type Address,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createTransactionMessage,
+  getTransactionEncoder,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from '@solana/kit'
 import { act, fireEvent, render, waitFor, within } from '@testing-library/react-native'
-import { SAMPLE_MINTS } from '@tapcheck/shared'
+import { SAMPLE_MINTS, type TradeGuardResponse } from '@tapcheck/shared'
 import React from 'react'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,9 +25,35 @@ const safeAreaInitialMetrics = {
 
 const MAKER_WALLET = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou'
 const ORDER_PUBKEY = '9XLcx4qeRMef4S1uMTsyv5Uv8SAXpo8aE9d97NDxYRvL'
+const VALID_TRIGGER_SIG = '5'.repeat(88)
+const VALID_CANCEL_SIG = '6'.repeat(88)
+
+function buildCompiledTxBase64(feePayer: string): string {
+  const compiled = pipe(
+    createTransactionMessage({ version: 0 }),
+    (msg) => setTransactionMessageFeePayer(feePayer as Address, msg),
+    (msg) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: '11111111111111111111111111111111' as never,
+          lastValidBlockHeight: 500n,
+        },
+        msg,
+      ),
+    (msg) =>
+      appendTransactionMessageInstructions(
+        [getAddMemoInstruction({ memo: 'Hindsight|trigger-test' })],
+        msg,
+      ),
+    compileTransaction,
+  )
+  return Buffer.from(getTransactionEncoder().encode(compiled)).toString('base64')
+}
 
 const mocks = vi.hoisted(() => ({
   getWalletShield: vi.fn(),
+  checkTradeGuard: vi.fn(),
+  buildTradeSwap: vi.fn(),
   triggerSuccessHaptic: vi.fn(async () => undefined),
   walletState: {
     cluster: 'mainnet-beta' as 'devnet' | 'mainnet-beta',
@@ -35,9 +72,7 @@ const mocks = vi.hoisted(() => ({
     connect: vi.fn(),
     disconnect: vi.fn(async () => undefined),
     signIn: vi.fn(),
-    signAndSendTransactionBytes: vi.fn(
-      async () => 'TriggerSig111111111111111111111111111111111111111',
-    ),
+    signAndSendTransactionBytes: vi.fn(async () => '5'.repeat(88)),
     sendInstructions: vi.fn(),
     signMessage: vi.fn(),
     refreshAvailability: vi.fn(),
@@ -51,8 +86,8 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
     apiClient: {
       baseUrl: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
       getWalletShield: mocks.getWalletShield,
-      checkTradeGuard: vi.fn(),
-      buildTradeSwap: vi.fn(),
+      checkTradeGuard: mocks.checkTradeGuard,
+      buildTradeSwap: mocks.buildTradeSwap,
     },
   }
 })
@@ -82,18 +117,18 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>
   let capturedCreateBodies: Array<Record<string, unknown>>
   let capturedCancelBodies: Array<Record<string, unknown>>
+  let validMakerTxBase64: string
 
   beforeEach(() => {
     vi.clearAllMocks()
     capturedCreateBodies = []
     capturedCancelBodies = []
+    validMakerTxBase64 = buildCompiledTxBase64(MAKER_WALLET)
     mocks.walletState.connected = true
     mocks.walletState.account = { address: MAKER_WALLET, label: 'Seeker' }
     mocks.walletState.cluster = 'mainnet-beta'
     mocks.walletState.chainId = 'solana:mainnet'
-    mocks.walletState.signAndSendTransactionBytes.mockResolvedValue(
-      'TriggerSig111111111111111111111111111111111111111',
-    )
+    mocks.walletState.signAndSendTransactionBytes.mockResolvedValue(VALID_TRIGGER_SIG)
 
     mocks.getWalletShield.mockResolvedValue({
       address: MAKER_WALLET,
@@ -145,6 +180,48 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
 
+      if (url.includes('/api/rpc/')) {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'simulateTransaction') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 10 }, value: { err: null } } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (rpcBody.method === 'getLatestBlockhash') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                context: { slot: 10 },
+                value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 9999 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (rpcBody.method === 'getSignatureStatuses') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                context: { slot: 10 },
+                value: [{ err: null, confirmationStatus: 'confirmed' }],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (rpcBody.method === 'getBlockHeight') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: 100 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+      }
+
       if (url.includes('/api/trade/trigger/orders')) {
         return new Response(
           JSON.stringify({
@@ -162,7 +239,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         return new Response(
           JSON.stringify({
             order: 'NewOrder11111111111111111111111111111111111',
-            transactionBase64: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+            transactionBase64: validMakerTxBase64,
             requestId: 'req-create-1',
             makingAmountAtomic: body.makingAmountAtomic,
             takingAmountAtomic: '187500000',
@@ -180,7 +257,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         return new Response(
           JSON.stringify({
             order: body.order,
-            transactionBase64: 'BQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+            transactionBase64: validMakerTxBase64,
             requestId: 'req-cancel-1',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -275,9 +352,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     const openOrdersCard = await screen.findByTestId('auto-tp-open-orders')
     expect(within(openOrdersCard).getByTestId(`auto-tp-order-row-${ORDER_PUBKEY}`)).toBeTruthy()
 
-    mocks.walletState.signAndSendTransactionBytes.mockResolvedValueOnce(
-      'CancelSig1111111111111111111111111111111111111111',
-    )
+    mocks.walletState.signAndSendTransactionBytes.mockResolvedValueOnce(VALID_CANCEL_SIG)
     await fireEvent.press(screen.getByTestId(`auto-tp-cancel-${ORDER_PUBKEY}`))
 
     await waitFor(() => {
@@ -437,6 +512,41 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     let failOnce = true
     fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/api/rpc/')) {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'simulateTransaction') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 10 }, value: { err: null } } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (rpcBody.method === 'getLatestBlockhash') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                context: { slot: 10 },
+                value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 9999 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (rpcBody.method === 'getSignatureStatuses') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                context: { slot: 10 },
+                value: [{ err: null, confirmationStatus: 'confirmed' }],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+      }
       if (url.includes('/api/trade/trigger/orders')) {
         return new Response(JSON.stringify({ available: true, orders: [], reason: null }), {
           status: 200,
@@ -459,7 +569,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         return new Response(
           JSON.stringify({
             order: 'RecoveredOrder111111111111111111111111111111',
-            transactionBase64: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+            transactionBase64: validMakerTxBase64,
             requestId: 'req-retry-1',
             makingAmountAtomic: body.makingAmountAtomic,
             takingAmountAtomic: '180000000',
@@ -632,5 +742,403 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     expect(screen.getByTestId(`wallet-holding-row-${SAMPLE_MINTS.JUP}`)).toBeTruthy()
     expect(screen.queryByTestId(`wallet-holding-row-${SAMPLE_MINTS.BONK}`)).toBeNull()
     expect(JSON.stringify(screen.toJSON())).not.toMatch(/bps|1-tap|neural|causal proof|proof tiles|quant ensemble|TapCheck/i)
+  })
+
+  it('PreTradeGuardSheet removes Devnet Test tab, renders exact Minimum you receive from otherAmountThreshold, crisp 4-line confirmation, zero bps jargon, and pending trigger receipt on timeout', async () => {
+    const warnGuardWithBpsReason: TradeGuardResponse = {
+      available: true,
+      allowed: true,
+      severity: 'WARN',
+      deviationBps: 185,
+      thresholdBps: 300,
+      priceImpactPct: 1.2,
+      coingeckoPriceUsd: 1.5,
+      jupiterImpliedPriceUsd: 1.528,
+      quote: {
+        outAmount: '148000000',
+        otherAmountThreshold: '141250000',
+      },
+      reasons: ['Deviation 185 bps is moderate'],
+      checkedAt: '2026-12-10T06:00:00.000Z',
+    }
+    mocks.checkTradeGuard.mockResolvedValueOnce(warnGuardWithBpsReason)
+
+    const screen = await wrapSafe(
+      <PreTradeGuardSheet
+        visible
+        mint={SAMPLE_MINTS.JUP}
+        symbol="JUP"
+        riskScore={88}
+        decimals={6}
+        priceUsd={1.5}
+        onClose={vi.fn()}
+      />,
+    )
+
+    // Only Sell Now and Auto-Sell at Target tabs exist; Devnet Test tab is removed
+    expect(screen.getByTestId('tab-mainnet-swap')).toBeTruthy()
+    expect(screen.getByTestId('tab-auto-tp')).toBeTruthy()
+    expect(screen.queryByTestId('tab-devnet-memo')).toBeNull()
+    expect(screen.queryByText('Devnet Test')).toBeNull()
+
+    await fireEvent.changeText(screen.getByTestId('swap-amount-input'), '100')
+    await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('sell-confirmation-summary')).toBeTruthy()
+    })
+
+    // Exact Minimum you receive from otherAmountThreshold (141250000 / 10^6 = $141.25 USDC), NOT * 0.99
+    expect(within(screen.getByTestId('confirm-row-you-sell')).getByText('You sell')).toBeTruthy()
+    expect(within(screen.getByTestId('confirm-row-you-sell')).getByText(/100 JUP/)).toBeTruthy()
+    expect(within(screen.getByTestId('confirm-row-min-receive')).getByText('Minimum you receive')).toBeTruthy()
+    expect(within(screen.getByTestId('confirm-row-min-receive')).getByText('$141.25 USDC')).toBeTruthy()
+    expect(within(screen.getByTestId('confirm-row-network-fee')).getByText('Network fee')).toBeTruthy()
+    expect(within(screen.getByTestId('confirm-row-real-funds')).getByText('Real funds (Mainnet)')).toBeTruthy()
+
+    // Sanitized reason renders percentage with zero bps jargon
+    expect(screen.getByText(/Deviation 1\.85% is moderate/)).toBeTruthy()
+    expect(JSON.stringify(screen.toJSON())).not.toMatch(/bps/i)
+
+    // WARN checkbox gates execution
+    expect(screen.getByTestId('execute-mainnet-swap-button').props.accessibilityState?.disabled).toBe(true)
+    await fireEvent.press(screen.getByTestId('override-warn-checkbox'))
+    expect(screen.getByTestId('execute-mainnet-swap-button').props.accessibilityState?.disabled).toBe(false)
+
+    // BLOCK guard stays strictly unbypassable
+    mocks.checkTradeGuard.mockResolvedValueOnce({
+      available: true,
+      allowed: false,
+      severity: 'BLOCK',
+      deviationBps: 450,
+      thresholdBps: 300,
+      priceImpactPct: 5.5,
+      coingeckoPriceUsd: 1.5,
+      jupiterImpliedPriceUsd: 1.57,
+      quote: { otherAmountThreshold: '130000000' },
+      reasons: ['Deviation 450 bps exceeds 300 bps threshold'],
+      checkedAt: '2026-12-10T06:00:00.000Z',
+    })
+    await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
+    await waitFor(() => {
+      expect(screen.getByText('Blocked (>3% spread)')).toBeTruthy()
+    })
+    expect(screen.getByTestId('execute-mainnet-swap-button').props.accessibilityState?.disabled).toBe(true)
+    expect(screen.queryByTestId('override-warn-checkbox')).toBeNull()
+    expect(JSON.stringify(screen.toJSON())).not.toMatch(/bps/i)
+  })
+
+  it('PreTradeGuardSheet renders pending trigger receipt ("Submitted — verify on Solscan") when confirmation times out', async () => {
+    vi.useFakeTimers()
+    try {
+      fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/api/rpc/')) {
+          const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+          if (rpcBody.method === 'simulateTransaction') {
+            return new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 10 }, value: { err: null } } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          if (rpcBody.method === 'getLatestBlockhash') {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                result: {
+                  context: { slot: 10 },
+                  value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 9999 },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          if (rpcBody.method === 'getSignatureStatuses') {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                result: {
+                  context: { slot: 10 },
+                  value: [{ err: null, confirmationStatus: 'processed' }],
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          if (rpcBody.method === 'getBlockHeight') {
+            return new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: 1, result: 100 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+        }
+        if (url.includes('/api/trade/trigger/orders')) {
+          return new Response(JSON.stringify({ available: true, orders: [], reason: null }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (url.includes('/api/trade/trigger/create')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          return new Response(
+            JSON.stringify({
+              order: 'PendingOrder1111111111111111111111111111111',
+              transactionBase64: validMakerTxBase64,
+              requestId: 'req-pending-1',
+              makingAmountAtomic: body.makingAmountAtomic,
+              takingAmountAtomic: '180000000',
+              targetPriceUsd: body.targetPriceUsd,
+              expiresAtIso: '2026-12-17T06:00:00.000Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 404 })
+      })
+
+      const screen = await wrapSafe(
+        <PreTradeGuardSheet
+          visible
+          mint={SAMPLE_MINTS.JUP}
+          symbol="JUP"
+          riskScore={88}
+          decimals={6}
+          priceUsd={1.5}
+          suggestedTargetUsd={1.8}
+          onClose={vi.fn()}
+        />,
+      )
+
+      await fireEvent.press(screen.getByTestId('tab-auto-tp'))
+      await fireEvent.press(screen.getByTestId('create-auto-tp-button'))
+
+      for (let i = 0; i < 16; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000)
+        })
+      }
+
+      const pendingBox = screen.getByTestId('auto-tp-pending')
+      expect(pendingBox).toBeTruthy()
+      expect(within(pendingBox).getByText('Submitted — verify on Solscan')).toBeTruthy()
+      expect(screen.getByTestId('auto-tp-solscan-link')).toBeTruthy()
+      expect(screen.queryByTestId('auto-tp-success')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('PreTradeGuardSheet auto-quotes after 300ms debounce, ignores offline/zero/stale responses, and re-checks >20s stale quotes before signing', async () => {
+    vi.useFakeTimers()
+    try {
+      const safeGuard = (minOut: string): TradeGuardResponse => ({
+        available: true,
+        allowed: true,
+        severity: 'SAFE',
+        deviationBps: 15,
+        thresholdBps: 300,
+        priceImpactPct: 0.2,
+        coingeckoPriceUsd: 1.5,
+        jupiterImpliedPriceUsd: 1.502,
+        quote: { otherAmountThreshold: minOut },
+        reasons: [],
+        checkedAt: '2026-12-10T06:00:00.000Z',
+      })
+
+      // 1. Offline or 0 amount must NOT trigger auto-quote
+      const offlineScreen = await wrapSafe(
+        <PreTradeGuardSheet
+          visible
+          mint={SAMPLE_MINTS.JUP}
+          symbol="JUP"
+          riskScore={88}
+          decimals={6}
+          priceUsd={1.5}
+          isOffline
+          onClose={vi.fn()}
+        />,
+      )
+      await act(async () => {
+        vi.advanceTimersByTime(500)
+      })
+      expect(mocks.checkTradeGuard).not.toHaveBeenCalled()
+
+      await offlineScreen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <PreTradeGuardSheet
+            visible
+            mint={SAMPLE_MINTS.JUP}
+            symbol="JUP"
+            riskScore={88}
+            decimals={6}
+            priceUsd={1.5}
+            isOffline={false}
+            onClose={vi.fn()}
+          />
+        </SafeAreaProvider>,
+      )
+
+      // Clear amount to 0 -> must not auto-quote
+      await fireEvent.changeText(offlineScreen.getByTestId('swap-amount-input'), '0')
+      await act(async () => {
+        vi.advanceTimersByTime(500)
+      })
+      expect(mocks.checkTradeGuard).not.toHaveBeenCalled()
+
+      // 2. Out-of-order / stale response suppression on debounced edits
+      let resolveFirst!: (val: TradeGuardResponse) => void
+      const firstPromise = new Promise<TradeGuardResponse>((resolve) => {
+        resolveFirst = resolve
+      })
+      mocks.checkTradeGuard
+        .mockReturnValueOnce(firstPromise)
+        .mockResolvedValueOnce(safeGuard('295000000'))
+
+      await fireEvent.changeText(offlineScreen.getByTestId('swap-amount-input'), '100')
+      await act(async () => {
+        vi.advanceTimersByTime(310)
+      })
+      expect(mocks.checkTradeGuard).toHaveBeenCalledTimes(1)
+
+      await fireEvent.changeText(offlineScreen.getByTestId('swap-amount-input'), '200')
+      await act(async () => {
+        vi.advanceTimersByTime(310)
+        await Promise.resolve()
+      })
+      expect(mocks.checkTradeGuard).toHaveBeenCalledTimes(2)
+      expect(
+        within(offlineScreen.getByTestId('confirm-row-min-receive')).getByText('$295.00 USDC'),
+      ).toBeTruthy()
+
+      // Late resolution of first request must NOT overwrite newer $295.00 USDC quote
+      await act(async () => {
+        resolveFirst(safeGuard('111000000'))
+        await Promise.resolve()
+      })
+      expect(
+        within(offlineScreen.getByTestId('confirm-row-min-receive')).getByText('$295.00 USDC'),
+      ).toBeTruthy()
+
+      // 3. >20s stale quote triggers automatic re-check before signing and blocks if BLOCK
+      mocks.checkTradeGuard.mockResolvedValueOnce({
+        available: true,
+        allowed: false,
+        severity: 'BLOCK',
+        deviationBps: 420,
+        thresholdBps: 300,
+        priceImpactPct: 4.5,
+        coingeckoPriceUsd: 1.5,
+        jupiterImpliedPriceUsd: 1.56,
+        quote: { otherAmountThreshold: '250000000' },
+        reasons: ['Deviation 420 bps exceeds 300 bps threshold'],
+        checkedAt: '2026-12-10T06:01:00.000Z',
+      })
+
+      await act(async () => {
+        vi.advanceTimersByTime(21_000)
+      })
+
+      await fireEvent.press(offlineScreen.getByTestId('execute-mainnet-swap-button'))
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(mocks.checkTradeGuard).toHaveBeenCalledTimes(3)
+      expect(mocks.buildTradeSwap).not.toHaveBeenCalled()
+      expect(offlineScreen.getByTestId('pretrade-error-banner')).toBeTruthy()
+      expect(JSON.stringify(offlineScreen.toJSON())).not.toMatch(/bps/i)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('WalletSeekerSheet renders single Connect Wallet button, collapsed Developer & Judge Tools drawer, and resets verification via useEffect on disconnect', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    mocks.walletState.connected = false
+    mocks.walletState.account = undefined
+
+    const onVerificationChange = vi.fn()
+
+    try {
+      const screen = await wrapSafe(
+        <WalletSeekerSheet
+          visible
+          onClose={vi.fn()}
+          verification={null}
+          onVerificationChange={onVerificationChange}
+        />,
+      )
+
+      // Single Connect Wallet button (no split Connect Seeker / Connect MWA)
+      expect(screen.getByTestId('wallet-sheet-connect')).toBeTruthy()
+      expect(screen.queryByTestId('wallet-sheet-connect-seeker')).toBeNull()
+      expect(screen.queryByTestId('wallet-sheet-connect-mwa')).toBeNull()
+
+      // Developer & Judge Tools collapsed by default
+      const toggle = screen.getByTestId('wallet-dev-tools-toggle')
+      expect(toggle.props.accessibilityState?.expanded).toBe(false)
+      expect(screen.queryByTestId('wallet-dev-tools-panel')).toBeNull()
+      expect(screen.queryByTestId('wallet-cluster-segmented')).toBeNull()
+
+      // Expand Developer & Judge Tools -> reveals cluster toggle, Devnet Test, and Seeker SGT
+      await fireEvent.press(toggle)
+      expect(screen.getByTestId('wallet-dev-tools-panel')).toBeTruthy()
+      expect(screen.getByTestId('wallet-cluster-segmented')).toBeTruthy()
+      expect(screen.getByTestId('sign-devnet-memo-button')).toBeTruthy()
+
+      // Connect wallet, verify, then disconnect via state transition -> resets verification in useEffect without render warnings
+      mocks.walletState.connected = true
+      mocks.walletState.account = { address: MAKER_WALLET, label: 'Seeker' }
+      await screen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <WalletSeekerSheet
+            visible
+            onClose={vi.fn()}
+            verification={{
+              verified: true,
+              address: MAKER_WALLET,
+              hasSgt: true,
+              sgtMints: [],
+              primarySgtMint: null,
+              isFirstClaimForSgt: true,
+              sgtAlreadyClaimedByOtherWallet: false,
+              skrBalance: 100,
+              tier: 'SEEKER_PRO',
+              devAllowlisted: false,
+              verifiedAt: '2026-12-10T06:00:00.000Z',
+            }}
+            onVerificationChange={onVerificationChange}
+          />
+        </SafeAreaProvider>,
+      )
+
+      expect(screen.getByTestId('wallet-sheet-verify-sgt')).toBeTruthy()
+
+      onVerificationChange.mockClear()
+      mocks.walletState.connected = false
+      mocks.walletState.account = undefined
+      await screen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <WalletSeekerSheet
+            visible
+            onClose={vi.fn()}
+            verification={null}
+            onVerificationChange={onVerificationChange}
+          />
+        </SafeAreaProvider>,
+      )
+
+      await waitFor(() => {
+        expect(onVerificationChange).toHaveBeenCalledWith(null)
+      })
+      const setStateWarnings = consoleErrorSpy.mock.calls.filter((call) =>
+        call.some((arg) => String(arg).includes('Cannot update a component')),
+      )
+      expect(setStateWarnings).toHaveLength(0)
+    } finally {
+      consoleErrorSpy.mockRestore()
+    }
   })
 })

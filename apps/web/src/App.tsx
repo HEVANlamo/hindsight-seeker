@@ -5,7 +5,6 @@ import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
 import { LiveSellCheckHero } from './components/LiveSellCheckHero';
 import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from './components/PortfolioTriageSection';
-import { ProductWalkthrough } from './components/ProductWalkthrough';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
 import { FEATURED_SOLANA_COINS } from './lib/tokens';
@@ -22,6 +21,7 @@ export function App() {
     normalizeRoute(typeof window !== 'undefined' ? window.location.pathname : '/'),
   );
   const [selectedMint, setSelectedMint] = useState<string>(FEATURED_SOLANA_COINS[0].mint);
+  const [inspectedPositionUsd, setInspectedPositionUsd] = useState<number | null>(null);
   const [navNonce, setNavNonce] = useState(0);
   const pendingHashRef = useRef<string | null>(
     typeof window !== 'undefined' && window.location.hash ? window.location.hash : null,
@@ -65,13 +65,39 @@ export function App() {
     setNavNonce((n) => n + 1);
   }, []);
 
-  const handleTrackRecordSelectMint = useCallback((mint: string) => {
-    setSelectedMint(mint);
+  const scrollToHero = useCallback(() => {
     const heroEl = document.querySelector('#live-sell-check');
     if (heroEl && typeof heroEl.scrollIntoView === 'function') {
       heroEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, []);
+
+  const handleHeroSelectMint = useCallback((mint: string) => {
+    setSelectedMint(mint);
+    setInspectedPositionUsd(null);
+  }, []);
+
+  const handleWalletSelectMint = useCallback(
+    (mint: string, holdingUsd?: number | null) => {
+      setSelectedMint(mint);
+      setInspectedPositionUsd(
+        typeof holdingUsd === 'number' && Number.isFinite(holdingUsd) && holdingUsd > 0
+          ? holdingUsd
+          : null,
+      );
+      scrollToHero();
+    },
+    [scrollToHero],
+  );
+
+  const handleTrackRecordSelectMint = useCallback(
+    (mint: string) => {
+      setSelectedMint(mint);
+      setInspectedPositionUsd(null);
+      scrollToHero();
+    },
+    [scrollToHero],
+  );
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F7F9FC] text-[#0B1220]">
@@ -84,10 +110,13 @@ export function App() {
           <TermsOfUsePage onBackHome={() => navigate('/')} />
         ) : (
           <main>
-            <LiveSellCheckHero selectedMint={selectedMint} onSelectMint={setSelectedMint} />
-            <PortfolioTriageSection onSelectMint={handleTrackRecordSelectMint} />
+            <LiveSellCheckHero
+              selectedMint={selectedMint}
+              onSelectMint={handleHeroSelectMint}
+              initialPositionUsd={inspectedPositionUsd}
+            />
+            <PortfolioTriageSection onSelectMint={handleWalletSelectMint} />
             <LiveTrackRecordSection onSelectMint={handleTrackRecordSelectMint} />
-            <ProductWalkthrough />
             <DemoVideoTheater />
             <ArchitectureProofStrip />
           </main>

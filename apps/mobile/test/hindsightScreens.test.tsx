@@ -758,7 +758,7 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
     expect(screen.getByTestId('tab-icon-shield')).toBeTruthy()
     expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
-    expect(screen.getByText('Forecast')).toBeTruthy()
+    expect(screen.getByText('Check')).toBeTruthy()
     expect(screen.getByText('Track Record')).toBeTruthy()
     expect(screen.getByText('Alerts')).toBeTruthy()
 

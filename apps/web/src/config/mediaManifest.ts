@@ -21,8 +21,8 @@ export type ScreenshotKey = keyof MediaManifest['screenshots'];
  * embed URL in `youtubeEmbedUrl` — without editing any component code.
  */
 export const mediaManifest: MediaManifest = {
-  apkDownloadUrl: 'https://github.com/HEVANlamo/hindsight-seeker/releases',
-  githubRepoUrl: 'https://github.com/HEVANlamo/hindsight-seeker',
+  apkDownloadUrl: '',
+  githubRepoUrl: '',
   youtubeEmbedUrl: '',
   localVideoPath: '',
   appVersion: 'v5.0.0',

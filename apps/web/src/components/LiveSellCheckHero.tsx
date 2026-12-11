@@ -25,14 +25,18 @@ import {
 import { mediaManifest } from '../config/mediaManifest';
 import {
   buildExitBlinkUrl,
+  buildJupiterSwapUrl,
   buildSmoothChartPaths,
   computeExitLadderPlan,
   computeExitTimingSignal,
   computePositionPlan,
   type EnsembleAction,
+  type EnsembleExitForecast,
   type ExitTimingVerdict,
   extractSolanaMintFromInput,
-  formatEnsembleActionLabel,
+  formatPlainVerdictLabel,
+  interpolateExitSlippagePct,
+  type RugCheckSummary,
   type TokenAuditResponse,
   type TokenSearchItem,
   type TokenSearchResponse,
@@ -48,7 +52,6 @@ import {
   roundTargetPrice,
 } from '../lib/tokens';
 
-const APP_VERSION_LABEL = 'v5.0.0';
 const HERO_FEATURED_COINS = FEATURED_SOLANA_COINS.slice(0, 4);
 const VIEWBOX_WIDTH = 520;
 const VIEWBOX_HEIGHT = 216;
@@ -57,6 +60,7 @@ const PLOT_BOTTOM = 190;
 const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
 const PLOT_LEFT = 12;
 const PLOT_RIGHT = VIEWBOX_WIDTH - 12;
+const FETCH_TIMEOUT_MS = 12_000;
 
 interface PresetOption {
   readonly id: string;
@@ -89,7 +93,15 @@ const POSITION_PRESETS: readonly PositionPreset[] = [
   { id: 'custom', label: 'Custom', divisor: 1.0 },
 ] as const;
 
+const HERO_AMOUNT_PRESETS = [
+  { id: '100', label: '$100', usd: 100 },
+  { id: '500', label: '$500', usd: 500 },
+  { id: '1000', label: '$1,000', usd: 1000 },
+] as const;
+
 const POSITION_SIZE_PRESETS = [
+  { id: '100', label: '$100', usd: 100 },
+  { id: '500', label: '$500', usd: 500 },
   { id: '1k', label: '$1k', usd: 1000 },
   { id: '5k', label: '$5k', usd: 5000 },
   { id: '25k', label: '$25k', usd: 25000 },
@@ -131,6 +143,20 @@ function verdictStyle(verdict: ExitTimingVerdict): {
         border: 'border-[#007AFF]/25',
         dot: 'bg-[#007AFF]',
       };
+  }
+}
+
+function fallbackVerdictLabel(verdict: ExitTimingVerdict): string {
+  switch (verdict) {
+    case 'TAKE_PROFIT_ZONE':
+      return 'Take profit';
+    case 'HOLD_NEAR_DIP':
+      return 'Hold';
+    case 'THIN_LIQUIDITY_EXIT':
+      return 'Sell some';
+    case 'BALANCED_HOLD':
+    default:
+      return 'Wait';
   }
 }
 
@@ -195,14 +221,85 @@ function plotYToPrice(y: number, minBound: number, maxBound: number): number {
   return minBound + ratio * (maxBound - minBound);
 }
 
+function formatWholeUsd(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '$0';
+  if (value >= 100) {
+    return `$${Math.round(value).toLocaleString('en-US')}`;
+  }
+  return formatUsd(value);
+}
+
+function buildPlainContractWarnings(
+  forecast: EnsembleExitForecast | null,
+  rugCheck: RugCheckSummary | undefined,
+): string[] {
+  const warnings: string[] = [];
+  const reasonText = (forecast?.safetyCapReason ?? '').toLowerCase();
+  const flagsText = (rugCheck?.topRiskFlags ?? []).join(' ').toLowerCase();
+
+  if (
+    rugCheck?.freezeAuthorityActive ||
+    reasonText.includes('freeze') ||
+    flagsText.includes('freeze')
+  ) {
+    warnings.push('Creator can block selling');
+  }
+  if (
+    rugCheck?.mintAuthorityActive ||
+    reasonText.includes('mint') ||
+    flagsText.includes('mint')
+  ) {
+    warnings.push('Creator can print more');
+  }
+  const unlockedLp =
+    Boolean(rugCheck?.available) &&
+    !rugCheck?.lpBurned &&
+    rugCheck?.lpLockedPct !== null &&
+    rugCheck?.lpLockedPct !== undefined &&
+    rugCheck.lpLockedPct < 50;
+  if (
+    unlockedLp ||
+    reasonText.includes('lp') ||
+    reasonText.includes('liquidity') ||
+    flagsText.includes('unlocked')
+  ) {
+    warnings.push("Liquidity isn't locked");
+  }
+  if (
+    rugCheck?.insiderRiskFlag ||
+    reasonText.includes('top 10') ||
+    reasonText.includes('concentration') ||
+    reasonText.includes('insider') ||
+    flagsText.includes('holder')
+  ) {
+    warnings.push('Top holders control most supply');
+  }
+
+  const hasHazard =
+    Boolean(forecast?.safetyCapApplied) ||
+    Boolean(rugCheck?.criticalRiskFlag) ||
+    Boolean(rugCheck?.freezeAuthorityActive) ||
+    Boolean(rugCheck?.mintAuthorityActive) ||
+    Boolean(rugCheck?.insiderRiskFlag) ||
+    unlockedLp;
+
+  if (warnings.length === 0 && hasHazard) {
+    warnings.push('High contract or liquidity risk detected');
+  }
+
+  return warnings;
+}
+
 export interface LiveSellCheckHeroProps {
   selectedMint?: string;
   onSelectMint?: (mint: string) => void;
+  initialPositionUsd?: number | null;
 }
 
 export function LiveSellCheckHero({
   selectedMint: controlledMint,
   onSelectMint,
+  initialPositionUsd,
 }: LiveSellCheckHeroProps = {}) {
   const [internalMint, setInternalMint] = useState<string>(HERO_FEATURED_COINS[0].mint);
   const selectedMint = controlledMint ?? internalMint;
@@ -225,13 +322,18 @@ export function LiveSellCheckHero({
   const [activePresetId, setActivePresetId] = useState<string | null>('plus15');
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
-  const [exitPlanOpen, setExitPlanOpen] = useState<boolean>(false);
-  const [marketDetailsOpen, setMarketDetailsOpen] = useState<boolean>(false);
+  const [moreDetailsOpen, setMoreDetailsOpen] = useState<boolean>(false);
 
   const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
-  const [positionSizeUsd, setPositionSizeUsd] = useState<number>(1000);
+  const [positionSizeUsd, setPositionSizeUsd] = useState<number>(() =>
+    typeof initialPositionUsd === 'number' &&
+    Number.isFinite(initialPositionUsd) &&
+    initialPositionUsd > 0
+      ? Math.round(initialPositionUsd * 100) / 100
+      : 1000,
+  );
   const [customEntryInput, setCustomEntryInput] = useState<string>('');
-  const [blinkCopied, setBlinkCopied] = useState<boolean>(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<TokenSearchItem[]>([]);
@@ -245,7 +347,17 @@ export function LiveSellCheckHero({
   const blinkCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setBlinkCopied(false);
+    if (
+      typeof initialPositionUsd === 'number' &&
+      Number.isFinite(initialPositionUsd) &&
+      initialPositionUsd > 0
+    ) {
+      setPositionSizeUsd(Math.round(initialPositionUsd * 100) / 100);
+    }
+  }, [initialPositionUsd]);
+
+  useEffect(() => {
+    setCopyStatus('idle');
   }, [selectedMint]);
 
   useEffect(() => {
@@ -277,10 +389,17 @@ export function LiveSellCheckHero({
 
     const controller = new AbortController();
     let active = true;
+    let timedOut = false;
+    let timeoutTimer: number | null = null;
     setSearchLoading(true);
     setSearchError(null);
 
-    const timer = window.setTimeout(async () => {
+    const debounceTimer = window.setTimeout(async () => {
+      timeoutTimer = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, FETCH_TIMEOUT_MS);
+
       try {
         const res = await fetch(`/api/tokens/search?q=${encodeURIComponent(trimmed)}`, {
           signal: controller.signal,
@@ -294,10 +413,19 @@ export function LiveSellCheckHero({
         setSearchResults(Array.isArray(payload.items) ? payload.items.slice(0, 6) : []);
       } catch (err) {
         if (!active) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (timedOut) {
+            setSearchResults([]);
+            setSearchError('Search timed out — try again or paste a token link');
+          }
+          return;
+        }
         setSearchResults([]);
-        setSearchError('Search unavailable — paste a mint address directly');
+        setSearchError('Search unavailable — paste a coin address or link directly');
       } finally {
+        if (timeoutTimer !== null) {
+          window.clearTimeout(timeoutTimer);
+        }
         if (active) {
           setSearchLoading(false);
         }
@@ -306,7 +434,10 @@ export function LiveSellCheckHero({
 
     return () => {
       active = false;
-      window.clearTimeout(timer);
+      window.clearTimeout(debounceTimer);
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer);
+      }
       controller.abort();
     };
   }, [searchQuery]);
@@ -361,12 +492,12 @@ export function LiveSellCheckHero({
     const loadedName =
       audit && audit.mint === selectedMint && audit.token?.name
         ? audit.token.name
-        : 'Solana Token';
+        : 'Solana Coin';
     return {
       symbol: loadedSymbol,
       name: loadedName,
       mint: selectedMint,
-      category: 'Custom Token',
+      category: 'Custom Coin',
     };
   }, [selectedMint, audit]);
 
@@ -378,6 +509,11 @@ export function LiveSellCheckHero({
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FETCH_TIMEOUT_MS);
 
     async function loadAudit() {
       setLoading(true);
@@ -388,7 +524,7 @@ export function LiveSellCheckHero({
           headers: { accept: 'application/json' },
         });
         if (!response.ok) {
-          throw new Error(`Live proxy returned HTTP ${response.status}`);
+          throw new Error(`Live price feed returned HTTP ${response.status}`);
         }
         const payload = (await response.json()) as TokenAuditResponse;
         if (!active) return;
@@ -412,20 +548,25 @@ export function LiveSellCheckHero({
           setAudit(null);
           setTargetPriceUsd(null);
           setActivePresetId(null);
-          setError('Live spot price is temporarily unavailable for this token');
+          setError('Live spot price is temporarily unavailable for this coin');
         }
       } catch (err) {
         if (!active) return;
         if (err instanceof DOMException && err.name === 'AbortError') {
+          if (timedOut) {
+            setAudit(null);
+            setError('Request timed out after 12 seconds. Check your connection and try again.');
+          }
           return;
         }
         setAudit(null);
         setError(
           err instanceof Error
             ? err.message
-            : 'Unable to reach Hindsight live market proxy.',
+            : 'Unable to reach live market feed.',
         );
       } finally {
+        window.clearTimeout(timeoutId);
         if (active) {
           setLoading(false);
         }
@@ -436,6 +577,7 @@ export function LiveSellCheckHero({
 
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [selectedMint, reloadNonce]);
@@ -457,10 +599,12 @@ export function LiveSellCheckHero({
   }, [audit, validCandles]);
 
   const liquidityUsd = audit?.primaryPool?.reserveUsd ?? null;
+  const rawExit1kSlip = audit?.exitReality?.available
+    ? (audit.exitReality.exit1kSlippagePct ?? audit.exitReality.exitSlippagePct ?? null)
+    : null;
   const exitSlippagePct =
-    audit?.exitReality?.available &&
-    typeof (audit.exitReality.exit1kSlippagePct ?? audit.exitReality.exitSlippagePct) === 'number'
-      ? (audit.exitReality.exit1kSlippagePct ?? audit.exitReality.exitSlippagePct ?? null)
+    typeof rawExit1kSlip === 'number' && Number.isFinite(rawExit1kSlip)
+      ? Math.max(0, rawExit1kSlip)
       : null;
 
   const signal = useMemo(
@@ -660,22 +804,25 @@ export function LiveSellCheckHero({
   }, [spotPrice, resolvedEntryPrice, positionSizeUsd, audit?.ensembleForecast, audit?.exitReality]);
 
   const handleCopyExitBlink = useCallback(async () => {
+    if (isSyncingNewCoin) return;
     const blinkUrl = buildExitBlinkUrl(selectedMint);
+    let succeeded = false;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(blinkUrl);
+        succeeded = true;
       } catch {
-        // Ignore clipboard write restrictions while still showing visual confirmation.
+        succeeded = false;
       }
     }
-    setBlinkCopied(true);
+    setCopyStatus(succeeded ? 'copied' : 'failed');
     if (blinkCopyTimerRef.current !== null) {
       window.clearTimeout(blinkCopyTimerRef.current);
     }
     blinkCopyTimerRef.current = window.setTimeout(() => {
-      setBlinkCopied(false);
+      setCopyStatus('idle');
     }, 2000);
-  }, [selectedMint]);
+  }, [isSyncingNewCoin, selectedMint]);
 
   const change24h = audit?.token?.priceChange24hPct ?? audit?.primaryPool?.priceChange24hPct ?? null;
   const vStyle = verdictStyle(signal.verdict);
@@ -701,7 +848,7 @@ export function LiveSellCheckHero({
     return { top, height };
   }, [slZone, spotPrice, minBound, maxBound]);
 
-  const targetPillLabel = `${isDipTarget ? 'Dip ' : 'Target '}${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`;
+  const targetPillLabel = `${isDipTarget ? 'Dip ' : 'Sell target '}${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`;
   const targetPillWidth = Math.min(
     PLOT_RIGHT - PLOT_LEFT - 68,
     Math.max(176, Math.ceil(targetPillLabel.length * 7.2 + 28)),
@@ -722,13 +869,31 @@ export function LiveSellCheckHero({
       evaluatedCoinSignals >= 5,
   );
 
-  const slip1k = audit?.exitReality?.exit1kSlippagePct ?? audit?.exitReality?.exitSlippagePct ?? null;
-  const slip5k = audit?.exitReality?.exit5kSlippagePct ?? null;
-  const slip25k = audit?.exitReality?.exit25kSlippagePct ?? null;
+  const rawSlip1k = audit?.exitReality?.exit1kSlippagePct ?? audit?.exitReality?.exitSlippagePct ?? null;
+  const slip1k = typeof rawSlip1k === 'number' && Number.isFinite(rawSlip1k) ? Math.max(0, rawSlip1k) : null;
+  const rawSlip5k = audit?.exitReality?.exit5kSlippagePct ?? null;
+  const slip5k = typeof rawSlip5k === 'number' && Number.isFinite(rawSlip5k) ? Math.max(0, rawSlip5k) : null;
+  const rawSlip25k = audit?.exitReality?.exit25kSlippagePct ?? null;
+  const slip25k = typeof rawSlip25k === 'number' && Number.isFinite(rawSlip25k) ? Math.max(0, rawSlip25k) : null;
   const keep1kUsd =
-    audit?.exitReality?.available && audit.exitReality.exit1kUsd !== null
-      ? audit.exitReality.exit1kUsd
-      : signal.estimatedKeep1kUsd;
+    slip1k !== null
+      ? Number(Math.max(0, 1000 * (1 - slip1k / 100)).toFixed(2))
+      : audit?.exitReality?.available && audit.exitReality.exit1kUsd !== null
+        ? Math.min(1000, Math.max(0, audit.exitReality.exit1kUsd))
+        : signal.estimatedKeep1kUsd;
+
+  const selectedExitCostPct = useMemo(
+    () => interpolateExitSlippagePct(positionSizeUsd, audit?.exitReality),
+    [positionSizeUsd, audit?.exitReality],
+  );
+  const estimatedCashOutUsd = useMemo(() => {
+    if (selectedExitCostPct === null) return null;
+    return Math.max(0, positionSizeUsd * (1 - Math.max(0, selectedExitCostPct) / 100));
+  }, [positionSizeUsd, selectedExitCostPct]);
+  const estimatedCostUsd = useMemo(() => {
+    if (estimatedCashOutUsd === null) return null;
+    return Math.max(0, positionSizeUsd - estimatedCashOutUsd);
+  }, [positionSizeUsd, estimatedCashOutUsd]);
 
   const rugCheck = audit?.rugCheck;
   const top10Pct = audit?.topHolders?.available ? audit.topHolders.top10Pct : null;
@@ -740,6 +905,11 @@ export function LiveSellCheckHero({
 
   const targetDisplayUsd = tpZone ? tpZone.tp1Usd : signal.suggestedTakeProfitUsd;
   const stopDisplayUsd = slZone ? slZone.slUsd : signal.suggestedStopAlertUsd;
+
+  const contractWarnings = useMemo(
+    () => buildPlainContractWarnings(forecast, rugCheck),
+    [forecast, rugCheck],
+  );
 
   const safetyLabel = rugCheck?.available
     ? rugCheck.criticalRiskFlag
@@ -757,24 +927,25 @@ export function LiveSellCheckHero({
         ? 'bg-[#16A34A]'
         : 'bg-[#94A3B8]';
 
-  const isDefaultPosition = positionPresetId === 'even' && positionSizeUsd === 1000;
-  const exitPlanTeaser = useMemo(() => {
-    if (isDefaultPosition || !currentPositionPlan || !exitLadder) {
-      return 'Set entry & size for house-money split';
-    }
-    if (exitLadder.initialsRecoverySellPct !== null) {
-      return `Pull ${exitLadder.initialsRecoverySellPct.toFixed(0)}% initials · ${exitLadder.moonbagPct.toFixed(0)}% runner`;
-    }
-    return `${formatPct(currentPositionPlan.unrealizedPnlPct)} · ${formatCompactUsd(positionSizeUsd)} · ${exitLadder.moonbagPct.toFixed(0)}% runner`;
-  }, [isDefaultPosition, currentPositionPlan, exitLadder, positionSizeUsd]);
-
-  const marketDetailsTeaser = useMemo(() => {
-    const parts = [safetyLabel, '$1k/$5k/$25k slip', 'Order flow'];
+  const moreDetailsTeaser = useMemo(() => {
+    const parts = [safetyLabel, 'Exit plan', 'Market depth'];
     if (forecast?.modelBreakdown) {
       parts.push(`${forecast.modelBreakdown.agreementCount}/3 agree`);
     }
     return parts.join(' · ');
   }, [safetyLabel, forecast?.modelBreakdown]);
+
+  const hasCustomHoldingPill =
+    typeof initialPositionUsd === 'number' &&
+    Number.isFinite(initialPositionUsd) &&
+    initialPositionUsd > 0 &&
+    !HERO_AMOUNT_PRESETS.some((p) => Math.abs(p.usd - initialPositionUsd) < 1);
+
+  const showPublicApkLink =
+    mediaManifest.apkDownloadUrl.trim().length > 0 &&
+    !mediaManifest.apkDownloadUrl.includes('github.com/HEVANlamo/hindsight-seeker');
+
+  const swapUrl = buildJupiterSwapUrl(selectedMint);
 
   return (
     <section
@@ -784,29 +955,26 @@ export function LiveSellCheckHero({
       <div className="mx-auto grid max-w-6xl items-start gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-10 lg:px-8">
         {/* Left editorial column */}
         <div className="lg:col-span-5 lg:pt-8">
-          <div className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-3 py-1 text-xs font-semibold text-[#475569]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#16A34A]" aria-hidden="true" />
-            <span>Solana Seeker · Android {APP_VERSION_LABEL}</span>
-          </div>
-
-          <h1 className="mt-5 font-[family-name:var(--font-display)] text-[36px] font-extrabold leading-[1.08] tracking-[-0.03em] text-[#0B1220] sm:text-[44px] lg:text-[48px]">
-            Know when to sell on Solana.
+          <h1 className="font-[family-name:var(--font-display)] text-[36px] font-extrabold leading-[1.08] tracking-[-0.03em] text-[#0B1220] sm:text-[44px] lg:text-[48px]">
+            Should you sell now or wait?
           </h1>
 
           <p className="mt-4 max-w-[44ch] text-[16px] leading-[1.6] text-[#475569] sm:text-[17px]">
-            Clear exit targets, real net Jupiter receive, and a verified track record in two seconds.
+            Check live dip odds, sell targets, and what you&apos;d actually cash out.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center gap-3">
-            <a
-              href={mediaManifest.apkDownloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center justify-center gap-2 rounded-full bg-[#007AFF] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#0062CC]"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Download APK</span>
-            </a>
+            {showPublicApkLink && (
+              <a
+                href={mediaManifest.apkDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-[#007AFF] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#0062CC]"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Download APK</span>
+              </a>
+            )}
 
             <a
               href="#portfolio-triage"
@@ -819,15 +987,11 @@ export function LiveSellCheckHero({
               }}
               className="inline-flex items-center justify-center rounded-full border border-[#DCE5F2] bg-white px-5 py-3 text-sm font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
             >
-              Scan Wallet
+              Check a Wallet
             </a>
           </div>
 
           <p className="mt-6 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] font-medium text-[#64748B]">
-            <span>Non-custodial</span>
-            <span aria-hidden="true">·</span>
-            <span>Zero keys in APK</span>
-            <span aria-hidden="true">·</span>
             <a
               href={COINGECKO_API_URL}
               target="_blank"
@@ -839,15 +1003,15 @@ export function LiveSellCheckHero({
           </p>
         </div>
 
-        {/* Right column: Calm 2-Second Profit Instrument */}
+        {/* Right column: Plain-English 2-Second Sell Check */}
         <div className="lg:col-span-7">
           <div
             className="sunlit-glass-instrument rounded-[24px] p-4 sm:p-6"
-            aria-label="Live Solana exit check instrument"
+            aria-label="Live Solana sell check"
           >
-            {/* Top bar: Token tabs + Timestamp + Compact search */}
+            {/* Top bar: Coin tabs + Timestamp */}
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
-              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Select Solana token">
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Select Solana coin">
                 {HERO_FEATURED_COINS.map((coin) => {
                   const active = coin.mint === selectedMint;
                   return (
@@ -896,7 +1060,7 @@ export function LiveSellCheckHero({
               </button>
             </div>
 
-            {/* Compact Mint / Link / Ticker Search */}
+            {/* Search any coin or paste a link */}
             <div ref={searchBoxRef} className="relative border-b border-[#E6ECF5] pb-4">
               <form onSubmit={handleSearchSubmit} className="relative flex items-center">
                 <Search
@@ -906,7 +1070,7 @@ export function LiveSellCheckHero({
                 <input
                   type="text"
                   data-testid="mint-search-input"
-                  aria-label="Paste Solana mint or search ticker"
+                  aria-label="Search any coin or paste a link"
                   value={searchQuery}
                   onChange={(e) => handleSearchInputChange(e.target.value)}
                   onFocus={() => {
@@ -919,13 +1083,13 @@ export function LiveSellCheckHero({
                       setSearchOpen(false);
                     }
                   }}
-                  placeholder="Search ticker or paste mint / Pump.fun / DexScreener URL..."
+                  placeholder="Search any coin (Solana, Bonk...) or paste a link"
                   className="w-full rounded-xl border border-[#E2E8F0] bg-[#F7F9FC] py-2 pl-8 pr-8 text-xs font-medium text-[#0B1220] placeholder:text-[#64748B] focus:border-[#007AFF] focus:bg-white focus:outline-none"
                 />
                 {searchQuery.length > 0 && (
                   <button
                     type="button"
-                    aria-label="Clear token search"
+                    aria-label="Clear coin search"
                     onClick={() => {
                       setSearchQuery('');
                       setSearchResults([]);
@@ -943,12 +1107,12 @@ export function LiveSellCheckHero({
                 <div
                   role="listbox"
                   data-testid="mint-search-results"
-                  aria-label="Solana token search results"
+                  aria-label="Solana coin search results"
                   className="absolute left-0 right-0 z-30 mt-1.5 overflow-hidden rounded-xl border border-[#DCE5F2] bg-white shadow-lg"
                 >
                   {searchLoading && (
                     <div className="px-3.5 py-2.5 text-xs text-[#64748B]">
-                      Searching Solana pools...
+                      Searching coins...
                     </div>
                   )}
                   {!searchLoading && searchError && (
@@ -956,7 +1120,7 @@ export function LiveSellCheckHero({
                   )}
                   {!searchLoading && !searchError && searchResults.length === 0 && (
                     <div className="px-3.5 py-2.5 text-xs text-[#64748B]">
-                      No Solana tokens matched — paste a mint address directly
+                      No coins matched — paste a coin address or link directly
                     </div>
                   )}
                   {!searchLoading &&
@@ -984,7 +1148,7 @@ export function LiveSellCheckHero({
                             {formatUsd(item.priceUsd)}
                           </div>
                           <div className="text-[10px] text-[#64748B]">
-                            Liq {formatCompactUsd(item.liquidityUsd)}
+                            Depth {formatCompactUsd(item.liquidityUsd)}
                           </div>
                         </div>
                       </button>
@@ -1021,7 +1185,7 @@ export function LiveSellCheckHero({
                       Live {selectedCoin.symbol} feed could not be reached
                     </h3>
                     <p className="mt-1 text-sm text-[#475569]">
-                      {error}. Prices are never fabricated when live data is offline.
+                      {error}
                     </p>
                     <button
                       type="button"
@@ -1036,10 +1200,10 @@ export function LiveSellCheckHero({
               </div>
             )}
 
-            {/* Live Trading Instrument */}
+            {/* Live Decision Card */}
             {audit && spotPrice !== null && (
               <div className={`pt-4 transition-opacity ${loading ? 'opacity-65' : 'opacity-100'}`}>
-                {/* Decision Header: Price left + ONE Action Verdict badge right */}
+                {/* Decision Header: Price left + ONE Plain Verdict Pill right */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
@@ -1075,7 +1239,7 @@ export function LiveSellCheckHero({
                       className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold ${eStyle.bg} ${eStyle.text} ${eStyle.border}`}
                     >
                       <span className={`h-1.5 w-1.5 rounded-full ${eStyle.dot}`} aria-hidden="true" />
-                      {formatEnsembleActionLabel(forecast.action)}
+                      {formatPlainVerdictLabel(forecast.action)}
                     </span>
                   ) : (
                     <span
@@ -1083,78 +1247,143 @@ export function LiveSellCheckHero({
                       className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold ${vStyle.bg} ${vStyle.text} ${vStyle.border}`}
                     >
                       <span className={`h-1.5 w-1.5 rounded-full ${vStyle.dot}`} aria-hidden="true" />
-                      {signal.shortBadge}
+                      {fallbackVerdictLabel(signal.verdict)}
                     </span>
                   )}
                 </div>
 
-                {/* Safety Cap Alert (only when triggered) */}
-                {forecast?.safetyCapApplied && forecast.safetyCapReason && (
+                {/* Separate Red Contract Warning Banner (only when hazards fire) */}
+                {contractWarnings.length > 0 && (
                   <div
                     data-testid="safety-cap-banner"
-                    className="mt-3 flex items-center gap-2 rounded-xl border border-[#DC2626]/25 bg-[#FFE4E6]/70 px-3 py-2 text-xs font-semibold text-[#B91C1C]"
+                    className="mt-3 flex items-start gap-2 rounded-xl border border-[#DC2626]/30 bg-[#FFE4E6]/80 px-3 py-2 text-xs font-semibold text-[#B91C1C]"
                   >
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>Safety Cap: {forecast.safetyCapReason}</span>
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Contract Warning: {contractWarnings.join(' · ')}</span>
                   </div>
                 )}
 
-                {/* 4-Metric Profit Bar: 24h Risk | Target | Stop | Est. Receive ($1k) */}
-                <div className="mt-4 border-t border-[#E6ECF5] pt-3.5">
+                {/* Upfront Dollar Amount Selector */}
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#E6ECF5] pt-3.5">
+                  <span className="text-xs font-semibold text-[#475569]">Amount to cash out</span>
+                  <div
+                    data-testid="hero-amount-selector"
+                    role="group"
+                    aria-label="Amount to cash out"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {HERO_AMOUNT_PRESETS.map((preset) => {
+                      const active = positionSizeUsd === preset.usd;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setPositionSizeUsd(preset.usd)}
+                          className={`tabular-nums rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                            active
+                              ? 'bg-[#0B1220] text-white'
+                              : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                    {hasCustomHoldingPill && initialPositionUsd && (
+                      <button
+                        type="button"
+                        data-testid="hero-amount-holding"
+                        onClick={() =>
+                          setPositionSizeUsd(Math.round(initialPositionUsd * 100) / 100)
+                        }
+                        className={`tabular-nums rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                          Math.abs(positionSizeUsd - initialPositionUsd) < 1
+                            ? 'bg-[#007AFF] text-white'
+                            : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                        }`}
+                      >
+                        Holding ({formatWholeUsd(initialPositionUsd)})
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Clean 3-Slot Money Readout */}
+                <div className="mt-3">
                   <div
                     data-testid="key-metrics-bar"
-                    className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+                    className="grid grid-cols-1 gap-3 sm:grid-cols-3"
                   >
-                    <div>
-                      <div className="text-[11px] font-medium text-[#64748B]">24h Risk</div>
-                      <div className="tabular-nums mt-0.5 text-base font-bold text-[#B91C1C]">
+                    {/* Slot 1: Chance of 5% dip (24h) */}
+                    <div className="rounded-xl border border-[#E6ECF5] bg-[#FAFBFD] p-3">
+                      <div className="text-[11px] font-medium text-[#64748B]">
+                        Chance of 5% dip (24h)
+                      </div>
+                      <div className="tabular-nums mt-1 text-lg font-extrabold text-[#B91C1C]">
                         {forecast?.dropProb24hPct != null && Number.isFinite(forecast.dropProb24hPct)
                           ? `${forecast.dropProb24hPct.toFixed(1)}%`
                           : '--'}
                       </div>
+                      <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
+                        {forecast?.upsideProb24hPct != null &&
+                        Number.isFinite(forecast.upsideProb24hPct)
+                          ? `${forecast.upsideProb24hPct.toFixed(1)}% chance of 5% rise`
+                          : 'Waiting for 48h history'}
+                      </div>
                     </div>
 
-                    <div>
-                      <div className="text-[11px] font-medium text-[#64748B]">Target</div>
-                      <div className="tabular-nums mt-0.5 text-base font-bold text-[#0B1220]">
-                        {formatUsd(targetDisplayUsd)}
+                    {/* Slot 2: Sell target / Safety floor */}
+                    <div className="rounded-xl border border-[#E6ECF5] bg-[#FAFBFD] p-3">
+                      <div className="text-[11px] font-medium text-[#64748B]">
+                        Sell target / Safety floor
+                      </div>
+                      <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
+                        <span>{formatUsd(targetDisplayUsd)}</span>
                         {tpZone && (
                           <span className="ml-1 text-xs font-semibold text-[#15803D]">
-                            +{tpZone.tp1Pct.toFixed(1)}%
+                            · +{tpZone.tp1Pct.toFixed(1)}%
                           </span>
                         )}
                       </div>
-                    </div>
-
-                    <div>
-                      <div className="text-[11px] font-medium text-[#64748B]">Stop</div>
-                      <div className="tabular-nums mt-0.5 text-base font-bold text-[#0B1220]">
-                        {formatUsd(stopDisplayUsd)}
+                      <div className="tabular-nums mt-0.5 text-xs font-semibold text-[#475569]">
+                        <span>{formatUsd(stopDisplayUsd)}</span>
                         {slZone && (
-                          <span className="ml-1 text-xs font-semibold text-[#B91C1C]">
-                            -{Math.abs(slZone.slPct).toFixed(1)}%
+                          <span className="ml-1 text-[#B91C1C]">
+                            · -{Math.abs(slZone.slPct).toFixed(1)}%
                           </span>
                         )}
                       </div>
                     </div>
 
-                    <div>
-                      <div className="text-[11px] font-medium text-[#64748B]">Est. Receive ($1k)</div>
+                    {/* Slot 3: Cash out [$X] -> ~$Y */}
+                    <div className="rounded-xl border border-[#E6ECF5] bg-[#FAFBFD] p-3">
+                      <div className="text-[11px] font-medium text-[#64748B]">
+                        Cash out {formatWholeUsd(positionSizeUsd)}
+                      </div>
                       <div
                         data-testid="hero-receive-1k"
-                        className="tabular-nums mt-0.5 text-base font-bold text-[#0B1220]"
+                        className="tabular-nums mt-1 text-lg font-extrabold text-[#0B1220]"
                       >
-                        {keep1kUsd !== null ? formatUsd(keep1kUsd) : 'Pending'}
-                        {slip1k !== null && (
-                          <span
-                            className={`ml-1 text-xs font-semibold ${
-                              Math.abs(slip1k) >= 2 ? 'text-[#B45309]' : 'text-[#64748B]'
-                            }`}
-                          >
-                            {Math.abs(slip1k).toFixed(1)}% slip
-                          </span>
-                        )}
+                        {estimatedCashOutUsd !== null
+                          ? `→ ~${formatWholeUsd(estimatedCashOutUsd)}`
+                          : 'Pending'}
                       </div>
+                      {selectedExitCostPct !== null &&
+                      selectedExitCostPct >= 2 &&
+                      estimatedCostUsd !== null ? (
+                        <div
+                          data-testid="hero-depth-warning"
+                          className="tabular-nums mt-0.5 text-[11px] font-semibold text-[#B45309]"
+                        >
+                          Low market depth (-{formatWholeUsd(estimatedCostUsd)} cost)
+                        </div>
+                      ) : (
+                        <div className="mt-0.5 text-[11px] text-[#64748B]">
+                          {estimatedCashOutUsd !== null
+                            ? 'Estimated cash received'
+                            : 'Live exit quote pending'}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1169,7 +1398,7 @@ export function LiveSellCheckHero({
                 {/* Clean Draggable 24h Price & Target Chart */}
                 <div className="mt-4 overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD] p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pb-1 text-[11px] font-medium text-[#64748B]">
-                    <span>24h Price & Target</span>
+                    <span>24h Price &amp; Sell Target</span>
                     <span className="tabular-nums">
                       Range {formatUsd(signal.low24hUsd)} – {formatUsd(signal.high24hUsd)}
                     </span>
@@ -1243,7 +1472,7 @@ export function LiveSellCheckHero({
                           fontWeight={700}
                           fill="#15803D"
                         >
-                          Target
+                          Sell target
                         </text>
                       </g>
                     )}
@@ -1266,7 +1495,7 @@ export function LiveSellCheckHero({
                           fontWeight={700}
                           fill="#B91C1C"
                         >
-                          Stop
+                          Safety floor
                         </text>
                       </g>
                     )}
@@ -1301,7 +1530,7 @@ export function LiveSellCheckHero({
                         fontWeight={500}
                         fill="#64748B"
                       >
-                        24h hourly candles unavailable — drag target rail vs spot
+                        24h price history unavailable — drag sell target line
                       </text>
                     )}
 
@@ -1329,16 +1558,16 @@ export function LiveSellCheckHero({
                         Math.min(PLOT_BOTTOM - 14, Math.max(PLOT_TOP + 12, spotY - 8))
                       })`}
                     >
-                      <rect x={0} y={-10} width={48} height={18} rx={9} fill="#FFFFFF" stroke="#DCE5F2" />
+                      <rect x={0} y={-10} width={44} height={18} rx={9} fill="#FFFFFF" stroke="#DCE5F2" />
                       <text
-                        x={24}
+                        x={22}
                         y={2.5}
                         textAnchor="middle"
                         fontSize={10}
                         fontWeight={600}
                         fill="#475569"
                       >
-                        Spot
+                        Now
                       </text>
                     </g>
 
@@ -1390,7 +1619,7 @@ export function LiveSellCheckHero({
                   </svg>
                 </div>
 
-                {/* Single Calm Action Row: Target presets + Live target readout + 1-click Copy Exit Blink */}
+                {/* Target presets + Live target readout + Cash Out CTA & Share link */}
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {TARGET_PRESETS.map((preset) => {
@@ -1425,330 +1654,327 @@ export function LiveSellCheckHero({
                         {formatUsd(effectiveTarget)}
                       </span>
                       <span data-testid="target-readout-delta" className="tabular-nums">
-                        ({formatPct(deltaPct)} vs spot)
+                        ({formatPct(deltaPct)} vs now)
                       </span>
                     </span>
 
-                    <button
-                      type="button"
-                      data-testid="copy-exit-blink-btn"
-                      onClick={() => void handleCopyExitBlink()}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-[#0B1220] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1E293B]"
-                    >
-                      {blinkCopied ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-[#4ADE80]" aria-hidden="true" />
-                          <span>Copied Blink URL</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Copy Exit Blink</span>
-                        </>
-                      )}
-                    </button>
+                    <div className="flex flex-col items-end gap-0.5">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="copy-exit-blink-btn"
+                          disabled={isSyncingNewCoin}
+                          onClick={() => void handleCopyExitBlink()}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                            copyStatus === 'failed'
+                              ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
+                              : 'border-[#DCE5F2] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                          }`}
+                        >
+                          {copyStatus === 'copied' ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
+                              <span>Copied link</span>
+                            </>
+                          ) : copyStatus === 'failed' ? (
+                            <>
+                              <AlertCircle className="h-3.5 w-3.5 text-[#B91C1C]" aria-hidden="true" />
+                              <span>Copy failed</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Share link</span>
+                            </>
+                          )}
+                        </button>
+
+                        <a
+                          data-testid="cash-out-cta"
+                          href={swapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-disabled={isSyncingNewCoin ? 'true' : undefined}
+                          tabIndex={isSyncingNewCoin ? -1 : undefined}
+                          onClick={(e) => {
+                            if (isSyncingNewCoin) {
+                              e.preventDefault();
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-full bg-[#007AFF] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC] ${
+                            isSyncingNewCoin ? 'pointer-events-none opacity-50' : ''
+                          }`}
+                        >
+                          <span>Cash Out ↗</span>
+                        </a>
+                      </div>
+                      <span className="text-[10px] font-medium text-[#64748B]">
+                        Opens swap on jup.ag
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                {/* Progressive Disclosure Drawers (both collapsed by default) */}
-                <div className="mt-4 space-y-2.5 border-t border-[#E6ECF5] pt-3.5">
-                  {/* Drawer 1: Exit Plan & Ladder */}
+                {/* Single Collapsed More Details Drawer */}
+                <div className="mt-4 border-t border-[#E6ECF5] pt-3.5">
                   <div className="rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD]">
                     <button
                       type="button"
-                      data-testid="exit-plan-drawer-toggle"
-                      aria-expanded={exitPlanOpen}
-                      onClick={() => setExitPlanOpen((prev) => !prev)}
+                      data-testid="more-details-drawer-toggle"
+                      aria-expanded={moreDetailsOpen}
+                      onClick={() => setMoreDetailsOpen((prev) => !prev)}
                       className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[#F1F5F9]/60"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 text-xs font-bold text-[#0B1220]">
                           <Layers className="h-3.5 w-3.5 shrink-0 text-[#007AFF]" aria-hidden="true" />
-                          <span>Exit Plan &amp; Ladder</span>
-                        </div>
-                        <div className="mt-0.5 truncate text-[11px] text-[#64748B]">
-                          {exitPlanTeaser}
-                        </div>
-                      </div>
-                      <ChevronDown
-                        className={`h-4 w-4 shrink-0 text-[#64748B] transition-transform ${
-                          exitPlanOpen ? 'rotate-180' : ''
-                        }`}
-                        aria-hidden="true"
-                      />
-                    </button>
-
-                    {exitPlanOpen && (
-                      <div
-                        data-testid="position-plan-card"
-                        className="border-t border-[#E2E8F0] bg-white p-3.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-semibold text-[#0B1220]">Entry</span>
-                            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Entry preset">
-                              {POSITION_PRESETS.map((preset) => {
-                                const active = positionPresetId === preset.id;
-                                return (
-                                  <button
-                                    key={preset.id}
-                                    type="button"
-                                    onClick={() => setPositionPresetId(preset.id)}
-                                    className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                      active
-                                        ? 'bg-[#007AFF] text-white'
-                                        : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                                    }`}
-                                  >
-                                    {preset.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-semibold text-[#0B1220]">Size</span>
-                            <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Position size">
-                              {POSITION_SIZE_PRESETS.map((sizePreset) => {
-                                const active = positionSizeUsd === sizePreset.usd;
-                                return (
-                                  <button
-                                    key={sizePreset.id}
-                                    type="button"
-                                    onClick={() => setPositionSizeUsd(sizePreset.usd)}
-                                    className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                      active
-                                        ? 'bg-[#0B1220] text-white'
-                                        : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                                    }`}
-                                  >
-                                    {sizePreset.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-
-                        {positionPresetId === 'custom' && (
-                          <div className="mt-2.5 flex items-center gap-2">
-                            <label htmlFor="custom-entry-usd" className="text-[11px] font-medium text-[#64748B]">
-                              Entry USD
-                            </label>
-                            <input
-                              id="custom-entry-usd"
-                              data-testid="custom-entry-input"
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={customEntryInput}
-                              onChange={(e) => setCustomEntryInput(e.target.value)}
-                              placeholder={formatDecimalInput(spotPrice)}
-                              className="tabular-nums w-36 rounded-lg border border-[#E2E8F0] bg-[#F7F9FC] px-2.5 py-1 text-xs font-semibold text-[#0B1220] focus:border-[#007AFF] focus:bg-white focus:outline-none"
-                            />
-                          </div>
-                        )}
-
-                        {currentPositionPlan && (
-                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-                            <span
-                              data-testid="position-plan-pnl"
-                              className={`font-bold ${
-                                currentPositionPlan.unrealizedPnlPct >= 0
-                                  ? 'text-[#15803D]'
-                                  : 'text-[#B91C1C]'
-                              }`}
-                            >
-                              {formatPct(currentPositionPlan.unrealizedPnlPct)} ({currentPositionPlan.presetLabel})
-                            </span>
-                            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-[#475569]">
-                              <span>
-                                {currentPositionPlan.tp1Usd !== null && currentPositionPlan.slUsd !== null
-                                  ? `Target ${formatUsd(currentPositionPlan.tp1Usd)} · Stop ${formatUsd(currentPositionPlan.slUsd)}`
-                                  : 'Needs 48h candles'}
-                              </span>
-                              <span
-                                data-testid="position-plan-sell-pct"
-                                className="rounded-full bg-[#F1F5F9] px-2 py-0.5 font-semibold text-[#0B1220]"
-                              >
-                                {currentPositionPlan.suggestedSellLabel}
-                              </span>
-                            </div>
-                          </div>
-                        )}
-
-                        {exitLadder && (
-                          <div
-                            data-testid="exit-ladder-card"
-                            className="mt-3 rounded-xl border border-[#DCE5F2] bg-[#FAFBFD] p-3"
-                          >
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-bold text-[#0B1220]">
-                                House-Money Split
-                              </span>
-                              <span className="tabular-nums rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[10px] font-bold text-[#0369A1]">
-                                {exitLadder.moonbagPct.toFixed(0)}% runner
-                              </span>
-                              {exitLadder.stopFloorUsd !== null && (
-                                <span className="tabular-nums rounded-full bg-[#FFE4E6] px-2 py-0.5 text-[10px] font-bold text-[#B91C1C]">
-                                  Stop {formatUsd(exitLadder.stopFloorUsd)}
-                                </span>
-                              )}
-                            </div>
-
-                            {(exitLadder.initialsRecoverySellPct !== null || exitLadder.roundTripWarning) && (
-                              <div
-                                data-testid="house-money-callout"
-                                className="mt-2.5 rounded-lg border border-[#16A34A]/25 bg-[#DCFCE7]/55 px-2.5 py-2 text-[11px] text-[#0B1220]"
-                              >
-                                {exitLadder.initialsRecoverySellPct !== null && (
-                                  <div className="tabular-nums font-semibold text-[#15803D]">
-                                    Pull initials: Sell {exitLadder.initialsRecoverySellPct.toFixed(0)}% (
-                                    {formatUsd(exitLadder.initialsRecoverySellUsd)}) · Keep{' '}
-                                    {formatUsd(exitLadder.remainingRunnerUsd)} runner
-                                  </div>
-                                )}
-                                {exitLadder.roundTripWarning && (
-                                  <p
-                                    data-testid="round-trip-warning"
-                                    className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]"
-                                  >
-                                    {exitLadder.roundTripWarning}
-                                  </p>
-                                )}
-                              </div>
-                            )}
-
-                            <div
-                              data-testid="exit-ladder-tranches"
-                              className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3"
-                            >
-                              {exitLadder.tranches.map((tranche) => (
-                                <div
-                                  key={tranche.id}
-                                  data-testid={`ladder-tranche-${tranche.id.toLowerCase()}`}
-                                  className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-[11px] tabular-nums"
-                                >
-                                  <div className="flex items-center justify-between font-bold text-[#0B1220]">
-                                    <span>{tranche.label}</span>
-                                    <span className="text-[#007AFF]">{tranche.sellPct}%</span>
-                                  </div>
-                                  <div className="mt-1 font-semibold text-[#0B1220]">
-                                    {formatUsd(tranche.targetPriceUsd)}{' '}
-                                    <span className="text-[10px] font-medium text-[#64748B]">
-                                      ({tranche.id === 'NOW' ? 'Spot' : formatPct(tranche.priceDeltaPct)})
-                                    </span>
-                                  </div>
-                                  <div className="mt-0.5 text-[10px] text-[#64748B]">
-                                    {tranche.netReceiveUsd !== null && tranche.estimatedSlippagePct !== null
-                                      ? `Net ${formatUsd(tranche.netReceiveUsd)} · ${tranche.estimatedSlippagePct.toFixed(2)}% slip`
-                                      : tranche.grossUsd !== null
-                                        ? `Est. ${formatUsd(tranche.grossUsd)}`
-                                        : 'Quote pending'}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-
-                            {exitLadder.clipSplit && (
-                              <div
-                                data-testid="clip-split-callout"
-                                className="mt-2.5 rounded-lg border border-[#D97706]/30 bg-[#FEF3C7]/60 px-2.5 py-2 text-[11px] text-[#0B1220]"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#B45309]">
-                                  <span>Clip-Split Savings</span>
-                                  {exitLadder.clipSplit.estimatedSlippageSavedUsd >= 1 && (
-                                    <span className="tabular-nums">
-                                      Save ~{formatUsd(exitLadder.clipSplit.estimatedSlippageSavedUsd)}
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]">
-                                  {exitLadder.clipSplit.clipAdvice}
-                                </p>
-                                <div className="tabular-nums mt-0.5 text-[10px] font-medium text-[#64748B]">
-                                  Single-shot {exitLadder.clipSplit.singleShotSlippagePct.toFixed(1)}% vs
-                                  Per-clip {exitLadder.clipSplit.perClipSlippagePct.toFixed(1)}% slip
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Drawer 2: Safety, Flow & Model Details */}
-                  <div className="rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD]">
-                    <button
-                      type="button"
-                      data-testid="market-details-drawer-toggle"
-                      aria-expanded={marketDetailsOpen}
-                      onClick={() => setMarketDetailsOpen((prev) => !prev)}
-                      className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[#F1F5F9]/60"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-[#0B1220]">
-                          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#16A34A]" aria-hidden="true" />
-                          <span>Safety, Flow &amp; Model Details</span>
+                          <span>More Details</span>
                         </div>
                         <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-[#64748B]">
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${safetyDotClass}`} aria-hidden="true" />
-                          <span className="truncate">{marketDetailsTeaser}</span>
+                          <span className="truncate">{moreDetailsTeaser}</span>
                         </div>
                       </div>
                       <ChevronDown
                         className={`h-4 w-4 shrink-0 text-[#64748B] transition-transform ${
-                          marketDetailsOpen ? 'rotate-180' : ''
+                          moreDetailsOpen ? 'rotate-180' : ''
                         }`}
                         aria-hidden="true"
                       />
                     </button>
 
-                    {marketDetailsOpen && (
-                      <div className="border-t border-[#E2E8F0] bg-white p-3.5">
+                    {moreDetailsOpen && (
+                      <div
+                        data-testid="more-details-drawer-content"
+                        className="space-y-3.5 border-t border-[#E2E8F0] bg-white p-3.5"
+                      >
+                        {/* 1. Exit Plan & Entry Controls */}
+                        <div data-testid="position-plan-card" className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-[#0B1220]">Your Entry</span>
+                              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Entry preset">
+                                {POSITION_PRESETS.map((preset) => {
+                                  const active = positionPresetId === preset.id;
+                                  return (
+                                    <button
+                                      key={preset.id}
+                                      type="button"
+                                      onClick={() => setPositionPresetId(preset.id)}
+                                      className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                        active
+                                          ? 'bg-[#007AFF] text-white'
+                                          : 'border border-[#E2E8F0] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                                      }`}
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-[#0B1220]">Size</span>
+                              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Position size">
+                                {POSITION_SIZE_PRESETS.map((sizePreset) => {
+                                  const active = positionSizeUsd === sizePreset.usd;
+                                  return (
+                                    <button
+                                      key={sizePreset.id}
+                                      type="button"
+                                      onClick={() => setPositionSizeUsd(sizePreset.usd)}
+                                      className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                        active
+                                          ? 'bg-[#0B1220] text-white'
+                                          : 'border border-[#E2E8F0] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                                      }`}
+                                    >
+                                      {sizePreset.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+
+                          {positionPresetId === 'custom' && (
+                            <div className="mt-2.5 flex items-center gap-2">
+                              <label htmlFor="custom-entry-usd" className="text-[11px] font-medium text-[#64748B]">
+                                Entry USD
+                              </label>
+                              <input
+                                id="custom-entry-usd"
+                                data-testid="custom-entry-input"
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={customEntryInput}
+                                onChange={(e) => setCustomEntryInput(e.target.value)}
+                                placeholder={formatDecimalInput(spotPrice)}
+                                className="tabular-nums w-36 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-semibold text-[#0B1220] focus:border-[#007AFF] focus:outline-none"
+                              />
+                            </div>
+                          )}
+
+                          {currentPositionPlan && (
+                            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                              <span
+                                data-testid="position-plan-pnl"
+                                className={`font-bold ${
+                                  currentPositionPlan.unrealizedPnlPct >= 0
+                                    ? 'text-[#15803D]'
+                                    : 'text-[#B91C1C]'
+                                }`}
+                              >
+                                {formatPct(currentPositionPlan.unrealizedPnlPct)} ({currentPositionPlan.presetLabel})
+                              </span>
+                              <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-[#475569]">
+                                <span>
+                                  {currentPositionPlan.tp1Usd !== null && currentPositionPlan.slUsd !== null
+                                    ? `Sell target ${formatUsd(currentPositionPlan.tp1Usd)} · Safety floor ${formatUsd(currentPositionPlan.slUsd)}`
+                                    : 'Needs 48h history'}
+                                </span>
+                                <span
+                                  data-testid="position-plan-sell-pct"
+                                  className="rounded-full bg-[#F1F5F9] px-2 py-0.5 font-semibold text-[#0B1220]"
+                                >
+                                  {currentPositionPlan.suggestedSellLabel}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {exitLadder && (
+                            <div
+                              data-testid="exit-ladder-card"
+                              className="mt-3 rounded-xl border border-[#DCE5F2] bg-white p-3"
+                            >
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-bold text-[#0B1220]">
+                                  Get your starting cash back
+                                </span>
+                                <span className="tabular-nums rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[10px] font-bold text-[#0369A1]">
+                                  {exitLadder.moonbagPct.toFixed(0)}% remaining position
+                                </span>
+                                {exitLadder.stopFloorUsd !== null && (
+                                  <span className="tabular-nums rounded-full bg-[#FFE4E6] px-2 py-0.5 text-[10px] font-bold text-[#B91C1C]">
+                                    Safety floor {formatUsd(exitLadder.stopFloorUsd)}
+                                  </span>
+                                )}
+                              </div>
+
+                              {(exitLadder.initialsRecoverySellPct !== null || exitLadder.roundTripWarning) && (
+                                <div
+                                  data-testid="house-money-callout"
+                                  className="mt-2.5 rounded-lg border border-[#16A34A]/25 bg-[#DCFCE7]/55 px-2.5 py-2 text-[11px] text-[#0B1220]"
+                                >
+                                  {exitLadder.initialsRecoverySellPct !== null && (
+                                    <div className="tabular-nums font-semibold text-[#15803D]">
+                                      Get your starting cash back: Sell {exitLadder.initialsRecoverySellPct.toFixed(0)}% (
+                                      {formatUsd(exitLadder.initialsRecoverySellUsd)}) · Keep{' '}
+                                      {formatUsd(exitLadder.remainingRunnerUsd)} remaining position
+                                    </div>
+                                  )}
+                                  {exitLadder.roundTripWarning && (
+                                    <p
+                                      data-testid="round-trip-warning"
+                                      className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]"
+                                    >
+                                      {exitLadder.roundTripWarning}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+
+                              <div
+                                data-testid="exit-ladder-tranches"
+                                className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3"
+                              >
+                                {exitLadder.tranches.map((tranche) => (
+                                  <div
+                                    key={tranche.id}
+                                    data-testid={`ladder-tranche-${tranche.id.toLowerCase()}`}
+                                    className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] p-2.5 text-[11px] tabular-nums"
+                                  >
+                                    <div className="flex items-center justify-between font-bold text-[#0B1220]">
+                                      <span>{tranche.label}</span>
+                                      <span className="text-[#007AFF]">{tranche.sellPct}%</span>
+                                    </div>
+                                    <div className="mt-1 font-semibold text-[#0B1220]">
+                                      {formatUsd(tranche.targetPriceUsd)}{' '}
+                                      <span className="text-[10px] font-medium text-[#64748B]">
+                                        ({tranche.id === 'NOW' ? 'Now' : formatPct(tranche.priceDeltaPct)})
+                                      </span>
+                                    </div>
+                                    <div className="mt-0.5 text-[10px] text-[#64748B]">
+                                      {tranche.netReceiveUsd !== null && tranche.estimatedSlippagePct !== null
+                                        ? `Est. cash ${formatUsd(tranche.netReceiveUsd)} · ${Math.max(0, tranche.estimatedSlippagePct).toFixed(2)}% cost`
+                                        : tranche.grossUsd !== null
+                                          ? `Est. ${formatUsd(tranche.grossUsd)}`
+                                          : 'Quote pending'}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+
+                              {exitLadder.clipSplit && (
+                                <div
+                                  data-testid="clip-split-callout"
+                                  className="mt-2.5 rounded-lg border border-[#D97706]/30 bg-[#FEF3C7]/60 px-2.5 py-2 text-[11px] text-[#0B1220]"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#B45309]">
+                                    <span>Large Order Price Impact</span>
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]">
+                                    {exitLadder.clipSplit.clipAdvice}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 2. Safety, Market Depth, Order Flow & Similar Setups */}
                         <div
                           data-testid="market-data-grid"
                           className="grid gap-3 sm:grid-cols-2"
                         >
-                          {/* 1. Jupiter Receive / Slippage */}
                           <div
                             data-testid="market-tile-receive"
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3"
                           >
                             <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
-                              <span>Jupiter Depth</span>
+                              <span>Market Depth</span>
                               <span className="tabular-nums text-[#0B1220]">
-                                Liq {formatCompactUsd(liquidityUsd)}
+                                Pool {formatCompactUsd(liquidityUsd)}
                               </span>
                             </div>
                             <div
                               data-testid="exit-reality-readout"
                               className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]"
                             >
-                              {audit.exitReality?.available && audit.exitReality.exit1kUsd !== null
-                                ? `${formatUsd(audit.exitReality.exit1kUsd)} / $1k`
+                              {keep1kUsd !== null
+                                ? `${formatUsd(keep1kUsd)} / $1k`
                                 : 'Quote pending'}
                             </div>
                             <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                               {audit.exitReality?.available
-                                ? `$1k ${slip1k !== null ? `${Math.abs(slip1k).toFixed(2)}%` : '--'} · $5k ${slip5k !== null ? `${Math.abs(slip5k).toFixed(2)}%` : '--'} · $25k ${slip25k !== null ? `${Math.abs(slip25k).toFixed(2)}%` : '--'} slip`
+                                ? `$1k ${slip1k !== null ? `${slip1k.toFixed(2)}%` : '--'} · $5k ${slip5k !== null ? `${slip5k.toFixed(2)}%` : '--'} · $25k ${slip25k !== null ? `${slip25k.toFixed(2)}%` : '--'} cost`
                                 : keep1kUsd !== null
                                   ? `Est. keep ${formatUsd(keep1kUsd)} per $1k`
-                                  : 'Jupiter quote unavailable'}
+                                  : 'Live exit quote unavailable'}
                             </div>
                           </div>
 
-                          {/* 2. Safety & Holders */}
                           <div
                             data-testid="market-tile-safety"
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3"
                           >
                             <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
-                              <span>Safety &amp; Holders</span>
+                              <span>Contract Safety &amp; Holders</span>
                               <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
                                   rugCheck?.criticalRiskFlag
                                     ? 'bg-[#FFE4E6] text-[#B91C1C]'
                                     : rugCheck?.insiderRiskFlag
@@ -1756,25 +1982,25 @@ export function LiveSellCheckHero({
                                       : 'bg-[#DCFCE7] text-[#15803D]'
                                 }`}
                               >
+                                <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                                 {safetyLabel}
                               </span>
                             </div>
                             <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
                               {top10Pct !== null ? `Top 10: ${top10Pct.toFixed(1)}%` : 'Top 10: --'}
                               {rugCheck?.available && rugCheck.lpLockedPct !== null
-                                ? ` · LP ${rugCheck.lpBurned ? 'Burned' : `${rugCheck.lpLockedPct.toFixed(0)}% Locked`}`
+                                ? ` · Pool ${rugCheck.lpBurned ? 'Burned' : `${rugCheck.lpLockedPct.toFixed(0)}% Locked`}`
                                 : ''}
                             </div>
                             <div className="mt-0.5 text-[11px] text-[#64748B]">
-                              {rugCheck?.available
-                                ? rugCheck.topRiskFlags.length > 0
-                                  ? rugCheck.topRiskFlags.slice(0, 2).join(' · ')
-                                  : `Mint ${rugCheck.mintAuthorityActive ? 'Active' : 'Renounced'} · Freeze ${rugCheck.freezeAuthorityActive ? 'Active' : 'Off'}`
-                                : 'On-chain holder & LP check'}
+                              {contractWarnings.length > 0
+                                ? contractWarnings.join(' · ')
+                                : rugCheck?.available
+                                  ? 'Supply fixed · Selling enabled'
+                                  : 'On-chain holder & pool check'}
                             </div>
                           </div>
 
-                          {/* 3. Order Flow */}
                           <div
                             data-testid="market-tile-flow"
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3"
@@ -1822,7 +2048,6 @@ export function LiveSellCheckHero({
                             </div>
                           </div>
 
-                          {/* 4. Similar Setups */}
                           <div
                             data-testid="market-tile-analogs"
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3"
@@ -1854,15 +2079,15 @@ export function LiveSellCheckHero({
                           </div>
                         </div>
 
-                        {/* 3-Model Breakdown */}
+                        {/* 3. Model Breakdown */}
                         {forecast && (
                           <div
                             data-testid="model-breakdown"
-                            className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] tabular-nums"
+                            className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] tabular-nums"
                           >
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#475569]">
                               <span>
-                                4h Risk:{' '}
+                                4h Dip Risk:{' '}
                                 <strong className="text-[#0B1220]">
                                   {forecast.dropProb4hPct !== null
                                     ? `${forecast.dropProb4hPct.toFixed(1)}%`
@@ -1870,7 +2095,7 @@ export function LiveSellCheckHero({
                                 </strong>
                               </span>
                               <span>
-                                12h Risk:{' '}
+                                12h Dip Risk:{' '}
                                 <strong className="text-[#0B1220]">
                                   {forecast.dropProb12hPct !== null
                                     ? `${forecast.dropProb12hPct.toFixed(1)}%`
@@ -1878,7 +2103,7 @@ export function LiveSellCheckHero({
                                 </strong>
                               </span>
                               <span>
-                                24h Upside:{' '}
+                                24h Rise:{' '}
                                 <strong className="text-[#15803D]">
                                   {forecast.upsideProb24hPct !== null
                                     ? `${forecast.upsideProb24hPct.toFixed(1)}%`

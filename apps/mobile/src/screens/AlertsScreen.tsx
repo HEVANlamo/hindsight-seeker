@@ -6,7 +6,7 @@ import {
   RISK_THRESHOLDS,
   SAMPLE_MINTS,
 } from '@tapcheck/shared'
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   ScrollView,
@@ -26,6 +26,10 @@ import {
 import { InteractiveLiquidSheet } from '@/src/components/InteractiveLiquidSheet'
 import { SpringPressable } from '@/src/components/SpringPressable'
 import { apiClient, type ApiError, isApiError } from '@/src/services/apiClient'
+import {
+  getOrCreateGuestAlertCredentials,
+  type GuestAlertCredentials,
+} from '@/src/services/guestIdentity'
 import {
   ensureNotificationPermissions,
   triggerLocalAlertNotification,
@@ -92,9 +96,27 @@ export function AlertsScreen({
 }: AlertsScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
-  const activeWalletAddress = wallet.account
+  const connectedWalletAddress = wallet.account
     ? String(wallet.account.address)
-    : SAMPLE_MINTS.SOL
+    : null
+  const [guestCreds, setGuestCreds] = useState<GuestAlertCredentials | null>(null)
+  const guestCredsRef = useRef<GuestAlertCredentials | null>(null)
+
+  const resolveAlertIdentity = useCallback(async (): Promise<{
+    ownerId: string
+    alertToken?: string
+  }> => {
+    if (connectedWalletAddress) {
+      return { ownerId: connectedWalletAddress }
+    }
+    if (guestCredsRef.current) {
+      return guestCredsRef.current
+    }
+    const creds = await getOrCreateGuestAlertCredentials()
+    guestCredsRef.current = creds
+    setGuestCreds(creds)
+    return creds
+  }, [connectedWalletAddress])
 
   const [mintInput, setMintInput] = useState(prefillMint ?? SAMPLE_MINTS.JUP)
   const [symbolInput, setSymbolInput] = useState(prefillSymbol ?? 'JUP')
@@ -134,7 +156,10 @@ export function AlertsScreen({
     setLoading(true)
     setApiError(null)
     try {
-      const list = await apiClient.listAlerts(activeWalletAddress)
+      const identity = await resolveAlertIdentity()
+      const list = identity.alertToken
+        ? await apiClient.listAlerts(identity.ownerId, { alertToken: identity.alertToken })
+        : await apiClient.listAlerts(identity.ownerId)
       setRules(list.rules)
       setTier(list.tier)
       setMaxRules(list.maxRules)
@@ -145,7 +170,7 @@ export function AlertsScreen({
     } finally {
       setLoading(false)
     }
-  }, [activeWalletAddress])
+  }, [resolveAlertIdentity])
 
   useEffect(() => {
     let cancelled = false
@@ -189,14 +214,18 @@ export function AlertsScreen({
 
     setSubmitting(true)
     try {
-      const created = await apiClient.createAlert({
-        walletAddress: activeWalletAddress,
+      const identity = await resolveAlertIdentity()
+      const payload = {
+        walletAddress: identity.ownerId,
         mint,
         symbol: symbolInput.trim() || undefined,
         metric: selectedPreset.metric,
         condition: selectedPreset.condition,
         threshold,
-      })
+      }
+      const created = identity.alertToken
+        ? await apiClient.createAlert(payload, { alertToken: identity.alertToken })
+        : await apiClient.createAlert(payload)
       setRules(created.list.rules)
       setTier(created.list.tier)
       setMaxRules(created.list.maxRules)
@@ -217,7 +246,12 @@ export function AlertsScreen({
 
   const handleDeleteAlert = async (id: string) => {
     try {
-      await apiClient.deleteAlert(id, activeWalletAddress)
+      const identity = await resolveAlertIdentity()
+      if (identity.alertToken) {
+        await apiClient.deleteAlert(id, identity.ownerId, { alertToken: identity.alertToken })
+      } else {
+        await apiClient.deleteAlert(id, identity.ownerId)
+      }
       setRules((prev) => prev.filter((r) => r.id !== id))
     } catch (err) {
       if (isApiError(err)) {
@@ -236,10 +270,10 @@ export function AlertsScreen({
       await triggerLocalAlertNotification({
         mint,
         symbol,
-        body: `${symbol} alert triggered — tap to open Forecast.`,
+        body: `${symbol} alert triggered — tap to open Check.`,
       })
       setPushStatus(
-        `Scheduled test alert notification for ${symbol} (Forecast · ${shortenAddress(mint)}).`,
+        `Scheduled test alert notification for ${symbol} (Check · ${shortenAddress(mint)}).`,
       )
     } catch {
       setPushStatus(`Notification preview ready for ${symbol}.`)
@@ -259,8 +293,12 @@ export function AlertsScreen({
           <View style={styles.headerRow}>
             <View style={styles.headerTextCol}>
               <Text style={styles.title}>Alerts</Text>
-              <Text style={styles.subtitle}>
-                {shortenAddress(activeWalletAddress)}
+              <Text testID="alerts-owner-subtitle" style={styles.subtitle}>
+                {connectedWalletAddress
+                  ? shortenAddress(connectedWalletAddress)
+                  : guestCreds
+                    ? `Guest · ${shortenAddress(guestCreds.ownerId)}`
+                    : 'Watch-only alerts'}
               </Text>
             </View>
             <GlassPill

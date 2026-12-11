@@ -58,7 +58,12 @@ import {
   confirmSignature,
   executeMainnetSafeSwap,
   sendDevnetRiskAttestationMemo,
+  verifyAndSimulateTransactionBytes,
 } from './solanaTx'
+import {
+  cancelAndSignTriggerOrder,
+  createAndSignTriggerOrder,
+} from './triggerOrders'
 import {
   isSignTransactionsUnsupportedError,
   isWalletCancelledError,
@@ -407,10 +412,10 @@ describe('AppConfig RPC routing', () => {
   })
 })
 
-function buildDummyCompiledTxBytes(): Uint8Array {
+function buildDummyCompiledTxBytes(feePayer: string = SAMPLE_MINTS.SOL): Uint8Array {
   const compiled = pipe(
     createTransactionMessage({ version: 0 }),
-    (msg) => setTransactionMessageFeePayer(SAMPLE_MINTS.SOL as Address, msg),
+    (msg) => setTransactionMessageFeePayer(feePayer as Address, msg),
     (msg) =>
       setTransactionMessageLifetimeUsingBlockhash(
         {
@@ -421,7 +426,7 @@ function buildDummyCompiledTxBytes(): Uint8Array {
       ),
     (msg) =>
       appendTransactionMessageInstructions(
-        [getAddMemoInstruction({ memo: 'TapCheck|test' })],
+        [getAddMemoInstruction({ memo: 'Hindsight|test' })],
         msg,
       ),
     compileTransaction,
@@ -1174,9 +1179,10 @@ describe('solanaTx', () => {
     expect(res.explorerUrl).toContain('?cluster=devnet')
   })
 
-  it('executes Mainnet Safe Swap through guard -> swap -> signAndSend -> confirmSignature', async () => {
+  it('executes Mainnet Safe Swap through guard -> swap -> verifyAndSimulate -> signAndSend -> confirmSignature', async () => {
     const sig = '3'.repeat(88)
-    const fakeTxB64 = Buffer.from([1, 2, 3, 4]).toString('base64')
+    const txBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.SOL)
+    const validTxB64 = Buffer.from(txBytes).toString('base64')
     const guardPayload = {
       available: true,
       allowed: true,
@@ -1194,14 +1200,18 @@ describe('solanaTx', () => {
     const mockApi = {
       checkTradeGuard: vi.fn(async () => guardPayload),
       buildTradeSwap: vi.fn(async () => ({
-        swapTransactionBase64: fakeTxB64,
+        swapTransactionBase64: validTxB64,
         lastValidBlockHeight: 900,
         guard: guardPayload,
       })),
     }
 
     const signAndSendTransactionBytes = vi.fn(async () => sig)
+    const simulateTransaction = vi.fn(() => ({
+      send: async () => ({ value: { err: null } }),
+    }))
     const rpc = {
+      simulateTransaction,
       getLatestBlockhash: vi.fn(() => ({
         send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 900n } }),
       })),
@@ -1224,11 +1234,295 @@ describe('solanaTx', () => {
 
     expect(mockApi.checkTradeGuard).toHaveBeenCalledOnce()
     expect(mockApi.buildTradeSwap).toHaveBeenCalledOnce()
-    expect(signAndSendTransactionBytes).toHaveBeenCalledWith(new Uint8Array([1, 2, 3, 4]), {
+    expect(simulateTransaction).toHaveBeenCalledWith(validTxB64, {
+      encoding: 'base64',
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+    })
+    expect(signAndSendTransactionBytes).toHaveBeenCalledWith(txBytes, {
       targetCluster: 'mainnet-beta',
     })
     expect(result.signature).toBe(sig)
     expect(result.cluster).toBe('mainnet-beta')
+  })
+
+  it('verifyAndSimulateTransactionBytes and executeMainnetSafeSwap fail closed on fee-payer mismatch, malformed tx, or simulation failure', async () => {
+    const sig = '3'.repeat(88)
+    const wrongPayerTxBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.JUP)
+    const wrongPayerTxB64 = Buffer.from(wrongPayerTxBytes).toString('base64')
+    const validTxBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.SOL)
+    const validTxB64 = Buffer.from(validTxBytes).toString('base64')
+
+    const guardPayload = {
+      available: true,
+      allowed: true,
+      severity: 'SAFE' as const,
+      deviationBps: 10,
+      thresholdBps: 300 as const,
+      priceImpactPct: 0.1,
+      coingeckoPriceUsd: 1.0,
+      jupiterImpliedPriceUsd: 1.001,
+      quote: {},
+      reasons: [],
+      checkedAt: new Date().toISOString(),
+    }
+
+    // 1. Direct verifyAndSimulateTransactionBytes rejects malformed bytes
+    await expect(
+      verifyAndSimulateTransactionBytes({
+        txBytes: new Uint8Array([1, 2, 3]),
+        expectedFeePayer: SAMPLE_MINTS.SOL,
+        rpc: { simulateTransaction: vi.fn() } as never,
+      }),
+    ).rejects.toThrow(/Transaction safety check failed/i)
+
+    // 2. executeMainnetSafeSwap blocks signing on fee-payer mismatch
+    const signAndSend = vi.fn(async () => sig)
+    const simFn = vi.fn(() => ({ send: async () => ({ value: { err: null } }) }))
+    await expect(
+      executeMainnetSafeSwap({
+        userPublicKey: SAMPLE_MINTS.SOL,
+        inputMint: SAMPLE_MINTS.SOL,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '1000000',
+        signAndSendTransactionBytes: signAndSend,
+        api: {
+          checkTradeGuard: vi.fn(async () => guardPayload),
+          buildTradeSwap: vi.fn(async () => ({
+            swapTransactionBase64: wrongPayerTxB64,
+            lastValidBlockHeight: 900,
+            guard: guardPayload,
+          })),
+        } as never,
+        rpc: { simulateTransaction: simFn } as never,
+        pollIntervalMs: 1,
+      }),
+    ).rejects.toThrow(/unexpected fee payer/i)
+    expect(signAndSend).not.toHaveBeenCalled()
+    expect(simFn).not.toHaveBeenCalled()
+
+    // 3. executeMainnetSafeSwap blocks signing when simulateTransaction returns value.err
+    await expect(
+      executeMainnetSafeSwap({
+        userPublicKey: SAMPLE_MINTS.SOL,
+        inputMint: SAMPLE_MINTS.SOL,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '1000000',
+        signAndSendTransactionBytes: signAndSend,
+        api: {
+          checkTradeGuard: vi.fn(async () => guardPayload),
+          buildTradeSwap: vi.fn(async () => ({
+            swapTransactionBase64: validTxB64,
+            lastValidBlockHeight: 900,
+            guard: guardPayload,
+          })),
+        } as never,
+        rpc: {
+          simulateTransaction: vi.fn(() => ({
+            send: async () => ({ value: { err: { InstructionError: [0, 'Custom'] } } }),
+          })),
+        } as never,
+        pollIntervalMs: 1,
+      }),
+    ).rejects.toThrow(/Transaction simulation failed/i)
+    expect(signAndSend).not.toHaveBeenCalled()
+
+    // 4. executeMainnetSafeSwap blocks signing when simulateTransaction rejects
+    await expect(
+      executeMainnetSafeSwap({
+        userPublicKey: SAMPLE_MINTS.SOL,
+        inputMint: SAMPLE_MINTS.SOL,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '1000000',
+        signAndSendTransactionBytes: signAndSend,
+        api: {
+          checkTradeGuard: vi.fn(async () => guardPayload),
+          buildTradeSwap: vi.fn(async () => ({
+            swapTransactionBase64: validTxB64,
+            lastValidBlockHeight: 900,
+            guard: guardPayload,
+          })),
+        } as never,
+        rpc: {
+          simulateTransaction: vi.fn(() => ({
+            send: async () => {
+              throw new Error('RPC 503 unavailable')
+            },
+          })),
+        } as never,
+        pollIntervalMs: 1,
+      }),
+    ).rejects.toThrow(/Transaction simulation failed/i)
+    expect(signAndSend).not.toHaveBeenCalled()
+  })
+
+  it('createAndSignTriggerOrder and cancelAndSignTriggerOrder enforce pre-sign verification, simulation, and bounded confirmSignature', async () => {
+    const maker = SAMPLE_MINTS.SOL
+    const sig = '6'.repeat(88)
+    const validTxB64 = Buffer.from(buildDummyCompiledTxBytes(maker)).toString('base64')
+    const wrongPayerTxB64 = Buffer.from(buildDummyCompiledTxBytes(SAMPLE_MINTS.JUP)).toString(
+      'base64',
+    )
+
+    const createFetch = (txBase64: string): typeof fetch =>
+      vi.fn(async (input) => {
+        const url = String(input)
+        if (url.includes('/api/trade/trigger/create')) {
+          return new Response(
+            JSON.stringify({
+              order: 'OrderPubkey1111111111111111111111111111111111',
+              transactionBase64: txBase64,
+              requestId: 'req-1',
+              makingAmountAtomic: '1000000',
+              takingAmountAtomic: '2000000',
+              targetPriceUsd: 2.0,
+              expiresAtIso: '2026-12-20T00:00:00.000Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            order: 'OrderPubkey1111111111111111111111111111111111',
+            transactionBase64: txBase64,
+            requestId: 'req-cancel-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      })
+
+    const signAndSend = vi.fn(async () => sig)
+
+    // 1. Pre-sign guard blocks create & cancel on fee-payer mismatch
+    await expect(
+      createAndSignTriggerOrder({
+        maker,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000',
+        targetPriceUsd: 2.0,
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: createFetch(wrongPayerTxB64),
+        rpc: { simulateTransaction: vi.fn() } as never,
+      }),
+    ).rejects.toThrow(/unexpected fee payer/i)
+    await expect(
+      cancelAndSignTriggerOrder({
+        maker,
+        order: 'OrderPubkey1111111111111111111111111111111111',
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: createFetch(wrongPayerTxB64),
+        rpc: { simulateTransaction: vi.fn() } as never,
+      }),
+    ).rejects.toThrow(/unexpected fee payer/i)
+    expect(signAndSend).not.toHaveBeenCalled()
+
+    // 2. Confirmed create & cancel
+    const confirmedRpc = {
+      simulateTransaction: vi.fn(() => ({ send: async () => ({ value: { err: null } }) })),
+      getLatestBlockhash: vi.fn(() => ({
+        send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 500n } }),
+      })),
+      getSignatureStatuses: vi.fn(() => ({
+        send: async () => ({ value: [{ err: null, confirmationStatus: 'confirmed' }] }),
+      })),
+      getBlockHeight: vi.fn(() => ({ send: async () => 450n })),
+    }
+
+    const createdRes = await createAndSignTriggerOrder({
+      maker,
+      inputMint: SAMPLE_MINTS.JUP,
+      outputMint: SAMPLE_MINTS.USDC,
+      makingAmountAtomic: '1000000',
+      targetPriceUsd: 2.0,
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: createFetch(validTxB64),
+      rpc: confirmedRpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 3,
+    })
+    expect(createdRes.confirmationStatus).toBe('confirmed')
+    expect(createdRes.signature).toBe(sig)
+
+    const cancelledRes = await cancelAndSignTriggerOrder({
+      maker,
+      order: 'OrderPubkey1111111111111111111111111111111111',
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: createFetch(validTxB64),
+      rpc: confirmedRpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 3,
+    })
+    expect(cancelledRes.confirmationStatus).toBe('confirmed')
+
+    // 3. Timeout returns confirmationStatus: 'pending' and honest statusMessage
+    const pendingRpc = {
+      simulateTransaction: vi.fn(() => ({ send: async () => ({ value: { err: null } }) })),
+      getLatestBlockhash: vi.fn(() => ({
+        send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 500n } }),
+      })),
+      getSignatureStatuses: vi.fn(() => ({
+        send: async () => ({ value: [{ err: null, confirmationStatus: 'processed' }] }),
+      })),
+      getBlockHeight: vi.fn(() => ({ send: async () => 450n })),
+    }
+
+    const pendingCreate = await createAndSignTriggerOrder({
+      maker,
+      inputMint: SAMPLE_MINTS.JUP,
+      outputMint: SAMPLE_MINTS.USDC,
+      makingAmountAtomic: '1000000',
+      targetPriceUsd: 2.0,
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: createFetch(validTxB64),
+      rpc: pendingRpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 2,
+    })
+    expect(pendingCreate.confirmationStatus).toBe('pending')
+    expect(pendingCreate.statusMessage).toBe('Submitted — verify on Solscan')
+    expect(pendingCreate.signature).toBe(sig)
+
+    const pendingCancel = await cancelAndSignTriggerOrder({
+      maker,
+      order: 'OrderPubkey1111111111111111111111111111111111',
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: createFetch(validTxB64),
+      rpc: pendingRpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 2,
+    })
+    expect(pendingCancel.confirmationStatus).toBe('pending')
+    expect(pendingCancel.statusMessage).toBe('Submitted — verify on Solscan')
+
+    // 4. On-chain execution error throws plain-English error
+    const failedRpc = {
+      simulateTransaction: vi.fn(() => ({ send: async () => ({ value: { err: null } }) })),
+      getLatestBlockhash: vi.fn(() => ({
+        send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 500n } }),
+      })),
+      getSignatureStatuses: vi.fn(() => ({
+        send: async () => ({
+          value: [{ err: { InstructionError: [0, 'Custom'] }, confirmationStatus: 'confirmed' }],
+        }),
+      })),
+      getBlockHeight: vi.fn(() => ({ send: async () => 450n })),
+    }
+
+    await expect(
+      createAndSignTriggerOrder({
+        maker,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000',
+        targetPriceUsd: 2.0,
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: createFetch(validTxB64),
+        rpc: failedRpc as never,
+        pollIntervalMs: 1,
+        maxPolls: 2,
+      }),
+    ).rejects.toThrow(/Limit order failed on chain/i)
   })
 })
 

@@ -576,7 +576,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       const dock = screen.getByTestId('floating-tab-bar')
       expect(dock).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
-      expect(within(dock).getByText('Forecast').props.numberOfLines).toBe(1)
+      expect(within(dock).getByText('Check').props.numberOfLines).toBe(1)
       expect(within(dock).getByText('Track Record').props.numberOfLines).toBe(1)
       expect(within(dock).getByText('Alerts').props.numberOfLines).toBe(1)
 

@@ -230,7 +230,7 @@ describe('DraggableTargetChart', () => {
         candles={SAMPLE_CANDLES}
         currentPriceUsd={1.2}
         targetPriceUsd={1.32}
-        exit1kSlippagePct={-0.5}
+        exit1kSlippagePct={0.5}
         onTargetPriceChange={onTargetPriceChange}
       />,
     )
@@ -242,7 +242,7 @@ describe('DraggableTargetChart', () => {
 
     // Initial +10% target ($1.20 -> $1.32) keepEst = (1.32/1.2)*1000*(1 - 0.005) = 1094.5
     expect(
-      screen.getByText(/Target \$1\.32 \(\+10\.0%\) · Est\. \$1,094\.5 \/ \$1k/),
+      screen.getByText(/Sell target \$1\.32 \(\+10\.0%\) · Est\. \$1,094\.5 \/ \$1k/),
     ).toBeTruthy()
 
     const panInstance = panSpy.mock.results[panSpy.mock.results.length - 1]?.value as {
@@ -278,7 +278,7 @@ describe('DraggableTargetChart', () => {
     const draggedPrice = onTargetPriceChange.mock.calls[onTargetPriceChange.mock.calls.length - 1]?.[0] as number
     expect(draggedPrice).toBeLessThan(1.2)
     expect(
-      screen.getByText(/Stop \$[\d,.]+ \(-[\d.]+%\) · Est\. \$[\d,.]+ \/ \$1k/),
+      screen.getByText(/Safety floor \$[\d,.]+ \(-[\d.]+%\) · Est\. \$[\d,.]+ \/ \$1k/),
     ).toBeTruthy()
     expect(mocks.triggerSelectionHaptic).toHaveBeenCalled()
 
@@ -322,14 +322,30 @@ describe('DraggableTargetChart', () => {
     expect(screen.getByTestId('chart-sl-zone')).toBeTruthy()
     expect(screen.getByTestId('chart-tp-label')).toBeTruthy()
     expect(screen.getByTestId('chart-sl-label')).toBeTruthy()
-    expect(screen.getByText('Target $1.30–$1.45')).toBeTruthy()
-    expect(screen.getByText('Stop $1.08')).toBeTruthy()
+    expect(screen.getByTestId('chart-now-label')).toBeTruthy()
+    expect(screen.getByText('Sell target $1.30–$1.45')).toBeTruthy()
+    expect(screen.getByText('Safety floor $1.08')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-rail-badge')).toBeTruthy()
-    expect(screen.getByText('Target +10.0%')).toBeTruthy()
+    expect(screen.getByText('Sell target +10.0%')).toBeTruthy()
     expect(screen.getByTestId('chart-live-price-dot')).toBeTruthy()
     expect(screen.getByTestId('chart-live-pulse-ring')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-legend')).toBeTruthy()
-    expect(screen.getByText('● Live · ○ Target')).toBeTruthy()
+    expect(screen.getByText('● Now · ○ Sell target')).toBeTruthy()
+
+    // Negative favorable quote spread clamps to 0% cost instead of fake loss
+    const favorableScreen = await wrapSafe(
+      <DraggableTargetChart
+        symbol="JUP"
+        candles={SAMPLE_CANDLES}
+        currentPriceUsd={1.2}
+        targetPriceUsd={1.32}
+        exit1kSlippagePct={-0.5}
+        onTargetPriceChange={vi.fn()}
+      />,
+    )
+    expect(
+      favorableScreen.getByText(/Sell target \$1\.32 \(\+10\.0%\) · Est\. \$1,100 \/ \$1k/),
+    ).toBeTruthy()
   })
 })
 

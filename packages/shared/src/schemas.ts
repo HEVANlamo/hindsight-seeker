@@ -511,6 +511,8 @@ export const TokenCausalSignalSchema = z.object({
   entryPriceUsd: z.number(),
   outcome24hPct: z.number(),
   hit: z.boolean(),
+  frictionAdjustedOutcome24hPct: z.number().optional(),
+  frictionAdjustedHit: z.boolean().optional(),
 });
 export type TokenCausalSignal = z.infer<typeof TokenCausalSignalSchema>;
 
@@ -519,6 +521,9 @@ export const TokenCausalProofSchema = z.object({
   evaluatedSignals: z.number().int().nonnegative(),
   correctSignals: z.number().int().nonnegative(),
   hitRatePct: z.number().nullable(),
+  frictionBpsAssumed: z.number().nonnegative().optional(),
+  frictionAdjustedCorrectSignals: z.number().int().nonnegative().optional(),
+  frictionAdjustedHitRatePct: z.number().nullable().optional(),
   recentSignals: z.array(TokenCausalSignalSchema),
   unavailableReason: z.string().optional(),
 });
@@ -800,6 +805,7 @@ export const PredictionLedgerEntrySchema = z.object({
   slUsd: z.number().nullable(),
   receiptSha256: z.string(),
   memoTxSignature: z.string().nullable().optional(),
+  memoCluster: z.enum(['devnet', 'mainnet-beta']).nullable().optional(),
   walletAddress: z.string().nullable().optional(),
   status: PredictionGradeStatusSchema,
   grade4h: PredictionHorizonGradeSchema.nullable(),
@@ -836,6 +842,7 @@ export const RecordPredictionRequestSchema = z.object({
   slUsd: z.number().finite().positive().nullable().optional(),
   receiptSha256: z.string().min(16).max(128).optional(),
   memoTxSignature: z.string().min(32).max(128).optional(),
+  memoCluster: z.enum(['devnet', 'mainnet-beta']).nullable().optional(),
 });
 export type RecordPredictionRequest = z.infer<typeof RecordPredictionRequestSchema>;
 

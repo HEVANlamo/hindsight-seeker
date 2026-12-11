@@ -1,5 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { SeekerConnectError, type StoredAuthorization } from '@solana-mobile/seeker-connect-react-native'
+import { getAddMemoInstruction } from '@solana-program/memo'
+import {
+  type Address,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createTransactionMessage,
+  getTransactionEncoder,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from '@solana/kit'
 import { fireEvent, render, waitFor, within } from '@testing-library/react-native'
 import * as Haptics from 'expo-haptics'
 import {
@@ -779,10 +790,32 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
 
       // Also verify silent cancellation during transaction signing in PreTradeGuardSheet
       // (and that signTransactions cancel NEVER falls back to signAndSendTransactions)
+      const compiledTriggerTx = pipe(
+        createTransactionMessage({ version: 0 }),
+        (msg) => setTransactionMessageFeePayer(SAMPLE_MINTS.SOL as Address, msg),
+        (msg) =>
+          setTransactionMessageLifetimeUsingBlockhash(
+            {
+              blockhash: '11111111111111111111111111111111' as never,
+              lastValidBlockHeight: 999999n,
+            },
+            msg,
+          ),
+        (msg) =>
+          appendTransactionMessageInstructions(
+            [getAddMemoInstruction({ memo: 'Hindsight|cancel-test' })],
+            msg,
+          ),
+        compileTransaction,
+      )
+      const triggerTxB64 = Buffer.from(getTransactionEncoder().encode(compiledTriggerTx)).toString(
+        'base64',
+      )
+
       mocks.seekerRestore.mockResolvedValue({
         accounts: [{ address: SAMPLE_MINTS.SOL, publicKey: new Uint8Array(32), label: 'Seeker' }],
         authToken: 'auth-token',
-        chain: 'solana:devnet',
+        chain: 'solana:mainnet',
         capabilities: {
           supportedTransactionVersions: ['legacy', 0],
           features: [],
@@ -793,9 +826,38 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
         new SeekerConnectError('cancelled', 'Cancelled by user'),
       )
 
-      // Mock Solana RPC getLatestBlockhash for sendDevnetRiskAttestationMemo + sendInstructions
-      fetchSpy.mockImplementation(async () =>
-        new Response(
+      fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/api/trade/trigger/orders')) {
+          return new Response(JSON.stringify({ available: true, orders: [], reason: null }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (url.includes('/api/trade/trigger/create')) {
+          return new Response(
+            JSON.stringify({
+              order: 'CancelTestOrder1111111111111111111111111111',
+              transactionBase64: triggerTxB64,
+              requestId: 'req-cancel-test',
+              makingAmountAtomic: '100000000',
+              takingAmountAtomic: '150000000',
+              targetPriceUsd: 1.5,
+              expiresAtIso: '2026-12-20T00:00:00.000Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.includes('/api/rpc/')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+          if (body.method === 'simulateTransaction') {
+            return new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 10 }, value: { err: null } } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+        }
+        return new Response(
           JSON.stringify({
             jsonrpc: '2.0',
             id: 1,
@@ -808,26 +870,27 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
+        )
+      })
 
       const guardScreen = await renderWithSafeArea(
-        <TapCheckWalletProvider initialCluster="devnet">
+        <TapCheckWalletProvider initialCluster="mainnet-beta">
           <PreTradeGuardSheet
             visible
             mint={SAMPLE_MINTS.JUP}
             symbol="JUP"
             riskScore={88}
+            priceUsd={1.2}
             onClose={vi.fn()}
           />
         </TapCheckWalletProvider>,
       )
 
-      await fireEvent.press(await guardScreen.findByTestId('tab-devnet-memo'))
+      await fireEvent.press(await guardScreen.findByTestId('tab-auto-tp'))
       await waitFor(() => {
-        expect(guardScreen.getByTestId('sign-devnet-memo-button')).toBeTruthy()
+        expect(guardScreen.getByTestId('create-auto-tp-button')).toBeTruthy()
       })
-      await fireEvent.press(guardScreen.getByTestId('sign-devnet-memo-button'))
+      await fireEvent.press(guardScreen.getByTestId('create-auto-tp-button'))
       expect(await guardScreen.findByTestId('wallet-cancelled-notice')).toBeTruthy()
       expect(mocks.seekerSignAndSendTransactions).not.toHaveBeenCalled()
     })

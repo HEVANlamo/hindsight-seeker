@@ -1,5 +1,6 @@
 import {
   SAMPLE_MINTS,
+  buildPredictionReceiptHash,
   isValidSolanaAddress,
   sha256Hex,
   type ConvictionTier,
@@ -19,8 +20,17 @@ import {
   getTokenAudit,
   type CoingeckoServiceOptions,
 } from './coingecko';
+import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
 
-export { sha256Hex };
+export { buildPredictionReceiptHash, sha256Hex };
+
+export type PredictionMemoCluster = 'devnet' | 'mainnet-beta';
+export type StoredPredictionLedgerEntry = PredictionLedgerEntry & {
+  memoCluster?: PredictionMemoCluster | null;
+};
+export type RecordUserPredictionInput = RecordPredictionRequest & {
+  memoCluster?: PredictionMemoCluster | null;
+};
 
 export const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
 export const CORE_TRACKED_MINTS = [
@@ -57,19 +67,30 @@ export interface LockPredictionInput {
   slUsd?: number | null;
   receiptSha256?: string;
   memoTxSignature?: string | null;
+  memoCluster?: PredictionMemoCluster | null;
   walletAddress?: string | null;
 }
 
 export interface TrackRecordOptions extends CoingeckoServiceOptions {
   nowFn?: () => number;
   autoSeedIfEmpty?: boolean;
+  getTokenAuditFn?: typeof getTokenAudit;
   auditFn?: (mint: string, env: Env, opts: CoingeckoServiceOptions) => Promise<TokenAuditResponse>;
   radarFn?: (env: Env, opts: CoingeckoServiceOptions) => Promise<RadarResponse>;
 }
 
-function isValidLedgerEntry(value: unknown): value is PredictionLedgerEntry {
+function resolveAuditFn(opts: TrackRecordOptions) {
+  return opts.getTokenAuditFn ?? opts.auditFn ?? getTokenAudit;
+}
+
+function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntry {
   if (!value || typeof value !== 'object') return false;
-  const e = value as Partial<PredictionLedgerEntry>;
+  const e = value as Partial<StoredPredictionLedgerEntry>;
+  const validCluster =
+    e.memoCluster === undefined ||
+    e.memoCluster === null ||
+    e.memoCluster === 'devnet' ||
+    e.memoCluster === 'mainnet-beta';
   return (
     typeof e.id === 'string' &&
     e.id.length > 0 &&
@@ -79,7 +100,8 @@ function isValidLedgerEntry(value: unknown): value is PredictionLedgerEntry {
     Number.isFinite(Date.parse(e.lockedAt)) &&
     typeof e.entryPriceUsd === 'number' &&
     Number.isFinite(e.entryPriceUsd) &&
-    e.entryPriceUsd > 0
+    e.entryPriceUsd > 0 &&
+    validCluster
   );
 }
 
@@ -111,27 +133,6 @@ async function writeLedger(entries: PredictionLedgerEntry[], kv?: KVNamespace): 
   if (kv) {
     await kv.put(PREDICTIONS_LEDGER_KV_KEY, JSON.stringify(trimmed));
   }
-}
-
-export function buildPredictionReceiptHash(input: {
-  mint: string;
-  lockedAt: string;
-  entryPriceUsd: number;
-  action: EnsembleAction;
-  dropProb4hPct: number;
-  dropProb24hPct: number;
-  upsideProb24hPct: number;
-}): string {
-  const canonical = JSON.stringify({
-    mint: input.mint,
-    lockedAt: input.lockedAt,
-    entryPriceUsd: Number(input.entryPriceUsd.toPrecision(8)),
-    action: input.action,
-    dropProb4hPct: Number(input.dropProb4hPct.toFixed(2)),
-    dropProb24hPct: Number(input.dropProb24hPct.toFixed(2)),
-    upsideProb24hPct: Number(input.upsideProb24hPct.toFixed(2)),
-  });
-  return sha256Hex(canonical);
 }
 
 export async function lockPrediction(
@@ -170,7 +171,14 @@ export async function lockPrediction(
     }
   }
 
-  const entry: PredictionLedgerEntry = {
+  const memoCluster: PredictionMemoCluster | null =
+    entryInput.memoCluster === 'devnet' || entryInput.memoCluster === 'mainnet-beta'
+      ? entryInput.memoCluster
+      : entryInput.memoTxSignature
+        ? 'devnet'
+        : null;
+
+  const entry: StoredPredictionLedgerEntry = {
     id: entryInput.id ?? crypto.randomUUID(),
     mint: entryInput.mint,
     symbol,
@@ -186,6 +194,7 @@ export async function lockPrediction(
     slUsd: entryInput.slUsd ?? null,
     receiptSha256,
     memoTxSignature: entryInput.memoTxSignature ?? null,
+    memoCluster,
     walletAddress: entryInput.walletAddress ?? null,
     status: 'LOCKED',
     grade4h: null,
@@ -359,7 +368,7 @@ export async function lockScheduledPredictions(
   opts: TrackRecordOptions = {},
 ): Promise<{ lockedCount: number; lockedEntries: PredictionLedgerEntry[] }> {
   const nowMs = opts.nowFn?.() ?? Date.now();
-  const auditFn = opts.auditFn ?? getTokenAudit;
+  const auditFn = resolveAuditFn(opts);
   const radarFn = opts.radarFn ?? getSolanaLongTailRadar;
 
   const targetMints: string[] = [...CORE_TRACKED_MINTS];
@@ -484,28 +493,86 @@ export async function getTrackRecord(
   return summarizeTrackRecord(entries, nowMs);
 }
 
+function resolvePositiveFinitePrice(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 export async function recordUserPrediction(
-  req: RecordPredictionRequest,
+  req: RecordUserPredictionInput,
   env: Env,
   opts: TrackRecordOptions = {},
-): Promise<{ ok: true; entry: PredictionLedgerEntry; trackRecord: TrackRecordResponse }> {
+): Promise<{ ok: true; entry: StoredPredictionLedgerEntry; trackRecord: TrackRecordResponse }> {
+  if (!isValidSolanaAddress(req.mint)) {
+    throw new AppError(400, 'INVALID_MINT', 'Invalid Solana mint address');
+  }
+
   const nowMs = opts.nowFn?.() ?? Date.now();
+  const lockedAt = new Date(nowMs).toISOString();
+  const auditFn = resolveAuditFn(opts);
+  const audit = await auditFn(req.mint, env, {
+    spreadLookupFn: computeTokenSpreadVsCoingecko,
+    exitRealityLookupFn: computeExitReality1k,
+    ...opts,
+  });
+
+  const forecast = audit.ensembleForecast;
+  const entryPriceUsd =
+    resolvePositiveFinitePrice(audit.primaryPool?.priceUsd) ??
+    resolvePositiveFinitePrice(audit.token?.priceUsd);
+
+  if (!audit.found || !forecast?.available || entryPriceUsd === null) {
+    throw new AppError(
+      422,
+      'AUDIT_UNAVAILABLE',
+      'Authoritative live token audit and ensemble forecast are unavailable for this mint',
+    );
+  }
+
+  const action = forecast.action;
+  const dropProb4hPct = forecast.dropProb4hPct ?? 50;
+  const dropProb24hPct = forecast.dropProb24hPct ?? 50;
+  const upsideProb24hPct = forecast.upsideProb24hPct ?? 50;
+  const agreementCount = forecast.modelBreakdown?.agreementCount ?? 1;
+  const convictionTier = forecast.modelBreakdown?.convictionTier ?? 'LOW_NO_EDGE';
+  const tp1Usd = forecast.takeProfitZone?.tp1Usd ?? null;
+  const slUsd = forecast.stopLossZone?.slUsd ?? null;
+  const symbol = audit.token?.symbol?.trim() || req.symbol?.trim() || req.mint.slice(0, 6);
+
+  const receiptSha256 = buildPredictionReceiptHash({
+    mint: req.mint,
+    lockedAt,
+    entryPriceUsd,
+    action,
+    dropProb4hPct,
+    dropProb24hPct,
+    upsideProb24hPct,
+  });
+
+  const memoCluster: PredictionMemoCluster | null =
+    req.memoCluster === 'devnet' || req.memoCluster === 'mainnet-beta'
+      ? req.memoCluster
+      : req.memoTxSignature
+        ? 'devnet'
+        : null;
+
   const entry = await lockPrediction(
     {
       mint: req.mint,
-      symbol: req.symbol,
+      symbol,
+      lockedAt,
       walletAddress: req.walletAddress ?? null,
-      entryPriceUsd: req.entryPriceUsd,
-      action: req.action,
-      dropProb4hPct: req.dropProb4hPct,
-      dropProb24hPct: req.dropProb24hPct,
-      upsideProb24hPct: req.upsideProb24hPct,
-      agreementCount: req.agreementCount,
-      convictionTier: req.convictionTier,
-      tp1Usd: req.tp1Usd ?? null,
-      slUsd: req.slUsd ?? null,
-      receiptSha256: req.receiptSha256,
+      entryPriceUsd,
+      action,
+      dropProb4hPct,
+      dropProb24hPct,
+      upsideProb24hPct,
+      agreementCount,
+      convictionTier,
+      tp1Usd,
+      slUsd,
+      receiptSha256,
       memoTxSignature: req.memoTxSignature ?? null,
+      memoCluster,
     },
     env,
     opts,

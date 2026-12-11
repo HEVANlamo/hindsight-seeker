@@ -83,7 +83,7 @@ export function estimateExitForAmountUsd(input: EstimateExitInput): ExitEstimate
     const estimatedLossUsd = Number(Math.max(0, rawLoss).toFixed(2));
     const rawImpact =
       exit1k.exitSlippagePct !== null && Number.isFinite(exit1k.exitSlippagePct)
-        ? Math.abs(exit1k.exitSlippagePct)
+        ? Math.max(0, exit1k.exitSlippagePct)
         : ((1000 - estimatedReceiveUsd) / 1000) * 100;
     const estimatedImpactPct = Number(Math.min(100, Math.max(0, rawImpact)).toFixed(2));
 
@@ -104,7 +104,7 @@ export function estimateExitForAmountUsd(input: EstimateExitInput): ExitEstimate
   } else {
     baseImpactPct =
       exit1k.exitSlippagePct !== null && Number.isFinite(exit1k.exitSlippagePct)
-        ? Math.abs(exit1k.exitSlippagePct)
+        ? Math.max(0, exit1k.exitSlippagePct)
         : Math.max(0, ((1000 - exit1k.exit1kUsd) / 1000) * 100);
   }
 

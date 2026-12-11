@@ -2,6 +2,7 @@ import {
   RISK_THRESHOLDS,
   SAMPLE_MINTS,
   isValidSolanaAddress,
+  sha256Hex,
   type TokenAuditResponse,
 } from '@tapcheck/shared';
 import { AppError, resolveCoingeckoMode, type Env } from '../types';
@@ -63,6 +64,7 @@ const memAlertsByWallet = new Map<string, ProxyAlertRule[]>();
 const memAlertIndex = new Map<string, string>();
 const memPushTokensByWallet = new Map<string, string>();
 const memActiveWallets = new Set<string>();
+const memAlertAuthHashes = new Map<string, string>();
 
 export interface AlertEvaluationOptions extends CoingeckoServiceOptions {
   nowFn?: () => number;
@@ -83,10 +85,74 @@ export function clearAlertsMemoryStore(): void {
   memAlertIndex.clear();
   memPushTokensByWallet.clear();
   memActiveWallets.clear();
+  memAlertAuthHashes.clear();
 }
 
 function pushTokenKey(walletAddress: string): string {
   return `push_token:${walletAddress}`;
+}
+
+function alertAuthKey(walletAddress: string): string {
+  return `alert_auth:${walletAddress}`;
+}
+
+function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function readAlertAuthHash(walletAddress: string, kv?: KVNamespace): Promise<string | null> {
+  if (kv) {
+    const val = await kv.get(alertAuthKey(walletAddress)).catch(() => null);
+    if (typeof val === 'string' && /^[0-9a-f]{64}$/i.test(val.trim())) {
+      const normalized = val.trim().toLowerCase();
+      memAlertAuthHashes.set(walletAddress, normalized);
+      return normalized;
+    }
+    return null;
+  }
+  const mem = memAlertAuthHashes.get(walletAddress);
+  return mem && /^[0-9a-f]{64}$/i.test(mem) ? mem : null;
+}
+
+async function writeAlertAuthHash(
+  walletAddress: string,
+  authHash: string,
+  kv?: KVNamespace,
+): Promise<void> {
+  const normalized = authHash.trim().toLowerCase();
+  memAlertAuthHashes.set(walletAddress, normalized);
+  if (!kv) return;
+  await kv.put(alertAuthKey(walletAddress), normalized);
+}
+
+async function verifyOrBindAlertBucketAuth(
+  walletAddress: string,
+  authToken: string | undefined,
+  env: Env,
+  mode: 'read_or_delete' | 'write',
+): Promise<void> {
+  const trimmedToken = typeof authToken === 'string' ? authToken.trim() : '';
+  const storedHash = await readAlertAuthHash(walletAddress, env.TAPCHECK_KV);
+
+  if (storedHash) {
+    if (!trimmedToken) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Missing X-Alert-Token for protected alert bucket');
+    }
+    const providedHash = sha256Hex(trimmedToken);
+    if (!constantTimeEqualHex(providedHash, storedHash)) {
+      throw new AppError(403, 'FORBIDDEN', 'Invalid X-Alert-Token for alert bucket');
+    }
+    return;
+  }
+
+  if (mode === 'write' && trimmedToken.length > 0) {
+    await writeAlertAuthHash(walletAddress, sha256Hex(trimmedToken), env.TAPCHECK_KV);
+  }
 }
 
 export const VALID_ALERT_METRICS = new Set<ProxyAlertMetric>([
@@ -205,6 +271,7 @@ export async function registerPushToken(
   walletAddress: string,
   expoPushToken: string,
   env: Env,
+  authToken?: string,
 ): Promise<{ ok: true; walletAddress: string; expoPushToken: string; updatedAt: string }> {
   const trimmedWallet = walletAddress.trim();
   if (!isValidSolanaAddress(trimmedWallet)) {
@@ -215,6 +282,8 @@ export async function registerPushToken(
   if (!trimmedToken || trimmedToken.length > 200) {
     throw new AppError(400, 'INVALID_PUSH_TOKEN', 'Expo push token must be between 1 and 200 characters');
   }
+
+  await verifyOrBindAlertBucketAuth(trimmedWallet, authToken, env, 'write');
 
   memPushTokensByWallet.set(trimmedWallet, trimmedToken);
   if (env.TAPCHECK_KV) {
@@ -237,10 +306,13 @@ export async function registerPushToken(
 export async function listWalletAlerts(
   walletAddress: string,
   env: Env,
+  authToken?: string,
 ): Promise<ProxyAlertsListResponse> {
   if (!isValidSolanaAddress(walletAddress)) {
     throw new AppError(400, 'INVALID_ADDRESS', 'Invalid Solana wallet address');
   }
+
+  await verifyOrBindAlertBucketAuth(walletAddress, authToken, env, 'read_or_delete');
 
   const [tier, rules] = await Promise.all([
     getWalletEntitlementTier(walletAddress, env),
@@ -258,7 +330,14 @@ export async function listWalletAlerts(
 export async function createWalletAlert(
   req: ProxyCreateAlertRequest,
   env: Env,
+  authToken?: string,
 ): Promise<{ rule: ProxyAlertRule; list: ProxyAlertsListResponse }> {
+  if (!isValidSolanaAddress(req.walletAddress)) {
+    throw new AppError(400, 'INVALID_ADDRESS', 'Invalid Solana wallet address');
+  }
+
+  await verifyOrBindAlertBucketAuth(req.walletAddress, authToken, env, 'write');
+
   const [tier, existing] = await Promise.all([
     getWalletEntitlementTier(req.walletAddress, env),
     readWalletAlerts(req.walletAddress, env.TAPCHECK_KV),
@@ -299,7 +378,7 @@ export async function createWalletAlert(
   await addActiveWallet(req.walletAddress, env.TAPCHECK_KV);
 
   if (typeof req.expoPushToken === 'string' && req.expoPushToken.trim().length > 0) {
-    await registerPushToken(req.walletAddress, req.expoPushToken, env);
+    await registerPushToken(req.walletAddress, req.expoPushToken, env, authToken);
   }
 
   return {
@@ -317,24 +396,32 @@ export async function deleteWalletAlert(
   alertId: string,
   walletParam: string | undefined,
   env: Env,
+  authToken?: string,
 ): Promise<{ deleted: true; id: string; walletAddress: string }> {
-  let walletAddress = walletParam?.trim();
+  const requestedWallet = walletParam?.trim();
 
-  if (walletAddress && !isValidSolanaAddress(walletAddress)) {
+  if (requestedWallet && !isValidSolanaAddress(requestedWallet)) {
     throw new AppError(400, 'INVALID_ADDRESS', 'Invalid Solana wallet address');
   }
 
-  if (!walletAddress) {
-    walletAddress = memAlertIndex.get(alertId);
-    if (!walletAddress && env.TAPCHECK_KV) {
-      const idxWallet = await env.TAPCHECK_KV.get(`alert_index:${alertId}`).catch(() => null);
-      if (idxWallet) walletAddress = idxWallet;
-    }
+  let ownerWallet = env.TAPCHECK_KV
+    ? await env.TAPCHECK_KV.get(`alert_index:${alertId}`).catch(() => null)
+    : memAlertIndex.get(alertId) ?? null;
+
+  if (!ownerWallet && !env.TAPCHECK_KV) {
+    ownerWallet = memAlertIndex.get(alertId) ?? null;
   }
 
+  if (ownerWallet && requestedWallet && ownerWallet !== requestedWallet) {
+    throw new AppError(403, 'FORBIDDEN', 'Alert rule does not belong to this wallet');
+  }
+
+  const walletAddress = ownerWallet ?? requestedWallet;
   if (!walletAddress) {
     throw new AppError(404, 'ALERT_NOT_FOUND', 'Alert rule not found');
   }
+
+  await verifyOrBindAlertBucketAuth(walletAddress, authToken, env, 'read_or_delete');
 
   const existing = await readWalletAlerts(walletAddress, env.TAPCHECK_KV);
   const filtered = existing.filter((r) => r.id !== alertId);
@@ -475,7 +562,7 @@ export async function fetchBatchSpotPrices(
       const res = await fetchJsonWithBackoff<Record<string, { usd?: number }>>(
         `${cfg.standardBase}/simple/token_price/solana?contract_addresses=${chunk.join(',')}&vs_currencies=usd`,
         cfg.standardHeaders,
-        { fetchFn, sleepFn, randomFn },
+        { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs },
       );
       if (res.ok && res.data && typeof res.data === 'object') {
         for (const mint of chunk) {

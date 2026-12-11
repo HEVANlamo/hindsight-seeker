@@ -358,5 +358,13 @@ describe('estimateExitForAmountUsd', () => {
     expect(withInfLiq).toEqual(withNullLiq);
     expect(withNegLiq.available).toBe(true);
     expect(withNegLiq.estimatedImpactPct!).toBeGreaterThan(exact1k.estimatedImpactPct!);
+
+    // Negative exitSlippagePct clamps to 0% instead of Math.abs()
+    const negSlipWithUnder1k = estimateExitForAmountUsd({
+      amountUsd: 1000,
+      exit1k: makeExitReality({ exit1kUsd: 999, exitSlippagePct: -3.5, exitLossUsd: 1 }),
+      poolLiquidityUsd: 200_000,
+    });
+    expect(negSlipWithUnder1k.estimatedImpactPct).toBe(0);
   });
 });

@@ -1,5 +1,13 @@
+import { AppConfig } from '@/constants/app-config'
 import { ApiError, getDefaultProxyUrl } from '@/src/services/apiClient'
-import { decodeBase64TransactionBytes, getSolscanTxUrl } from '@/src/services/solanaTx'
+import {
+  confirmSignature,
+  decodeBase64TransactionBytes,
+  getSolscanTxUrl,
+  type SolanaTxRpc,
+  verifyAndSimulateTransactionBytes,
+} from '@/src/services/solanaTx'
+import { createSolanaRpc } from '@solana/kit'
 import { SAMPLE_MINTS, type SolanaCluster } from '@tapcheck/shared'
 
 export type TriggerOrderExpiryPreset = '24h' | '7d' | '30d'
@@ -60,6 +68,8 @@ export interface TriggerExecutionResult {
   targetPriceUsd: number | null
   expiresAtIso: string
   cluster: 'mainnet-beta'
+  confirmationStatus: 'confirmed' | 'pending'
+  statusMessage?: string
 }
 
 export interface CancelTriggerExecutionResult {
@@ -67,6 +77,8 @@ export interface CancelTriggerExecutionResult {
   explorerUrl: string
   order: string
   cluster: 'mainnet-beta'
+  confirmationStatus: 'confirmed' | 'pending'
+  statusMessage?: string
 }
 
 export interface TriggerServiceOptions {
@@ -318,15 +330,65 @@ export async function requestCancelTriggerOrder(
   )
 }
 
+const DEFAULT_TRIGGER_POLL_INTERVAL_MS = 1000
+const DEFAULT_TRIGGER_MAX_POLLS = 15
+
+async function confirmTriggerOrderSignature(params: {
+  signature: string
+  rpc: SolanaTxRpc
+  pollIntervalMs?: number
+  maxPolls?: number
+  onChainErrorMessage: string
+}): Promise<{ confirmationStatus: 'confirmed' | 'pending'; statusMessage?: string }> {
+  let lastValidBlockHeight = BigInt(Number.MAX_SAFE_INTEGER)
+  try {
+    const latest = await params.rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()
+    if (latest?.value?.lastValidBlockHeight !== undefined) {
+      lastValidBlockHeight = BigInt(latest.value.lastValidBlockHeight)
+    }
+  } catch {
+    // Fall back to bounded poll count if getLatestBlockhash is transiently unavailable
+  }
+
+  try {
+    await confirmSignature({
+      signature: params.signature,
+      lastValidBlockHeight,
+      rpc: params.rpc,
+      pollIntervalMs: params.pollIntervalMs ?? DEFAULT_TRIGGER_POLL_INTERVAL_MS,
+      maxPolls: params.maxPolls ?? DEFAULT_TRIGGER_MAX_POLLS,
+    })
+    return { confirmationStatus: 'confirmed' }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '')
+    if (/failed on chain/i.test(msg)) {
+      throw new Error(params.onChainErrorMessage)
+    }
+    if (/timed out|not confirmed before/i.test(msg)) {
+      return {
+        confirmationStatus: 'pending',
+        statusMessage: 'Submitted — verify on Solscan',
+      }
+    }
+    throw err
+  }
+}
+
 export interface CreateAndSignTriggerOrderParams extends CreateTriggerOrderPayload, TriggerServiceOptions {
   signAndSendTransactionBytes: (
     txBytes: Uint8Array,
     options?: { targetCluster?: SolanaCluster; minContextSlot?: bigint },
   ) => Promise<string>
+  rpc?: SolanaTxRpc
+  pollIntervalMs?: number
+  maxPolls?: number
 }
 
 export async function createAndSignTriggerOrder({
   signAndSendTransactionBytes,
+  rpc,
+  pollIntervalMs,
+  maxPolls,
   baseUrl,
   fetchFn,
   timeoutMs,
@@ -350,9 +412,23 @@ export async function createAndSignTriggerOrder({
       message: 'Jupiter could not build this limit order right now. Please retry.',
     })
   }
+  const targetRpc = rpc ?? createSolanaRpc(AppConfig.getRpcUrl('mainnet-beta'))
   const txBytes = decodeBase64TransactionBytes(created.transactionBase64)
+  await verifyAndSimulateTransactionBytes({
+    txBytes,
+    expectedFeePayer: payload.maker,
+    rpc: targetRpc,
+    txBase64: created.transactionBase64,
+  })
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster: 'mainnet-beta',
+  })
+  const confirmation = await confirmTriggerOrderSignature({
+    signature,
+    rpc: targetRpc,
+    pollIntervalMs,
+    maxPolls,
+    onChainErrorMessage: 'Limit order failed on chain. Check your balance and try again.',
   })
 
   return {
@@ -362,6 +438,7 @@ export async function createAndSignTriggerOrder({
     targetPriceUsd: created.targetPriceUsd,
     expiresAtIso: created.expiresAtIso,
     cluster: 'mainnet-beta',
+    ...confirmation,
   }
 }
 
@@ -372,12 +449,18 @@ export interface CancelAndSignTriggerOrderParams extends TriggerServiceOptions {
     txBytes: Uint8Array,
     options?: { targetCluster?: SolanaCluster; minContextSlot?: bigint },
   ) => Promise<string>
+  rpc?: SolanaTxRpc
+  pollIntervalMs?: number
+  maxPolls?: number
 }
 
 export async function cancelAndSignTriggerOrder({
   maker,
   order,
   signAndSendTransactionBytes,
+  rpc,
+  pollIntervalMs,
+  maxPolls,
   baseUrl,
   fetchFn,
   timeoutMs,
@@ -394,9 +477,23 @@ export async function cancelAndSignTriggerOrder({
       message: 'Jupiter could not build the cancel transaction right now. Please retry.',
     })
   }
+  const targetRpc = rpc ?? createSolanaRpc(AppConfig.getRpcUrl('mainnet-beta'))
   const txBytes = decodeBase64TransactionBytes(cancelled.transactionBase64)
+  await verifyAndSimulateTransactionBytes({
+    txBytes,
+    expectedFeePayer: maker,
+    rpc: targetRpc,
+    txBase64: cancelled.transactionBase64,
+  })
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster: 'mainnet-beta',
+  })
+  const confirmation = await confirmTriggerOrderSignature({
+    signature,
+    rpc: targetRpc,
+    pollIntervalMs,
+    maxPolls,
+    onChainErrorMessage: 'Cancel transaction failed on chain. Check Solscan and try again.',
   })
 
   return {
@@ -404,5 +501,6 @@ export async function cancelAndSignTriggerOrder({
     explorerUrl: getSolscanTxUrl(signature, 'mainnet-beta'),
     order: cancelled.order,
     cluster: 'mainnet-beta',
+    ...confirmation,
   }
 }

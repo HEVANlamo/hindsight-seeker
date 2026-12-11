@@ -9,13 +9,13 @@ export interface TopNavProps {
 
 const NAV_LINKS = [
   { label: 'Check', hash: '#live-sell-check' },
-  { label: 'Portfolio', hash: '#portfolio-triage' },
+  { label: 'Check a Wallet', hash: '#portfolio-triage' },
   { label: 'Track Record', hash: '#track-record' },
-  { label: 'Proof', hash: '#architecture' },
 ] as const;
 
 export function TopNav({ currentPath, onNavigate }: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const apkUrl = mediaManifest.apkDownloadUrl.trim();
 
   useEffect(() => {
     setMobileOpen(false);
@@ -87,17 +87,21 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           ))}
         </nav>
 
-        <div className="hidden items-center md:flex">
-          <a
-            href={mediaManifest.apkDownloadUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 rounded-full bg-[#007AFF] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#0062CC]"
-          >
-            <Download className="h-4 w-4" aria-hidden="true" />
-            <span>Download APK</span>
-          </a>
-        </div>
+        {apkUrl ? (
+          <div className="hidden items-center md:flex">
+            <a
+              href={apkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 rounded-full bg-[#007AFF] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#0062CC]"
+            >
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>Download APK</span>
+            </a>
+          </div>
+        ) : (
+          <div className="hidden md:block" aria-hidden="true" />
+        )}
 
         <button
           type="button"
@@ -128,17 +132,19 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
             ))}
           </nav>
 
-          <div className="mt-3 border-t border-[#DCE5F2] pt-3">
-            <a
-              href={mediaManifest.apkDownloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#007AFF] px-4 py-2.5 text-sm font-semibold text-white"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Download APK ({mediaManifest.appVersion})</span>
-            </a>
-          </div>
+          {apkUrl && (
+            <div className="mt-3 border-t border-[#DCE5F2] pt-3">
+              <a
+                href={apkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#007AFF] px-4 py-2.5 text-sm font-semibold text-white"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Download APK ({mediaManifest.appVersion})</span>
+              </a>
+            </div>
+          )}
         </div>
       )}
     </header>

@@ -52,6 +52,7 @@ import { fetchSolscanWhaleVelocity } from './solscan';
 export const CG_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 export const CG_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 export const GECKOTERMINAL_BASE = 'https://api.geckoterminal.com/api/v2';
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 5500;
 
 const RETRY_DELAYS_MS = [300, 900, 2100] as const;
 const MAX_RETRY_DELAY_MS = 3000;
@@ -61,6 +62,7 @@ export interface CoingeckoServiceOptions {
   sleepFn?: (ms: number) => Promise<void>;
   randomFn?: () => number;
   nowFn?: () => number;
+  timeoutMs?: number;
   spreadLookupFn?: (
     mint: string,
     coingeckoPriceUsd: number | null,
@@ -120,13 +122,26 @@ export interface HttpResult<T> {
 export async function fetchJsonWithBackoff<T>(
   url: string,
   headers: Record<string, string>,
-  opts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>,
+  opts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>> & {
+    timeoutMs?: number;
+  },
 ): Promise<HttpResult<T>> {
   const callFetch = opts.fetchFn;
   const callSleep = opts.sleepFn;
   const callRandom = opts.randomFn;
+  const timeoutMs = Math.max(1, opts.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    const canUseAbortTimeout =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function';
+    const fallbackController = canUseAbortTimeout ? null : new AbortController();
+    const signal = canUseAbortTimeout
+      ? AbortSignal.timeout(timeoutMs)
+      : fallbackController?.signal;
+    const fallbackTimer = fallbackController
+      ? globalThis.setTimeout(() => fallbackController.abort(), timeoutMs)
+      : null;
+
     let response: Response;
     try {
       response = await callFetch(url, {
@@ -136,9 +151,16 @@ export async function fetchJsonWithBackoff<T>(
           'User-Agent': 'Hindsight-Proxy/5.0',
           ...headers,
         },
+        ...(signal ? { signal } : {}),
       });
     } catch (err) {
-      if (attempt < RETRY_DELAYS_MS.length) {
+      if (fallbackTimer !== null) {
+        globalThis.clearTimeout(fallbackTimer);
+      }
+      const isTimeoutAbort =
+        Boolean(signal?.aborted) ||
+        (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'));
+      if (!isTimeoutAbort && attempt < RETRY_DELAYS_MS.length) {
         const base = RETRY_DELAYS_MS[attempt];
         const jitter = 0.85 + callRandom() * 0.3;
         await callSleep(Math.min(MAX_RETRY_DELAY_MS, Math.round(base * jitter)));
@@ -149,6 +171,10 @@ export async function fetchJsonWithBackoff<T>(
         'UPSTREAM_UNREACHABLE',
         `CoinGecko/GeckoTerminal request failed: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+
+    if (fallbackTimer !== null) {
+      globalThis.clearTimeout(fallbackTimer);
     }
 
     if (response.status === 429) {
@@ -475,6 +501,7 @@ export async function getCoinGeckoTokenMarketSnapshot(
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
   const mode = resolveCoingeckoMode(env);
   const cfg = getRequestConfig(mode, env.COINGECKO_API_KEY);
   const cacheKey = `cg_snapshot:${mode}:${mint}`;
@@ -491,7 +518,7 @@ export async function getCoinGeckoTokenMarketSnapshot(
     const tokenRes = await fetchJsonWithBackoff<any>(
       `${cfg.onchainBase}/networks/solana/tokens/${mint}`,
       cfg.onchainHeaders,
-      { fetchFn, sleepFn, randomFn },
+      httpOpts,
     );
 
     if (tokenRes.ok && tokenRes.data?.data?.attributes) {
@@ -513,7 +540,7 @@ export async function getCoinGeckoTokenMarketSnapshot(
       const simpleRes = await fetchJsonWithBackoff<Record<string, { usd?: number }>>(
         `${cfg.standardBase}/simple/token_price/solana?contract_addresses=${mint}&vs_currencies=usd`,
         cfg.standardHeaders,
-        { fetchFn, sleepFn, randomFn },
+        httpOpts,
       );
       if (simpleRes.ok && simpleRes.data?.[mint]?.usd !== undefined) {
         priceUsd = toFiniteNumber(simpleRes.data[mint].usd);
@@ -539,7 +566,9 @@ export async function getCoinGeckoTokenMarketSnapshot(
   return snapshot;
 }
 
-type HttpOptions = Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>;
+type HttpOptions = Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>> & {
+  timeoutMs?: number;
+};
 type RequestConfig = ReturnType<typeof getRequestConfig>;
 
 function parseOhlcvCandles(data: unknown): OhlcvCandle[] {
@@ -774,7 +803,7 @@ export async function getMarketRegime(
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
-  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
 
   const fetchSolHourly = async (): Promise<OhlcvCandle[]> => {
     try {
@@ -971,68 +1000,69 @@ export async function getTokenAudit(
     throw new AppError(400, 'INVALID_MINT', 'Invalid Solana mint address');
   }
 
+  const nowMs = opts.nowFn?.() ?? Date.now();
   const mode = resolveCoingeckoMode(env);
   const cfg = getRequestConfig(mode, env.COINGECKO_API_KEY);
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
-  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
 
   const cacheKey = `token_audit:v7:${mode}:${mint}`;
-  const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV);
+  const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
   if (cachedAudit) {
     return { ...cachedAudit, cached: true };
   }
 
-  const infoCacheKey = `token_info:${mode}:${mint}`;
-  const cachedInfo = await cacheGet<any>(infoCacheKey, env.TAPCHECK_KV);
+  try {
+    const infoCacheKey = `token_info:${mode}:${mint}`;
+    const cachedInfo = await cacheGet<any>(infoCacheKey, env.TAPCHECK_KV, nowMs);
 
-  const [tokenRes, infoRes, rpcStatus] = await Promise.all([
-    fetchJsonWithBackoff<any>(
-      `${cfg.onchainBase}/networks/solana/tokens/${mint}?include=top_pools`,
-      cfg.onchainHeaders,
-      httpOpts,
-    ),
-    cachedInfo
-      ? Promise.resolve<HttpResult<any>>({ ok: true, status: 200, data: cachedInfo })
-      : fetchJsonWithBackoff<any>(
-          `${cfg.onchainBase}/networks/solana/tokens/${mint}/info`,
-          cfg.onchainHeaders,
-          httpOpts,
-        ).catch((err) => {
-          if (err instanceof RateLimitError) {
-            return { ok: false, status: 429, data: null } as HttpResult<any>;
-          }
-          throw err;
-        }),
-    getMintOnchainStatus(mint, env, fetchFn).catch(() => null),
-  ]);
+    const [tokenRes, infoRes, rpcStatus] = await Promise.all([
+      fetchJsonWithBackoff<any>(
+        `${cfg.onchainBase}/networks/solana/tokens/${mint}?include=top_pools`,
+        cfg.onchainHeaders,
+        httpOpts,
+      ),
+      cachedInfo
+        ? Promise.resolve<HttpResult<any>>({ ok: true, status: 200, data: cachedInfo })
+        : fetchJsonWithBackoff<any>(
+            `${cfg.onchainBase}/networks/solana/tokens/${mint}/info`,
+            cfg.onchainHeaders,
+            httpOpts,
+          ).catch((err) => {
+            if (err instanceof RateLimitError) {
+              return { ok: false, status: 429, data: null } as HttpResult<any>;
+            }
+            throw err;
+          }),
+      getMintOnchainStatus(mint, env, fetchFn).catch(() => null),
+    ]);
 
-  if (infoRes.ok && infoRes.data && !cachedInfo) {
-    await cacheSet(infoCacheKey, infoRes.data, CACHE_TTLS.TOKEN_INFO_SEC, env.TAPCHECK_KV);
-  }
-
-  let rawPools: any[] = Array.isArray(tokenRes.data?.included)
-    ? tokenRes.data.included.filter((item: any) => item?.type === 'pool')
-    : [];
-
-  if (rawPools.length === 0) {
-    const poolsRes = await fetchJsonWithBackoff<any>(
-      `${cfg.onchainBase}/networks/solana/tokens/${mint}/pools?page=1`,
-      cfg.onchainHeaders,
-      httpOpts,
-    ).catch((err) => {
-      if (err instanceof RateLimitError && tokenRes.ok && tokenRes.data?.data) {
-        return { ok: false, status: 429, data: null } as HttpResult<any>;
-      }
-      throw err;
-    });
-    if (Array.isArray(poolsRes.data?.data)) {
-      rawPools = poolsRes.data.data;
+    if (infoRes.ok && infoRes.data && !cachedInfo) {
+      await cacheSet(infoCacheKey, infoRes.data, CACHE_TTLS.TOKEN_INFO_SEC, env.TAPCHECK_KV, nowMs);
     }
-  }
-  const nowMs = Date.now();
-  const pools: PoolSummary[] = rawPools
+
+    let rawPools: any[] = Array.isArray(tokenRes.data?.included)
+      ? tokenRes.data.included.filter((item: any) => item?.type === 'pool')
+      : [];
+
+    if (rawPools.length === 0) {
+      const poolsRes = await fetchJsonWithBackoff<any>(
+        `${cfg.onchainBase}/networks/solana/tokens/${mint}/pools?page=1`,
+        cfg.onchainHeaders,
+        httpOpts,
+      ).catch((err) => {
+        if (err instanceof RateLimitError && tokenRes.ok && tokenRes.data?.data) {
+          return { ok: false, status: 429, data: null } as HttpResult<any>;
+        }
+        throw err;
+      });
+      if (Array.isArray(poolsRes.data?.data)) {
+        rawPools = poolsRes.data.data;
+      }
+    }
+    const pools: PoolSummary[] = rawPools
     .map((p) => mapPoolSummary(p, mint, nowMs))
     .filter((p): p is PoolSummary => p !== null)
     .sort((a, b) => (b.reserveUsd ?? -1) - (a.reserveUsd ?? -1));
@@ -1517,21 +1547,40 @@ export async function getTokenAudit(
     warnings,
   };
 
-  await cacheSet(cacheKey, audit, CACHE_TTLS.TOKEN_AUDIT_SEC, env.TAPCHECK_KV, nowMs);
-  if (tokenMeta && (tokenMeta.priceUsd !== null || tokenMeta.decimals !== null)) {
-    await cacheSet(
-      `cg_snapshot:${mode}:${mint}`,
-      {
-        priceUsd: tokenMeta.priceUsd,
-        decimals: tokenMeta.decimals,
-        symbol: tokenMeta.symbol,
-      },
-      CACHE_TTLS.TOKEN_AUDIT_SEC,
-      env.TAPCHECK_KV,
-      nowMs,
-    );
+    await cacheSetWithStale(cacheKey, audit, CACHE_TTLS.TOKEN_AUDIT_SEC, env.TAPCHECK_KV, nowMs);
+    if (tokenMeta && (tokenMeta.priceUsd !== null || tokenMeta.decimals !== null)) {
+      await cacheSet(
+        `cg_snapshot:${mode}:${mint}`,
+        {
+          priceUsd: tokenMeta.priceUsd,
+          decimals: tokenMeta.decimals,
+          symbol: tokenMeta.symbol,
+        },
+        CACHE_TTLS.TOKEN_AUDIT_SEC,
+        env.TAPCHECK_KV,
+        nowMs,
+      );
+    }
+    return audit;
+  } catch (err) {
+    if (err instanceof AppError && (err.status === 400 || err.status === 404)) {
+      throw err;
+    }
+    const stale = await cacheGetStale<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
+    if (stale) {
+      return {
+        ...stale,
+        cached: true,
+        warnings: stale.warnings.some((w) => w.startsWith('STALE_CACHE_FALLBACK'))
+          ? stale.warnings
+          : [
+              ...stale.warnings,
+              'STALE_CACHE_FALLBACK: Serving cached audit after upstream timeout/error',
+            ],
+      };
+    }
+    throw err;
   }
-  return audit;
 }
 
 export async function getWalletShield(
@@ -1548,7 +1597,7 @@ export async function getWalletShield(
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
-  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
 
   const cacheKey = `wallet_shield:${mode}:${walletAddress}`;
   const cached = await cacheGet<WalletShieldResponse>(cacheKey, env.TAPCHECK_KV);
@@ -1900,17 +1949,17 @@ export async function getSolanaLongTailRadar(
   env: Env,
   opts: CoingeckoServiceOptions = {},
 ): Promise<RadarResponse> {
-  const cached = await cacheGet<RadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV);
+  const nowMs = opts.nowFn?.() ?? Date.now();
+  const cached = await cacheGet<RadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
   if (cached) {
     return cached;
   }
 
-  const nowMs = Date.now();
   const mode = resolveCoingeckoMode(env);
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
-  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
 
   const proTrendingUrl = `${CG_PRO_BASE}/onchain/networks/solana/trending_pools?include=base_token&duration=24h`;
   const proNewUrl = `${CG_PRO_BASE}/onchain/networks/solana/new_pools?include=base_token`;
@@ -2010,6 +2059,10 @@ export async function getSolanaLongTailRadar(
 
   const items = [...trendingItems, ...newItems].slice(0, RADAR_TOTAL_LIMIT);
   if (items.length === 0) {
+    const stale = await cacheGetStale<RadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
+    if (stale) {
+      return stale;
+    }
     return {
       updatedAt: new Date(nowMs).toISOString(),
       source: 'fallback',
@@ -2030,7 +2083,13 @@ export async function getSolanaLongTailRadar(
   };
 
   if (result.source !== 'fallback') {
-    await cacheSet(RADAR_CACHE_KEY, result, CACHE_TTLS.RADAR_SOLANA_SEC, env.TAPCHECK_KV, nowMs);
+    await cacheSetWithStale(
+      RADAR_CACHE_KEY,
+      result,
+      CACHE_TTLS.RADAR_SOLANA_SEC,
+      env.TAPCHECK_KV,
+      nowMs,
+    );
   }
 
   return result;
@@ -2152,7 +2211,7 @@ export async function searchSolanaTokens(
     throw new AppError(400, 'INVALID_QUERY', 'Query parameter "q" must not be empty');
   }
 
-  const nowMs = Date.now();
+  const nowMs = opts.nowFn?.() ?? Date.now();
   const mode = resolveCoingeckoMode(env);
   const cfg = getRequestConfig(mode, env.COINGECKO_API_KEY);
   const cacheKey = `token_search:v1:${mode}:${q.toLowerCase()}`;
@@ -2165,7 +2224,7 @@ export async function searchSolanaTokens(
   const fetchFn = opts.fetchFn ?? defaultFetch;
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const randomFn = opts.randomFn ?? defaultRandom;
-  const httpOpts = { fetchFn, sleepFn, randomFn };
+  const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
   const encodedQuery = encodeURIComponent(q);
 
   try {

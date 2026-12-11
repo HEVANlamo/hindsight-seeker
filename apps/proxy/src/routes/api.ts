@@ -230,6 +230,21 @@ function buildModelPipelineSummary(purgeGapHours: number) {
   };
 }
 
+function extractAlertAuthToken(headerGetter: (name: string) => string | undefined): string | undefined {
+  const alertToken = headerGetter('X-Alert-Token')?.trim();
+  if (alertToken) {
+    return alertToken;
+  }
+  const authHeader = headerGetter('Authorization')?.trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (bearer.length > 0) {
+      return bearer;
+    }
+  }
+  return undefined;
+}
+
 export function createApiRouter(deps: RouteDependencies = {}) {
   const api = new Hono<{ Bindings: Env }>();
 
@@ -413,12 +428,15 @@ export function createApiRouter(deps: RouteDependencies = {}) {
   api.post('/api/actions/sell/:mint', async (c) => {
     const mint = c.req.param('mint').trim();
     const raw = await parseJsonBody(c.req.raw);
+    const confirmWarnRaw = (c.req.query('confirmWarn') ?? '').trim().toLowerCase();
+    const confirmWarn = confirmWarnRaw === '1' || confirmWarnRaw === 'true';
     const result = await buildSellActionTransaction(
       {
         mint,
         body: raw,
         pct: c.req.query('pct'),
         output: c.req.query('output'),
+        confirmWarn,
       },
       c.env ?? ({} as Env),
       {
@@ -479,7 +497,8 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     if (!wallet) {
       throw new AppError(400, 'MISSING_WALLET', 'Query parameter "wallet" is required');
     }
-    const list = await listWalletAlerts(wallet, c.env ?? ({} as Env));
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const list = await listWalletAlerts(wallet, c.env ?? ({} as Env), authToken);
     return c.json(list, 200);
   });
 
@@ -491,14 +510,16 @@ export function createApiRouter(deps: RouteDependencies = {}) {
         issues: parsed.error.issues,
       });
     }
-    const created = await createWalletAlert(parsed.data, c.env ?? ({} as Env));
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const created = await createWalletAlert(parsed.data, c.env ?? ({} as Env), authToken);
     return c.json(created, 201);
   });
 
   api.delete('/api/alerts/:id', async (c) => {
     const id = c.req.param('id').trim();
     const wallet = c.req.query('wallet');
-    const deleted = await deleteWalletAlert(id, wallet, c.env ?? ({} as Env));
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const deleted = await deleteWalletAlert(id, wallet, c.env ?? ({} as Env), authToken);
     return c.json(deleted, 200);
   });
 
@@ -510,10 +531,12 @@ export function createApiRouter(deps: RouteDependencies = {}) {
         issues: parsed.error.issues,
       });
     }
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
     const result = await registerPushToken(
       parsed.data.walletAddress,
       parsed.data.expoPushToken,
       c.env ?? ({} as Env),
+      authToken,
     );
     return c.json(result, 200);
   });
@@ -535,10 +558,36 @@ export function createApiRouter(deps: RouteDependencies = {}) {
         issues: parsed.error.issues,
       });
     }
-    const result = await recordUserPrediction(parsed.data, c.env ?? ({} as Env), {
-      ...deps.coingeckoOpts,
-      ...deps.trackRecordOpts,
-    });
+    const rawCluster =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>).memoCluster
+        : undefined;
+    let memoCluster: 'devnet' | 'mainnet-beta' | null | undefined;
+    if (rawCluster !== undefined) {
+      if (rawCluster === null || rawCluster === 'devnet' || rawCluster === 'mainnet-beta') {
+        memoCluster = rawCluster;
+      } else {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid prediction record payload', {
+          issues: [
+            {
+              path: ['memoCluster'],
+              message: 'memoCluster must be "devnet" or "mainnet-beta"',
+            },
+          ],
+        });
+      }
+    }
+    const result = await recordUserPrediction(
+      {
+        ...parsed.data,
+        ...(memoCluster !== undefined ? { memoCluster } : {}),
+      },
+      c.env ?? ({} as Env),
+      {
+        ...deps.coingeckoOpts,
+        ...deps.trackRecordOpts,
+      },
+    );
     return c.json(result, 201);
   });
 

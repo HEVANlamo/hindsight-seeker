@@ -1397,4 +1397,112 @@ describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
     expect(noTxnAudit.dexFlow?.available).toBe(false);
     expect(noTxnAudit.dexFlow?.unavailableReason).toBe('RATE_LIMITED');
   });
+
+  it('aborts stalled CoinGecko upstreams at timeoutMs and falls back to stale cache', async () => {
+    const kv = createMockKv();
+    let nowMs = 1_800_000_000_000;
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+      SOLANA_MAINNET_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    };
+
+    const { fetchFn: seedFetch } = buildCoinGeckoMockFetch({ mode: 'pro' });
+    const seededSearchFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/search/pools')) {
+        return jsonResponse({
+          data: [
+            {
+              id: 'solana_pool_jup_seed',
+              type: 'pool',
+              attributes: {
+                name: 'JUP / USDC',
+                base_token_price_usd: '0.20',
+                reserve_in_usd: '1500000',
+              },
+              relationships: {
+                base_token: { data: { id: `solana_${SAMPLE_MINTS.JUP}` } },
+              },
+            },
+          ],
+        });
+      }
+      return seedFetch(input, init);
+    };
+
+    const firstAudit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn: seededSearchFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(firstAudit.cached).toBe(false);
+    expect(firstAudit.token?.symbol).toBe('JUP');
+
+    const firstSearch = await searchSolanaTokens('jup', env, {
+      fetchFn: seededSearchFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+    });
+    expect(firstSearch.stale).toBeUndefined();
+    expect(firstSearch.items).toHaveLength(1);
+
+    // Advance past fresh TTLs (45s audit, 300s search) while still within 3600s stale TTL
+    nowMs += 400_000;
+
+    let observedAbortSignals = 0;
+    const stalledFetch: typeof fetch = async (_input, init) => {
+      if (init?.signal) {
+        observedAbortSignals += 1;
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error('Missing abort signal'));
+          return;
+        }
+        if (signal.aborted) {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => {
+            const abortErr = new Error('The operation was aborted due to timeout');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          },
+          { once: true },
+        );
+      });
+    };
+
+    const startAuditMs = Date.now();
+    const staleAudit = await getTokenAudit(SAMPLE_MINTS.JUP, env, {
+      fetchFn: stalledFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+      timeoutMs: 30,
+    });
+    expect(Date.now() - startAuditMs).toBeLessThan(1000);
+    expect(observedAbortSignals).toBeGreaterThan(0);
+    expect(staleAudit.cached).toBe(true);
+    expect(staleAudit.token?.symbol).toBe('JUP');
+    expect(staleAudit.warnings.some((w) => w.startsWith('STALE_CACHE_FALLBACK'))).toBe(true);
+
+    const startSearchMs = Date.now();
+    const staleSearch = await searchSolanaTokens('jup', env, {
+      fetchFn: stalledFetch,
+      sleepFn: async () => undefined,
+      nowFn: () => nowMs,
+      timeoutMs: 30,
+    });
+    expect(Date.now() - startSearchMs).toBeLessThan(1000);
+    expect(staleSearch.stale).toBe(true);
+    expect(staleSearch.items).toHaveLength(1);
+    expect(staleSearch.items[0].mint).toBe(SAMPLE_MINTS.JUP);
+  });
 });
