@@ -64,14 +64,23 @@ export interface ExitLadderPlan {
 }
 
 function round2(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0
+  }
   return Math.round(value * 100) / 100
 }
 
 function round1(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0
+  }
   return Math.round(value * 10) / 10
 }
 
 function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return min
+  }
   return Math.max(min, Math.min(max, value))
 }
 
@@ -102,15 +111,15 @@ export function estimateSlippagePct(
   let prevSlip = 0
 
   if (s1 !== null) {
-    prevSlip = Math.max(prevSlip, s1)
+    prevSlip = Math.min(85, Math.max(prevSlip, s1))
     anchors.push({ size: 1000, slip: prevSlip })
   }
   if (s5 !== null) {
-    prevSlip = Math.max(prevSlip, s5)
+    prevSlip = Math.min(85, Math.max(prevSlip, s5))
     anchors.push({ size: 5000, slip: prevSlip })
   }
   if (s25 !== null) {
-    prevSlip = Math.max(prevSlip, s25)
+    prevSlip = Math.min(85, Math.max(prevSlip, s25))
     anchors.push({ size: 25000, slip: prevSlip })
   }
 
@@ -146,7 +155,10 @@ function allocatePercentages(
     return [80, 15, 5]
   }
 
-  const drop24 = forecast?.dropProb24hPct ?? 50
+  const rawDrop24 = forecast?.dropProb24hPct
+  const drop24 =
+    typeof rawDrop24 === 'number' && Number.isFinite(rawDrop24) ? rawDrop24 : 50
+  const safePnl = Number.isFinite(unrealizedPnlPct) ? unrealizedPnlPct : 0
   const action = forecast?.action ?? 'WAIT_NO_EDGE'
 
   if (inProfit && initialsRecoverySellPct !== null) {
@@ -172,13 +184,16 @@ function allocatePercentages(
   if (action === 'TAKE_PROFIT' || action === 'SCALE_OUT' || drop24 >= 50) {
     return [30, 40, 30]
   }
-  if (unrealizedPnlPct <= -5) {
+  if (safePnl <= -5) {
     return [0, 60, 40]
   }
   return [10, 50, 40]
 }
 
 function formatWholeUsd(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '$0'
+  }
   return `$${Math.round(value).toLocaleString('en-US')}`
 }
 
@@ -196,8 +211,9 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
   const safePositionUsd =
     Number.isFinite(input.positionUsd) && input.positionUsd > 0 ? round2(input.positionUsd) : 0
 
-  const unrealizedPnlPct =
-    safeCurrent > 0 && safeEntry > 0 ? round1(((safeCurrent - safeEntry) / safeEntry) * 100) : 0
+  const rawPnl =
+    safeCurrent > 0 && safeEntry > 0 ? ((safeCurrent - safeEntry) / safeEntry) * 100 : 0
+  const unrealizedPnlPct = Number.isFinite(rawPnl) ? round1(rawPnl) : 0
   const inProfit = safeCurrent > 0 && safeEntry > 0 && safeCurrent > safeEntry * 1.15
 
   let initialsRecoverySellPct: number | null = null
@@ -218,15 +234,23 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
   const rawSl = forecast?.stopLossZone?.slUsd
 
   const tp1Price =
-    typeof rawTp1 === 'number' && Number.isFinite(rawTp1) && rawTp1 > safeCurrent
-      ? rawTp1
-      : safeCurrent * 1.08
+    safeCurrent > 0
+      ? typeof rawTp1 === 'number' && Number.isFinite(rawTp1) && rawTp1 > safeCurrent
+        ? rawTp1
+        : safeCurrent * 1.08
+      : 0
   const tp2Price =
-    typeof rawTp2 === 'number' && Number.isFinite(rawTp2) && rawTp2 > tp1Price
-      ? rawTp2
-      : tp1Price * 1.12
+    safeCurrent > 0
+      ? typeof rawTp2 === 'number' && Number.isFinite(rawTp2) && rawTp2 > tp1Price
+        ? rawTp2
+        : tp1Price * 1.12
+      : 0
   let stopPrice =
-    typeof rawSl === 'number' && Number.isFinite(rawSl) && rawSl > 0 ? rawSl : safeCurrent * 0.9
+    safeCurrent > 0
+      ? typeof rawSl === 'number' && Number.isFinite(rawSl) && rawSl > 0 && rawSl < safeCurrent
+        ? rawSl
+        : safeCurrent * 0.9
+      : 0
 
   if (!forecast?.safetyCapApplied && safeCurrent > 0 && safeEntry > 0) {
     if (unrealizedPnlPct >= 100) {
@@ -259,7 +283,19 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
   ]
 
   const tranches: ExitLadderTranche[] = trancheDefs.map((def) => {
-    const multiplier = safeCurrent > 0 && def.priceUsd > 0 ? def.priceUsd / safeCurrent : 1
+    if (safePositionUsd <= 0 || safeCurrent <= 0) {
+      return {
+        id: def.id,
+        label: def.label,
+        sellPct: def.sellPct,
+        priceUsd: def.priceUsd,
+        grossUsd: 0,
+        slippagePct: 0,
+        slippageCostUsd: 0,
+        netUsd: 0,
+      }
+    }
+    const multiplier = def.priceUsd > 0 ? def.priceUsd / safeCurrent : 1
     const grossUsd = round2(safePositionUsd * (def.sellPct / 100) * multiplier)
     const slippagePct = grossUsd > 0 ? estimateSlippagePct(grossUsd, input.exitReality) : 0
     const slippageCostUsd = round2(grossUsd * (slippagePct / 100))
@@ -280,10 +316,13 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
   const totalSlippageCostUsd = round2(tranches.reduce((acc, t) => acc + t.slippageCostUsd, 0))
   const totalNetUsd = round2(tranches.reduce((acc, t) => acc + t.netUsd, 0))
 
-  const stopMultiplier = safeCurrent > 0 && stopPrice > 0 ? stopPrice / safeCurrent : 1
-  const stopGrossUsd = round2(safePositionUsd * stopMultiplier)
+  const stopGrossUsd =
+    safePositionUsd > 0 && safeCurrent > 0 && stopPrice > 0
+      ? round2(safePositionUsd * (stopPrice / safeCurrent))
+      : 0
   const stopSlippagePct = stopGrossUsd > 0 ? estimateSlippagePct(stopGrossUsd, input.exitReality) : 0
-  const stopNetUsd = round2(Math.max(0, stopGrossUsd * (1 - stopSlippagePct / 100)))
+  const stopNetUsd =
+    stopGrossUsd > 0 ? round2(Math.max(0, stopGrossUsd * (1 - stopSlippagePct / 100))) : 0
 
   const s1 = input.exitReality?.available
     ? readAbsSlippage(input.exitReality.exit1kSlippagePct ?? input.exitReality.exitSlippagePct)
@@ -292,7 +331,8 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
     ? readAbsSlippage(input.exitReality.exit5kSlippagePct)
     : null
   const hasSlippageCliff = s1 !== null && s5 !== null && s1 > 0 && s5 >= s1 * 2
-  const singleShotSlippagePct = estimateSlippagePct(safePositionUsd, input.exitReality)
+  const singleShotSlippagePct =
+    safePositionUsd > 0 ? estimateSlippagePct(safePositionUsd, input.exitReality) : 0
   const clipRecommended =
     safePositionUsd > 0 && (hasSlippageCliff || singleShotSlippagePct >= 2)
 
@@ -333,7 +373,9 @@ export function computeExitLadderPlan(input: ExitPlanInput): ExitLadderPlan {
     }
   }
 
-  const drop24 = forecast?.dropProb24hPct ?? null
+  const rawDrop24Alert = forecast?.dropProb24hPct
+  const drop24 =
+    typeof rawDrop24Alert === 'number' && Number.isFinite(rawDrop24Alert) ? rawDrop24Alert : null
   const roundTripActive = unrealizedPnlPct >= 30 && drop24 !== null && drop24 >= 45
   const roundTripSeverity = roundTripActive
     ? drop24 >= 65 || forecast?.safetyCapApplied

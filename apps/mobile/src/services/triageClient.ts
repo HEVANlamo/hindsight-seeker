@@ -47,6 +47,65 @@ export interface FetchWalletTriageOptions {
   baseUrl?: string
   fetchFn?: typeof fetch
   timeoutMs?: number
+  signal?: AbortSignal
+}
+
+/**
+ * Typed error raised by portfolio triage requests with HTTP status and timeout metadata.
+ */
+export class TriageApiError extends Error {
+  status?: number
+  code?: string
+  isTimeout?: boolean
+
+  constructor(
+    message: string,
+    opts: { status?: number; code?: string; isTimeout?: boolean; cause?: unknown } = {},
+  ) {
+    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined)
+    this.name = 'TriageApiError'
+    this.status = opts.status
+    this.code = opts.code
+    this.isTimeout = opts.isTimeout
+  }
+}
+
+/**
+ * Returns true when an error represents an intentional AbortController cancellation.
+ */
+export function isTriageAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
+
+/**
+ * Maps triage API or network errors to concise, user-friendly copy.
+ */
+export function formatTriageErrorMessage(err: unknown, targetInput?: string): string {
+  const rawMsg = err instanceof Error ? err.message : ''
+  const isSkrTarget = Boolean(targetInput?.trim().toLowerCase().endsWith('.skr'))
+
+  if (
+    isSkrTarget &&
+    ((err instanceof TriageApiError &&
+      (err.status === 404 || err.code === 'SKR_DOMAIN_NOT_FOUND')) ||
+      /unregistered|not found|unable to resolve.*\.skr|\b404\b/i.test(rawMsg))
+  ) {
+    return 'Domain not found — check spelling or paste a Solana wallet address.'
+  }
+
+  if (err instanceof TriageApiError && err.status === 400) {
+    return 'Enter a valid Solana wallet address or .skr domain.'
+  }
+
+  if (err instanceof TriageApiError && err.status === 429) {
+    return 'Portfolio scanner is busy right now. Try again in a moment.'
+  }
+
+  if (err instanceof TriageApiError && err.isTimeout) {
+    return 'Portfolio scan timed out. Please retry.'
+  }
+
+  return rawMsg || 'Unable to scan wallet holdings.'
 }
 
 const URGENCY_RANK: Record<TriageUrgency, number> = {
@@ -303,15 +362,36 @@ export async function fetchWalletTriage(
 ): Promise<WalletTriageResult> {
   const trimmed = walletOrSkr.trim()
   if (!trimmed) {
-    throw new Error('Enter a Solana wallet address or .skr domain.')
+    throw new TriageApiError('Enter a Solana wallet address or .skr domain.', {
+      status: 400,
+      code: 'INVALID_WALLET',
+    })
+  }
+
+  if (options.signal?.aborted) {
+    throw Object.assign(new Error('Portfolio scan cancelled.'), { name: 'AbortError' })
   }
 
   const baseUrl = (options.baseUrl?.trim() || getDefaultProxyUrl()).replace(/\/+$/, '')
   const fetchFn: typeof fetch = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init))
-  const timeoutMs = options.timeoutMs ?? 15_000
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : 15_000
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  const onExternalAbort = () => {
+    controller.abort()
+  }
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true })
 
   let response: Response
   try {
@@ -324,15 +404,26 @@ export async function fetchWalletTriage(
       },
     )
   } catch (err) {
-    const isTimeout = err instanceof Error && err.name === 'AbortError'
-    throw new Error(
+    if (options.signal?.aborted && !timedOut) {
+      throw Object.assign(new Error('Portfolio scan cancelled.'), {
+        name: 'AbortError',
+        cause: err,
+      })
+    }
+    const isTimeout = timedOut || (err instanceof Error && err.name === 'AbortError')
+    throw new TriageApiError(
       isTimeout
         ? 'Portfolio scan timed out. Please retry.'
         : 'Unable to reach Hindsight server for portfolio scan.',
-      { cause: err },
+      {
+        code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
+        isTimeout,
+        cause: err,
+      },
     )
   } finally {
     clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
   }
 
   const text = await response.text().catch(() => '')
@@ -348,15 +439,16 @@ export async function fetchWalletTriage(
   if (!response.ok) {
     const record =
       parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+    const code = typeof record?.error === 'string' ? record.error : undefined
     const serverMsg =
       typeof record?.message === 'string' && record.message.trim().length > 0
         ? record.message.trim()
         : `Portfolio triage failed (HTTP ${response.status})`
-    throw new Error(serverMsg)
+    throw new TriageApiError(serverMsg, { status: response.status, code })
   }
 
   if (!parsed || typeof parsed !== 'object') {
-    throw new Error('Invalid portfolio triage response.')
+    throw new TriageApiError('Invalid portfolio triage response.')
   }
 
   return normalizeTriageResponse(parsed, trimmed)

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  EnsembleExitForecastSchema,
+  OhlcvCandleSchema,
   PositionPlanSchema,
   SAMPLE_MINTS,
   extractEnsembleFeatures,
@@ -826,5 +828,179 @@ describe('exitEnsemble pure TS engine', () => {
       }
       expect(positionPlan(f, 2.0, 1.5).plainSummary).not.toMatch(bannedCopyPattern);
     }
+  });
+
+  it('handles degenerate inputs (empty/flat candles, NaN/Infinity volumes, zero/NaN liquidity, extreme ratios) without NaN leaks', () => {
+    const emptyRes = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: 0.00000187,
+      candlesHourly: [],
+    });
+    expect(emptyRes.available).toBe(false);
+    expect(EnsembleExitForecastSchema.parse(emptyRes)).toBeTruthy();
+
+    // Flat candles (high === low === open === close) at ultra-small memecoin price + NaN/Infinity/negative volumes
+    const baseTs = 1733500800;
+    const flatDegenerateCandles: OhlcvCandle[] = Array.from({ length: 60 }, (_, i) => ({
+      timestamp: baseTs + i * 3600,
+      open: 0.0000000023,
+      high: 0.0000000023,
+      low: 0.0000000023,
+      close: 0.0000000023,
+      volume: i % 3 === 0 ? Number.NaN : i % 3 === 1 ? Number.POSITIVE_INFINITY : -500,
+    }));
+
+    const flatFeats = extractEnsembleFeatures({
+      candlesHourly: flatDegenerateCandles,
+      dexFlow: {
+        available: true,
+        crossPoolLiquidityUsd: Number.NaN,
+        buys5m: null,
+        sells5m: null,
+        buys1h: Number.NaN,
+        sells1h: 5,
+        buys6h: null,
+        sells6h: null,
+        buys24h: null,
+        sells24h: null,
+        buySellRatio5m: null,
+        buySellRatio1h: null,
+        buySellRatio6h: null,
+        buySellRatio24h: null,
+        sellAccel5mVs1h: Number.POSITIVE_INFINITY,
+        paidBoostCount: 0,
+        paidPromotionFlag: false,
+      },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: null,
+        exitSlippagePct: Number.NaN,
+        exitLossUsd: null,
+        priceImpactPct: null,
+        exit5kSlippagePct: 5,
+        liquidityCliffRatio: Number.NaN,
+      },
+    });
+    expect(flatFeats).not.toBeNull();
+    for (const v of flatFeats!.lgbmFeats) {
+      expect(Number.isFinite(v)).toBe(true);
+    }
+    for (const row of flatFeats!.seq) {
+      for (const v of row) {
+        expect(Number.isFinite(v)).toBe(true);
+      }
+    }
+
+    const flatForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: 0.0000000023,
+      candlesHourly: flatDegenerateCandles,
+      liquidityUsd: 0,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.BONK,
+        rugScore: Number.NaN,
+        rugScoreNormalized: Number.NaN,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: false,
+        topRiskFlags: [],
+      },
+    });
+    expect(flatForecast.available).toBe(true);
+    expect(flatForecast.safetyCapApplied).toBe(true);
+    expect(EnsembleExitForecastSchema.parse(flatForecast)).toBeTruthy();
+
+    // NaN liquidityUsd must fall through to finite dexFlow liquidityUsd
+    const nanLiqForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 1.0,
+      candlesHourly: makeHourlySeries(60, 1.0, 0.001),
+      liquidityUsd: Number.NaN,
+      dexFlow: {
+        available: true,
+        crossPoolLiquidityUsd: 5_000_000,
+        buys5m: null,
+        sells5m: null,
+        buys1h: 10,
+        sells1h: 10,
+        buys6h: null,
+        sells6h: null,
+        buys24h: null,
+        sells24h: null,
+        buySellRatio5m: null,
+        buySellRatio1h: 0.5,
+        buySellRatio6h: null,
+        buySellRatio24h: null,
+        sellAccel5mVs1h: 0,
+        paidBoostCount: 0,
+        paidPromotionFlag: false,
+      },
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 100,
+        rugScoreNormalized: 0.05,
+        lpLockedPct: 1,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: false,
+        topRiskFlags: [],
+      },
+    });
+    expect(nanLiqForecast.safetyCapApplied).toBe(false);
+
+    // Direct inference with NaN features & empty analog bank stays finite
+    const fixture = makeFixtureArtifacts();
+    fixture.analog.states = [];
+    const infOut = inferEnsembleFromFeatures(
+      {
+        seq: flatFeats!.seq.map((r) => r.map(() => Number.NaN)),
+        tab: flatFeats!.tab.map(() => Number.NaN),
+        lgbmFeats: flatFeats!.lgbmFeats.map(() => Number.NaN),
+      },
+      fixture,
+    );
+    expect(Number.isFinite(infOut.stackedDrop24h)).toBe(true);
+    expect(Number.isFinite(infOut.tpPct)).toBe(true);
+    expect(Number.isFinite(infOut.slPct)).toBe(true);
+
+    // positionPlan extreme ratios and corrupt forecast fields
+    const corruptForecast = {
+      ...flatForecast,
+      dropProb24hPct: Number.NaN,
+      takeProfitZone: { tp1Usd: 1, tp2Usd: 1, tp1Pct: Number.NaN, tp2Pct: -5 },
+      stopLossZone: { slUsd: 1, slPct: 120 },
+    };
+    const extremePlan = positionPlan(corruptForecast, 100, 1e-320);
+    expect(PositionPlanSchema.parse(extremePlan)).toBeTruthy();
+    expect(Number.isFinite(extremePlan.unrealizedPnlPct)).toBe(true);
+    expect(extremePlan.slUsd!).toBeGreaterThan(0);
+    expect(extremePlan.slUsd!).toBeLessThan(100);
+
+    // Corrupt timestamp in runTokenCausalProof must not throw RangeError
+    const corruptTsCandles = makeHourlySeries(80, 1.0, 0.002);
+    corruptTsCandles[48].timestamp = 1e20;
+    expect(() =>
+      runTokenCausalProof(corruptTsCandles, { artifacts: makeFixtureArtifacts() }),
+    ).not.toThrow();
+
+    // Schemas reject Infinity / NaN
+    expect(
+      OhlcvCandleSchema.safeParse({
+        timestamp: 1733500800,
+        open: 1,
+        high: 1,
+        low: 1,
+        close: 1,
+        volume: Number.POSITIVE_INFINITY,
+      }).success,
+    ).toBe(false);
   });
 });

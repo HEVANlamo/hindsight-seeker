@@ -8,7 +8,7 @@ export interface SiteFooterProps {
 export function SiteFooter({ onNavigate }: SiteFooterProps) {
   return (
     <footer className="border-t border-[#E2E8F0] bg-white">
-      <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 sm:px-6 md:flex-row md:items-center md:justify-between lg:px-8">
+      <div className="mx-auto flex max-w-6xl flex-col gap-5 px-4 py-8 sm:px-6 md:flex-row md:items-center md:justify-between lg:px-8">
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2.5">
             <img

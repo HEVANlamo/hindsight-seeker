@@ -482,7 +482,7 @@ export async function syncAlarmsToWidget(
     overallStatus: 'SAFE',
     exitBadge: 'SET TARGET',
     activeTargetPriceUsd: primaryRule.metric === 'price_usd' ? primaryRule.threshold : null,
-    activeTargetCondition: primaryRule.condition,
+    activeTargetCondition: primaryRule.metric === 'price_usd' ? primaryRule.condition : null,
     activeAlertsCount: rules.length,
     updatedAt: nowIso,
   })

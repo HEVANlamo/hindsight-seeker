@@ -27,6 +27,8 @@ If a judge or trader asks *"How does the AI actually decide when to sell?"*, her
    - **The Historian (Analog k-NN)** finds the **100 most similar past setups** in our database and checks what actually happened to price 4 hours and 24 hours later.
 3. **Finally, we turn odds into a plain action.** When downside risk clearly outweighs upside (or RugCheck detects contract/liquidity danger), Hindsight recommends **`Sell`** or **`Trim`** with an exact **`Stop`** and **`Target`**. When upside clearly leads, it recommends **`Hold`**. When neither side has an edge, it says **`Wait`** instead of guessing.
 
+On screen, the primary Web and Mobile view surfaces only this 2-second profit decision (`Sell / Trim / Hold / Wait`, `Target` / `Stop`, and real Jupiter net cash), while the underlying specialist votes, Top-100 historical analogs, and model checks stay one tap away via progressive disclosure for traders and judges who want the full proof.
+
 ---
 
 ## 2. What Inputs Go In (`x1, x2, x3, ...`)?

@@ -1,4 +1,4 @@
-import { Download, Github, Menu, X } from 'lucide-react';
+import { Download, Menu, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { mediaManifest } from '../config/mediaManifest';
 
@@ -7,15 +7,11 @@ export interface TopNavProps {
   onNavigate: (path: string, hash?: string) => void;
 }
 
-const APP_VERSION_LABEL = 'v5.0.0';
-
 const NAV_LINKS = [
-  { label: 'Live Check', hash: '#live-sell-check' },
-  { label: 'Portfolio Radar', hash: '#portfolio-triage' },
+  { label: 'Check', hash: '#live-sell-check' },
+  { label: 'Portfolio', hash: '#portfolio-triage' },
   { label: 'Track Record', hash: '#track-record' },
-  { label: 'Mobile App', hash: '#inside' },
-  { label: 'Demo', hash: '#demo' },
-  { label: 'How It Works', hash: '#architecture' },
+  { label: 'Proof', hash: '#architecture' },
 ] as const;
 
 export function TopNav({ currentPath, onNavigate }: TopNavProps) {
@@ -75,7 +71,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           </span>
         </a>
 
-        <nav aria-label="Primary" className="hidden items-center gap-6 md:flex">
+        <nav aria-label="Primary" className="hidden items-center gap-7 md:flex">
           {NAV_LINKS.map((link) => (
             <a
               key={link.hash}
@@ -91,16 +87,7 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
           ))}
         </nav>
 
-        <div className="hidden items-center gap-2.5 md:flex">
-          <a
-            href={mediaManifest.githubRepoUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3.5 py-2 text-sm font-medium text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
-          >
-            <Github className="h-4 w-4 text-[#475569]" aria-hidden="true" />
-            <span>GitHub</span>
-          </a>
+        <div className="hidden items-center md:flex">
           <a
             href={mediaManifest.apkDownloadUrl}
             target="_blank"
@@ -141,24 +128,15 @@ export function TopNav({ currentPath, onNavigate }: TopNavProps) {
             ))}
           </nav>
 
-          <div className="mt-3 flex flex-col gap-2.5 border-t border-[#DCE5F2] pt-3">
+          <div className="mt-3 border-t border-[#DCE5F2] pt-3">
             <a
               href={mediaManifest.apkDownloadUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center justify-center gap-2 rounded-full bg-[#007AFF] px-4 py-2.5 text-sm font-semibold text-white"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#007AFF] px-4 py-2.5 text-sm font-semibold text-white"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Download APK ({APP_VERSION_LABEL})</span>
-            </a>
-            <a
-              href={mediaManifest.githubRepoUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center justify-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-4 py-2.5 text-sm font-medium text-[#0B1220]"
-            >
-              <Github className="h-4 w-4 text-[#475569]" aria-hidden="true" />
-              <span>GitHub</span>
+              <span>Download APK ({mediaManifest.appVersion})</span>
             </a>
           </div>
         </div>

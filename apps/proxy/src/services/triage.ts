@@ -62,6 +62,7 @@ export interface WalletTriageResponse {
 export interface TriageServiceOptions extends CoingeckoServiceOptions {
   resolveSkrDomainFn?: SkrCustomResolverFn;
   nowFn?: () => number;
+  auditTimeoutMs?: number;
   getWalletShieldFn?: typeof getWalletShield;
   getTokenAuditFn?: typeof getTokenAudit;
   getWalletSplHoldingsFn?: typeof getWalletSplHoldingsRpc;
@@ -72,7 +73,8 @@ export interface TriageServiceOptions extends CoingeckoServiceOptions {
 const TRIAGE_CACHE_TTL_SEC = 60;
 const DUST_VALUE_USD_THRESHOLD = 5;
 const MAX_TRIAGE_HOLDINGS = 6;
-const AUDIT_CONCURRENCY = 3;
+const AUDIT_CONCURRENCY = 6;
+const DEFAULT_AUDIT_TIMEOUT_MS = 6500;
 
 const STABLE_MINTS = new Set<string>([SAMPLE_MINTS.USDC, SAMPLE_MINTS.USDT]);
 const STABLE_SYMBOLS = new Set<string>(['USDC', 'USDT']);
@@ -96,6 +98,56 @@ interface CandidateHolding {
 
 function roundUsd(value: number): number {
   return Number(value.toFixed(2));
+}
+
+function resolveLivePriceUsd(...prices: Array<number | null | undefined>): number | null {
+  let sawZero = false;
+  for (const p of prices) {
+    if (typeof p === 'number' && Number.isFinite(p)) {
+      if (p > 0) return p;
+      if (p === 0) sawZero = true;
+    }
+  }
+  return sawZero ? 0 : null;
+}
+
+function resolveHoldingRawValueUsd(
+  candidate: CandidateHolding,
+  audit: TokenAuditResponse,
+): { priceUsd: number | null; rawValueUsd: number | null } {
+  const priceUsd = resolveLivePriceUsd(
+    candidate.priceUsd,
+    audit.token?.priceUsd,
+    audit.primaryPool?.priceUsd,
+  );
+  let rawValueUsd: number | null = null;
+  if (candidate.valueUsd !== null && Number.isFinite(candidate.valueUsd) && candidate.valueUsd > 0) {
+    rawValueUsd = candidate.valueUsd;
+  } else if (priceUsd !== null) {
+    rawValueUsd = candidate.amount * priceUsd;
+  } else if (candidate.valueUsd !== null && Number.isFinite(candidate.valueUsd)) {
+    rawValueUsd = candidate.valueUsd;
+  }
+  return { priceUsd, rawValueUsd };
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return promise;
+  }
+  // Prevent unhandled rejection if the underlying promise rejects after timeout
+  promise.catch(() => undefined);
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = globalThis.setTimeout(() => {
+      reject(new Error(`Audit timed out after ${timeoutMs}ms for ${label}`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+    }
+  });
 }
 
 function mapActionToLabel(action: EnsembleAction | null | undefined): string {
@@ -137,13 +189,8 @@ function classifyHolding(
   const symbol = audit.token?.symbol?.trim() || candidate.symbol?.trim() || candidate.mint.slice(0, 6);
   const name = audit.token?.name ?? candidate.name ?? null;
   const imageUrl = audit.token?.imageUrl ?? candidate.imageUrl ?? null;
-  const priceUsd = candidate.priceUsd ?? audit.token?.priceUsd ?? audit.primaryPool?.priceUsd ?? null;
-  const valueUsd =
-    candidate.valueUsd !== null
-      ? roundUsd(candidate.valueUsd)
-      : priceUsd !== null && priceUsd > 0
-        ? roundUsd(candidate.amount * priceUsd)
-        : null;
+  const { priceUsd, rawValueUsd } = resolveHoldingRawValueUsd(candidate, audit);
+  const valueUsd = rawValueUsd !== null ? roundUsd(rawValueUsd) : null;
 
   const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null;
   const dropProb4hPct = forecast?.dropProb4hPct ?? null;
@@ -481,17 +528,22 @@ export async function getWalletTriage(
   });
 
   const selected = filtered.slice(0, MAX_TRIAGE_HOLDINGS);
+  const auditTimeoutMs = opts.auditTimeoutMs ?? DEFAULT_AUDIT_TIMEOUT_MS;
   const holdings: PortfolioTriageHolding[] = [];
 
   for (let i = 0; i < selected.length; i += AUDIT_CONCURRENCY) {
     const chunk = selected.slice(i, i + AUDIT_CONCURRENCY);
     const settled = await Promise.allSettled(
       chunk.map((candidate) =>
-        getAuditFn(candidate.mint, env, {
-          spreadLookupFn: computeTokenSpreadVsCoingecko,
-          exitRealityLookupFn: computeExitReality1k,
-          ...opts,
-        }),
+        withTimeout(
+          getAuditFn(candidate.mint, env, {
+            spreadLookupFn: computeTokenSpreadVsCoingecko,
+            exitRealityLookupFn: computeExitReality1k,
+            ...opts,
+          }),
+          auditTimeoutMs,
+          candidate.symbol ?? candidate.mint,
+        ),
       ),
     );
 
@@ -499,11 +551,25 @@ export async function getWalletTriage(
       const candidate = chunk[j];
       const res = settled[j];
       if (res.status === 'fulfilled') {
-        holdings.push(classifyHolding(candidate, res.value));
+        const audit = res.value;
+        if (isStableHolding(candidate.mint, audit.token?.symbol ?? candidate.symbol)) {
+          continue;
+        }
+        const { rawValueUsd } = resolveHoldingRawValueUsd(candidate, audit);
+        if (
+          (rawValueUsd !== null && rawValueUsd < DUST_VALUE_USD_THRESHOLD) ||
+          (!audit.found && rawValueUsd === null)
+        ) {
+          continue;
+        }
+        holdings.push(classifyHolding(candidate, audit));
       } else {
         const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
         warnings.push(`AUDIT_PARTIAL_FAILURE (${candidate.symbol ?? candidate.mint}): ${msg}`);
-        holdings.push(buildDegradedHolding(candidate));
+        const degraded = buildDegradedHolding(candidate);
+        if (degraded.valueUsd === null || degraded.valueUsd >= DUST_VALUE_USD_THRESHOLD) {
+          holdings.push(degraded);
+        }
       }
     }
   }

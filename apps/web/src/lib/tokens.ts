@@ -24,16 +24,16 @@ export const FEATURED_SOLANA_COINS: readonly FeaturedSolanaCoin[] = [
     category: 'DEX Aggregator',
   },
   {
-    symbol: 'WIF',
-    name: 'dogwifhat',
-    mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
-    category: 'Solana Meme',
-  },
-  {
     symbol: 'BONK',
     name: 'Bonk',
     mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
     category: 'Community Token',
+  },
+  {
+    symbol: 'WIF',
+    name: 'dogwifhat',
+    mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',
+    category: 'Solana Meme',
   },
   {
     symbol: 'cbBTC',
@@ -75,7 +75,7 @@ export function formatUsd(value: number | null | undefined): string {
   }
   if (abs >= 1e-10) {
     const leadingZeros = Math.max(0, -Math.floor(Math.log10(abs)) - 1);
-    const decimals = Math.min(12, leadingZeros + 4);
+    const decimals = Math.min(13, leadingZeros + 4);
     return `${sign}$${abs.toFixed(decimals)}`;
   }
   return `${sign}$${abs.toExponential(2)}`;
@@ -106,8 +106,9 @@ export function formatPct(value: number | null | undefined, includePlus = true):
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return '--';
   }
-  const sign = includePlus && value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(2)}%`;
+  const normalized = Math.abs(value) < 0.005 ? 0 : value;
+  const sign = includePlus && normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(2)}%`;
 }
 
 export function roundTargetPrice(price: number): number {
@@ -121,6 +122,28 @@ export function roundTargetPrice(price: number): number {
     return Number(price.toFixed(4));
   }
   return Number(price.toPrecision(4));
+}
+
+/**
+ * Formats a positive price as a plain decimal string (avoiding scientific notation for tiny memecoins).
+ */
+export function formatDecimalInput(price: number | null | undefined): string {
+  if (price === null || price === undefined || !Number.isFinite(price) || price <= 0) {
+    return '';
+  }
+  const rounded = roundTargetPrice(price);
+  if (rounded >= 100) {
+    return rounded.toFixed(2);
+  }
+  if (rounded >= 1) {
+    return rounded.toFixed(4);
+  }
+  if (rounded >= 1e-10) {
+    const leadingZeros = Math.max(0, -Math.floor(Math.log10(rounded)) - 1);
+    const decimals = Math.min(13, leadingZeros + 4);
+    return rounded.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+  }
+  return String(rounded);
 }
 
 export function formatUpdatedTime(iso: string | null | undefined): string {

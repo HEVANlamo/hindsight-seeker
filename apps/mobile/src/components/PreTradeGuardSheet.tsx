@@ -42,6 +42,7 @@ import {
   createAndSignTriggerOrder,
   fetchActiveTriggerOrders,
   formatAtomicAmountUi,
+  resolveTriggerTokenDecimals,
   type TriggerExecutionResult,
   type TriggerOrderExpiryPreset,
 } from '@/src/services/triggerOrders'
@@ -88,12 +89,11 @@ const AUTO_TP_TARGET_PRESETS = [
 const AUTO_TP_EXPIRY_PRESETS: readonly {
   value: TriggerOrderExpiryPreset
   label: string
-  longLabel: string
   testID: string
 }[] = [
-  { value: '24h', label: '24h', longLabel: '24 hours', testID: 'auto-tp-expiry-24h' },
-  { value: '7d', label: '7d', longLabel: '7 days', testID: 'auto-tp-expiry-7d' },
-  { value: '30d', label: '30d', longLabel: '30 days', testID: 'auto-tp-expiry-30d' },
+  { value: '24h', label: '24h', testID: 'auto-tp-expiry-24h' },
+  { value: '7d', label: '7d', testID: 'auto-tp-expiry-7d' },
+  { value: '30d', label: '30d', testID: 'auto-tp-expiry-30d' },
 ]
 
 export interface PreTradeGuardSheetProps {
@@ -107,18 +107,14 @@ export interface PreTradeGuardSheetProps {
   onClose: () => void
 }
 
-function resolveSellDecimals(mint: string, decimals?: number | null): number {
-  if (typeof decimals === 'number' && Number.isFinite(decimals) && decimals >= 0) {
-    return Math.min(18, Math.floor(decimals))
-  }
-  return mint === SAMPLE_MINTS.SOL ? 9 : 6
-}
-
 function formatTokenQuantityInput(value: number, tokenDecimals: number): string {
   if (!Number.isFinite(value) || value <= 0) {
     return '0'
   }
-  const precision = Math.min(tokenDecimals, value >= 100 ? 2 : value >= 1 ? 4 : 6)
+  const precision =
+    value < 1e-6 && tokenDecimals > 6
+      ? Math.min(tokenDecimals, Math.max(6, Math.floor(-Math.log10(value)) + 3))
+      : Math.min(tokenDecimals, value >= 100 ? 2 : value >= 1 ? 4 : 6)
   const fixed = value.toFixed(precision)
   return fixed.replace(/\.?0+$/, '') || '0'
 }
@@ -134,17 +130,32 @@ function computeDefaultSellAmountInput(
   return mint === SAMPLE_MINTS.SOL ? '0.5' : '100'
 }
 
-function formatTargetUsdInput(price: number): string {
+export function formatTargetUsdInput(price: number): string {
   if (!Number.isFinite(price) || price <= 0) {
     return ''
   }
-  const decimals = price >= 100 ? 2 : price >= 1 ? 4 : price >= 0.01 ? 5 : 6
-  const fixed = price.toFixed(decimals)
-  if (price >= 1 && fixed.includes('.')) {
-    const trimmed = fixed.replace(/0+$/, '').replace(/\.$/, '')
-    return trimmed.includes('.') && trimmed.split('.')[1].length === 1 ? `${trimmed}0` : trimmed
+  if (price >= 1) {
+    const decimals = price >= 100 ? 2 : 4
+    const fixed = price.toFixed(decimals)
+    if (fixed.includes('.')) {
+      const trimmed = fixed.replace(/0+$/, '').replace(/\.$/, '')
+      return trimmed.includes('.') && trimmed.split('.')[1].length === 1 ? `${trimmed}0` : trimmed
+    }
+    return fixed
   }
-  return fixed.replace(/\.?0+$/, '') || fixed
+  const leadingZeros = Math.max(0, Math.floor(-Math.log10(price)))
+  const decimals = Math.min(18, Math.max(4, leadingZeros + 4))
+  return price.toFixed(decimals).replace(/\.?0+$/, '') || price.toFixed(decimals)
+}
+
+function formatDisplayPriceUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '--'
+  }
+  if (Math.abs(value) >= 0.0001 || value === 0) {
+    return formatUsd(value)
+  }
+  return `${value < 0 ? '-' : ''}$${formatTargetUsdInput(Math.abs(value))}`
 }
 
 function computeDefaultTargetPriceInput(
@@ -176,6 +187,9 @@ function formatTriggerOutputLabel(mint: string): string {
   if (mint === SAMPLE_MINTS.USDC) return 'USDC'
   if (mint === SAMPLE_MINTS.SOL) return 'SOL'
   if (mint === SAMPLE_MINTS.USDT) return 'USDT'
+  if (mint === SAMPLE_MINTS.BONK) return 'BONK'
+  if (mint === SAMPLE_MINTS.JUP) return 'JUP'
+  if (mint === SAMPLE_MINTS.LONG_TAIL_SAMPLE) return 'MNGO'
   return shortenAddress(mint)
 }
 
@@ -280,9 +294,23 @@ function formatSignError(
   symbol: string,
 ): { message: string; isInsufficientFunds: boolean } {
   if (isApiError(error)) {
+    const cleanedApiMsg = stripSolanaDecoderHint(error.message)
+    const insufficient = isInsufficientFundsError(cleanedApiMsg)
+    if (
+      insufficient &&
+      !/rent|balance/i.test(cleanedApiMsg)
+    ) {
+      return {
+        isInsufficientFunds: true,
+        message:
+          targetMode === 'auto_tp'
+            ? `Not enough ${symbol} or SOL for order rent and network fees.`
+            : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
+      }
+    }
     return {
-      message: stripSolanaDecoderHint(error.message),
-      isInsufficientFunds: false,
+      message: cleanedApiMsg,
+      isInsufficientFunds: insufficient,
     }
   }
   const diagnostics = collectErrorChainDiagnostics(error)
@@ -294,7 +322,7 @@ function formatSignError(
         targetMode === 'devnet_memo'
           ? 'Your wallet has 0 Devnet SOL for transaction fees. Tap "Get Free Devnet SOL" above or use the Solana Faucet.'
           : targetMode === 'auto_tp'
-            ? `Insufficient ${symbol} or SOL balance to create and fund this limit order.`
+            ? `Not enough ${symbol} or SOL for order rent and network fees.`
             : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
     }
   }
@@ -316,7 +344,7 @@ export function PreTradeGuardSheet({
   onClose,
 }: PreTradeGuardSheetProps) {
   const wallet = useTapCheckWallet()
-  const sellDecimals = resolveSellDecimals(mint, decimals)
+  const sellDecimals = resolveTriggerTokenDecimals(mint, decimals)
 
   const [mode, setMode] = useState<PreTradeMode>('mainnet_swap')
   const [sellOutputChoice, setSellOutputChoice] = useState<SellOutputChoice>(
@@ -328,6 +356,8 @@ export function PreTradeGuardSheet({
   const [targetPriceInput, setTargetPriceInput] = useState(() =>
     computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd),
   )
+  const [amountDirty, setAmountDirty] = useState(false)
+  const [targetDirty, setTargetDirty] = useState(false)
   const [expiryPreset, setExpiryPreset] = useState<TriggerOrderExpiryPreset>('7d')
   const [tokenBalance, setTokenBalance] = useState<number | null>(null)
   const [tokenBalanceLoading, setTokenBalanceLoading] = useState(false)
@@ -379,12 +409,31 @@ export function PreTradeGuardSheet({
   }
 
   const [prevMintKey, setPrevMintKey] = useState<string>(mint)
-  if (mint !== prevMintKey) {
+  const [prevVisible, setPrevVisible] = useState<boolean>(visible)
+  const [prevPriceUsd, setPrevPriceUsd] = useState<number | null | undefined>(priceUsd)
+  const [prevSuggestedTargetUsd, setPrevSuggestedTargetUsd] = useState<number | null | undefined>(
+    suggestedTargetUsd,
+  )
+  const [prevSellDecimals, setPrevSellDecimals] = useState<number>(sellDecimals)
+
+  const mintChanged = mint !== prevMintKey
+  const reopened = visible && !prevVisible
+  const closedNow = !visible && prevVisible
+
+  if (mintChanged || reopened) {
     setPrevMintKey(mint)
+    setPrevVisible(visible)
+    setPrevPriceUsd(priceUsd)
+    setPrevSuggestedTargetUsd(suggestedTargetUsd)
+    setPrevSellDecimals(sellDecimals)
     setSellOutputChoice(mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC')
     setAmountInput(computeDefaultSellAmountInput(mint, sellDecimals, priceUsd))
     setTargetPriceInput(computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd))
-    setTokenBalance(null)
+    setAmountDirty(false)
+    setTargetDirty(false)
+    if (mintChanged) {
+      setTokenBalance(null)
+    }
     setQuoteSizeNote(null)
     setGuardResult(null)
     setOverrideWarn(false)
@@ -394,6 +443,39 @@ export function PreTradeGuardSheet({
     setMemoResult(null)
     setErrorMessage(null)
     setCancelledNotice(null)
+    setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
+  } else if (closedNow) {
+    setPrevVisible(visible)
+    setQuoteSizeNote(null)
+    setGuardResult(null)
+    setOverrideWarn(false)
+    setSwapResult(null)
+    setTriggerResult(null)
+    setCancelResult(null)
+    setMemoResult(null)
+    setErrorMessage(null)
+    setCancelledNotice(null)
+    setAirdropNotice(null)
+    setFaucetCopiedAddress(null)
+  } else {
+    if (priceUsd !== prevPriceUsd) setPrevPriceUsd(priceUsd)
+    if (suggestedTargetUsd !== prevSuggestedTargetUsd) {
+      setPrevSuggestedTargetUsd(suggestedTargetUsd)
+    }
+    if (sellDecimals !== prevSellDecimals) setPrevSellDecimals(sellDecimals)
+
+    if (visible) {
+      if (
+        !targetDirty &&
+        (priceUsd !== prevPriceUsd || suggestedTargetUsd !== prevSuggestedTargetUsd)
+      ) {
+        setTargetPriceInput(computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd))
+      }
+      if (!amountDirty && (priceUsd !== prevPriceUsd || sellDecimals !== prevSellDecimals)) {
+        setAmountInput(computeDefaultSellAmountInput(mint, sellDecimals, priceUsd))
+      }
+    }
   }
 
   const isInputSol = mint === SAMPLE_MINTS.SOL
@@ -595,6 +677,7 @@ export function PreTradeGuardSheet({
   }
 
   const handleApplySellPreset = (pct: number) => {
+    setAmountDirty(true)
     setErrorMessage(null)
     setGuardResult(null)
     setOverrideWarn(false)
@@ -903,6 +986,7 @@ export function PreTradeGuardSheet({
     !busy
 
   const handleApplyTargetPreset = (pct: number) => {
+    setTargetDirty(true)
     setErrorMessage(null)
     setTriggerResult(null)
     if (autoTpSpotUsd === null || autoTpSpotUsd <= 0) return
@@ -924,7 +1008,7 @@ export function PreTradeGuardSheet({
     }
     if (isTargetBelowOrEqualSpot && autoTpSpotUsd !== null) {
       setErrorMessage(
-        `Target price must be above current spot (${formatUsd(autoTpSpotUsd)}). Jupiter limit orders fill when market reaches or exceeds your target price.`,
+        `Target must be above spot (${formatDisplayPriceUsd(autoTpSpotUsd)}).`,
       )
       return
     }
@@ -1231,17 +1315,6 @@ export function PreTradeGuardSheet({
             </GlassCard>
           ) : mode === 'auto_tp' ? (
             <GlassCard testID="auto-tp-panel" style={styles.panel}>
-              <View style={styles.panelTitleRow}>
-                <Text style={styles.panelTitle}>Auto TP · {symbol}</Text>
-                <View style={styles.routeTag}>
-                  <Text style={styles.routeTagText}>Jupiter Limit</Text>
-                </View>
-              </View>
-
-              <Text style={styles.panelDesc}>
-                Signs a Jupiter on-chain limit order via your wallet — executes automatically if price hits target while you sleep.
-              </Text>
-
               <View style={styles.outputRow}>
                 <Text style={styles.inputLabel}>Receive</Text>
                 <View style={styles.outputPills}>
@@ -1339,6 +1412,7 @@ export function PreTradeGuardSheet({
                   testID="auto-tp-amount-input"
                   value={amountInput}
                   onChangeText={(val) => {
+                    setAmountDirty(true)
                     setAmountInput(val)
                     setQuoteSizeNote(null)
                     setTriggerResult(null)
@@ -1355,7 +1429,7 @@ export function PreTradeGuardSheet({
                 <Text style={styles.inputLabel}>Target Price (USD)</Text>
                 {autoTpSpotUsd !== null ? (
                   <Text style={styles.balanceHintText}>
-                    Spot: {formatUsd(autoTpSpotUsd)}
+                    Spot: {formatDisplayPriceUsd(autoTpSpotUsd)}
                   </Text>
                 ) : null}
               </View>
@@ -1397,6 +1471,7 @@ export function PreTradeGuardSheet({
                   testID="auto-tp-target-input"
                   value={targetPriceInput}
                   onChangeText={(val) => {
+                    setTargetDirty(true)
                     setTargetPriceInput(val)
                     setTriggerResult(null)
                     setErrorMessage(null)
@@ -1411,7 +1486,7 @@ export function PreTradeGuardSheet({
               {isTargetBelowOrEqualSpot && autoTpSpotUsd !== null ? (
                 <View testID="auto-tp-target-warning" style={styles.noticeBanner}>
                   <Text style={styles.noticeText}>
-                    Target price must be above current spot ({formatUsd(autoTpSpotUsd)}). Jupiter limit orders fill when market reaches or exceeds your target price.
+                    Target must be above spot ({formatDisplayPriceUsd(autoTpSpotUsd)}).
                   </Text>
                 </View>
               ) : null}
@@ -1448,30 +1523,16 @@ export function PreTradeGuardSheet({
               </View>
 
               <View testID="auto-tp-preview-card" style={styles.previewCard}>
-                <View style={styles.guardKvRow}>
-                  <Text style={styles.guardKvLabel}>Order Type</Text>
-                  <Text style={styles.guardKvValue}>Non-custodial on-chain limit</Text>
-                </View>
-                <View style={styles.guardKvRow}>
-                  <Text style={styles.guardKvLabel}>Trigger Target</Text>
-                  <Text style={styles.guardKvValue}>
-                    {parsedTargetPriceUsd !== null
-                      ? `${formatUsd(parsedTargetPriceUsd)}${targetGainPct !== null ? ` (${targetGainPct >= 0 ? '+' : ''}${targetGainPct.toFixed(1)}%)` : ''}`
-                      : '--'}
-                  </Text>
-                </View>
-                <View style={styles.guardKvRow}>
-                  <Text style={styles.guardKvLabel}>Est. Proceeds</Text>
-                  <Text testID="auto-tp-estimated-proceeds" style={styles.guardKvValue}>
-                    {estimatedAutoTpProceedsUsd !== null
-                      ? `~${formatUsd(estimatedAutoTpProceedsUsd)} (${outputLabel})`
-                      : '--'}
-                  </Text>
-                </View>
-                <View style={styles.guardKvRow}>
-                  <Text style={styles.guardKvLabel}>Expires</Text>
-                  <Text style={styles.guardKvValue}>{selectedExpiryOption.longLabel}</Text>
-                </View>
+                <Text testID="auto-tp-preview-target" style={styles.previewLinePrimary}>
+                  {parsedTargetPriceUsd !== null
+                    ? `Target ${formatDisplayPriceUsd(parsedTargetPriceUsd)}${targetGainPct !== null ? ` (${targetGainPct >= 0 ? '+' : ''}${targetGainPct.toFixed(1)}%)` : ''} · Exp ${selectedExpiryOption.label}`
+                    : `Target -- · Exp ${selectedExpiryOption.label}`}
+                </Text>
+                <Text testID="auto-tp-estimated-proceeds" style={styles.previewLineSecondary}>
+                  {estimatedAutoTpProceedsUsd !== null
+                    ? `Est. Proceeds ~${formatUsd(estimatedAutoTpProceedsUsd)} ${outputLabel}`
+                    : 'Est. Proceeds --'}
+                </Text>
               </View>
 
               <GlassPill
@@ -1551,8 +1612,11 @@ export function PreTradeGuardSheet({
                       const inLabel =
                         ord.inputMint === mint ? symbol : formatTriggerOutputLabel(ord.inputMint)
                       const outLabel = formatTriggerOutputLabel(ord.outputMint)
-                      const inDecimalsForOrder = ord.inputMint === mint ? sellDecimals : ord.inputMint === SAMPLE_MINTS.SOL ? 9 : 6
-                      const outDecimalsForOrder = ord.outputMint === SAMPLE_MINTS.SOL ? 9 : 6
+                      const inDecimalsForOrder =
+                        ord.inputMint === mint
+                          ? sellDecimals
+                          : resolveTriggerTokenDecimals(ord.inputMint)
+                      const outDecimalsForOrder = resolveTriggerTokenDecimals(ord.outputMint)
                       const formattedIn = formatAtomicAmountUi(
                         ord.makingAmountAtomic,
                         inDecimalsForOrder,
@@ -1598,16 +1662,6 @@ export function PreTradeGuardSheet({
             </GlassCard>
           ) : (
             <GlassCard style={styles.panel}>
-              <View style={styles.panelTitleRow}>
-                <Text style={styles.panelTitle}>Sell {symbol}</Text>
-                <View style={styles.routeTag}>
-                  <Text style={styles.routeTagText}>Jupiter</Text>
-                </View>
-              </View>
-              <Text style={styles.panelDesc} numberOfLines={1}>
-                Blocks &gt;3% spread or &gt;5% price impact.
-              </Text>
-
               <View style={styles.outputRow}>
                 <Text style={styles.inputLabel}>Receive</Text>
                 <View style={styles.outputPills}>
@@ -1705,6 +1759,7 @@ export function PreTradeGuardSheet({
                   testID="swap-amount-input"
                   value={amountInput}
                   onChangeText={(val) => {
+                    setAmountDirty(true)
                     setAmountInput(val)
                     setQuoteSizeNote(null)
                     setGuardResult(null)
@@ -1769,21 +1824,10 @@ export function PreTradeGuardSheet({
                       {`Est. Receive: ~${formatUsd(estimatedNetProceedsUsd)} (${outputLabel})`}
                     </Text>
                   ) : null}
-                  {estimatedNetProceedsUsd !== null ? (
-                    <View style={styles.guardKvRow}>
-                      <Text style={styles.guardKvLabel}>Min Received</Text>
-                      <Text style={styles.guardKvValue}>
-                        {`~${formatUsd(estimatedNetProceedsUsd * 0.99)} (${outputLabel})`}
-                      </Text>
-                    </View>
-                  ) : null}
-                  <View style={styles.guardKvRow}>
-                    <Text style={styles.guardKvLabel}>Route</Text>
-                    <Text style={styles.guardKvValue}>Jupiter</Text>
-                  </View>
                   <Text style={styles.guardDetail}>
-                    Spot: {formatUsd(guardResult.coingeckoPriceUsd)} · Route:{' '}
-                    {formatUsd(guardResult.jupiterImpliedPriceUsd)}
+                    {estimatedNetProceedsUsd !== null
+                      ? `Min ~${formatUsd(estimatedNetProceedsUsd * 0.99)} · Spot ${formatDisplayPriceUsd(guardResult.coingeckoPriceUsd)}`
+                      : `Spot ${formatDisplayPriceUsd(guardResult.coingeckoPriceUsd)}`}
                   </Text>
                   {guardResult.reasons.map((r, i) => (
                     <Text key={`${i}-${r}`} style={styles.guardReason}>
@@ -1963,19 +2007,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
-  routeTag: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    borderWidth: 1,
-    borderColor: 'rgba(0, 122, 255, 0.24)',
-  },
-  routeTagText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.accent,
-  },
   panelTitle: {
     fontSize: 15,
     fontWeight: '700',
@@ -2127,23 +2158,7 @@ const styles = StyleSheet.create({
   },
   guardDetail: {
     fontSize: 12,
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  guardKvRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  guardKvLabel: {
-    fontSize: 12,
     color: SUNLIT_COLORS.textSecondary,
-  },
-  guardKvValue: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
   guardReason: {
@@ -2242,7 +2257,19 @@ const styles = StyleSheet.create({
     borderRadius: GLASS_RADII.inner,
     borderCurve: 'continuous',
     padding: 12,
-    gap: 6,
+    gap: 4,
+  },
+  previewLinePrimary: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  previewLineSecondary: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
   },
   openOrdersCard: {
     backgroundColor: SUNLIT_COLORS.surface,

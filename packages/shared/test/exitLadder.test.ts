@@ -398,4 +398,245 @@ describe('computeExitLadderPlan', () => {
     ].join(' ');
     expect(BANNED_SLOP_RE.test(allCopy)).toBe(false);
   });
+
+  it('handles ultra-small memecoin prices ($0.0000000023 - $0.00000187) and large prices ($100k+) without precision collapse', () => {
+    const prices = [0.0000000023, 0.00000187, 100_000, 250_000];
+    for (const spot of prices) {
+      const plan = computeExitLadderPlan({
+        currentPriceUsd: spot,
+        entryPriceUsd: spot * 0.5,
+        positionUsd: 2500,
+        forecast: makeForecast({ action: 'TAKE_PROFIT', dropProb24hPct: 58 }),
+        exitReality: makeExitReality(),
+      });
+      expect(ExitLadderPlanSchema.parse(plan)).toBeTruthy();
+      expect(plan.currentPriceUsd).toBe(spot);
+      expect(plan.entryPriceUsd).toBe(spot * 0.5);
+      expect(plan.unrealizedPnlPct).toBe(100);
+      expect(plan.initialsRecoverySellPct).toBe(50);
+      expect(plan.stopFloorUsd!).toBeGreaterThan(0);
+      expect(plan.stopFloorUsd!).toBeLessThan(spot);
+      expect(plan.tranches[1].targetPriceUsd).toBeGreaterThan(spot);
+      expect(plan.tranches[2].targetPriceUsd).toBeGreaterThanOrEqual(plan.tranches[1].targetPriceUsd);
+      expect(plan.plainSummary).not.toContain('NaN');
+      expect(plan.plainSummary).not.toContain('Infinity');
+    }
+  });
+
+  it('handles entry price edge cases (<=0, NaN, even, -90% deep underwater, 1.01x, 1.16x, 100x, 1e12x)', () => {
+    const forecast = makeForecast({ action: 'HOLD', dropProb24hPct: 30, upsideProb24hPct: 62 });
+
+    // Invalid entryPriceUsd falls back cleanly to currentPriceUsd (even)
+    for (const badEntry of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const plan = computeExitLadderPlan({
+        currentPriceUsd: 1.5,
+        entryPriceUsd: badEntry,
+        positionUsd: 1000,
+        forecast,
+      });
+      expect(ExitLadderPlanSchema.parse(plan)).toBeTruthy();
+      expect(plan.entryPriceUsd).toBe(1.5);
+      expect(plan.unrealizedPnlPct).toBe(0);
+      expect(plan.initialsRecoverySellPct).toBeNull();
+    }
+
+    // Deep underwater -90% with bearish drop odds triggers STOP_LOSS_RISK
+    const deepLoss = computeExitLadderPlan({
+      currentPriceUsd: 0.1,
+      entryPriceUsd: 1.0,
+      positionUsd: 500,
+      forecast: makeForecast({ action: 'HOLD', dropProb24hPct: 60 }),
+    });
+    expect(ExitLadderPlanSchema.parse(deepLoss)).toBeTruthy();
+    expect(deepLoss.unrealizedPnlPct).toBe(-90);
+    expect(deepLoss.recommendation).toBe('STOP_LOSS_RISK');
+    expect(deepLoss.initialsRecoverySellPct).toBeNull();
+
+    // 1.01x (<= 1.15x threshold -> no initials recovery)
+    const slightGain = computeExitLadderPlan({
+      currentPriceUsd: 1.01,
+      entryPriceUsd: 1.0,
+      positionUsd: 1000,
+      forecast,
+    });
+    expect(ExitLadderPlanSchema.parse(slightGain)).toBeTruthy();
+    expect(slightGain.initialsRecoverySellPct).toBeNull();
+
+    // 1.16x (> 1.15x threshold -> 86.21% recovery, still clamped <= 95%)
+    const justOverThreshold = computeExitLadderPlan({
+      currentPriceUsd: 1.16,
+      entryPriceUsd: 1.0,
+      positionUsd: 1000,
+      forecast,
+    });
+    expect(ExitLadderPlanSchema.parse(justOverThreshold)).toBeTruthy();
+    expect(justOverThreshold.initialsRecoverySellPct).toBe(86.21);
+    expect(justOverThreshold.initialsRecoverySellPct!).toBeLessThanOrEqual(95);
+
+    // 100x -> exactly 1%
+    const hundredX = computeExitLadderPlan({
+      currentPriceUsd: 100,
+      entryPriceUsd: 1,
+      positionUsd: 10000,
+      forecast,
+    });
+    expect(ExitLadderPlanSchema.parse(hundredX)).toBeTruthy();
+    expect(hundredX.initialsRecoverySellPct).toBe(1);
+
+    // Extreme ratio 1e12x -> clamped unrealizedPnlPct, finite outputs
+    const extremeRatio = computeExitLadderPlan({
+      currentPriceUsd: 1e6,
+      entryPriceUsd: 1e-6,
+      positionUsd: 10000,
+      forecast,
+    });
+    expect(ExitLadderPlanSchema.parse(extremeRatio)).toBeTruthy();
+    expect(Number.isFinite(extremeRatio.unrealizedPnlPct)).toBe(true);
+    expect(extremeRatio.initialsRecoverySellPct).toBe(1);
+  });
+
+  it('handles non-monotonic Jupiter slippage quotes, missing $5k tier, high-slippage AMM scaling, and empty exitReality quotes', () => {
+    // Non-monotonic routing noise: $1k 0.8% > $5k 0.5% with stale cliff ratio 2.5
+    const nonMonotonic = makeExitReality({
+      exit1kSlippagePct: 0.8,
+      exitSlippagePct: 0.8,
+      exit5kSlippagePct: 0.5,
+      exit25kSlippagePct: 0.8,
+      liquidityCliffRatio: 2.5,
+    });
+    expect(interpolateExitSlippagePct(1000, nonMonotonic)).toBe(0.8);
+    expect(interpolateExitSlippagePct(3000, nonMonotonic)).toBe(0.8);
+    expect(interpolateExitSlippagePct(5000, nonMonotonic)).toBe(0.8);
+
+    const noBogusClip = computeExitLadderPlan({
+      currentPriceUsd: 2.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 5000,
+      forecast: makeForecast(),
+      exitReality: nonMonotonic,
+    });
+    expect(noBogusClip.clipSplit).toBeNull();
+
+    // Missing $5k tier while $1k (1%) and $25k (13%) exist -> linear interpolation between $1k and $25k
+    const missing5k = makeExitReality({
+      exit1kSlippagePct: 1.0,
+      exitSlippagePct: 1.0,
+      exit5kUsd: null,
+      exit5kSlippagePct: null,
+      exit25kSlippagePct: 13.0,
+      liquidityCliffRatio: null,
+    });
+    expect(interpolateExitSlippagePct(5000, missing5k)).toBe(3.0);
+    expect(interpolateExitSlippagePct(13000, missing5k)).toBe(7.0);
+
+    // High-slippage AMM scaling (s1k = 95%, no $5k/$25k) must remain monotonically >= 95%
+    const extremeThin = makeExitReality({
+      exit1kSlippagePct: 95,
+      exitSlippagePct: 95,
+      exit5kUsd: null,
+      exit5kSlippagePct: null,
+      exit25kUsd: null,
+      exit25kSlippagePct: null,
+      liquidityCliffRatio: null,
+    });
+    const s1000 = interpolateExitSlippagePct(1000, extremeThin)!;
+    const s1500 = interpolateExitSlippagePct(1500, extremeThin)!;
+    const s5000 = interpolateExitSlippagePct(5000, extremeThin)!;
+    expect(s1000).toBe(95);
+    expect(s1500).toBeGreaterThanOrEqual(s1000);
+    expect(s5000).toBeGreaterThanOrEqual(s1500);
+
+    // exitReality.available=true with all null quote fields must NOT report $0 net or 99% slippage
+    const emptyAvailableReality: ExitReality = {
+      available: true,
+      tradeSizeUsd: 1000,
+      exit1kUsd: null,
+      exitSlippagePct: null,
+      exitLossUsd: null,
+      priceImpactPct: null,
+      exit1kSlippagePct: null,
+      exit5kUsd: null,
+      exit5kSlippagePct: null,
+      exit25kUsd: null,
+      exit25kSlippagePct: null,
+      liquidityCliffRatio: null,
+    };
+    const emptyQuotesPlan = computeExitLadderPlan({
+      currentPriceUsd: 2.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 3000,
+      forecast: makeForecast({ action: 'TAKE_PROFIT', dropProb24hPct: 58 }),
+      exitReality: emptyAvailableReality,
+    });
+    expect(ExitLadderPlanSchema.parse(emptyQuotesPlan)).toBeTruthy();
+    expect(emptyQuotesPlan.totalGrossUsd).toBeGreaterThan(0);
+    expect(emptyQuotesPlan.totalNetReceiveUsd).toBeNull();
+    expect(emptyQuotesPlan.totalEstimatedSlippagePct).toBeNull();
+    expect(emptyQuotesPlan.clipSplit).toBeNull();
+
+    // Tiny positionUsd (< $0.005 rounds to 0) becomes null cleanly instead of violating schema positive()
+    const tinyPos = computeExitLadderPlan({
+      currentPriceUsd: 1.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 0.001,
+      forecast: makeForecast(),
+    });
+    expect(ExitLadderPlanSchema.parse(tinyPos)).toBeTruthy();
+    expect(tinyPos.positionUsd).toBeNull();
+  });
+
+  it('enforces tranche sum <= 100%, moonbagPct === 100 - sum, net <= gross, and sanitizes corrupt forecasts', () => {
+    const actions = ['HOLD', 'WAIT_NO_EDGE', 'SCALE_OUT', 'TAKE_PROFIT', 'STOP_LOSS_RISK'] as const;
+    const entries = [0.5, 1.0, 1.25, 2.0, 10.0];
+
+    for (const action of actions) {
+      for (const entry of entries) {
+        for (const safetyCapApplied of [false, true]) {
+          const plan = computeExitLadderPlan({
+            currentPriceUsd: 2.0,
+            entryPriceUsd: entry,
+            positionUsd: 3500,
+            forecast: makeForecast({
+              action,
+              safetyCapApplied,
+              dropProb24hPct: action === 'HOLD' ? 25 : 65,
+              upsideProb24hPct: action === 'HOLD' ? 65 : 25,
+            }),
+            exitReality: makeExitReality(),
+          });
+          expect(ExitLadderPlanSchema.parse(plan)).toBeTruthy();
+          const trancheSum = Number(
+            plan.tranches.reduce((acc, t) => acc + t.sellPct, 0).toFixed(2),
+          );
+          expect(trancheSum).toBeLessThanOrEqual(100);
+          expect(plan.totalPlannedSellPct).toBe(trancheSum);
+          expect(plan.moonbagPct).toBe(Number((100 - plan.totalPlannedSellPct).toFixed(2)));
+          for (const t of plan.tranches) {
+            if (t.grossUsd !== null && t.netReceiveUsd !== null) {
+              expect(t.netReceiveUsd).toBeLessThanOrEqual(t.grossUsd);
+            }
+          }
+          if (plan.totalGrossUsd !== null && plan.totalNetReceiveUsd !== null) {
+            expect(plan.totalNetReceiveUsd).toBeLessThanOrEqual(plan.totalGrossUsd);
+          }
+        }
+      }
+    }
+
+    // Corrupt forecast with NaN dropProb24hPct, inverted tp2Pct < tp1Pct, and slPct > 100
+    const corrupt = computeExitLadderPlan({
+      currentPriceUsd: 1.0,
+      entryPriceUsd: 0.8,
+      positionUsd: 1000,
+      forecast: makeForecast({
+        dropProb24hPct: Number.NaN,
+        takeProfitZone: { tp1Usd: 1.2, tp2Usd: 1.1, tp1Pct: 20, tp2Pct: 5 },
+        stopLossZone: { slUsd: 0, slPct: 150 },
+      }),
+    });
+    expect(ExitLadderPlanSchema.parse(corrupt)).toBeTruthy();
+    expect(corrupt.stopFloorUsd!).toBeGreaterThan(0);
+    expect(corrupt.stopFloorUsd!).toBeLessThan(1.0);
+    expect(corrupt.tranches[2].targetPriceUsd).toBeGreaterThanOrEqual(corrupt.tranches[1].targetPriceUsd);
+  });
 });

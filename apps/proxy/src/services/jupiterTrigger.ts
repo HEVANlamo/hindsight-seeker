@@ -7,6 +7,7 @@ import { getMintOnchainStatus } from './rpc';
 const DEFAULT_JUPITER_TRIGGER_CREATE_URL = 'https://lite-api.jup.ag/trigger/v1/createOrder';
 const DEFAULT_JUPITER_TRIGGER_CANCEL_URL = 'https://lite-api.jup.ag/trigger/v1/cancelOrder';
 const DEFAULT_JUPITER_TRIGGER_ORDERS_URL = 'https://lite-api.jup.ag/trigger/v1/getTriggerOrders';
+const DEFAULT_JUPITER_QUOTE_URL = 'https://lite-api.jup.ag/swap/v1/quote';
 
 const JUPITER_TRIGGER_TIMEOUT_MS = 5000;
 const MIN_EXPIRY_SECONDS = 3600;
@@ -26,6 +27,7 @@ export interface JupiterTriggerEnv extends Env {
 export interface JupiterTriggerOptions {
   fetchFn?: typeof fetch;
   nowFn?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
 }
 
 const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
@@ -242,6 +244,124 @@ function pickAtomicString(...candidates: unknown[]): string | null {
   return null;
 }
 
+function formatTriggerPriceUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '$0';
+  if (value >= 1) {
+    return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+  }
+  if (value >= 0.0001) {
+    return `$${value.toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`;
+  }
+  const decimals = Math.min(18, Math.max(8, Math.ceil(-Math.log10(value)) + 4));
+  return `$${value.toFixed(decimals).replace(/0+$/, '').replace(/\.$/, '')}`;
+}
+
+function computeTakingAmountAtomic(
+  makingAtomic: bigint,
+  targetPriceUsd: number,
+  outputPriceUsd: number,
+  inputDecimals: number,
+  outputDecimals: number,
+): bigint {
+  const priceRatio = targetPriceUsd / outputPriceUsd;
+  if (!Number.isFinite(priceRatio) || priceRatio <= 0) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Target price ratio is invalid for limit order calculation',
+    );
+  }
+
+  const expStr = priceRatio.toExponential(15);
+  const match = /^([0-9]+)(?:\.([0-9]+))?[eE]([+-]?[0-9]+)$/.exec(expStr);
+  if (!match) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Unable to compute exact output amount for target price',
+    );
+  }
+
+  const intPart = match[1];
+  const fracPart = match[2] ?? '';
+  const exp = Number.parseInt(match[3], 10);
+  const mantissa = BigInt(`${intPart}${fracPart}`);
+  const totalExp10 = exp - fracPart.length + outputDecimals - inputDecimals;
+
+  if (totalExp10 > 20) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Computed limit order output exceeds Solana u64 maximum — reduce sell size or target price.',
+    );
+  }
+  if (totalExp10 < -60) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Order size is too small at this target price — output rounds to 0 atomic units.',
+    );
+  }
+
+  const numerator = makingAtomic * mantissa;
+  let takingBig: bigint;
+  if (totalExp10 >= 0) {
+    takingBig = numerator * 10n ** BigInt(totalExp10);
+  } else {
+    const denom = 10n ** BigInt(-totalExp10);
+    takingBig = (numerator + denom / 2n) / denom;
+  }
+
+  if (takingBig < 1n) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Order size is too small at this target price — output rounds to 0 atomic units.',
+    );
+  }
+  if (takingBig > MAX_SOLANA_U64) {
+    throw new AppError(
+      400,
+      'INVALID_TAKING_AMOUNT',
+      'Computed limit order output exceeds Solana u64 maximum — reduce sell size or target price.',
+    );
+  }
+  return takingBig;
+}
+
+async function fetchSolUsdPriceFallback(
+  env: JupiterTriggerEnv,
+  fetchFn: typeof fetch,
+): Promise<number | null> {
+  const baseUrl = env.JUPITER_QUOTE_URL?.trim() || DEFAULT_JUPITER_QUOTE_URL;
+  const url = new URL(baseUrl);
+  url.searchParams.set('inputMint', SAMPLE_MINTS.SOL);
+  url.searchParams.set('outputMint', SAMPLE_MINTS.USDC);
+  url.searchParams.set('amount', '1000000000');
+  url.searchParams.set('slippageBps', '50');
+  try {
+    const res = await fetchWithTimeout(
+      url.toString(),
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      fetchFn,
+      3000,
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { outAmount?: unknown };
+    const outAtomic =
+      typeof data?.outAmount === 'string' && /^[0-9]+$/.test(data.outAmount.trim())
+        ? Number(data.outAmount.trim())
+        : typeof data?.outAmount === 'number' && Number.isFinite(data.outAmount)
+          ? data.outAmount
+          : null;
+    if (outAtomic === null || outAtomic <= 0) return null;
+    const solUsd = outAtomic / 1_000_000;
+    return Number.isFinite(solUsd) && solUsd > 0 ? solUsd : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validates and builds an unsigned non-custodial Jupiter Trigger v1 Take-Profit limit order transaction.
  */
@@ -284,12 +404,17 @@ export async function createJupiterTriggerOrder(
     (req.currentPriceUsd === undefined && req.targetPriceUsd !== undefined);
   const needsOutputPrice = req.outputMint === SAMPLE_MINTS.SOL;
 
+  const cgOpts = {
+    fetchFn,
+    ...(opts.sleepFn ? { sleepFn: opts.sleepFn } : {}),
+  };
+
   const [inSnap, outSnap] = await Promise.all([
     needsInputSnapshot
-      ? getCoinGeckoTokenMarketSnapshot(req.inputMint, env, { fetchFn }).catch(() => null)
+      ? getCoinGeckoTokenMarketSnapshot(req.inputMint, env, cgOpts).catch(() => null)
       : Promise.resolve(null),
     needsOutputPrice
-      ? getCoinGeckoTokenMarketSnapshot(SAMPLE_MINTS.SOL, env, { fetchFn }).catch(() => null)
+      ? getCoinGeckoTokenMarketSnapshot(SAMPLE_MINTS.SOL, env, cgOpts).catch(() => null)
       : Promise.resolve(null),
   ]);
 
@@ -308,12 +433,16 @@ export async function createJupiterTriggerOrder(
       ? inSnap.priceUsd
       : null);
 
-  const outputPriceUsd =
+  let outputPriceUsd =
     req.outputMint === SAMPLE_MINTS.USDC
       ? 1.0
       : outSnap?.priceUsd !== null && outSnap?.priceUsd !== undefined && outSnap.priceUsd > 0
         ? outSnap.priceUsd
         : null;
+
+  if (req.outputMint === SAMPLE_MINTS.SOL && outputPriceUsd === null) {
+    outputPriceUsd = await fetchSolUsdPriceFallback(env, fetchFn);
+  }
 
   let resolvedTakingAtomic: string;
   let resolvedTargetPriceUsd: number | null = req.targetPriceUsd ?? null;
@@ -348,26 +477,13 @@ export async function createJupiterTriggerOrder(
       );
     }
 
-    const makingUi = Number(BigInt(req.makingAmountAtomic)) / 10 ** inputDecimals;
-    const takingUi = (makingUi * req.targetPriceUsd!) / outputPriceUsd;
-    const takingRaw = Math.round(takingUi * 10 ** outputDecimals);
-
-    if (!Number.isFinite(takingRaw) || takingRaw < 1 || !Number.isSafeInteger(takingRaw)) {
-      throw new AppError(
-        400,
-        'INVALID_TAKING_AMOUNT',
-        'Computed limit order output amount is zero or exceeds Solana u64 bounds',
-      );
-    }
-
-    const takingBig = BigInt(takingRaw);
-    if (takingBig <= 0n || takingBig > MAX_SOLANA_U64) {
-      throw new AppError(
-        400,
-        'INVALID_TAKING_AMOUNT',
-        'Computed limit order output amount exceeds Solana u64 bounds',
-      );
-    }
+    const takingBig = computeTakingAmountAtomic(
+      BigInt(req.makingAmountAtomic),
+      req.targetPriceUsd!,
+      outputPriceUsd,
+      inputDecimals,
+      outputDecimals,
+    );
     resolvedTakingAtomic = takingBig.toString();
   }
 
@@ -379,7 +495,7 @@ export async function createJupiterTriggerOrder(
     throw new AppError(
       400,
       'TARGET_BELOW_SPOT',
-      `Target price ($${resolvedTargetPriceUsd}) must be above current spot ($${spotInputPriceUsd}). Jupiter limit orders fill when market reaches or exceeds your target price.`,
+      `Target price (${formatTriggerPriceUsd(resolvedTargetPriceUsd)}) must be above current spot (${formatTriggerPriceUsd(spotInputPriceUsd)}). Jupiter limit orders fill when market reaches or exceeds your target price.`,
     );
   }
 

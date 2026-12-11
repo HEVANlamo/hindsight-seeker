@@ -13,8 +13,10 @@ import {
   evaluateActiveAlertsAndPush,
   formatAlertNotification,
 } from '../src/services/alerts';
-import { SOLANA_MAINNET_CHAIN_ID } from '../src/services/blinks';
+import { SOLANA_ACTION_HEADERS, SOLANA_MAINNET_CHAIN_ID } from '../src/services/blinks';
 import { clearMemoryCache } from '../src/services/cache';
+import { computeExitReality1k, computeTokenSpreadVsCoingecko } from '../src/services/jupiter';
+import { getWalletSplHoldingsRpc } from '../src/services/rpc';
 import { clearSeekerMemoryStores } from '../src/services/seeker';
 import type { WalletTriageResponse } from '../src/services/triage';
 import { AppError, type Env } from '../src/types';
@@ -423,7 +425,7 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(badRes.status).toBe(400);
     });
 
-    it('falls back to RPC SPL + SOL holdings and tolerates partial audit failures within concurrency <= 3', async () => {
+    it('falls back to RPC SPL + SOL holdings and tolerates partial audit failures within concurrency <= 6', async () => {
       let inFlight = 0;
       let maxInFlight = 0;
 
@@ -473,7 +475,8 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(res.status).toBe(200);
       const body = (await res.json()) as WalletTriageResponse;
 
-      expect(maxInFlight).toBeLessThanOrEqual(3);
+      expect(maxInFlight).toBeLessThanOrEqual(6);
+      expect(maxInFlight).toBe(5);
       expect(body.holdings).toHaveLength(5); // 4 non-stable SPL + SOL
       expect(body.warnings.some((w) => w.includes('AUDIT_PARTIAL_FAILURE'))).toBe(true);
 
@@ -483,6 +486,100 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(degradedRay?.urgency).toBe('WATCH_RISK');
       expect(body.holdings[0].mint).toBe(MINT_WIF);
       expect(body.holdings[0].urgency).toBe('EXIT_NOW');
+    });
+
+    it('drops post-audit sub-$5 spam dust tokens and unfound unpriced tokens before ranking and totals', async () => {
+      const MINT_SPAM_UNPRICED = 'So11111111111111111111111111111111111111111';
+      const MINT_SPAM_UNFOUND = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+      const app = createApp({
+        triageOpts: {
+          getWalletShieldFn: async (addr) =>
+            buildShieldResponse(addr, [
+              { mint: MINT_WIF, symbol: 'WIF', name: 'dogwifhat', amount: 100, priceUsd: 2.0, valueUsd: 200 },
+              // Unpriced pre-audit (priceUsd: null, valueUsd: null) — bypasses pre-audit < $5 filter
+              { mint: MINT_SPAM_UNPRICED, symbol: '$ƧOЯⱯ', name: 'Spam Token', amount: 1200, priceUsd: null, valueUsd: null },
+              { mint: MINT_SPAM_UNFOUND, symbol: 'DEAD', name: 'Dead Token', amount: 500, priceUsd: null, valueUsd: null },
+            ]),
+          getTokenAuditFn: async (mint) => {
+            if (mint === MINT_WIF) {
+              return buildStubAudit(mint, 'WIF', {
+                priceUsd: 2.0,
+                action: 'HOLD',
+                dropProb4hPct: 12,
+                dropProb24hPct: 18,
+                upsideProb24hPct: 62,
+                exit1kSlippagePct: 0.3,
+              });
+            }
+            if (mint === MINT_SPAM_UNPRICED) {
+              // Post-audit reveals 1200 * 0.000002 = $0.0024 dust flagged STOP_LOSS_RISK
+              return buildStubAudit(mint, '$ƧOЯⱯ', {
+                priceUsd: 0.000002,
+                action: 'STOP_LOSS_RISK',
+                dropProb4hPct: 80,
+                dropProb24hPct: 90,
+                exit1kSlippagePct: 45,
+              });
+            }
+            return buildStubAudit(mint, 'DEAD', {
+              found: false,
+              priceUsd: 0,
+              action: 'STOP_LOSS_RISK',
+              dropProb4hPct: 90,
+            });
+          },
+        },
+      });
+
+      const res = await app.request(`http://localhost/api/wallet/${WALLET_A}/triage`, {}, {});
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as WalletTriageResponse;
+
+      expect(body.holdings).toHaveLength(1);
+      expect(body.holdings[0].mint).toBe(MINT_WIF);
+      expect(body.urgentCount).toBe(0);
+      expect(body.totalValueUsd).toBe(200);
+      expect(body.atRiskValueUsd).toBe(0);
+      expect(body.headline).not.toContain('ƧOЯⱯ');
+      expect(body.headline).toContain('no urgent exit risk detected');
+    });
+
+    it('bounds slow per-mint audits with auditTimeoutMs and degrades gracefully without stalling', async () => {
+      const app = createApp({
+        triageOpts: {
+          auditTimeoutMs: 40,
+          getWalletShieldFn: async (addr) =>
+            buildShieldResponse(addr, [
+              { mint: MINT_WIF, symbol: 'WIF', name: 'dogwifhat', amount: 100, priceUsd: 2.0, valueUsd: 200 },
+              { mint: MINT_POP, symbol: 'POPCAT', name: 'Popcat', amount: 250, priceUsd: 1.0, valueUsd: 250 },
+            ]),
+          getTokenAuditFn: async (mint) => {
+            if (mint === MINT_POP) {
+              await new Promise((r) => setTimeout(r, 200));
+            }
+            return buildStubAudit(mint, mint === MINT_WIF ? 'WIF' : 'POPCAT', {
+              priceUsd: mint === MINT_WIF ? 2.0 : 1.0,
+              action: 'HOLD',
+            });
+          },
+        },
+      });
+
+      const started = Date.now();
+      const res = await app.request(`http://localhost/api/wallet/${WALLET_A}/triage`, {}, {});
+      const elapsedMs = Date.now() - started;
+
+      expect(res.status).toBe(200);
+      expect(elapsedMs).toBeLessThan(180);
+      const body = (await res.json()) as WalletTriageResponse;
+      expect(body.holdings).toHaveLength(2);
+      const pop = body.holdings.find((h) => h.mint === MINT_POP);
+      const wif = body.holdings.find((h) => h.mint === MINT_WIF);
+      expect(pop?.auditAvailable).toBe(false);
+      expect(pop?.urgency).toBe('WATCH_RISK');
+      expect(wif?.auditAvailable).toBe(true);
+      expect(body.warnings.some((w) => w.includes('AUDIT_PARTIAL_FAILURE (POPCAT)') && w.includes('timed out'))).toBe(true);
     });
   });
 
@@ -682,6 +779,195 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       );
       expect(badPctRes.status).toBe(400);
     });
+
+    it('attaches SOLANA_ACTION_HEADERS on OPTIONS and 400/404/422/500 error responses through createApp()', async () => {
+      const assertBlinkHeaders = (res: Response) => {
+        for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+          expect(res.headers.get(key)).toBe(val);
+        }
+      };
+
+      const app = createApp({
+        blinksOpts: {
+          getTokenAuditFn: async (mint) => {
+            if (mint === MINT_RAY) {
+              throw new Error('Unexpected upstream crash');
+            }
+            return buildStubAudit(mint, 'WIF', { found: false });
+          },
+          getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
+          buildGuardedSwapFn: async () => {
+            throw new AppError(422, 'TRADE_GUARD_BLOCKED', 'Guard blocked');
+          },
+        },
+      });
+
+      const optRes = await app.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}`,
+        { method: 'OPTIONS' },
+        {},
+      );
+      expect(optRes.status).toBe(204);
+      assertBlinkHeaders(optRes);
+
+      const badMintRes = await app.request(
+        'http://localhost/api/actions/sell/not-a-mint',
+        { method: 'GET' },
+        {},
+      );
+      expect(badMintRes.status).toBe(400);
+      assertBlinkHeaders(badMintRes);
+
+      const notFoundTokenRes = await app.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}`,
+        { method: 'GET' },
+        {},
+      );
+      expect(notFoundTokenRes.status).toBe(404);
+      assertBlinkHeaders(notFoundTokenRes);
+
+      const unknownActionPathRes = await app.request(
+        'http://localhost/api/actions/unknown-action',
+        { method: 'GET' },
+        {},
+      );
+      expect(unknownActionPathRes.status).toBe(404);
+      assertBlinkHeaders(unknownActionPathRes);
+
+      const blockedPostRes = await app.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(blockedPostRes.status).toBe(422);
+      assertBlinkHeaders(blockedPostRes);
+
+      const crashRes = await app.request(
+        `http://localhost/api/actions/sell/${MINT_RAY}`,
+        { method: 'GET' },
+        {},
+      );
+      expect(crashRes.status).toBe(500);
+      assertBlinkHeaders(crashRes);
+    });
+
+    it('aggregates SPL + Token-2022 exact atomic balances and preserves SOL gas reserve on partial sells', async () => {
+      const rpcFetch: typeof fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { params?: unknown[] };
+        const filter = (body.params?.[1] as { programId?: string } | undefined)?.programId;
+        if (filter === 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA') {
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              value: [
+                {
+                  account: {
+                    data: {
+                      parsed: {
+                        info: {
+                          mint: MINT_WIF,
+                          tokenAmount: {
+                            amount: '10000000000000000000',
+                            decimals: 9,
+                            uiAmount: 10000000000,
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: [
+              {
+                account: {
+                  data: {
+                    parsed: {
+                      info: {
+                        mint: MINT_WIF,
+                        tokenAmount: {
+                          amount: '234567890123456789',
+                          decimals: 9,
+                          uiAmount: 234567890.1234568,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        });
+      };
+
+      const holdings = await getWalletSplHoldingsRpc(WALLET_A, {}, rpcFetch);
+      expect(holdings).toHaveLength(1);
+      expect(holdings[0].amountAtomic).toBe('10234567890123456789');
+
+      const capturedSwaps: string[] = [];
+      const app = createApp({
+        blinksOpts: {
+          getWalletSplHoldingsFn: async () => holdings,
+          getSolBalanceFn: async () => 0.008, // 8_000_000 lamports -> max sellable 3_000_000
+          buildGuardedSwapFn: async (req) => {
+            capturedSwaps.push(`${req.inputMint}:${req.amountAtomic}`);
+            return {
+              swapTransactionBase64: 'AQIDBA==',
+              lastValidBlockHeight: 123,
+              guard: {
+                available: true,
+                allowed: true,
+                severity: 'SAFE',
+                deviationBps: 5,
+                thresholdBps: 300,
+                priceImpactPct: 0.1,
+                coingeckoPriceUsd: 1,
+                jupiterImpliedPriceUsd: 1,
+                quote: {},
+                reasons: ['OK'],
+                checkedAt: '2026-12-10T16:00:00Z',
+              },
+            };
+          },
+        },
+      });
+
+      const splRes = await app.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=100`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(splRes.status).toBe(200);
+      expect(capturedSwaps[0]).toBe(`${MINT_WIF}:10234567890123456789`);
+
+      // Partial SOL sell (50% of 0.008 = 0.004 SOL) is capped to 0.003 SOL to keep 0.005 SOL gas reserve
+      const solRes = await app.request(
+        `http://localhost/api/actions/sell/${SAMPLE_MINTS.SOL}?pct=50&output=USDC`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(solRes.status).toBe(200);
+      expect(capturedSwaps[1]).toBe(`${SAMPLE_MINTS.SOL}:3000000`);
+    });
   });
 
   describe('Model-Risk Push Alerts (drop_prob_4h & drop_prob_24h)', () => {
@@ -829,6 +1115,74 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
         63,
       );
       expect(notif.body).toBe('WIF 4h drop risk hit 63% — open Hindsight to trim');
+    });
+
+    it('passes slippage & exit-reality lookup functions for model-risk parity and isolates failed mint audits', async () => {
+      const kv = createMockKv();
+      const env: Env = { TAPCHECK_KV: kv };
+
+      await createWalletAlert(
+        {
+          walletAddress: WALLET_A,
+          mint: MINT_WIF,
+          symbol: 'WIF',
+          metric: 'drop_prob_4h',
+          condition: 'above',
+          threshold: 55,
+          expoPushToken: 'ExponentPushToken[parity-test]',
+        },
+        env,
+      );
+      await createWalletAlert(
+        {
+          walletAddress: WALLET_A,
+          mint: MINT_POP,
+          symbol: 'POPCAT',
+          metric: 'drop_prob_24h',
+          condition: 'above',
+          threshold: 60,
+        },
+        env,
+      );
+
+      const capturedOpts = new Map<string, { hasSpread: boolean; hasExit: boolean }>();
+      const summary = await evaluateActiveAlertsAndPush(env, {
+        nowFn: () => 1_765_385_000_000,
+        getTokenAuditFn: async (mint, _env, opts) => {
+          capturedOpts.set(mint, {
+            hasSpread: opts?.spreadLookupFn === computeTokenSpreadVsCoingecko,
+            hasExit: opts?.exitRealityLookupFn === computeExitReality1k,
+          });
+          if (mint === MINT_POP) {
+            throw new Error('Popcat upstream 503');
+          }
+          return buildStubAudit(mint, 'WIF', {
+            dropProb4hPct: 68,
+            action: 'STOP_LOSS_RISK',
+          });
+        },
+        fetchFn: async () => jsonResponse({ data: { status: 'ok', id: 'push-parity' } }),
+      });
+
+      expect(capturedOpts.get(MINT_WIF)).toEqual({ hasSpread: true, hasExit: true });
+      expect(capturedOpts.get(MINT_POP)).toEqual({ hasSpread: true, hasExit: true });
+      expect(summary.evaluatedRules).toBe(2);
+      expect(summary.triggeredCount).toBe(1);
+      expect(summary.sentPushCount).toBe(1);
+      expect(summary.errors).toEqual([`Audit failed for mint ${MINT_POP}: Popcat upstream 503`]);
+
+      // Cooldown persisted for WIF despite POPCAT failing
+      const secondRun = await evaluateActiveAlertsAndPush(env, {
+        nowFn: () => 1_765_385_000_000 + 30_000,
+        getTokenAuditFn: async (mint) =>
+          buildStubAudit(mint, mint === MINT_WIF ? 'WIF' : 'POPCAT', {
+            dropProb4hPct: 68,
+            dropProb24hPct: 30,
+          }),
+        fetchFn: async () => jsonResponse({ data: { status: 'ok' } }),
+      });
+      expect(secondRun.skippedCooldownCount).toBe(1);
+      expect(secondRun.sentPushCount).toBe(0);
     });
   });
 });

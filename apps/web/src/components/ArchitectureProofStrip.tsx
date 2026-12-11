@@ -2,6 +2,7 @@ import {
   ArrowRight,
   BarChart3,
   Check,
+  ChevronDown,
   Copy,
   ExternalLink,
   FileCheck2,
@@ -12,7 +13,6 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelMetricsResponse } from '../lib/exitSignal';
-import { COINGECKO_API_URL } from '../lib/tokens';
 
 interface ProofItem {
   readonly title: string;
@@ -185,6 +185,12 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     description:
       'Solana Actions (Blink) metadata for 1-click guarded 25% / 50% / 100% Jupiter sells.',
   },
+  {
+    id: 'actions-json',
+    label: '/actions.json',
+    path: '/actions.json',
+    description: 'Same-origin Solana Actions Blink discovery manifest.',
+  },
 ];
 
 function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
@@ -204,6 +210,7 @@ function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
 export function ArchitectureProofStrip() {
   const [modelMetrics, setModelMetrics] = useState<ModelMetricsResponse>(FALLBACK_MODEL_METRICS);
   const [metricsSyncedLive, setMetricsSyncedLive] = useState<boolean>(false);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
 
   const [selectedEndpoint, setSelectedEndpoint] = useState<EndpointOption | null>(null);
   const [loading, setLoading] = useState(false);
@@ -397,15 +404,15 @@ export function ArchitectureProofStrip() {
   };
 
   return (
-    <section id="architecture" className="scroll-mt-16 border-t border-[#E2E8F0] py-16 sm:py-20">
+    <section id="architecture" className="scroll-mt-16 border-t border-[#E2E8F0] py-14 sm:py-16">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="max-w-[66ch]">
-          <h2 className="font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
-            How it works & backtest results.
+          <h2 className="font-[family-name:var(--font-display)] text-[26px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[32px]">
+            Verified Out-of-Sample Backtest
           </h2>
           <p
             data-testid="architecture-dataset-summary"
-            className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]"
+            className="mt-2 text-[15px] leading-[1.55] text-[#475569]"
           >
             Trained with {datasetStats.purgeGapHours}-hour purged walk-forward splits across{' '}
             {datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools and{' '}
@@ -419,54 +426,15 @@ export function ArchitectureProofStrip() {
           </p>
         </div>
 
-        {/* Plain-Language 3-Step Prediction Pipeline */}
-        <div
-          data-testid="model-pipeline-flow"
-          className="sunlit-glass mt-8 rounded-[22px] p-5 sm:p-6"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6ECF5] pb-3.5">
-            <span className="font-[family-name:var(--font-display)] text-sm font-bold text-[#0B1220]">
-              From Market Data to Exit Plan
-            </span>
-            <span className="inline-flex flex-wrap items-center gap-1.5 text-xs font-medium text-[#64748B]">
-              <span>Market features</span>
-              <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
-              <span>Calibrated risk & upside</span>
-              <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
-              <span>Target, Stop & Action</span>
-            </span>
-          </div>
-
-          <div className="mt-4 grid gap-4 md:grid-cols-3">
-            {PIPELINE_STAGES.map((stage) => (
-              <div
-                key={stage.step}
-                className="flex flex-col justify-between rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-4"
-              >
-                <div>
-                  <div className="text-xs font-bold text-[#0062CC]">{stage.step}</div>
-                  <h3 className="mt-1 font-[family-name:var(--font-display)] text-[15px] font-bold text-[#0B1220]">
-                    {stage.title}
-                  </h3>
-                  <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">{stage.summary}</p>
-                </div>
-                <div className="mt-3 border-t border-[#E6ECF5] pt-2.5 text-[11px] font-medium text-[#64748B]">
-                  {stage.detail}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Out-of-Sample Backtest Strip (auto-synced from /api/model/metrics) */}
+        {/* Clean 4-metric Verified Out-of-Sample Backtest Strip (auto-synced from /api/model/metrics) */}
         <div
           data-testid="backtest-metrics-strip"
           className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
         >
           {backtestHighlights.map((item) => (
-            <div key={item.label} className="sunlit-glass rounded-2xl p-5">
+            <div key={item.label} className="sunlit-glass rounded-2xl p-4 sm:p-5">
               <div className="text-xs font-semibold text-[#64748B]">{item.label}</div>
-              <div className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-2xl font-extrabold text-[#0B1220]">
+              <div className="tabular-nums mt-1 font-[family-name:var(--font-display)] text-2xl font-extrabold text-[#0B1220]">
                 {item.value}
               </div>
               <p className="mt-1 text-xs leading-[1.5] text-[#475569]">{item.note}</p>
@@ -474,178 +442,223 @@ export function ArchitectureProofStrip() {
           ))}
         </div>
 
-        {/* 4 Verification Cards */}
-        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {proofItems.map((item) => (
+        {/* Progressive Disclosure Drawer for Judges & Technical Reviewers */}
+        <div className="mt-6">
+          <button
+            type="button"
+            data-testid="judge-proof-drawer-toggle"
+            aria-expanded={drawerOpen}
+            aria-controls="judge-proof-drawer-content"
+            onClick={() => setDrawerOpen((prev) => !prev)}
+            className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-4 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+          >
+            <span>Technical Proof &amp; Live API Inspector (For Judges)</span>
+            <ChevronDown
+              className={`h-4 w-4 transition-transform ${drawerOpen ? 'rotate-180' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {drawerOpen && (
             <div
-              key={item.title}
-              className="sunlit-glass flex flex-col justify-between rounded-2xl p-5"
+              id="judge-proof-drawer-content"
+              data-testid="judge-proof-drawer-content"
+              className="mt-5 space-y-6"
             >
-              <div>
-                <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E8F0] bg-[#F7F9FC]">
-                  <ProofIcon kind={item.icon} />
-                </div>
-                <h3 className="mt-3.5 font-[family-name:var(--font-display)] text-[15px] font-bold leading-snug text-[#0B1220]">
-                  {item.title}
-                </h3>
-                <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">{item.detail}</p>
-              </div>
-              <div className="mt-4 border-t border-[#E6ECF5] pt-3 text-[11px] font-semibold text-[#64748B]">
-                {item.stack}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* CoinGecko Attribution Strip */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E2E8F0] bg-white px-5 py-3.5 text-xs">
-          <span className="font-medium text-[#475569]">
-            Live Solana market data via CoinGecko Pro Onchain API, Jupiter Quote API, RugCheck,
-            and DexScreener.
-          </span>
-          <div className="flex items-center gap-3 font-semibold">
-            <a
-              href={COINGECKO_API_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#0B1220] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
-            >
-              Data powered by CoinGecko
-            </a>
-            <span aria-hidden="true" className="text-[#CBD5E1]">
-              ·
-            </span>
-            <a
-              href="https://www.geckoterminal.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
-            >
-              GeckoTerminal
-            </a>
-          </div>
-        </div>
-
-        {/* Interactive Live Endpoint Inspector */}
-        <div className="sunlit-glass-instrument mt-8 rounded-[24px] p-5 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[#0B1220] text-white">
-                <Terminal className="h-4 w-4" aria-hidden="true" />
-              </div>
-              <div>
-                <h3 className="font-[family-name:var(--font-display)] text-base font-bold text-[#0B1220]">
-                  Live Endpoint Inspector
-                </h3>
-                <p className="text-xs text-[#64748B]">
-                  Inspect live same-origin JSON responses from the Hindsight proxy
-                </p>
-              </div>
-            </div>
-
-            {selectedEndpoint && (
-              <a
-                href={selectedEndpoint.path}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+              {/* Plain-Language 3-Step Prediction Pipeline */}
+              <div
+                data-testid="model-pipeline-flow"
+                className="sunlit-glass rounded-[22px] p-5 sm:p-6"
               >
-                <span>Open Raw JSON</span>
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              </a>
-            )}
-          </div>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            {INSPECTOR_ENDPOINTS.map((endpoint) => {
-              const active = selectedEndpoint?.id === endpoint.id;
-              return (
-                <button
-                  key={endpoint.id}
-                  type="button"
-                  onClick={() => void inspectEndpoint(endpoint)}
-                  className={`rounded-full px-3.5 py-2 font-mono text-xs font-semibold transition-colors ${
-                    active
-                      ? 'bg-[#007AFF] text-white'
-                      : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]'
-                  }`}
-                >
-                  GET {endpoint.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {selectedEndpoint ? (
-            <div
-              data-testid="endpoint-inspector-panel"
-              className="mt-4 overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#0B1220] text-[#E2E8F0]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono font-semibold text-white">{selectedEndpoint.path}</span>
-                  {statusCode !== null && (
-                    <span
-                      className={`tabular-nums rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                        statusCode >= 200 && statusCode < 300
-                          ? 'bg-[#16A34A]/20 text-[#4ADE80]'
-                          : 'bg-[#D97706]/25 text-[#FCD34D]'
-                      }`}
-                    >
-                      HTTP {statusCode}
-                    </span>
-                  )}
-                  {latencyMs !== null && (
-                    <span className="tabular-nums text-[#94A3B8]">{latencyMs} ms</span>
-                  )}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6ECF5] pb-3.5">
+                  <span className="font-[family-name:var(--font-display)] text-sm font-bold text-[#0B1220]">
+                    From Market Data to Exit Plan
+                  </span>
+                  <span className="inline-flex flex-wrap items-center gap-1.5 text-xs font-medium text-[#64748B]">
+                    <span>Market features</span>
+                    <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
+                    <span>Calibrated risk &amp; upside</span>
+                    <ArrowRight className="h-3 w-3 text-[#007AFF]" aria-hidden="true" />
+                    <span>Target, Stop &amp; Action</span>
+                  </span>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void inspectEndpoint(selectedEndpoint)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15"
+                <div className="mt-4 grid gap-4 md:grid-cols-3">
+                  {PIPELINE_STAGES.map((stage) => (
+                    <div
+                      key={stage.step}
+                      className="flex flex-col justify-between rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-4"
+                    >
+                      <div>
+                        <div className="text-xs font-bold text-[#0062CC]">{stage.step}</div>
+                        <h3 className="mt-1 font-[family-name:var(--font-display)] text-[15px] font-bold text-[#0B1220]">
+                          {stage.title}
+                        </h3>
+                        <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">
+                          {stage.summary}
+                        </p>
+                      </div>
+                      <div className="mt-3 border-t border-[#E6ECF5] pt-2.5 text-[11px] font-medium text-[#64748B]">
+                        {stage.detail}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 4 Verification Cards */}
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {proofItems.map((item) => (
+                  <div
+                    key={item.title}
+                    className="sunlit-glass flex flex-col justify-between rounded-2xl p-5"
                   >
-                    <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-                    <span>Refetch</span>
-                  </button>
-                  {jsonText && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy()}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15"
-                    >
-                      {copied ? <Check className="h-3 w-3 text-[#4ADE80]" /> : <Copy className="h-3 w-3" />}
-                      <span>{copied ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  )}
-                </div>
+                    <div>
+                      <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E8F0] bg-[#F7F9FC]">
+                        <ProofIcon kind={item.icon} />
+                      </div>
+                      <h3 className="mt-3.5 font-[family-name:var(--font-display)] text-[15px] font-bold leading-snug text-[#0B1220]">
+                        {item.title}
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-[1.6] text-[#475569]">{item.detail}</p>
+                    </div>
+                    <div className="mt-4 border-t border-[#E6ECF5] pt-3 text-[11px] font-semibold text-[#64748B]">
+                      {item.stack}
+                    </div>
+                  </div>
+                ))}
               </div>
 
-              <div className="p-4">
-                <p className="mb-3 text-xs text-[#94A3B8]">{selectedEndpoint.description}</p>
-                {loading && (
-                  <div className="py-6 text-xs text-[#94A3B8]">
-                    Querying live Cloudflare Workers proxy...
+              {/* Interactive Live Endpoint Inspector */}
+              <div className="sunlit-glass-instrument rounded-[24px] p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[#0B1220] text-white">
+                      <Terminal className="h-4 w-4" aria-hidden="true" />
+                    </div>
+                    <div>
+                      <h3 className="font-[family-name:var(--font-display)] text-base font-bold text-[#0B1220]">
+                        Live Endpoint Inspector
+                      </h3>
+                      <p className="text-xs text-[#64748B]">
+                        Inspect live same-origin JSON responses from the Hindsight proxy
+                      </p>
+                    </div>
                   </div>
-                )}
-                {!loading && errorMessage && (
-                  <div className="rounded-xl border border-[#D97706]/40 bg-[#D97706]/15 p-3 text-xs text-[#FDE68A]">
-                    {errorMessage}
+
+                  {selectedEndpoint && (
+                    <a
+                      href={selectedEndpoint.path}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+                    >
+                      <span>Open Raw JSON</span>
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {INSPECTOR_ENDPOINTS.map((endpoint) => {
+                    const active = selectedEndpoint?.id === endpoint.id;
+                    return (
+                      <button
+                        key={endpoint.id}
+                        type="button"
+                        onClick={() => void inspectEndpoint(endpoint)}
+                        className={`rounded-full px-3.5 py-2 font-mono text-xs font-semibold transition-colors ${
+                          active
+                            ? 'bg-[#007AFF] text-white'
+                            : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#0B1220] hover:border-[#007AFF]/40 hover:text-[#007AFF]'
+                        }`}
+                      >
+                        GET {endpoint.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedEndpoint ? (
+                  <div
+                    data-testid="endpoint-inspector-panel"
+                    className="mt-4 overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#0B1220] text-[#E2E8F0]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-semibold text-white">
+                          {selectedEndpoint.path}
+                        </span>
+                        {statusCode !== null && (
+                          <span
+                            className={`tabular-nums rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                              statusCode >= 200 && statusCode < 300
+                                ? 'bg-[#16A34A]/20 text-[#4ADE80]'
+                                : 'bg-[#D97706]/25 text-[#FCD34D]'
+                            }`}
+                          >
+                            HTTP {statusCode}
+                          </span>
+                        )}
+                        {latencyMs !== null && (
+                          <span className="tabular-nums text-[#94A3B8]">{latencyMs} ms</span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void inspectEndpoint(selectedEndpoint)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                          <span>Refetch</span>
+                        </button>
+                        {jsonText && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15"
+                          >
+                            {copied ? (
+                              <Check className="h-3 w-3 text-[#4ADE80]" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{copied ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <p className="mb-3 text-xs text-[#94A3B8]">{selectedEndpoint.description}</p>
+                      {loading && (
+                        <div className="py-6 text-xs text-[#94A3B8]">
+                          Querying live Cloudflare Workers proxy...
+                        </div>
+                      )}
+                      {!loading && errorMessage && (
+                        <div className="rounded-xl border border-[#D97706]/40 bg-[#D97706]/15 p-3 text-xs text-[#FDE68A]">
+                          {errorMessage}
+                        </div>
+                      )}
+                      {!loading && jsonText && (
+                        <pre className="max-h-[340px] overflow-auto rounded-xl bg-black/35 p-3.5 font-mono text-[12px] leading-[1.55] text-[#E2E8F0]">
+                          {jsonText}
+                        </pre>
+                      )}
+                    </div>
                   </div>
-                )}
-                {!loading && jsonText && (
-                  <pre className="max-h-[340px] overflow-auto rounded-xl bg-black/35 p-3.5 font-mono text-[12px] leading-[1.55] text-[#E2E8F0]">
-                    {jsonText}
-                  </pre>
+                ) : (
+                  <div className="mt-4 rounded-2xl border border-dashed border-[#E2E8F0] bg-[#FAFBFD] px-4 py-4 text-xs text-[#64748B]">
+                    Select any route above to inspect live JSON from{' '}
+                    <span className="font-mono font-semibold text-[#0B1220]">/health</span>,{' '}
+                    <span className="font-mono font-semibold text-[#0B1220]">/actions.json</span>, or{' '}
+                    <span className="font-mono font-semibold text-[#0B1220]">/api/*</span>.
+                  </div>
                 )}
               </div>
-            </div>
-          ) : (
-            <div className="mt-4 rounded-2xl border border-dashed border-[#E2E8F0] bg-[#FAFBFD] px-4 py-4 text-xs text-[#64748B]">
-              Select any route above to inspect live JSON from{' '}
-              <span className="font-mono font-semibold text-[#0B1220]">/health</span> or{' '}
-              <span className="font-mono font-semibold text-[#0B1220]">/api/*</span>.
             </div>
           )}
         </div>

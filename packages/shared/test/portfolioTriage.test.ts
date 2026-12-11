@@ -205,4 +205,209 @@ describe('rankPortfolioExitTriage', () => {
     expect(empty.urgentCount).toBe(0);
     expect(empty.headline).toBe('No priced token bags to triage.');
   });
+
+  it('filters sub-$5 spam dust (including rugCritical dust) while keeping >= $5 holdings', () => {
+    const result = rankPortfolioExitTriage(
+      [
+        {
+          mint: 'SPAM111111111111111111111111111111111111111',
+          symbol: 'SCAM',
+          balanceUi: 1200,
+          valueUsd: 0.0024,
+          priceUsd: 0.000002,
+          forecast: makeForecast({
+            action: 'STOP_LOSS_RISK',
+            dropProb24hPct: 95,
+            dropProb4hPct: 85,
+            safetyCapApplied: true,
+            safetyCapReason: 'critical contract risk',
+          }),
+          rugCritical: true,
+        },
+        {
+          mint: 'DUST222222222222222222222222222222222222222',
+          symbol: 'ALMOST5',
+          balanceUi: 100,
+          valueUsd: 4.999,
+          priceUsd: 0.04999,
+          forecast: makeForecast({ action: 'STOP_LOSS_RISK', dropProb24hPct: 80 }),
+          rugCritical: true,
+        },
+        {
+          mint: 'ZERO333333333333333333333333333333333333333',
+          symbol: 'ZERO',
+          balanceUi: 0,
+          valueUsd: 0,
+          priceUsd: null,
+          rugCritical: true,
+        },
+        {
+          mint: 'NAN4444444444444444444444444444444444444444',
+          symbol: 'NANBAG',
+          balanceUi: 100,
+          valueUsd: Number.NaN,
+          priceUsd: Number.NaN,
+          rugCritical: true,
+        },
+        {
+          mint: 'NEG5555555555555555555555555555555555555555',
+          symbol: 'NEGBAG',
+          balanceUi: 10,
+          valueUsd: -25,
+          priceUsd: 2.5,
+        },
+        {
+          mint: SAMPLE_MINTS.SOL,
+          symbol: 'SOL',
+          balanceUi: 0.025,
+          valueUsd: 5.0,
+          priceUsd: 200,
+          forecast: makeForecast({
+            mint: SAMPLE_MINTS.SOL,
+            action: 'HOLD',
+            dropProb24hPct: 20,
+            upsideProb24hPct: 65,
+          }),
+          liquidityUsd: 10_000_000,
+        },
+      ],
+      '2026-12-10T12:00:00.000Z',
+    );
+
+    expect(PortfolioTriageResponseSchema.parse(result)).toBeTruthy();
+    expect(result.items.map((i) => i.symbol)).toEqual(['SOL']);
+    expect(result.urgentCount).toBe(0);
+    expect(result.atRiskValueUsd).toBe(0);
+    expect(result.totalValueUsd).toBe(5);
+    expect(result.headline).toContain('1 bag looks steady');
+  });
+
+  it('handles all-dust, all-HOLD, missing dropProb24hPct, and deterministic sorting', () => {
+    const allDust = rankPortfolioExitTriage([
+      {
+        mint: 'DUST111111111111111111111111111111111111111',
+        symbol: 'TINY',
+        balanceUi: 50,
+        valueUsd: 3.5,
+        priceUsd: 0.07,
+        rugCritical: true,
+      },
+    ]);
+    expect(PortfolioTriageResponseSchema.parse(allDust)).toBeTruthy();
+    expect(allDust.items).toEqual([]);
+    expect(allDust.urgentCount).toBe(0);
+    expect(allDust.headline).toBe('No priced token bags to triage.');
+
+    // Missing dropProb24hPct must not print "0% 24h drop odds"
+    const missingProbs = rankPortfolioExitTriage([
+      {
+        mint: 'AAA1111111111111111111111111111111111111111',
+        symbol: 'HOLDME',
+        balanceUi: 100,
+        valueUsd: 500,
+        priceUsd: 5,
+        forecast: makeForecast({
+          action: 'HOLD',
+          dropProb24hPct: null,
+          dropProb4hPct: null,
+        }),
+        liquidityUsd: 500_000,
+      },
+      {
+        mint: 'BBB1111111111111111111111111111111111111111',
+        symbol: 'TRIMME',
+        balanceUi: 100,
+        valueUsd: 500,
+        priceUsd: 5,
+        forecast: makeForecast({
+          action: 'TAKE_PROFIT',
+          dropProb24hPct: null,
+          dropProb4hPct: null,
+        }),
+        liquidityUsd: 500_000,
+      },
+      {
+        mint: 'CCC1111111111111111111111111111111111111111',
+        symbol: 'EXITME',
+        balanceUi: 100,
+        valueUsd: 500,
+        priceUsd: 5,
+        forecast: makeForecast({
+          action: 'STOP_LOSS_RISK',
+          dropProb24hPct: null,
+          dropProb4hPct: null,
+        }),
+        liquidityUsd: 500_000,
+      },
+    ]);
+    expect(PortfolioTriageResponseSchema.parse(missingProbs)).toBeTruthy();
+    for (const item of missingProbs.items) {
+      expect(item.reason).not.toContain('0% 24h');
+    }
+
+    // All-HOLD bags
+    const allHold = rankPortfolioExitTriage([
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        balanceUi: 5,
+        valueUsd: 1000,
+        priceUsd: 200,
+        forecast: makeForecast({ action: 'HOLD', dropProb24hPct: 22, upsideProb24hPct: 64 }),
+        liquidityUsd: 10_000_000,
+      },
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        balanceUi: 500,
+        valueUsd: 500,
+        priceUsd: 1,
+        forecast: makeForecast({ action: 'HOLD', dropProb24hPct: 28, upsideProb24hPct: 58 }),
+        liquidityUsd: 2_000_000,
+      },
+    ]);
+    expect(allHold.items.every((i) => i.triageBucket === 'HOLD')).toBe(true);
+    expect(allHold.urgentCount).toBe(0);
+    expect(allHold.atRiskValueUsd).toBe(0);
+    expect(allHold.headline).toContain('All 2 bags look steady');
+
+    // Deterministic tie-breaking regardless of input order
+    const tiedHoldings = [
+      {
+        mint: 'ZZZ1111111111111111111111111111111111111111',
+        symbol: 'BETA',
+        balanceUi: 10,
+        valueUsd: 500,
+        priceUsd: 50,
+        forecast: null,
+        liquidityUsd: 100_000,
+      },
+      {
+        mint: 'AAA1111111111111111111111111111111111111111',
+        symbol: 'ALPHA',
+        balanceUi: 10,
+        valueUsd: 500,
+        priceUsd: 50,
+        forecast: null,
+        liquidityUsd: 100_000,
+      },
+      {
+        mint: 'MMM1111111111111111111111111111111111111111',
+        symbol: 'ALPHA',
+        balanceUi: 10,
+        valueUsd: 500,
+        priceUsd: 50,
+        forecast: null,
+        liquidityUsd: 100_000,
+      },
+    ];
+    const r1 = rankPortfolioExitTriage(tiedHoldings, '2026-12-10T12:00:00.000Z');
+    const r2 = rankPortfolioExitTriage([...tiedHoldings].reverse(), '2026-12-10T12:00:00.000Z');
+    expect(r1.items.map((i) => i.mint)).toEqual([
+      'AAA1111111111111111111111111111111111111111',
+      'MMM1111111111111111111111111111111111111111',
+      'ZZZ1111111111111111111111111111111111111111',
+    ]);
+    expect(r2.items.map((i) => i.mint)).toEqual(r1.items.map((i) => i.mint));
+  });
 });

@@ -13,6 +13,7 @@ import {
   toFiniteNumber,
   type CoingeckoServiceOptions,
 } from './coingecko';
+import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
 import { getWalletEntitlementTier } from './seeker';
 
 export type ProxyAlertMetric =
@@ -562,20 +563,33 @@ export async function evaluateActiveAlertsAndPush(
     };
   }
 
+  const errors: string[] = [];
+
   const priceByMint =
     priceMints.size > 0 ? await fetchBatchSpotPrices(Array.from(priceMints), env, opts) : new Map<string, number>();
 
   const auditByMint = new Map<string, TokenAuditResponse>();
   if (auditMints.size > 0) {
+    const auditMintList = Array.from(auditMints);
+    const auditOpts: AlertEvaluationOptions = {
+      spreadLookupFn: computeTokenSpreadVsCoingecko,
+      exitRealityLookupFn: computeExitReality1k,
+      ...opts,
+    };
     const settledAudits = await Promise.allSettled(
-      Array.from(auditMints).map(async (mint) => ({
+      auditMintList.map(async (mint) => ({
         mint,
-        audit: await auditFn(mint, env, opts),
+        audit: await auditFn(mint, env, auditOpts),
       })),
     );
-    for (const res of settledAudits) {
+    for (let i = 0; i < auditMintList.length; i += 1) {
+      const mint = auditMintList[i];
+      const res = settledAudits[i];
       if (res.status === 'fulfilled') {
         auditByMint.set(res.value.mint, res.value.audit);
+      } else {
+        const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+        errors.push(`Audit failed for mint ${mint}: ${msg}`);
       }
     }
   }
@@ -583,7 +597,6 @@ export async function evaluateActiveAlertsAndPush(
   let triggeredCount = 0;
   let sentPushCount = 0;
   let skippedCooldownCount = 0;
-  const errors: string[] = [];
 
   for (const [wallet, rules] of walletRulesMap.entries()) {
     let walletModified = false;

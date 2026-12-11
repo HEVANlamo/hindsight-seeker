@@ -1,6 +1,10 @@
-import { Clock, Film, Play, Upload } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { mediaManifest } from '../config/mediaManifest';
+
+export interface DemoVideoTheaterProps {
+  youtubeEmbedUrl?: string;
+  localVideoPath?: string;
+}
 
 interface WalkthroughChapter {
   readonly time: string;
@@ -53,13 +57,16 @@ function normalizeEmbedUrl(rawUrl: string): string {
   return trimmed;
 }
 
-export function DemoVideoTheater() {
-  const youtubeUrl = normalizeEmbedUrl(mediaManifest.youtubeEmbedUrl);
-  const localVideoPath = mediaManifest.localVideoPath.trim();
+export function DemoVideoTheater({
+  youtubeEmbedUrl = mediaManifest.youtubeEmbedUrl,
+  localVideoPath = mediaManifest.localVideoPath,
+}: DemoVideoTheaterProps = {}) {
+  const youtubeUrl = normalizeEmbedUrl(youtubeEmbedUrl);
+  const resolvedLocalPath = localVideoPath.trim();
   const [hasLocalVideo, setHasLocalVideo] = useState(false);
 
   useEffect(() => {
-    if (youtubeUrl || !localVideoPath) {
+    if (youtubeUrl || !resolvedLocalPath) {
       setHasLocalVideo(false);
       return;
     }
@@ -69,7 +76,7 @@ export function DemoVideoTheater() {
 
     async function probeLocalVideo() {
       try {
-        const res = await fetch(localVideoPath, {
+        const res = await fetch(resolvedLocalPath, {
           method: 'HEAD',
           signal: controller.signal,
         });
@@ -89,10 +96,14 @@ export function DemoVideoTheater() {
       active = false;
       controller.abort();
     };
-  }, [youtubeUrl, localVideoPath]);
+  }, [youtubeUrl, resolvedLocalPath]);
+
+  if (!youtubeUrl && !hasLocalVideo) {
+    return null;
+  }
 
   return (
-    <section id="demo" className="scroll-mt-16 border-t border-[#E2E8F0] bg-white py-16 sm:py-20">
+    <section id="demo" className="scroll-mt-16 border-t border-[#E2E8F0] bg-white py-14 sm:py-16">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="max-w-[60ch]">
           <h2 className="font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
@@ -114,61 +125,17 @@ export function DemoVideoTheater() {
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                 allowFullScreen
               />
-            ) : hasLocalVideo ? (
+            ) : (
               <video
                 controls
                 playsInline
                 preload="metadata"
                 onError={() => setHasLocalVideo(false)}
                 className="h-full w-full bg-[#0B1220] object-contain"
-                src={localVideoPath}
+                src={resolvedLocalPath}
               >
                 Your browser does not support embedded MP4 playback.
               </video>
-            ) : (
-              <div
-                data-testid="demo-theater-cover"
-                className="flex h-full w-full flex-col justify-between bg-[radial-gradient(65%_75%_at_80%_15%,rgba(0,122,255,0.08),rgba(250,251,253,0)_65%),linear-gradient(180deg,#FAFBFD_0%,#EFF4FB_100%)] p-6 sm:p-10"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 rounded-full border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B1220]">
-                    <Film className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
-                    <span>Seeker Device Capture Ready</span>
-                  </div>
-                  <span className="tabular-nums inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-[#475569]">
-                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>3:00 runtime</span>
-                  </span>
-                </div>
-
-                <div className="my-auto flex flex-col items-center py-4 text-center">
-                  <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[#007AFF]/20 bg-white shadow-sm sm:h-20 sm:w-20">
-                    <Play className="ml-1 h-7 w-7 fill-[#007AFF] text-[#007AFF] sm:h-8 sm:w-8" aria-hidden="true" />
-                  </div>
-                  <h3 className="mt-5 font-[family-name:var(--font-display)] text-xl font-bold text-[#0B1220] sm:text-2xl">
-                    Drop in your walkthrough recording anytime
-                  </h3>
-                  <p className="mt-2 max-w-[52ch] text-sm leading-[1.6] text-[#475569]">
-                    Place an MP4 at{' '}
-                    <code className="rounded bg-white px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
-                      apps/web/public/media/demo.mp4
-                    </code>{' '}
-                    or add a YouTube/Loom URL in{' '}
-                    <code className="rounded bg-white px-1.5 py-0.5 text-xs font-semibold text-[#0B1220]">
-                      src/config/mediaManifest.ts
-                    </code>
-                    .
-                  </p>
-                </div>
-
-                <div className="hidden items-center justify-between border-t border-[#E2E8F0] pt-4 text-xs font-medium text-[#475569] sm:flex">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Upload className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
-                    <span>Ready for MP4 or embed</span>
-                  </span>
-                  <span className="tabular-nums text-[#64748B]">16:9 · 1080p</span>
-                </div>
-              </div>
             )}
           </div>
 

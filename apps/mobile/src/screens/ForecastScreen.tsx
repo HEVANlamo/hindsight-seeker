@@ -357,8 +357,8 @@ export function ForecastScreen({
   const [positionPreset, setPositionPreset] = useState<PositionPresetId>('even')
   const [customEntryText, setCustomEntryText] = useState<string>('')
   const [ladderPositionUsd, setLadderPositionUsd] = useState<1000 | 5000>(1000)
-  const [ladderExpanded, setLadderExpanded] = useState<boolean>(true)
-  const [analogsExpanded, setAnalogsExpanded] = useState<boolean>(false)
+  const [ladderExpanded, setLadderExpanded] = useState<boolean>(false)
+  const [detailsExpanded, setDetailsExpanded] = useState<boolean>(false)
 
   const [walletSheetOpen, setWalletSheetOpen] = useState<boolean>(false)
   const [anyCoinSheetOpen, setAnyCoinSheetOpen] = useState<boolean>(false)
@@ -411,7 +411,7 @@ export function ForecastScreen({
     }
     setSelectedMint(mint)
     setManualTarget(null)
-    setAnalogsExpanded(false)
+    setDetailsExpanded(false)
     setPinNotice(null)
     if (!DEFAULT_QUICK_MINTS.has(mint)) {
       const symbol = meta?.symbol?.trim() || shortenAddress(mint, 4)
@@ -780,14 +780,57 @@ export function ForecastScreen({
     tp1Usd !== null
       ? computeDeltaPct(tp1Usd, spotPrice, forecast?.takeProfitZone?.tp1Pct ?? 0)
       : null
-  const tp2DeltaPct =
-    tp2Usd !== null
-      ? computeDeltaPct(tp2Usd, spotPrice, forecast?.takeProfitZone?.tp2Pct ?? 0)
-      : null
   const slDeltaPct =
     slUsd !== null
       ? computeDeltaPct(slUsd, spotPrice, -(forecast?.stopLossZone?.slPct ?? 0))
       : null
+
+  const ladderTeaser = useMemo(() => {
+    if (!exitLadderPlan) {
+      return { text: `Entry ${activeEntryLabel} · 3-step targets`, color: SUNLIT_COLORS.textSecondary }
+    }
+    if (exitLadderPlan.houseMoney.inProfit && exitLadderPlan.houseMoney.initialsRecoverySellPct !== null) {
+      return {
+        text: `Up +${Math.round(exitLadderPlan.houseMoney.unrealizedPnlPct)}% · Pull ${exitLadderPlan.houseMoney.initialsRecoverySellPct}% initials`,
+        color: SUNLIT_COLORS.safeFg,
+      }
+    }
+    if (exitLadderPlan.roundTripAlert.active) {
+      return {
+        text: `Entry ${activeEntryLabel} · Lock gains before pullback`,
+        color:
+          exitLadderPlan.roundTripAlert.severity === 'danger'
+            ? SUNLIT_COLORS.dangerFg
+            : SUNLIT_COLORS.warnFg,
+      }
+    }
+    return { text: `Entry ${activeEntryLabel} · 3-step targets`, color: SUNLIT_COLORS.textSecondary }
+  }, [activeEntryLabel, exitLadderPlan])
+
+  const detailsHealthTone: 'danger' | 'warn' | 'safe' =
+    rugCheck?.criticalRiskFlag ||
+    activeAudit?.security.mintAuthorityActive ||
+    activeAudit?.security.freezeAuthorityActive ||
+    forecast?.safetyCapApplied
+      ? 'danger'
+      : rugCheck?.insiderRiskFlag || thin1kExit || dexFlow?.paidPromotionFlag
+        ? 'warn'
+        : 'safe'
+
+  const detailsHealthLabel =
+    detailsHealthTone === 'danger'
+      ? 'High Risk'
+      : detailsHealthTone === 'warn'
+        ? 'Caution'
+        : 'Safe'
+
+  const detailsSummaryText = [
+    detailsHealthLabel,
+    exit1k !== null ? `$${Math.round(exit1k).toLocaleString('en-US')}/$1k` : null,
+    liveFlow.buyShare1hPct !== null ? `${liveFlow.buyShare1hPct}% Buys` : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
 
   return (
     <AmbientBackdrop>
@@ -816,11 +859,11 @@ export function ForecastScreen({
                 <GlassPill
                   testID="forecast-share-blink-btn"
                   tone="accent"
+                  accessibilityLabel="Share Exit Blink"
                   onPress={() => void handleShareBlink()}
-                  style={styles.shareBlinkPill}
+                  style={styles.shareBlinkIconPill}
                 >
-                  <Ionicons name="share-outline" size={14} color={SUNLIT_COLORS.accent} />
-                  <Text style={styles.shareBlinkText}>Share Blink</Text>
+                  <Ionicons name="share-outline" size={16} color={SUNLIT_COLORS.accent} />
                 </GlassPill>
               ) : null}
 
@@ -974,7 +1017,9 @@ export function ForecastScreen({
               <GlassCard variant="hero" testID="forecast-hero-card" style={styles.heroCard}>
                 <View style={styles.heroTopRow}>
                   <View style={styles.heroIdentity}>
-                    <Text style={styles.heroSymbol}>{`${formatTicker(symbol)} · ${tokenName}`}</Text>
+                    <Text style={styles.heroSymbol} numberOfLines={1}>
+                      {`${formatTicker(symbol)} · ${tokenName}`}
+                    </Text>
                     <View style={styles.heroPriceRow}>
                       <Text testID="forecast-spot-price" style={styles.heroPrice}>
                         {formatUsd(spotPrice)}
@@ -1009,11 +1054,6 @@ export function ForecastScreen({
                         {actionMeta.label}
                       </Text>
                     </View>
-                    {forecast && !forecast.safetyCapApplied ? (
-                      <Text testID="forecast-agreement-badge" style={styles.consensusText}>
-                        {formatAgreementTag(forecast)}
-                      </Text>
-                    ) : null}
                   </View>
                 </View>
 
@@ -1034,31 +1074,13 @@ export function ForecastScreen({
                       </View>
                     ) : null}
 
-                    {/* Calm Horizontal Key-Stats Row */}
+                    {/* 3 Essential Profit Stats */}
                     <View testID="forecast-exit-levels-strip" style={styles.keyStatsRow}>
                       <View style={styles.keyStatCell}>
                         <Text style={styles.keyStatLabel}>24h Risk</Text>
                         <Text style={styles.keyStatValue}>
                           {forecast.dropProb24hPct !== null
                             ? `${Math.round(forecast.dropProb24hPct)}%`
-                            : '--'}
-                        </Text>
-                      </View>
-
-                      <View style={styles.keyStatDivider} />
-
-                      <View style={styles.keyStatCell}>
-                        <Text style={styles.keyStatLabel}>24h Upside</Text>
-                        <Text
-                          style={[
-                            styles.keyStatValue,
-                            forecast.upsideProb24hPct !== null && forecast.upsideProb24hPct >= 50
-                              ? { color: SUNLIT_COLORS.safeFg }
-                              : undefined,
-                          ]}
-                        >
-                          {forecast.upsideProb24hPct !== null
-                            ? `${Math.round(forecast.upsideProb24hPct)}%`
                             : '--'}
                         </Text>
                       </View>
@@ -1126,31 +1148,13 @@ export function ForecastScreen({
                       </SpringPressable>
                     </View>
 
-                    <View style={styles.summaryRow}>
-                      <Text
-                        testID="forecast-plain-summary"
-                        style={styles.plainSummary}
-                        numberOfLines={2}
-                      >
-                        {sanitizePlainCopy(forecast.plainSummary)}
-                      </Text>
-                      {tp2Usd !== null &&
-                      tp2DeltaPct !== null &&
-                      (tp1Usd === null || Math.abs(tp2Usd - tp1Usd) > 1e-12) ? (
-                        <SpringPressable
-                          testID="forecast-level-tp2"
-                          haptic={false}
-                          accessibilityRole="button"
-                          onPress={() => {
-                            setManualTarget({ mint: selectedMint, priceUsd: tp2Usd })
-                            void triggerSelectionHaptic()
-                          }}
-                          style={styles.tp2Chip}
-                        >
-                          <Text style={styles.tp2ChipText}>{`TP2 ${formatUsd(tp2Usd)}`}</Text>
-                        </SpringPressable>
-                      ) : null}
-                    </View>
+                    <Text
+                      testID="forecast-plain-summary"
+                      style={styles.plainSummary}
+                      numberOfLines={2}
+                    >
+                      {sanitizePlainCopy(forecast.plainSummary)}
+                    </Text>
                   </>
                 ) : null}
 
@@ -1212,130 +1216,139 @@ export function ForecastScreen({
                 </SpringPressable>
               </View>
 
-              {/* Entry Selector */}
-              {forecast && spotPrice ? (
-                <GlassCard testID="forecast-position-plan" style={styles.positionCard}>
-                  <View style={styles.positionHeaderRow}>
-                    <Text style={styles.positionTitle}>Entry</Text>
-                    <View style={styles.positionChipsRow}>
-                      {POSITION_PRESETS.map((preset) => {
-                        const active = positionPreset === preset.id
-                        return (
-                          <SpringPressable
-                            key={preset.id}
-                            testID={preset.testID}
-                            accessibilityRole="button"
-                            accessibilityState={{ selected: active }}
-                            onPress={() => setPositionPreset(preset.id)}
-                            style={[
-                              styles.positionChip,
-                              active ? styles.positionChipActive : undefined,
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.positionChipText,
-                                active ? styles.positionChipTextActive : undefined,
-                              ]}
-                            >
-                              {preset.label}
-                            </Text>
-                          </SpringPressable>
-                        )
-                      })}
-                    </View>
-                  </View>
-
-                  {positionPreset === 'custom' ? (
-                    <TextInput
-                      testID="pos-custom-entry-input"
-                      value={customEntryText}
-                      onChangeText={setCustomEntryText}
-                      keyboardType="decimal-pad"
-                      placeholder={`Entry price (spot ${formatUsd(spotPrice)})`}
-                      placeholderTextColor={SUNLIT_COLORS.textMuted}
-                      style={styles.customEntryInput}
-                    />
-                  ) : null}
-
-                  {resolvedPositionPlan ? (
-                    <Text testID="forecast-position-summary" style={styles.positionSummary}>
-                      {formatPositionPlanLine(resolvedPositionPlan)}
-                    </Text>
-                  ) : null}
-                </GlassCard>
-              ) : null}
-
-              {/* Calm Exit Ladder & House-Money Protection */}
-              {exitLadderPlan ? (
+              {/* Card 1 — Unified Collapsible Exit Plan & Ladder */}
+              {exitLadderPlan && forecast && spotPrice ? (
                 <GlassCard testID="forecast-exit-ladder" style={styles.ladderCard}>
-                  <View style={styles.ladderHeaderRow}>
-                    <SpringPressable
-                      testID="exit-ladder-toggle"
-                      haptic={false}
-                      onPress={() => setLadderExpanded((prev) => !prev)}
-                      style={styles.ladderTitleBtn}
-                    >
-                      <Text style={styles.ladderTitle}>Exit Ladder</Text>
-                      <Ionicons
-                        name={ladderExpanded ? 'chevron-up' : 'chevron-down'}
-                        size={15}
-                        color={SUNLIT_COLORS.textSecondary}
-                      />
-                    </SpringPressable>
-
-                    <View style={styles.ladderSizeGroup}>
-                      <SpringPressable
-                        testID="ladder-size-1k"
-                        haptic={false}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: ladderPositionUsd === 1000 }}
-                        onPress={() => {
-                          setLadderPositionUsd(1000)
-                          void triggerSelectionHaptic()
-                        }}
-                        style={[
-                          styles.ladderSizeChip,
-                          ladderPositionUsd === 1000 ? styles.ladderSizeChipActive : undefined,
-                        ]}
+                  <SpringPressable
+                    testID="exit-ladder-toggle"
+                    haptic={false}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: ladderExpanded }}
+                    onPress={() => setLadderExpanded((prev) => !prev)}
+                    style={styles.collapsibleHeaderBtn}
+                  >
+                    <View style={styles.collapsibleHeaderTextCol}>
+                      <Text style={styles.ladderTitle}>Exit Plan &amp; Ladder</Text>
+                      <Text
+                        testID="exit-ladder-teaser"
+                        style={[styles.collapsibleTeaser, { color: ladderTeaser.color }]}
+                        numberOfLines={1}
                       >
-                        <Text
-                          style={[
-                            styles.ladderSizeText,
-                            ladderPositionUsd === 1000 ? styles.ladderSizeTextActive : undefined,
-                          ]}
-                        >
-                          $1k
-                        </Text>
-                      </SpringPressable>
-                      <SpringPressable
-                        testID="ladder-size-5k"
-                        haptic={false}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: ladderPositionUsd === 5000 }}
-                        onPress={() => {
-                          setLadderPositionUsd(5000)
-                          void triggerSelectionHaptic()
-                        }}
-                        style={[
-                          styles.ladderSizeChip,
-                          ladderPositionUsd === 5000 ? styles.ladderSizeChipActive : undefined,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.ladderSizeText,
-                            ladderPositionUsd === 5000 ? styles.ladderSizeTextActive : undefined,
-                          ]}
-                        >
-                          $5k
-                        </Text>
-                      </SpringPressable>
+                        {ladderTeaser.text}
+                      </Text>
                     </View>
-                  </View>
+                    <Ionicons
+                      name={ladderExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={16}
+                      color={SUNLIT_COLORS.textSecondary}
+                    />
+                  </SpringPressable>
 
                   {ladderExpanded ? (
-                    <View style={styles.ladderBody}>
+                    <View testID="exit-ladder-body" style={styles.ladderBody}>
+                      <View testID="forecast-position-plan" style={styles.positionSection}>
+                        <View style={styles.positionHeaderRow}>
+                          <Text style={styles.positionTitle}>Entry</Text>
+                          <View style={styles.positionChipsRow}>
+                            {POSITION_PRESETS.map((preset) => {
+                              const active = positionPreset === preset.id
+                              return (
+                                <SpringPressable
+                                  key={preset.id}
+                                  testID={preset.testID}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                  onPress={() => setPositionPreset(preset.id)}
+                                  style={[
+                                    styles.positionChip,
+                                    active ? styles.positionChipActive : undefined,
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.positionChipText,
+                                      active ? styles.positionChipTextActive : undefined,
+                                    ]}
+                                  >
+                                    {preset.label}
+                                  </Text>
+                                </SpringPressable>
+                              )
+                            })}
+                          </View>
+                        </View>
+
+                        {positionPreset === 'custom' ? (
+                          <TextInput
+                            testID="pos-custom-entry-input"
+                            value={customEntryText}
+                            onChangeText={setCustomEntryText}
+                            keyboardType="decimal-pad"
+                            placeholder={`Entry price (spot ${formatUsd(spotPrice)})`}
+                            placeholderTextColor={SUNLIT_COLORS.textMuted}
+                            style={styles.customEntryInput}
+                          />
+                        ) : null}
+
+                        <View style={styles.sizeSelectorRow}>
+                          <Text style={styles.positionTitle}>Size</Text>
+                          <View style={styles.ladderSizeGroup}>
+                            <SpringPressable
+                              testID="ladder-size-1k"
+                              haptic={false}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: ladderPositionUsd === 1000 }}
+                              onPress={() => {
+                                setLadderPositionUsd(1000)
+                                void triggerSelectionHaptic()
+                              }}
+                              style={[
+                                styles.ladderSizeChip,
+                                ladderPositionUsd === 1000 ? styles.ladderSizeChipActive : undefined,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.ladderSizeText,
+                                  ladderPositionUsd === 1000 ? styles.ladderSizeTextActive : undefined,
+                                ]}
+                              >
+                                $1k
+                              </Text>
+                            </SpringPressable>
+                            <SpringPressable
+                              testID="ladder-size-5k"
+                              haptic={false}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: ladderPositionUsd === 5000 }}
+                              onPress={() => {
+                                setLadderPositionUsd(5000)
+                                void triggerSelectionHaptic()
+                              }}
+                              style={[
+                                styles.ladderSizeChip,
+                                ladderPositionUsd === 5000 ? styles.ladderSizeChipActive : undefined,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.ladderSizeText,
+                                  ladderPositionUsd === 5000 ? styles.ladderSizeTextActive : undefined,
+                                ]}
+                              >
+                                $5k
+                              </Text>
+                            </SpringPressable>
+                          </View>
+                        </View>
+
+                        {resolvedPositionPlan ? (
+                          <Text testID="forecast-position-summary" style={styles.positionSummary}>
+                            {formatPositionPlanLine(resolvedPositionPlan)}
+                          </Text>
+                        ) : null}
+                      </View>
+
                       {exitLadderPlan.houseMoney.headline ? (
                         <View testID="exit-ladder-house-money" style={styles.houseMoneyBanner}>
                           <Text style={styles.houseMoneyText}>
@@ -1454,262 +1467,334 @@ export function ForecastScreen({
                 </GlassCard>
               ) : null}
 
-              {/* Single Grouped Market Data Card */}
-              <GlassCard testID="forecast-proof-strip" style={styles.marketDataCard}>
-                {/* 1. Est. Receive */}
-                <View testID="proof-tile-exit" style={styles.marketSection}>
-                  <View style={styles.marketSectionHeader}>
-                    <Text style={styles.marketSectionTitle}>Est. Receive</Text>
-                    <Text style={styles.marketSectionMeta}>Jupiter</Text>
-                  </View>
-                  <View style={styles.exitGrid}>
-                    <View style={styles.exitCol}>
-                      <Text style={styles.exitSize}>$1k</Text>
-                      <Text style={styles.exitNet}>{exit1k !== null ? formatUsd(exit1k) : '--'}</Text>
-                      <Text style={styles.exitSlip}>
-                        {exit1kSlip !== null ? `${exit1kSlip.toFixed(2)}%` : 'No route'}
-                      </Text>
-                    </View>
-                    <View style={styles.exitCol}>
-                      <Text style={styles.exitSize}>$5k</Text>
-                      <Text style={styles.exitNet}>{exit5k !== null ? formatUsd(exit5k) : '--'}</Text>
-                      <Text style={styles.exitSlip}>
-                        {exit5kSlip !== null ? `${exit5kSlip.toFixed(2)}%` : '--'}
-                      </Text>
-                    </View>
-                    <View style={styles.exitCol}>
-                      <Text style={styles.exitSize}>$25k</Text>
-                      <Text style={styles.exitNet}>
-                        {exit25k !== null ? formatCompactUsd(exit25k) : '--'}
-                      </Text>
-                      <Text style={styles.exitSlip}>
-                        {exit25kSlip !== null ? `${exit25kSlip.toFixed(2)}%` : '--'}
-                      </Text>
-                    </View>
-                  </View>
-                </View>
-
-                <View style={styles.sectionDivider} />
-
-                {/* 2. Liquidity & Holders */}
-                <View testID="proof-tile-safety" style={styles.marketSection}>
-                  <View style={styles.marketSectionHeader}>
-                    <Text style={styles.marketSectionTitle}>Liquidity &amp; Holders</Text>
+              {/* Card 2 — Unified Collapsible Market & Safety Details */}
+              <GlassCard
+                testID="forecast-proof-strip"
+                style={[
+                  styles.marketDataCard,
+                  detailsHealthTone === 'danger'
+                    ? styles.marketDataCardDanger
+                    : detailsHealthTone === 'warn'
+                      ? styles.marketDataCardWarn
+                      : undefined,
+                ]}
+              >
+                <SpringPressable
+                  testID="forecast-details-toggle"
+                  haptic={false}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: detailsExpanded }}
+                  onPress={() => setDetailsExpanded((prev) => !prev)}
+                  style={styles.detailsSummaryBar}
+                >
+                  <View style={styles.detailsSummaryLeft}>
                     <View
                       style={[
-                        styles.safetyBadge,
+                        styles.detailsHealthDot,
                         {
-                          backgroundColor: rugCheck?.criticalRiskFlag
-                            ? SUNLIT_COLORS.dangerBg
-                            : rugCheck?.insiderRiskFlag
-                              ? SUNLIT_COLORS.warnBg
-                              : SUNLIT_COLORS.safeBg,
+                          backgroundColor:
+                            detailsHealthTone === 'danger'
+                              ? SUNLIT_COLORS.danger
+                              : detailsHealthTone === 'warn'
+                                ? SUNLIT_COLORS.warn
+                                : SUNLIT_COLORS.safe,
                         },
                       ]}
+                    />
+                    <Text
+                      testID="forecast-details-summary"
+                      style={[
+                        styles.detailsSummaryText,
+                        detailsHealthTone === 'danger'
+                          ? { color: SUNLIT_COLORS.dangerFg }
+                          : detailsHealthTone === 'warn'
+                            ? { color: SUNLIT_COLORS.warnFg }
+                            : undefined,
+                      ]}
+                      numberOfLines={1}
                     >
-                      <Text
-                        style={[
-                          styles.safetyBadgeText,
-                          {
-                            color: rugCheck?.criticalRiskFlag
-                              ? SUNLIT_COLORS.dangerFg
-                              : rugCheck?.insiderRiskFlag
-                                ? SUNLIT_COLORS.warnFg
-                                : SUNLIT_COLORS.safeFg,
-                          },
-                        ]}
-                      >
-                        {rugCheck?.available
-                          ? rugCheck.criticalRiskFlag
-                            ? 'High Risk'
-                            : rugCheck.insiderRiskFlag
-                              ? 'Caution'
-                              : 'Safe'
-                          : 'On-Chain'}
-                      </Text>
-                    </View>
+                      {detailsSummaryText}
+                    </Text>
                   </View>
-                  <Text style={styles.marketPrimaryLine}>
-                    {`Top 10: ${activeAudit.topHolders.available && activeAudit.topHolders.top10Pct !== null ? `${activeAudit.topHolders.top10Pct.toFixed(1)}%` : '--'} · LP: ${
-                      rugCheck?.lpBurned
-                        ? 'Burned'
-                        : rugCheck?.lpLockedPct !== null && rugCheck?.lpLockedPct !== undefined
-                          ? `${rugCheck.lpLockedPct.toFixed(1)}% Locked`
-                          : '--'
-                    }`}
-                  </Text>
-                  <Text style={styles.marketSubLine}>
-                    {`Mint: ${activeAudit.security.mintAuthorityActive ? 'Active' : 'Renounced'} · Freeze: ${activeAudit.security.freezeAuthorityActive ? 'Active' : 'Disabled'}`}
-                  </Text>
-                </View>
 
-                <View style={styles.sectionDivider} />
+                  <View style={styles.detailsSummaryRight}>
+                    <Text style={styles.detailsToggleLabel}>Details</Text>
+                    <Ionicons
+                      name={detailsExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={15}
+                      color={SUNLIT_COLORS.textSecondary}
+                    />
+                  </View>
+                </SpringPressable>
 
-                {/* 3. Order Flow */}
-                <View testID="proof-tile-flow" style={styles.marketSection}>
-                  <View style={styles.marketSectionHeader}>
-                    <Text style={styles.marketSectionTitle}>Order Flow</Text>
-                    <View style={styles.flowBadgesRow}>
-                      {liveFlow.buyShare1hPct !== null ? (
+                {detailsExpanded ? (
+                  <View testID="forecast-details-body" style={styles.detailsBody}>
+                    <View style={styles.sectionDivider} />
+
+                    {/* 1. Est. Receive */}
+                    <View testID="proof-tile-exit" style={styles.marketSection}>
+                      <View style={styles.marketSectionHeader}>
+                        <Text style={styles.marketSectionTitle}>Est. Receive</Text>
+                        <Text style={styles.marketSectionMeta}>Jupiter</Text>
+                      </View>
+                      <View style={styles.exitGrid}>
+                        <View style={styles.exitCol}>
+                          <Text style={styles.exitSize}>$1k</Text>
+                          <Text style={styles.exitNet}>{exit1k !== null ? formatUsd(exit1k) : '--'}</Text>
+                          <Text style={styles.exitSlip}>
+                            {exit1kSlip !== null ? `${exit1kSlip.toFixed(2)}%` : 'No route'}
+                          </Text>
+                        </View>
+                        <View style={styles.exitCol}>
+                          <Text style={styles.exitSize}>$5k</Text>
+                          <Text style={styles.exitNet}>{exit5k !== null ? formatUsd(exit5k) : '--'}</Text>
+                          <Text style={styles.exitSlip}>
+                            {exit5kSlip !== null ? `${exit5kSlip.toFixed(2)}%` : '--'}
+                          </Text>
+                        </View>
+                        <View style={styles.exitCol}>
+                          <Text style={styles.exitSize}>$25k</Text>
+                          <Text style={styles.exitNet}>
+                            {exit25k !== null ? formatCompactUsd(exit25k) : '--'}
+                          </Text>
+                          <Text style={styles.exitSlip}>
+                            {exit25kSlip !== null ? `${exit25kSlip.toFixed(2)}%` : '--'}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+
+                    <View style={styles.sectionDivider} />
+
+                    {/* 2. Liquidity & Holders */}
+                    <View testID="proof-tile-safety" style={styles.marketSection}>
+                      <View style={styles.marketSectionHeader}>
+                        <Text style={styles.marketSectionTitle}>Liquidity &amp; Holders</Text>
                         <View
-                          testID="proof-flow-buy-share"
                           style={[
-                            styles.flowShareBadge,
+                            styles.safetyBadge,
                             {
-                              backgroundColor:
-                                liveFlow.buyShare1hPct >= 55
-                                  ? SUNLIT_COLORS.safeBg
-                                  : liveFlow.buyShare1hPct <= 45
-                                    ? SUNLIT_COLORS.dangerBg
-                                    : SUNLIT_COLORS.recessedTrack,
+                              backgroundColor: rugCheck?.criticalRiskFlag
+                                ? SUNLIT_COLORS.dangerBg
+                                : rugCheck?.insiderRiskFlag
+                                  ? SUNLIT_COLORS.warnBg
+                                  : SUNLIT_COLORS.safeBg,
                             },
                           ]}
                         >
                           <Text
                             style={[
-                              styles.flowShareText,
+                              styles.safetyBadgeText,
                               {
-                                color:
-                                  liveFlow.buyShare1hPct >= 55
-                                    ? SUNLIT_COLORS.safeFg
-                                    : liveFlow.buyShare1hPct <= 45
-                                      ? SUNLIT_COLORS.dangerFg
-                                      : SUNLIT_COLORS.textSecondary,
+                                color: rugCheck?.criticalRiskFlag
+                                  ? SUNLIT_COLORS.dangerFg
+                                  : rugCheck?.insiderRiskFlag
+                                    ? SUNLIT_COLORS.warnFg
+                                    : SUNLIT_COLORS.safeFg,
                               },
                             ]}
                           >
-                            {`${liveFlow.buyShare1hPct}% Buys`}
+                            {rugCheck?.available
+                              ? rugCheck.criticalRiskFlag
+                                ? 'High Risk'
+                                : rugCheck.insiderRiskFlag
+                                  ? 'Caution'
+                                  : 'Safe'
+                              : 'On-Chain'}
                           </Text>
                         </View>
-                      ) : null}
-                      {dexFlow?.paidPromotionFlag ? (
-                        <View testID="proof-paid-boost-badge" style={styles.paidBoostBadge}>
-                          <Text style={styles.paidBoostText}>Paid Boost</Text>
-                        </View>
-                      ) : null}
+                      </View>
+                      <Text style={styles.marketPrimaryLine}>
+                        {`Top 10: ${activeAudit.topHolders.available && activeAudit.topHolders.top10Pct !== null ? `${activeAudit.topHolders.top10Pct.toFixed(1)}%` : '--'} · LP: ${
+                          rugCheck?.lpBurned
+                            ? 'Burned'
+                            : rugCheck?.lpLockedPct !== null && rugCheck?.lpLockedPct !== undefined
+                              ? `${rugCheck.lpLockedPct.toFixed(1)}% Locked`
+                              : '--'
+                        }`}
+                      </Text>
+                      <Text style={styles.marketSubLine}>
+                        {`Mint: ${activeAudit.security.mintAuthorityActive ? 'Active' : 'Renounced'} · Freeze: ${activeAudit.security.freezeAuthorityActive ? 'Active' : 'Disabled'}`}
+                      </Text>
                     </View>
-                  </View>
 
-                  <Text testID="proof-flow-primary" style={styles.marketPrimaryLine}>
-                    {liveFlow.buys5m !== null && liveFlow.buys1h !== null
-                      ? `5m: ${liveFlow.buys5m}B / ${liveFlow.sells5m ?? 0}S · 1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
-                      : liveFlow.buys1h !== null
-                        ? `1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
-                        : 'No recent trades'}
-                  </Text>
-                  <Text testID="proof-flow-subline" style={styles.marketSubLine}>
-                    {`${liveFlow.buyShare1hPct !== null ? (liveFlow.buyShare1hPct >= 55 ? 'Buyers leading' : liveFlow.buyShare1hPct <= 45 ? 'Sellers leading' : 'Balanced') : 'Order flow'} · ${liveFlow.sourceLabel}`}
-                  </Text>
-                </View>
+                    <View style={styles.sectionDivider} />
 
-                <View style={styles.sectionDivider} />
-
-                {/* 4. Model & History (Collapsible, collapsed by default) */}
-                <View testID="proof-tile-analogs" style={styles.marketSection}>
-                  <SpringPressable
-                    testID="proof-analogs-toggle"
-                    onPress={() => setAnalogsExpanded((prev) => !prev)}
-                    style={styles.marketSectionPress}
-                  >
-                    <View style={styles.marketSectionHeader}>
-                      <Text style={styles.marketSectionTitle}>Model &amp; History</Text>
-                      <Ionicons
-                        name={analogsExpanded ? 'chevron-up' : 'chevron-down'}
-                        size={16}
-                        color={SUNLIT_COLORS.textSecondary}
-                      />
-                    </View>
-                    <Text testID="proof-analogs-headline" style={styles.marketPrimaryLine}>
-                      {hasReliableTokenSample
-                        ? `${Math.round(tokenHitRate)}% hit rate (${correctSignals}/${evaluatedSignals}) · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'}`
-                        : forecast?.analogSummary
-                          ? `${analogSampleCount} similar setups · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'} (${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped)`
-                          : `History building for ${formatTicker(symbol)}`}
-                    </Text>
-                    <Text testID="proof-analogs-subline" style={styles.marketSubLine}>
-                      {hasReliableTokenSample
-                        ? `${analogDroppedCount ?? '--'}/${analogSampleCount} similar setups dropped`
-                        : evaluatedSignals > 0
-                          ? `${correctSignals}/${evaluatedSignals} coin checks (5+ needed for hit rate)`
-                          : `Based on ${analogSampleCount} historical setups`}
-                    </Text>
-                  </SpringPressable>
-
-                  {analogsExpanded ? (
-                    <View testID="proof-analogs-expanded" style={styles.expandedBlock}>
-                      {forecast ? (
-                        <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
-                          <Text style={styles.horizonInlineItem}>
-                            {`4h Risk: ${forecast.dropProb4hPct !== null ? `${Math.round(forecast.dropProb4hPct)}%` : '--'}`}
-                          </Text>
-                          <Text style={styles.horizonInlineItem}>
-                            {`12h Risk: ${forecast.dropProb12hPct !== null ? `${Math.round(forecast.dropProb12hPct)}%` : '--'}`}
-                          </Text>
-                          <Text style={styles.horizonInlineItem}>
-                            {`24h Risk: ${forecast.dropProb24hPct !== null ? `${Math.round(forecast.dropProb24hPct)}%` : '--'}`}
-                          </Text>
-                        </View>
-                      ) : null}
-
-                      {forecast?.safetyCapApplied ? (
-                        <Text style={styles.safetyOverrideNote}>Overridden by Contract Risk</Text>
-                      ) : null}
-
-                      {forecast?.modelBreakdown ? (
-                        <View style={styles.modelBreakdownRow}>
-                          <Text style={styles.modelItem}>
-                            {`1D-CNN: ${Math.round(forecast.modelBreakdown.cnnDrop24hPct)}%`}
-                          </Text>
-                          <Text style={styles.modelItem}>
-                            {`LightGBM: ${Math.round(forecast.modelBreakdown.lgbmDrop24hPct)}%`}
-                          </Text>
-                          <Text style={styles.modelItem}>
-                            {`Analogs: ${Math.round(forecast.modelBreakdown.analogDrop24hPct)}%`}
-                          </Text>
-                        </View>
-                      ) : null}
-
-                      {recentSignals.length > 0 ? (
-                        <View style={styles.recentSignalsList}>
-                          {recentSignals.map((sig, idx) => (
-                            <View key={`${sig.timestamp}-${idx}`} style={styles.signalRow}>
-                              <Text style={styles.signalDate}>{formatSignalDate(sig.timestamp)}</Text>
-                              <Text style={styles.signalAction}>{getActionMeta(sig.action).label}</Text>
-                              <Text style={styles.signalOutcome}>
-                                {formatPct(sig.outcome24hPct)}
-                              </Text>
-                              <View
-                                style={[
-                                  styles.hitMissPill,
-                                  {
-                                    backgroundColor: sig.hit
+                    {/* 3. Order Flow */}
+                    <View testID="proof-tile-flow" style={styles.marketSection}>
+                      <View style={styles.marketSectionHeader}>
+                        <Text style={styles.marketSectionTitle}>Order Flow</Text>
+                        <View style={styles.flowBadgesRow}>
+                          {liveFlow.buyShare1hPct !== null ? (
+                            <View
+                              testID="proof-flow-buy-share"
+                              style={[
+                                styles.flowShareBadge,
+                                {
+                                  backgroundColor:
+                                    liveFlow.buyShare1hPct >= 55
                                       ? SUNLIT_COLORS.safeBg
-                                      : SUNLIT_COLORS.dangerBg,
+                                      : liveFlow.buyShare1hPct <= 45
+                                        ? SUNLIT_COLORS.dangerBg
+                                        : SUNLIT_COLORS.recessedTrack,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.flowShareText,
+                                  {
+                                    color:
+                                      liveFlow.buyShare1hPct >= 55
+                                        ? SUNLIT_COLORS.safeFg
+                                        : liveFlow.buyShare1hPct <= 45
+                                          ? SUNLIT_COLORS.dangerFg
+                                          : SUNLIT_COLORS.textSecondary,
                                   },
                                 ]}
                               >
-                                <Text
+                                {`${liveFlow.buyShare1hPct}% Buys`}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {dexFlow?.paidPromotionFlag ? (
+                            <View testID="proof-paid-boost-badge" style={styles.paidBoostBadge}>
+                              <Text style={styles.paidBoostText}>Paid Boost</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      </View>
+
+                      <Text testID="proof-flow-primary" style={styles.marketPrimaryLine}>
+                        {liveFlow.buys5m !== null && liveFlow.buys1h !== null
+                          ? `5m: ${liveFlow.buys5m}B / ${liveFlow.sells5m ?? 0}S · 1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
+                          : liveFlow.buys1h !== null
+                            ? `1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
+                            : 'No recent trades'}
+                      </Text>
+                      <Text testID="proof-flow-subline" style={styles.marketSubLine}>
+                        {`${liveFlow.buyShare1hPct !== null ? (liveFlow.buyShare1hPct >= 55 ? 'Buyers leading' : liveFlow.buyShare1hPct <= 45 ? 'Sellers leading' : 'Balanced') : 'Order flow'} · ${liveFlow.sourceLabel}`}
+                      </Text>
+                    </View>
+
+                    <View style={styles.sectionDivider} />
+
+                    {/* 4. Model & History */}
+                    <View testID="proof-tile-analogs" style={styles.marketSection}>
+                      <View style={styles.marketSectionHeader}>
+                        <Text style={styles.marketSectionTitle}>Model &amp; History</Text>
+                        {forecast && !forecast.safetyCapApplied ? (
+                          <View testID="forecast-agreement-badge" style={styles.agreementPill}>
+                            <Text style={styles.agreementPillText}>
+                              {formatAgreementTag(forecast)}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+
+                      <Text testID="proof-analogs-headline" style={styles.marketPrimaryLine}>
+                        {hasReliableTokenSample
+                          ? `${Math.round(tokenHitRate)}% hit rate (${correctSignals}/${evaluatedSignals}) · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'}`
+                          : forecast?.analogSummary
+                            ? `${analogSampleCount} similar setups · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'} (${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped)`
+                            : `History building for ${formatTicker(symbol)}`}
+                      </Text>
+                      <Text testID="proof-analogs-subline" style={styles.marketSubLine}>
+                        {hasReliableTokenSample
+                          ? `${analogDroppedCount ?? '--'}/${analogSampleCount} similar setups dropped`
+                          : evaluatedSignals > 0
+                            ? `${correctSignals}/${evaluatedSignals} coin checks (5+ needed for hit rate)`
+                            : `Based on ${analogSampleCount} historical setups`}
+                      </Text>
+
+                      <View testID="proof-analogs-expanded" style={styles.expandedBlock}>
+                        {forecast ? (
+                          <>
+                            <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
+                              <Text style={styles.horizonInlineItem}>
+                                {`4h Risk: ${forecast.dropProb4hPct !== null ? `${Math.round(forecast.dropProb4hPct)}%` : '--'}`}
+                              </Text>
+                              <Text style={styles.horizonInlineItem}>
+                                {`12h Risk: ${forecast.dropProb12hPct !== null ? `${Math.round(forecast.dropProb12hPct)}%` : '--'}`}
+                              </Text>
+                              <Text style={styles.horizonInlineItem}>
+                                {`24h Risk: ${forecast.dropProb24hPct !== null ? `${Math.round(forecast.dropProb24hPct)}%` : '--'}`}
+                              </Text>
+                            </View>
+
+                            <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
+                              <Text style={styles.horizonInlineItem}>
+                                {`24h Upside: ${forecast.upsideProb24hPct !== null ? `${Math.round(forecast.upsideProb24hPct)}%` : '--'}`}
+                              </Text>
+                              {tp2Usd !== null ? (
+                                <Text style={styles.horizonInlineItem}>
+                                  {`Target 2: ${formatUsd(tp2Usd)}`}
+                                </Text>
+                              ) : null}
+                            </View>
+                          </>
+                        ) : null}
+
+                        {forecast?.safetyCapApplied ? (
+                          <Text style={styles.safetyOverrideNote}>Overridden by Contract Risk</Text>
+                        ) : null}
+
+                        {forecast?.modelBreakdown ? (
+                          <View style={styles.modelBreakdownRow}>
+                            <Text style={styles.modelItem}>
+                              {`1D-CNN: ${Math.round(forecast.modelBreakdown.cnnDrop24hPct)}%`}
+                            </Text>
+                            <Text style={styles.modelItem}>
+                              {`LightGBM: ${Math.round(forecast.modelBreakdown.lgbmDrop24hPct)}%`}
+                            </Text>
+                            <Text style={styles.modelItem}>
+                              {`Analogs: ${Math.round(forecast.modelBreakdown.analogDrop24hPct)}%`}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {recentSignals.length > 0 ? (
+                          <View style={styles.recentSignalsList}>
+                            {recentSignals.map((sig, idx) => (
+                              <View key={`${sig.timestamp}-${idx}`} style={styles.signalRow}>
+                                <Text style={styles.signalDate}>{formatSignalDate(sig.timestamp)}</Text>
+                                <Text style={styles.signalAction}>{getActionMeta(sig.action).label}</Text>
+                                <Text style={styles.signalOutcome}>
+                                  {formatPct(sig.outcome24hPct)}
+                                </Text>
+                                <View
                                   style={[
-                                    styles.hitMissText,
+                                    styles.hitMissPill,
                                     {
-                                      color: sig.hit
-                                        ? SUNLIT_COLORS.safeFg
-                                        : SUNLIT_COLORS.dangerFg,
+                                      backgroundColor: sig.hit
+                                        ? SUNLIT_COLORS.safeBg
+                                        : SUNLIT_COLORS.dangerBg,
                                     },
                                   ]}
                                 >
-                                  {sig.hit ? 'HIT' : 'MISS'}
-                                </Text>
+                                  <Text
+                                    style={[
+                                      styles.hitMissText,
+                                      {
+                                        color: sig.hit
+                                          ? SUNLIT_COLORS.safeFg
+                                          : SUNLIT_COLORS.dangerFg,
+                                      },
+                                    ]}
+                                  >
+                                    {sig.hit ? 'HIT' : 'MISS'}
+                                  </Text>
+                                </View>
                               </View>
-                            </View>
-                          ))}
-                        </View>
-                      ) : (
-                        <Text style={styles.marketSubLine}>No graded checks yet.</Text>
-                      )}
+                            ))}
+                          </View>
+                        ) : (
+                          <Text style={styles.marketSubLine}>No graded checks yet.</Text>
+                        )}
+                      </View>
                     </View>
-                  ) : null}
-                </View>
+                  </View>
+                ) : null}
               </GlassCard>
             </>
           ) : null}
@@ -1926,16 +2011,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  shareBlinkPill: {
-    minHeight: 34,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    gap: 5,
-  },
-  shareBlinkText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.accent,
+  shareBlinkIconPill: {
+    width: 34,
+    height: 34,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   walletPill: {
     minHeight: 34,
@@ -2075,12 +2157,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  consensusText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textMuted,
-    ...TABULAR_NUMS_STYLE,
-  },
   safetyCapBanner: {
     borderRadius: 12,
     borderCurve: 'continuous',
@@ -2143,32 +2219,11 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textSecondary,
     ...TABULAR_NUMS_STYLE,
   },
-  summaryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
   plainSummary: {
-    flex: 1,
     fontSize: 12,
     fontWeight: '500',
     lineHeight: 17,
     color: SUNLIT_COLORS.textSecondary,
-  },
-  tp2Chip: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: 'rgba(22, 163, 74, 0.28)',
-    backgroundColor: SUNLIT_COLORS.safeBg,
-  },
-  tp2ChipText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.safeFg,
-    ...TABULAR_NUMS_STYLE,
   },
   actionsRow: {
     flexDirection: 'row',
@@ -2228,8 +2283,17 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
   },
-  positionCard: {
-    gap: 10,
+  positionSection: {
+    gap: 8,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: SUNLIT_COLORS.hairline,
+  },
+  sizeSelectorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   positionHeaderRow: {
     flexDirection: 'row',
@@ -2288,17 +2352,20 @@ const styles = StyleSheet.create({
   ladderCard: {
     gap: 10,
   },
-  ladderHeaderRow: {
+  collapsibleHeaderBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: 10,
   },
-  ladderTitleBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 2,
+  collapsibleHeaderTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  collapsibleTeaser: {
+    fontSize: 12,
+    fontWeight: '600',
+    ...TABULAR_NUMS_STYLE,
   },
   ladderTitle: {
     fontSize: 13,
@@ -2454,14 +2521,72 @@ const styles = StyleSheet.create({
   },
   marketDataCard: {
     gap: 0,
-    paddingVertical: 6,
+    paddingVertical: 10,
+  },
+  marketDataCardWarn: {
+    borderColor: 'rgba(217, 119, 6, 0.34)',
+  },
+  marketDataCardDanger: {
+    borderColor: 'rgba(220, 38, 38, 0.36)',
+  },
+  detailsSummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingVertical: 2,
+  },
+  detailsSummaryLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  detailsHealthDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  detailsSummaryText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  detailsSummaryRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  detailsToggleLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+  },
+  detailsBody: {
+    marginTop: 10,
   },
   marketSection: {
     paddingVertical: 10,
     gap: 6,
   },
-  marketSectionPress: {
-    gap: 4,
+  agreementPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+  },
+  agreementPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  upsideInlineRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   sectionDivider: {
     height: 1,

@@ -148,7 +148,7 @@ describe('TapCheckWidget', () => {
     expect(gtLink?.props.clickActionData).toEqual({ uri: 'https://www.geckoterminal.com' })
   })
 
-  it('renders HINDSIGHT "The One That Got Away" missed delta and daily streak pill', () => {
+  it('omits gamification streak/rank/missed-delta clutter and prevents double $$ tickers ($WIF)', () => {
     const tree = expandElementTree(
       React.createElement(TapCheckWidget, {
         snapshot: {
@@ -161,6 +161,8 @@ describe('TapCheckWidget', () => {
           overallStatus: 'WARN',
           missedDeltaUsd: 930,
           dailyStreakDays: 6,
+          endlessBestStreak: 9,
+          rankTier: 'ORACLE',
           tagline: 'The One That Got Away',
           sparklinePrices: [0.52, 0.9, 1.2, 1.45],
           updatedAt: '2026-12-07T00:00:00.000Z',
@@ -169,32 +171,18 @@ describe('TapCheckWidget', () => {
     )
 
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
-    expect(textNodes.some((n) => n.props.text === 'The One That Got Away')).toBe(true)
-    expect(textNodes.some((n) => n.props.text === '+$930 Missed')).toBe(true)
-    expect(textNodes.some((n) => n.props.text === '🔥 6d')).toBe(true)
-
-    const rankedTree = expandElementTree(
-      React.createElement(TapCheckWidget, {
-        snapshot: {
-          mint: SAMPLE_MINTS.JUP,
-          symbol: 'JUP',
-          name: 'Jupiter',
-          priceUsd: 1.45,
-          priceChange24hPct: 12.5,
-          riskScore: null,
-          overallStatus: 'WARN',
-          missedDeltaUsd: 500,
-          dailyStreakDays: 6,
-          endlessBestStreak: 9,
-          rankTier: 'ORACLE',
-          tagline: 'The One That Got Away',
-          updatedAt: '2026-12-07T00:00:00.000Z',
-        },
-      }),
+    const texts = textNodes.map((n) => String(n.props.text))
+    expect(texts).toContain('$JUP')
+    expect(texts).toContain('$1.45')
+    expect(texts).toContain('24h +178.85%')
+    expect(texts).toContain('+ Set Target')
+    expect(texts).toContain('Hindsight')
+    expect(texts).not.toContain('The One That Got Away')
+    expect(texts).not.toContain('+$930 Missed')
+    expect(texts.some((t) => t.includes('🔥') || t.includes('ORACLE') || t.includes('Best 9'))).toBe(
+      false,
     )
-    const rankedTexts = rankedTree.filter((n) => typeof n.props.text === 'string')
-    expect(rankedTexts.some((n) => n.props.text === '🔥 6d · Best 9 · ORACLE')).toBe(true)
-    for (const node of rankedTexts) {
+    for (const node of textNodes) {
       expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
     }
 
@@ -376,6 +364,24 @@ describe('TapCheckWidget', () => {
     expect(clearedSnap?.activeTargetPriceUsd).toBeNull()
     expect(clearedSnap?.activeTargetCondition).toBeNull()
     expect(clearedSnap?.activeAlertsCount).toBe(0)
+
+    // 4. Risk-only rule auto-creation leaves activeTargetCondition null
+    await AsyncStorage.clear()
+    const riskRule: AlertRule = {
+      id: 'rule-risk-1',
+      walletAddress: SAMPLE_MINTS.SOL,
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      metric: 'drop_prob_24h',
+      condition: 'above',
+      threshold: 65,
+      active: true,
+      createdAt: '2026-12-08T10:00:00.000Z',
+    }
+    await syncAlarmsToWidget([riskRule], { [SAMPLE_MINTS.JUP]: 1.25 })
+    const riskSnap = await getPinnedWidgetSnapshot()
+    expect(riskSnap?.activeTargetPriceUsd).toBeNull()
+    expect(riskSnap?.activeTargetCondition).toBeNull()
   })
 
   it('syncs active target in BOTH orders: (a) Create JUP alarm -> Pin JUP and (b) Pin JUP -> Create JUP alarm', async () => {
@@ -589,11 +595,15 @@ describe('TapCheckWidget', () => {
 
     const tree = expandElementTree(React.createElement(TapCheckWidget, { snapshot: saved }))
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
-    const texts = textNodes.map((n) => n.props.text)
+    const texts = textNodes.map((n) => String(n.props.text))
+    expect(texts).toContain('$JUP')
+    expect(texts).toContain('$1.50')
+    expect(texts).toContain('24h +6.20%')
     expect(texts).toContain('Take Profit')
-    expect(texts).toContain('24h Risk 68%')
-    expect(texts).toContain('Target $1.62 · Stop $1.35')
-    expect(texts).toContain('3/3 · 68% 24h Risk')
+    expect(texts).toContain('Target $1.62 · 24h Risk 68%')
+    // Single header action pill and single summary risk readout (no duplicate chips or 3/3 clutter)
+    expect(texts.filter((t) => t.includes('24h Risk'))).toHaveLength(1)
+    expect(texts.some((t) => t.includes('3/3 ·'))).toBe(false)
 
     const svgStr = String(tree.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
     expect(svgStr).toContain('stroke-dasharray="4,3"')
@@ -603,9 +613,13 @@ describe('TapCheckWidget', () => {
     const cgNode = textNodes.find((n) => n.props.text === 'Data powered by CoinGecko')
     expect(cgNode?.props.clickAction).toBe('OPEN_URI')
     expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
+
+    const gtNode = textNodes.find((n) => n.props.text === 'GeckoTerminal')
+    expect(gtNode?.props.clickAction).toBe('OPEN_URI')
+    expect(gtNode?.props.clickActionData).toEqual({ uri: 'https://www.geckoterminal.com' })
   })
 
-  it('renders actionLabel + 24h Risk badge even when neuralAction and agreementCount are omitted, keeping CoinGecko OPEN_URI and fontSize >= 10', async () => {
+  it('renders actionLabel + single 24h Risk line when neuralAction and target are omitted, keeping CoinGecko OPEN_URI and fontSize >= 10', async () => {
     const directSnapshot = await savePinnedWidgetSnapshot({
       mint: SAMPLE_MINTS.BONK,
       symbol: 'BONK',
@@ -628,10 +642,10 @@ describe('TapCheckWidget', () => {
       React.createElement(TapCheckWidget, { snapshot: directSnapshot }),
     )
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
-    const texts = textNodes.map((n) => n.props.text)
+    const texts = textNodes.map((n) => String(n.props.text))
     expect(texts).toContain('Exit Risk')
     expect(texts).toContain('24h Risk 74%')
-    expect(texts).toContain('74% 24h Risk')
+    expect(texts.filter((t) => t.includes('24h Risk'))).toHaveLength(1)
 
     for (const node of textNodes) {
       expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)

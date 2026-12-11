@@ -24,6 +24,29 @@ export const SOLANA_ACTION_HEADERS: Record<string, string> = {
   'X-Blockchain-Ids': SOLANA_MAINNET_CHAIN_ID,
 };
 
+export function isSolanaActionPath(path: string): boolean {
+  return path === '/actions.json' || path === '/api/actions' || path.startsWith('/api/actions/');
+}
+
+export function setSolanaActionHeadersOnResponse(res: Response): Response {
+  try {
+    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+      res.headers.set(key, val);
+    }
+    return res;
+  } catch {
+    const headers = new Headers(res.headers);
+    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+      headers.set(key, val);
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
+}
+
 const DEFAULT_BLINK_ICON = 'https://assets.coingecko.com/coins/images/4128/standard/solana.png';
 const MIN_SOL_GAS_RESERVE_LAMPORTS = 5_000_000n;
 const MAX_SOLANA_U64 = 18_446_744_073_709_551_615n;
@@ -115,8 +138,14 @@ export function uiAmountToAtomic(amount: number, decimals: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
     return 0n;
   }
+  if (amount >= 1e20) {
+    return MAX_SOLANA_U64;
+  }
   // Convert via fixed-point decimal string to avoid float overflow before BigInt conversion
   const fixed = amount.toFixed(decimals);
+  if (fixed.includes('e') || fixed.includes('E')) {
+    return amount >= 1 ? MAX_SOLANA_U64 : 0n;
+  }
   const [intPart, fracPart = ''] = fixed.split('.');
   const paddedFrac = fracPart.padEnd(decimals, '0').slice(0, decimals);
   const rawStr = `${intPart}${paddedFrac}`.replace(/^0+/, '') || '0';
@@ -237,29 +266,39 @@ export async function buildSellActionTransaction(
     if (totalLamports <= 0n) {
       throw new AppError(400, 'INSUFFICIENT_BALANCE', 'Wallet holds 0 SOL to sell');
     }
-    if (pctNum === 100) {
-      if (totalLamports <= MIN_SOL_GAS_RESERVE_LAMPORTS) {
-        throw new AppError(
-          400,
-          'INSUFFICIENT_BALANCE',
-          'SOL balance is too low after reserving 0.005 SOL for network fees',
-        );
-      }
-      sellAtomic = totalLamports - MIN_SOL_GAS_RESERVE_LAMPORTS;
-    } else {
-      sellAtomic = (totalLamports * BigInt(pctNum)) / 100n;
+    if (totalLamports <= MIN_SOL_GAS_RESERVE_LAMPORTS) {
+      throw new AppError(
+        400,
+        'INSUFFICIENT_BALANCE',
+        'SOL balance is too low after reserving 0.005 SOL for network fees',
+      );
     }
+    const maxSellableLamports = totalLamports - MIN_SOL_GAS_RESERVE_LAMPORTS;
+    const requestedLamports =
+      pctNum === 100 ? maxSellableLamports : (totalLamports * BigInt(pctNum)) / 100n;
+    sellAtomic =
+      requestedLamports > maxSellableLamports ? maxSellableLamports : requestedLamports;
   } else {
     const holdings = await getSplFn(account, env, fetchFn);
-    const matching = holdings.find((h) => h.mint === mint);
-    if (!matching || !Number.isFinite(matching.amount) || matching.amount <= 0) {
+    const matchingAccounts = holdings.filter((h) => h.mint === mint);
+    let totalAtomic = 0n;
+    for (const h of matchingAccounts) {
+      if (typeof h.amountAtomic === 'string' && /^[0-9]+$/.test(h.amountAtomic)) {
+        totalAtomic += BigInt(h.amountAtomic);
+      } else if (Number.isFinite(h.amount) && h.amount > 0) {
+        totalAtomic += uiAmountToAtomic(h.amount, h.decimals);
+      }
+    }
+    if (totalAtomic <= 0n) {
       throw new AppError(
         400,
         'INSUFFICIENT_BALANCE',
         'Wallet holds 0 balance of this token to sell',
       );
     }
-    const totalAtomic = uiAmountToAtomic(matching.amount, matching.decimals);
+    if (totalAtomic > MAX_SOLANA_U64) {
+      totalAtomic = MAX_SOLANA_U64;
+    }
     sellAtomic = (totalAtomic * BigInt(pctNum)) / 100n;
   }
 
@@ -267,7 +306,7 @@ export async function buildSellActionTransaction(
     throw new AppError(
       400,
       'INSUFFICIENT_BALANCE',
-      'Sell amount rounds to 0 atomic units for current wallet balance',
+      'Position is too small to sell this percentage — try selling 100% instead.',
     );
   }
 

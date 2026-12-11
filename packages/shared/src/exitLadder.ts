@@ -27,11 +27,15 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function round1(value: number): number {
-  return Number(value.toFixed(1));
+  if (!Number.isFinite(value)) return 0;
+  const r = Number(value.toFixed(1));
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function round2(value: number): number {
-  return Number(value.toFixed(2));
+  if (!Number.isFinite(value)) return 0;
+  const r = Number(value.toFixed(2));
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function isPositiveFinite(value: unknown): value is number {
@@ -112,8 +116,11 @@ function scaleAmmFromAnchor(tradeSizeUsd: number, anchorSizeUsd: number, anchorS
     return 0;
   }
   const f = safeAnchorPct / 100;
-  const effectiveDepth = Math.max(100, (anchorSizeUsd * (1 - f)) / f);
-  const slipPct = (tradeSizeUsd / (effectiveDepth + tradeSizeUsd)) * 100;
+  const effectiveDepth = Math.max(1e-6, (anchorSizeUsd * (1 - f)) / f);
+  let slipPct = (tradeSizeUsd / (effectiveDepth + tradeSizeUsd)) * 100;
+  if (tradeSizeUsd >= anchorSizeUsd) {
+    slipPct = Math.max(safeAnchorPct, slipPct);
+  }
   return clamp(slipPct, 0, 99);
 }
 
@@ -218,9 +225,15 @@ function buildClipSplitRecommendation(
 
   const recommendedClips = clamp(Math.round(positionUsd / 1000), 2, 12);
   const clipSizeUsd = round2(positionUsd / recommendedClips);
-  const perClipSlippagePct = interpolateExitSlippagePct(clipSizeUsd, exitReality) ?? 0;
+  const rawClipSlippagePct =
+    interpolateExitSlippagePct(clipSizeUsd, exitReality) ?? singleShotSlippagePct;
+  const perClipSlippagePct = Math.min(singleShotSlippagePct, rawClipSlippagePct);
+  const slippageReductionPct = singleShotSlippagePct - perClipSlippagePct;
+  if (slippageReductionPct < 0.05) {
+    return null;
+  }
   const estimatedSlippageSavedUsd = round2(
-    Math.max(0, positionUsd * ((singleShotSlippagePct - perClipSlippagePct) / 100)),
+    Math.max(0, positionUsd * (slippageReductionPct / 100)),
   );
 
   const clipAdvice =
@@ -246,7 +259,10 @@ function deriveEffectiveRecommendation(
     return forecast.action;
   }
   let recommendation = forecast.action;
-  const drop24 = forecast.dropProb24hPct ?? 50;
+  const drop24 =
+    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clamp(forecast.dropProb24hPct, 0, 100)
+      : 50;
 
   if (unrealizedPnlPct >= 100) {
     if (drop24 >= 45 || forecast.action === 'SCALE_OUT' || forecast.action === 'TAKE_PROFIT') {
@@ -288,13 +304,14 @@ function buildTranche(
   let netReceiveUsd: number | null = null;
   if (grossUsd !== null) {
     if (grossUsd === 0) {
-      estimatedSlippagePct = exitReality?.available ? 0 : null;
-      netReceiveUsd = exitReality?.available ? 0 : null;
+      const hasQuotes = extractSlippageAnchors(exitReality) !== null;
+      estimatedSlippagePct = hasQuotes ? 0 : null;
+      netReceiveUsd = hasQuotes ? 0 : null;
     } else {
       estimatedSlippagePct = interpolateExitSlippagePct(grossUsd, exitReality);
       netReceiveUsd =
         estimatedSlippagePct !== null
-          ? round2(Math.max(0, grossUsd * (1 - estimatedSlippagePct / 100)))
+          ? Math.min(grossUsd, round2(Math.max(0, grossUsd * (1 - estimatedSlippagePct / 100))))
           : null;
     }
   }
@@ -318,24 +335,32 @@ function buildTranche(
 export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   const safeCurrent = isPositiveFinite(input.currentPriceUsd) ? input.currentPriceUsd : 1;
   const safeEntry = isPositiveFinite(input.entryPriceUsd) ? input.entryPriceUsd : safeCurrent;
-  const safePositionUsd = isPositiveFinite(input.positionUsd) ? round2(input.positionUsd) : null;
+  const roundedPos = isPositiveFinite(input.positionUsd) ? round2(input.positionUsd) : null;
+  const safePositionUsd = roundedPos !== null && roundedPos > 0 ? roundedPos : null;
   const { forecast, exitReality } = input;
+  const hasSlippageQuotes = extractSlippageAnchors(exitReality) !== null;
 
-  const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
+  const rawPnlPct = ((safeCurrent - safeEntry) / safeEntry) * 100;
+  const unrealizedPnlPct = Number.isFinite(rawPnlPct)
+    ? round2(clamp(rawPnlPct, -100, 1e9))
+    : 1e9;
   const initialsRecoverySellPct =
     safeCurrent > safeEntry * 1.15
       ? round2(clamp((safeEntry / safeCurrent) * 100, 1, 95))
       : null;
   const initialsRecoverySellUsd =
     safePositionUsd !== null && initialsRecoverySellPct !== null
-      ? round2(safePositionUsd * (initialsRecoverySellPct / 100))
+      ? Math.min(safePositionUsd, round2(safePositionUsd * (initialsRecoverySellPct / 100)))
       : null;
   const remainingRunnerUsd =
     safePositionUsd !== null && initialsRecoverySellUsd !== null
       ? round2(Math.max(0, safePositionUsd - initialsRecoverySellUsd))
       : null;
 
-  const drop24 = forecast.dropProb24hPct ?? 0;
+  const drop24 =
+    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clamp(forecast.dropProb24hPct, 0, 100)
+      : 0;
   let roundTripWarning: string | null = null;
   if (unrealizedPnlPct >= 30 && (drop24 >= 45 || forecast.safetyCapApplied)) {
     const gainText = `+${Math.round(unrealizedPnlPct)}%`;
@@ -375,8 +400,8 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       moonbagPct: 100,
       moonbagUsd: safePositionUsd,
       totalGrossUsd: safePositionUsd !== null ? 0 : null,
-      totalEstimatedSlippagePct: exitReality?.available ? 0 : null,
-      totalNetReceiveUsd: safePositionUsd !== null && exitReality?.available ? 0 : null,
+      totalEstimatedSlippagePct: hasSlippageQuotes ? 0 : null,
+      totalNetReceiveUsd: safePositionUsd !== null && hasSlippageQuotes ? 0 : null,
       tranches,
       clipSplit,
       plainSummary:
@@ -387,9 +412,17 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   }
 
   const recommendation = deriveEffectiveRecommendation(forecast, unrealizedPnlPct);
-  const tp1Pct = forecast.takeProfitZone?.tp1Pct ?? 10;
-  const tp2Pct = forecast.takeProfitZone?.tp2Pct ?? round1(tp1Pct * 1.75);
-  const slPct = forecast.stopLossZone?.slPct ?? 8;
+  const rawTp1 = forecast.takeProfitZone?.tp1Pct;
+  const tp1Pct =
+    typeof rawTp1 === 'number' && Number.isFinite(rawTp1) ? clamp(rawTp1, 0.5, 500) : 10;
+  const rawTp2 = forecast.takeProfitZone?.tp2Pct;
+  const tp2Pct =
+    typeof rawTp2 === 'number' && Number.isFinite(rawTp2)
+      ? Math.max(tp1Pct, clamp(rawTp2, 0.5, 1000))
+      : round1(tp1Pct * 1.75);
+  const rawSl = forecast.stopLossZone?.slPct;
+  const slPct =
+    typeof rawSl === 'number' && Number.isFinite(rawSl) ? clamp(rawSl, 0.5, 95) : 8;
 
   const tp1Usd = safeCurrent * (1 + tp1Pct / 100);
   const tp2Usd = safeCurrent * (1 + tp2Pct / 100);
@@ -411,6 +444,7 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       }
     }
   }
+  stopFloorUsd = clamp(stopFloorUsd, safeCurrent * 0.05, safeCurrent * 0.995);
 
   let nowPct: number;
   let t1Pct: number;
@@ -506,13 +540,29 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
     }
   }
 
+  nowPct = clamp(nowPct, 0, 100);
+  t1Pct = clamp(t1Pct, 0, 100);
+  t2Pct = clamp(t2Pct, 0, 100);
+  if (nowPct + t1Pct + t2Pct > 100) {
+    const excess = nowPct + t1Pct + t2Pct - 100;
+    const cutT2 = Math.min(t2Pct, excess);
+    t2Pct -= cutT2;
+    const rem1 = excess - cutT2;
+    const cutT1 = Math.min(t1Pct, rem1);
+    t1Pct -= cutT1;
+    const rem2 = rem1 - cutT1;
+    nowPct = Math.max(0, nowPct - rem2);
+  }
+
   const tranches: ExitLadderTranche[] = [
     buildTranche('NOW', 'Exit Now', safeCurrent, safeCurrent, nowPct, safePositionUsd, exitReality, nowRationale),
     buildTranche('TARGET_1', 'Target 1', tp1Usd, safeCurrent, t1Pct, safePositionUsd, exitReality, t1Rationale),
     buildTranche('TARGET_2', 'Target 2', tp2Usd, safeCurrent, t2Pct, safePositionUsd, exitReality, t2Rationale),
   ];
 
-  const totalPlannedSellPct = round2(clamp(nowPct + t1Pct + t2Pct, 0, 100));
+  const totalPlannedSellPct = round2(
+    clamp(tranches.reduce((acc, t) => acc + t.sellPct, 0), 0, 100),
+  );
   const moonbagPct = round2(Math.max(0, 100 - totalPlannedSellPct));
   const moonbagUsd =
     safePositionUsd !== null ? round2(safePositionUsd * (moonbagPct / 100)) : null;
@@ -523,8 +573,11 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
 
   if (safePositionUsd !== null) {
     totalGrossUsd = round2(tranches.reduce((acc, t) => acc + (t.grossUsd ?? 0), 0));
-    if (exitReality?.available) {
-      totalNetReceiveUsd = round2(tranches.reduce((acc, t) => acc + (t.netReceiveUsd ?? 0), 0));
+    if (hasSlippageQuotes) {
+      totalNetReceiveUsd = Math.min(
+        totalGrossUsd,
+        round2(tranches.reduce((acc, t) => acc + (t.netReceiveUsd ?? 0), 0)),
+      );
       totalEstimatedSlippagePct =
         totalGrossUsd > 0
           ? round2(clamp(((totalGrossUsd - totalNetReceiveUsd) / totalGrossUsd) * 100, 0, 99))

@@ -245,4 +245,31 @@ describe('computeExitTimingSignal', () => {
       expect(signal.reason.length).toBeGreaterThan(20);
     }
   });
+
+  it('handles inverted candles, ultra-small flat candles, and NaN/zero liquidity safely', () => {
+    const inverted = computeExitTimingSignal({
+      priceUsd: 0.0000000023,
+      candles24h: [
+        makeCandle(0.0000000030, 0.0000000018, 0.0000000020, 0),
+        makeCandle(0.0000000025, 0.0000000025, 0.0000000025, 1),
+      ],
+      liquidityUsd: Number.NaN,
+      exit1kSlippagePct: Number.POSITIVE_INFINITY,
+    });
+    expect(inverted.low24hUsd).toBe(0.0000000018);
+    expect(inverted.high24hUsd).toBe(0.0000000030);
+    expect(inverted.low24hUsd!).toBeLessThanOrEqual(inverted.high24hUsd!);
+    expect(inverted.rangePositionPct).toBe(42);
+    expect(inverted.estimatedKeep1kUsd).toBeNull();
+    expect(inverted.verdict).toBe('BALANCED_HOLD');
+
+    const zeroLiq = computeExitTimingSignal({
+      priceUsd: 0.0000000023,
+      candles24h: [makeCandle(0.0000000023, 0.0000000023, 0.0000000023, 0)],
+      liquidityUsd: 0,
+      exit1kSlippagePct: 0.5,
+    });
+    expect(zeroLiq.verdict).toBe('THIN_LIQUIDITY_EXIT');
+    expect(zeroLiq.rangePositionPct).toBe(50);
+  });
 });

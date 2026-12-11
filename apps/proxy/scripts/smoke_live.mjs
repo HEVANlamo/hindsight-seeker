@@ -1,37 +1,80 @@
 #!/usr/bin/env node
 /**
- * Live end-to-end HTTP smoke check against the deployed TapCheck Cloudflare Worker URL.
- * Usage: node apps/proxy/scripts/smoke_live.mjs <PUBLIC_HTTPS_URL>
+ * Live end-to-end HTTP smoke check against the deployed Hindsight Cloudflare Worker API & Web URLs.
+ * Usage:
+ *   node apps/proxy/scripts/smoke_live.mjs [<PUBLIC_API_URL>] [--web-url <WEB_URL>] [--skip-web]
  */
 
 import assert from 'node:assert/strict';
 
-const baseUrlArg =
-  process.argv[2] ||
-  process.env.TAPCHECK_PROXY_URL ||
-  'https://tapcheck-proxy.tapcheck-proxy.workers.dev';
+const DEFAULT_API_URL = 'https://tapcheck-proxy.tapcheck-proxy.workers.dev';
+const DEFAULT_WEB_URL = 'https://hindsight.tapcheck-proxy.workers.dev';
 
-const baseUrl = baseUrlArg.replace(/\/+$/, '');
+function parseCliArgs(argv) {
+  let apiUrl = process.env.TAPCHECK_PROXY_URL || DEFAULT_API_URL;
+  let webUrl = process.env.HINDSIGHT_WEB_URL || DEFAULT_WEB_URL;
+  let skipWeb = false;
+  let sawPositionalApi = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--skip-web' || arg === '--no-web') {
+      skipWeb = true;
+    } else if (arg === '--api-url' && argv[i + 1]) {
+      apiUrl = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--api-url=')) {
+      apiUrl = arg.slice('--api-url='.length);
+    } else if (arg === '--web-url' && argv[i + 1]) {
+      webUrl = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--web-url=')) {
+      webUrl = arg.slice('--web-url='.length);
+    } else if (!arg.startsWith('-') && !sawPositionalApi) {
+      apiUrl = arg;
+      sawPositionalApi = true;
+    }
+  }
+
+  return {
+    baseUrl: apiUrl.replace(/\/+$/, ''),
+    webUrl: webUrl.replace(/\/+$/, ''),
+    skipWeb,
+  };
+}
+
+const { baseUrl, webUrl, skipWeb } = parseCliArgs(process.argv.slice(2));
 const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
 const MNGO_MINT = 'MangoCzJ36AjZyKwVj3VnYU4GTonjfVEnJmvvWaxLac';
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const TEST_WALLET = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+const TRIAGE_WALLET = '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY';
+
+async function fetchRaw(url, init = {}) {
+  const res = await fetch(url, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(25000),
+  });
+  const text = await res.text();
+  return { status: res.status, headers: res.headers, text };
+}
 
 async function fetchJson(path, init = {}) {
   const url = `${baseUrl}${path}`;
-  const res = await fetch(url, init);
-  const text = await res.text();
+  const { status, headers, text } = await fetchRaw(url, init);
   let json = null;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new Error(`Non-JSON response from ${url} (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Non-JSON response from ${url} (HTTP ${status}): ${text.slice(0, 200)}`);
   }
-  return { status: res.status, headers: res.headers, json };
+  return { status, headers, json };
 }
 
 async function main() {
-  console.log(`Running TapCheck live smoke check against: ${baseUrl}`);
+  console.log(
+    `Running Hindsight live smoke check against API: ${baseUrl}${skipWeb ? ' (web probe skipped)' : ` | Web: ${webUrl}`}`,
+  );
 
   // 1. Health
   const health = await fetchJson('/health');
@@ -415,6 +458,180 @@ async function main() {
   console.log(
     `  [PASS] HINDSIGHT presets -> ${presetChecks.map((c) => `${c.id}="${c.res.json.displayLabel}" (${c.res.json.archetype})`).join(', ')}`,
   );
+
+  // 19. Live Model Metrics (/api/model/metrics)
+  const modelMetrics = await fetchJson('/api/model/metrics');
+  assert.equal(modelMetrics.status, 200, 'GET /api/model/metrics must return 200');
+  assert.ok(
+    typeof modelMetrics.json?.datasetStats?.purgeGapHours === 'number' &&
+      modelMetrics.json.datasetStats.purgeGapHours >= 24,
+    `datasetStats.purgeGapHours must be >= 24, got ${modelMetrics.json?.datasetStats?.purgeGapHours}`,
+  );
+  assert.ok(
+    Number(modelMetrics.json?.datasetStats?.poolsCount) > 0 &&
+      Number(modelMetrics.json?.datasetStats?.samplesTotal) > 0,
+    'datasetStats.poolsCount and samplesTotal must be > 0',
+  );
+  assert.equal(
+    typeof modelMetrics.json?.testMetrics?.auc?.drop24h?.ensemble,
+    'number',
+    'testMetrics.auc.drop24h.ensemble must be numeric',
+  );
+  assert.ok(
+    modelMetrics.json?.testMetrics?.pnlBacktest?.ensembleExit,
+    'testMetrics.pnlBacktest.ensembleExit must be present',
+  );
+  console.log(
+    `  [PASS] GET /api/model/metrics -> pools=${modelMetrics.json.datasetStats.poolsCount}, samples=${modelMetrics.json.datasetStats.samplesTotal}, drop24h_auc=${modelMetrics.json.testMetrics.auc.drop24h.ensemble}`,
+  );
+
+  // 20. Live Track Record (/api/predictions/track-record)
+  const trackRecord = await fetchJson('/api/predictions/track-record');
+  assert.equal(trackRecord.status, 200, 'GET /api/predictions/track-record must return 200');
+  assert.equal(
+    typeof trackRecord.json?.totalLocked,
+    'number',
+    'track-record totalLocked must be a number',
+  );
+  assert.ok(
+    Array.isArray(trackRecord.json?.recentEntries),
+    'track-record recentEntries must be an array',
+  );
+  console.log(
+    `  [PASS] GET /api/predictions/track-record -> totalLocked=${trackRecord.json.totalLocked}, recentEntries=${trackRecord.json.recentEntries.length}`,
+  );
+
+  // 21. SOL Token Audit (/api/token/SOL/audit)
+  const solAudit = await fetchJson(`/api/token/${SOL_MINT}/audit`);
+  assert.equal(solAudit.status, 200, 'GET /api/token/SOL/audit must return 200');
+  assert.equal(solAudit.json.found, true, 'SOL audit found must be true');
+  assert.equal(solAudit.json.pooled, true, 'SOL audit pooled must be true');
+  assert.ok(solAudit.json.primaryPool?.reserveUsd > 0, 'SOL primaryPool reserveUsd must be > 0');
+  assert.ok(solAudit.json.riskScore, 'SOL audit must include riskScore');
+  assert.notEqual(
+    solAudit.json.rugCheck?.criticalRiskFlag,
+    true,
+    'SOL rugCheck.criticalRiskFlag must not be true',
+  );
+  if (solAudit.json.rugCheck?.available === true) {
+    assert.ok(
+      typeof solAudit.json.rugCheck.rugScoreNormalized === 'number' &&
+        solAudit.json.rugCheck.rugScoreNormalized < 0.25,
+      `SOL rugScoreNormalized must be < 0.25 when available, got ${solAudit.json.rugCheck.rugScoreNormalized}`,
+    );
+  }
+  console.log(
+    `  [PASS] GET /api/token/SOL/audit -> score=${solAudit.json.riskScore.totalScore} (${solAudit.json.riskScore.overallStatus}), rugCheck=${solAudit.json.rugCheck?.available ? solAudit.json.rugCheck.rugScoreNormalized : `unavailable:${solAudit.json.rugCheck?.unavailableReason ?? 'unknown'}`}`,
+  );
+
+  // 22. Solana Actions Manifest (/actions.json on API proxy)
+  const apiActionsJson = await fetchJson('/actions.json');
+  assert.equal(apiActionsJson.status, 200, 'GET /actions.json must return 200');
+  const apiActionsCt = (apiActionsJson.headers.get('content-type') || '').toLowerCase();
+  assert.ok(
+    apiActionsCt.includes('application/json'),
+    `GET /actions.json content-type must include application/json, got ${apiActionsCt}`,
+  );
+  const apiActionVer = apiActionsJson.headers.get('x-action-version') || '';
+  assert.ok(apiActionVer.trim().length > 0, 'GET /actions.json must include X-Action-Version header');
+  assert.ok(
+    Array.isArray(apiActionsJson.json?.rules) && apiActionsJson.json.rules.length > 0,
+    'GET /actions.json must include non-empty rules array',
+  );
+  for (const rule of apiActionsJson.json.rules) {
+    assert.ok(
+      typeof rule.pathPattern === 'string' && typeof rule.apiPath === 'string',
+      'Each /actions.json rule must include pathPattern and apiPath',
+    );
+  }
+  console.log(
+    `  [PASS] GET /actions.json -> X-Action-Version=${apiActionVer}, rules=${apiActionsJson.json.rules.length}`,
+  );
+
+  // 23. Solana Action Sell Blink (/api/actions/sell/SOL)
+  const sellBlink = await fetchJson(`/api/actions/sell/${SOL_MINT}`);
+  assert.equal(sellBlink.status, 200, 'GET /api/actions/sell/SOL must return 200');
+  const blinkActionVer = sellBlink.headers.get('x-action-version') || '';
+  assert.ok(blinkActionVer.trim().length > 0, 'Sell Blink must include X-Action-Version header');
+  assert.equal(sellBlink.json.type, 'action', 'Sell Blink type must be "action"');
+  const blinkActions = sellBlink.json?.links?.actions;
+  assert.ok(Array.isArray(blinkActions) && blinkActions.length >= 3, 'Sell Blink must list >= 3 actions');
+  for (const pct of ['25', '50', '100']) {
+    assert.ok(
+      blinkActions.some((a) => typeof a.href === 'string' && a.href.includes(`pct=${pct}`)),
+      `Sell Blink actions must include pct=${pct} sell link`,
+    );
+  }
+  console.log(
+    `  [PASS] GET /api/actions/sell/SOL -> X-Action-Version=${blinkActionVer}, actions=${blinkActions.map((a) => a.label).join(' | ')}`,
+  );
+
+  // 24. Portfolio Exit Radar / Wallet Triage (zero dust leakage check)
+  const triage = await fetchJson(`/api/wallet/${TRIAGE_WALLET}/triage`);
+  assert.equal(triage.status, 200, 'GET /api/wallet/:addr/triage must return 200');
+  assert.equal(triage.json.walletAddress, TRIAGE_WALLET, 'Triage walletAddress must match requested wallet');
+  assert.ok(Array.isArray(triage.json.holdings), 'Triage holdings must be an array');
+  const dustHoldings = triage.json.holdings.filter(
+    (h) => h.valueUsd !== null && typeof h.valueUsd === 'number' && h.valueUsd < 5,
+  );
+  assert.equal(
+    dustHoldings.length,
+    0,
+    `Triage must not leak <$5 dust holdings, found ${dustHoldings.length}: ${dustHoldings.map((h) => `${h.symbol}=$${h.valueUsd}`).join(', ')}`,
+  );
+  console.log(
+    `  [PASS] GET /api/wallet/:addr/triage -> holdings=${triage.json.holdings.length}, dust(<$5)=0, urgent=${triage.json.urgentCount}`,
+  );
+
+  // 25. Jupiter Trigger Orders (/api/trade/trigger/orders)
+  const triggerOrders = await fetchJson(`/api/trade/trigger/orders?wallet=${TRIAGE_WALLET}`);
+  assert.equal(triggerOrders.status, 200, 'GET /api/trade/trigger/orders must return 200');
+  assert.equal(
+    typeof triggerOrders.json?.available,
+    'boolean',
+    'Trigger orders response must include boolean available',
+  );
+  assert.ok(
+    Array.isArray(triggerOrders.json?.orders),
+    'Trigger orders response must include orders array',
+  );
+  console.log(
+    `  [PASS] GET /api/trade/trigger/orders -> available=${triggerOrders.json.available}, orders=${triggerOrders.json.orders.length}`,
+  );
+
+  // 26. Deployed Web Probe (/ and /actions.json same-origin routing)
+  if (!skipWeb) {
+    const webHome = await fetchRaw(`${webUrl}/`);
+    assert.equal(webHome.status, 200, `GET ${webUrl}/ must return 200`);
+    assert.ok(webHome.text.trim().length > 0, `GET ${webUrl}/ must return non-empty HTML`);
+    console.log(`  [PASS] GET ${webUrl}/ -> 200 (${webHome.text.length} bytes)`);
+
+    const webActions = await fetchRaw(`${webUrl}/actions.json`);
+    assert.equal(webActions.status, 200, `GET ${webUrl}/actions.json must return 200`);
+    const webActionsCt = (webActions.headers.get('content-type') || '').toLowerCase();
+    assert.ok(
+      webActionsCt.includes('application/json') && !webActionsCt.includes('text/html'),
+      `GET ${webUrl}/actions.json must return application/json (not text/html), got "${webActionsCt}"`,
+    );
+    const webActionVer = webActions.headers.get('x-action-version') || '';
+    assert.ok(
+      webActionVer.trim().length > 0,
+      `GET ${webUrl}/actions.json must include X-Action-Version header`,
+    );
+    let parsedWebActions = null;
+    try {
+      parsedWebActions = JSON.parse(webActions.text);
+    } catch {
+      throw new Error(`Non-JSON response from ${webUrl}/actions.json: ${webActions.text.slice(0, 120)}`);
+    }
+    assert.ok(
+      Array.isArray(parsedWebActions?.rules) && parsedWebActions.rules.length > 0,
+      `GET ${webUrl}/actions.json must include non-empty rules array`,
+    );
+    console.log(
+      `  [PASS] GET ${webUrl}/actions.json -> application/json, X-Action-Version=${webActionVer}, rules=${parsedWebActions.rules.length}`,
+    );
+  }
 
   console.log('ALL LIVE SMOKE CHECKS PASSED.');
 }

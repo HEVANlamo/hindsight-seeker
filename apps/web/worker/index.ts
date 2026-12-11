@@ -26,13 +26,22 @@ const HOP_BY_HOP_HEADERS = new Set([
   'host',
 ]);
 
-function shouldProxyPath(pathname: string): boolean {
-  return pathname === '/health' || pathname === '/api' || pathname.startsWith('/api/');
+export function shouldProxyPath(pathname: string): boolean {
+  return (
+    pathname === '/health' ||
+    pathname === '/actions.json' ||
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/sell/')
+  );
 }
 
 function buildUpstreamUrl(requestUrl: URL, upstreamBase: string): string {
   const normalizedBase = upstreamBase.replace(/\/+$/, '');
-  return `${normalizedBase}${requestUrl.pathname}${requestUrl.search}`;
+  const upstreamPath = requestUrl.pathname.startsWith('/sell/')
+    ? `/api/actions${requestUrl.pathname}`
+    : requestUrl.pathname;
+  return `${normalizedBase}${upstreamPath}${requestUrl.search}`;
 }
 
 export async function proxyApiRequest(
@@ -53,7 +62,7 @@ export async function proxyApiRequest(
   forwardHeaders.set('accept', request.headers.get('accept') || 'application/json');
 
   const method = request.method.toUpperCase();
-  const hasBody = method !== 'GET' && method !== 'HEAD';
+  const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
   const init: RequestInit = {
     method,
     headers: forwardHeaders,

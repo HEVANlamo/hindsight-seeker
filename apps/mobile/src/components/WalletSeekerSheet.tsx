@@ -28,6 +28,8 @@ import { apiClient } from '@/src/services/apiClient'
 import { triggerSuccessHaptic } from '@/src/services/haptics'
 import {
   fetchWalletTriage,
+  formatTriageErrorMessage,
+  isTriageAbortError,
   looksLikeWalletOrSkrInput,
   type TriageHolding,
   type TriageUrgency,
@@ -96,37 +98,17 @@ function getActionBadgeColors(
   }
 }
 
-function getRiskPillColors(dropProb24hPct: number | null): {
-  bg: string
-  border: string
-  fg: string
-} {
+function getRiskTextColor(dropProb24hPct: number | null): string {
   if (dropProb24hPct === null || !Number.isFinite(dropProb24hPct)) {
-    return {
-      bg: SUNLIT_COLORS.recessedTrack,
-      border: SUNLIT_COLORS.border,
-      fg: SUNLIT_COLORS.textMuted,
-    }
+    return SUNLIT_COLORS.textMuted
   }
   if (dropProb24hPct >= 60) {
-    return {
-      bg: SUNLIT_COLORS.dangerBg,
-      border: 'rgba(220, 38, 38, 0.30)',
-      fg: SUNLIT_COLORS.dangerFg,
-    }
+    return SUNLIT_COLORS.dangerFg
   }
   if (dropProb24hPct >= 45) {
-    return {
-      bg: SUNLIT_COLORS.warnBg,
-      border: 'rgba(217, 119, 6, 0.30)',
-      fg: SUNLIT_COLORS.warnFg,
-    }
+    return SUNLIT_COLORS.warnFg
   }
-  return {
-    bg: SUNLIT_COLORS.safeBg,
-    border: 'rgba(22, 163, 74, 0.28)',
-    fg: SUNLIT_COLORS.safeFg,
-  }
+  return SUNLIT_COLORS.safeFg
 }
 
 /**
@@ -154,6 +136,7 @@ export function WalletSeekerSheet({
   const [triageError, setTriageError] = useState<string | null>(null)
   const [shield, setShield] = useState<WalletShieldResponse | null>(null)
   const reqIdRef = useRef(0)
+  const activeAbortRef = useRef<AbortController | null>(null)
 
   const addressStr = wallet.account?.address ? String(wallet.account.address) : null
   const [prevAddressStr, setPrevAddressStr] = useState<string | null>(addressStr)
@@ -173,40 +156,50 @@ export function WalletSeekerSheet({
   }
 
   const loadPortfolioRadar = useCallback(async (targetAddressOrSkr: string) => {
+    activeAbortRef.current?.abort()
+    const controller = new AbortController()
+    activeAbortRef.current = controller
     const reqId = ++reqIdRef.current
     setHoldingsLoading(true)
     setTriageError(null)
 
     try {
-      const triageResult = await fetchWalletTriage(targetAddressOrSkr)
-      if (reqId === reqIdRef.current) {
-        setTriage(triageResult)
-        setShield(null)
-        setTriageError(null)
-      }
+      const triageResult = await fetchWalletTriage(targetAddressOrSkr, {
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || reqId !== reqIdRef.current) return
+      setTriage(triageResult)
+      setShield(null)
+      setTriageError(null)
     } catch (triageErr) {
+      if (
+        controller.signal.aborted ||
+        reqId !== reqIdRef.current ||
+        isTriageAbortError(triageErr)
+      ) {
+        return
+      }
       if (isValidSolanaAddress(targetAddressOrSkr)) {
         try {
           const fallbackShield = await apiClient.getWalletShield(targetAddressOrSkr)
-          if (reqId === reqIdRef.current) {
-            setTriage(null)
-            setShield(fallbackShield)
-            setTriageError(null)
-          }
+          if (controller.signal.aborted || reqId !== reqIdRef.current) return
+          setTriage(null)
+          setShield(fallbackShield)
+          setTriageError(null)
           return
         } catch {
           // Fall through to error state below
         }
       }
-      if (reqId === reqIdRef.current) {
-        setTriage(null)
-        setShield(null)
-        setTriageError(
-          triageErr instanceof Error ? triageErr.message : 'Unable to scan wallet holdings.',
-        )
-      }
+      if (controller.signal.aborted || reqId !== reqIdRef.current) return
+      setTriage(null)
+      setShield(null)
+      setTriageError(formatTriageErrorMessage(triageErr, targetAddressOrSkr))
     } finally {
       if (reqId === reqIdRef.current) {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null
+        }
         setHoldingsLoading(false)
       }
     }
@@ -227,6 +220,8 @@ export function WalletSeekerSheet({
     })
     return () => {
       cancelled = true
+      activeAbortRef.current?.abort()
+      activeAbortRef.current = null
       reqIdRef.current += 1
     }
   }, [activeRadarTarget, loadPortfolioRadar, visible])
@@ -264,6 +259,9 @@ export function WalletSeekerSheet({
   }
 
   const handleDisconnect = async () => {
+    activeAbortRef.current?.abort()
+    activeAbortRef.current = null
+    reqIdRef.current += 1
     setNotice(null)
     setErrorMessage(null)
     onVerificationChange(null)
@@ -334,6 +332,9 @@ export function WalletSeekerSheet({
   }
 
   const handleResetToConnectedWallet = () => {
+    activeAbortRef.current?.abort()
+    activeAbortRef.current = null
+    reqIdRef.current += 1
     setWatchInput('')
     setActiveWatchTarget(null)
     setTriageError(null)
@@ -370,7 +371,7 @@ export function WalletSeekerSheet({
       visible={visible}
       onClose={onClose}
       title="Wallet"
-      subtitle="Solana wallet, watch-only radar, and SGT"
+      subtitle="Wallet & Portfolio Exit Radar"
       testID="wallet-seeker-sheet"
       maxHeightRatio={0.88}
       contentStyle={styles.sheetBody}
@@ -524,9 +525,6 @@ export function WalletSeekerSheet({
 
         <GlassCard testID="wallet-watch-only-card" style={styles.card}>
           <Text style={styles.sectionTitle}>Watch-Only Radar</Text>
-          <Text style={styles.cardSubtitle}>
-            Scan any .skr domain or Solana wallet without connecting.
-          </Text>
 
           <View style={styles.watchInputRow}>
             <TextInput
@@ -548,7 +546,7 @@ export function WalletSeekerSheet({
               testID="wallet-watch-scan-btn"
               tone="accent"
               active
-              disabled={holdingsLoading}
+              disabled={holdingsLoading && watchInput.trim() === activeWatchTarget}
               onPress={handleScanWatchTarget}
               style={styles.scanPill}
             >
@@ -592,7 +590,7 @@ export function WalletSeekerSheet({
               <>
                 <View testID="wallet-triage-summary" style={styles.triageSummaryRow}>
                   <View style={styles.triageStatBox}>
-                    <Text style={styles.triageStatLabel}>Total Value</Text>
+                    <Text style={styles.triageStatLabel}>Total</Text>
                     <Text
                       testID="wallet-triage-total-value"
                       style={[styles.triageStatValue, TABULAR_NUMS_STYLE]}
@@ -602,7 +600,7 @@ export function WalletSeekerSheet({
                   </View>
 
                   <View style={styles.triageStatBox}>
-                    <Text style={styles.triageStatLabel}>USD at Risk</Text>
+                    <Text style={styles.triageStatLabel}>At Risk</Text>
                     <Text
                       testID="wallet-triage-at-risk"
                       style={[
@@ -616,7 +614,7 @@ export function WalletSeekerSheet({
                   </View>
 
                   <View style={styles.triageStatBox}>
-                    <Text style={styles.triageStatLabel}>Urgent Bags</Text>
+                    <Text style={styles.triageStatLabel}>Urgent</Text>
                     <Text
                       testID="wallet-triage-urgent-count"
                       style={[
@@ -630,18 +628,28 @@ export function WalletSeekerSheet({
                   </View>
                 </View>
 
-                <Text testID="wallet-triage-headline" style={styles.triageHeadline}>
+                <Text
+                  testID="wallet-triage-headline"
+                  style={styles.triageHeadline}
+                  numberOfLines={1}
+                >
                   {triage.headline}
                 </Text>
 
                 {triageHoldings.length > 0 ? (
                   triageHoldings.slice(0, 8).map((item) => {
                     const actionColors = getActionBadgeColors(item.urgency, item.actionLabel)
-                    const riskColors = getRiskPillColors(item.dropProb24hPct)
+                    const riskColor = getRiskTextColor(item.dropProb24hPct)
                     const riskLabel =
                       item.dropProb24hPct !== null && Number.isFinite(item.dropProb24hPct)
                         ? `${Math.round(item.dropProb24hPct)}% 24h`
                         : '-- 24h'
+                    const valueLine =
+                      item.valueUsd !== null &&
+                      item.estimatedNetExitUsd !== null &&
+                      Math.abs(item.valueUsd - item.estimatedNetExitUsd) >= 1
+                        ? `${formatUsd(item.valueUsd)} -> ${formatUsd(item.estimatedNetExitUsd)} net`
+                        : formatUsd(item.valueUsd ?? item.estimatedNetExitUsd)
 
                     return (
                       <SpringPressable
@@ -672,32 +680,18 @@ export function WalletSeekerSheet({
                             </View>
                           </View>
 
-                          <Text style={[styles.holdingQty, TABULAR_NUMS_STYLE]}>
-                            {item.amount.toLocaleString(undefined, { maximumFractionDigits: 4 })} ·{' '}
-                            {formatUsd(item.valueUsd)}
-                          </Text>
-
-                          <Text style={styles.holdingReason} numberOfLines={1}>
-                            {item.reason}
+                          <Text style={[styles.holdingQty, TABULAR_NUMS_STYLE]} numberOfLines={1}>
+                            {valueLine}
                           </Text>
                         </View>
 
                         <View style={styles.holdingRight}>
-                          <View
-                            testID={`wallet-holding-risk-${item.mint}`}
-                            style={[
-                              styles.riskPill,
-                              {
-                                backgroundColor: riskColors.bg,
-                                borderColor: riskColors.border,
-                              },
-                            ]}
-                          >
+                          <View testID={`wallet-holding-risk-${item.mint}`}>
                             <Text
                               style={[
-                                styles.riskPillText,
+                                styles.riskReadoutText,
                                 TABULAR_NUMS_STYLE,
-                                { color: riskColors.fg },
+                                { color: riskColor },
                               ]}
                             >
                               {riskLabel}
@@ -1004,27 +998,18 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   holdingQty: {
-    fontSize: 11,
+    fontSize: 12,
+    fontWeight: '500',
     color: SUNLIT_COLORS.textSecondary,
-  },
-  holdingReason: {
-    fontSize: 11,
-    color: SUNLIT_COLORS.textMuted,
   },
   holdingRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  riskPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-  },
-  riskPillText: {
-    fontSize: 11,
-    fontWeight: '800',
+  riskReadoutText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   holdingUsd: {
     fontSize: 13,

@@ -49,26 +49,30 @@ function isPositiveFinite(value: unknown): value is number {
 export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimingSignal {
   const validPrice = isPositiveFinite(input.priceUsd) ? input.priceUsd : null;
 
-  const lowCandidates: number[] = [];
-  const highCandidates: number[] = [];
+  let minLow = Infinity;
+  let maxHigh = -Infinity;
+  let hasCandleRange = false;
   if (Array.isArray(input.candles24h)) {
     for (const candle of input.candles24h) {
       if (!candle) continue;
-      if (isPositiveFinite(candle.low)) {
-        lowCandidates.push(candle.low);
-      } else if (isPositiveFinite(candle.close)) {
-        lowCandidates.push(candle.close);
+      let cLow = Infinity;
+      let cHigh = -Infinity;
+      for (const field of [candle.low, candle.high, candle.close]) {
+        if (isPositiveFinite(field)) {
+          if (field < cLow) cLow = field;
+          if (field > cHigh) cHigh = field;
+        }
       }
-      if (isPositiveFinite(candle.high)) {
-        highCandidates.push(candle.high);
-      } else if (isPositiveFinite(candle.close)) {
-        highCandidates.push(candle.close);
+      if (Number.isFinite(cLow) && Number.isFinite(cHigh)) {
+        hasCandleRange = true;
+        if (cLow < minLow) minLow = cLow;
+        if (cHigh > maxHigh) maxHigh = cHigh;
       }
     }
   }
 
-  const low24hUsd = lowCandidates.length > 0 ? Math.min(...lowCandidates) : validPrice;
-  const high24hUsd = highCandidates.length > 0 ? Math.max(...highCandidates) : validPrice;
+  const low24hUsd = hasCandleRange ? minLow : validPrice;
+  const high24hUsd = hasCandleRange ? maxHigh : validPrice;
 
   let rangePositionPct = 50;
   if (validPrice !== null && low24hUsd !== null && high24hUsd !== null) {
@@ -76,7 +80,9 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
     if (range > 0) {
       const rawPct = ((validPrice - low24hUsd) / range) * 100;
       const clamped = Math.min(100, Math.max(0, rawPct));
-      rangePositionPct = Math.round(clamped);
+      if (Number.isFinite(clamped)) {
+        rangePositionPct = Math.round(clamped);
+      }
     }
   }
 

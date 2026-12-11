@@ -591,12 +591,15 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
 
     expect(await screen.findByTestId('forecast-hero-card')).toBeTruthy()
     expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take Profit')).toBeTruthy()
-    expect(screen.getByTestId('forecast-agreement-badge').props.children).toBe('3/3')
     expect(screen.getByText('68%')).toBeTruthy()
-    expect(screen.getByText('31%')).toBeTruthy()
     expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
-    // Calm Entry selector presets
+    // Progressive disclosure: both Exit Plan & Ladder and Market & Safety Details start collapsed
+    expect(screen.queryByTestId('forecast-position-plan')).toBeNull()
+    expect(screen.queryByTestId('proof-tile-exit')).toBeNull()
+
+    // Expand Card 1: Exit Plan & Ladder -> Entry selector presets
+    await fireEvent.press(screen.getByTestId('exit-ladder-toggle'))
     expect(screen.getByTestId('forecast-position-plan')).toBeTruthy()
     expect(within(screen.getByTestId('forecast-position-plan')).getByText('Entry')).toBeTruthy()
     await fireEvent.press(screen.getByTestId('pos-preset-2x'))
@@ -605,15 +608,17 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(screen.getByTestId('forecast-position-summary').props.children).toContain('$1.62')
     expect(screen.getByTestId('forecast-position-summary').props.children).toContain('$1.35')
 
-    // Grouped Market Data card + collapsible Model & History + Paid Boost badge
+    // Expand Card 2: Market & Safety Details -> grouped market tiles + Model & History + Paid Boost badge
+    await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
     expect(screen.getByTestId('forecast-proof-strip')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3')).toBeTruthy()
     expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
     expect(screen.getByText('75% hit rate (15/20) · Median 24h -6.4%')).toBeTruthy()
-    await fireEvent.press(screen.getByTestId('proof-analogs-toggle'))
-    expect(await screen.findByTestId('proof-analogs-expanded')).toBeTruthy()
+    expect(screen.getByTestId('proof-analogs-expanded')).toBeTruthy()
     expect(screen.getByText('4h Risk: 28%')).toBeTruthy()
     expect(screen.getByText('12h Risk: 44%')).toBeTruthy()
     expect(screen.getByText('24h Risk: 68%')).toBeTruthy()
+    expect(screen.getByText('24h Upside: 31%')).toBeTruthy()
     expect(screen.getByText('1D-CNN: 65%')).toBeTruthy()
     expect(screen.getByText('LightGBM: 71%')).toBeTruthy()
     expect(screen.getByText('Analogs: 66%')).toBeTruthy()
@@ -728,8 +733,10 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(within(exitStrip).getByText('$1.62')).toBeTruthy()
     expect(within(exitStrip).getByText('Stop')).toBeTruthy()
     expect(within(exitStrip).getByText('$1.35')).toBeTruthy()
-    expect(screen.getByTestId('forecast-level-tp2')).toBeTruthy()
-    expect(within(screen.getByTestId('forecast-level-tp2')).getByText('TP2 $1.80')).toBeTruthy()
+    expect(screen.queryByTestId('forecast-level-tp2')).toBeNull()
+
+    await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
+    expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
 
     // Est. Receive pill sits right inside Sell CTA
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
@@ -785,6 +792,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     mocks.getTokenAudit.mockResolvedValueOnce(lowSampleAudit)
 
     const screen = await wrapSafe(<ForecastScreen />)
+    await fireEvent.press(await screen.findByTestId('forecast-details-toggle'))
     const analogsTile = await screen.findByTestId('proof-tile-analogs')
     expect(within(analogsTile).queryByText(/0% hit rate/i)).toBeNull()
     expect(

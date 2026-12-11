@@ -6,6 +6,11 @@ import { createApiRouter, type RouteDependencies } from './routes/api';
 import { createTriggerRouter, type TriggerRouteDependencies } from './routes/triggerRoutes';
 import { evaluateActiveAlertsAndPush, type AlertEvaluationOptions } from './services/alerts';
 import {
+  SOLANA_ACTION_HEADERS,
+  isSolanaActionPath,
+  setSolanaActionHeadersOnResponse,
+} from './services/blinks';
+import {
   gradePendingPredictions,
   lockScheduledPredictions,
   type TrackRecordOptions,
@@ -13,6 +18,28 @@ import {
 
 export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {}) {
   const app = new Hono<{ Bindings: Env }>();
+
+  const applySolanaActionHeaders = async (
+    c: {
+      header: (name: string, value: string) => void;
+      body: (data: null, status: 204) => Response;
+      req: { method: string };
+      res: Response;
+    },
+    next: () => Promise<void>,
+  ) => {
+    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+      c.header(key, val);
+    }
+    if (c.req.method === 'OPTIONS') {
+      return c.body(null, 204);
+    }
+    await next();
+    c.res = setSolanaActionHeadersOnResponse(c.res);
+  };
+
+  app.use('/actions.json', applySolanaActionHeaders);
+  app.use('/api/actions/*', applySolanaActionHeaders);
 
   app.use(
     '*',
@@ -31,6 +58,11 @@ export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {
   app.route('/', createTriggerRouter(triggerOpts));
 
   app.notFound((c) => {
+    if (isSolanaActionPath(c.req.path)) {
+      for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+        c.header(key, val);
+      }
+    }
     return c.json(
       {
         error: 'NOT_FOUND',
@@ -41,6 +73,11 @@ export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {
   });
 
   app.onError((err, c) => {
+    if (isSolanaActionPath(c.req.path)) {
+      for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
+        c.header(key, val);
+      }
+    }
     if (err instanceof RateLimitError) {
       c.header('Retry-After', String(err.retryAfterSeconds));
       return c.json(

@@ -452,4 +452,133 @@ describe('jupiter trigger limit order service & routes', () => {
     );
     expect(badJsonRes.status).toBe(400);
   });
+
+  it('computes exact takingAmountAtomic via BigInt on ultra-low-price memecoins and large quantities without float overflow', async () => {
+    const fetchFn = buildMockTriggerFetch({ jupPriceUsd: '0.0000000010', solPriceUsd: '150.0' });
+
+    // Ultra-low-price memecoin ($1.2e-9 target) with 10B tokens (10^19 atomic > Number.MAX_SAFE_INTEGER)
+    const memeRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '10000000000000000000',
+        inputDecimals: 9,
+        currentPriceUsd: 1e-9,
+        targetPriceUsd: 1.2e-9,
+      },
+      env,
+      { fetchFn, nowFn: () => FIXED_NOW_MS },
+    );
+    expect(memeRes.takingAmountAtomic).toBe('12000000'); // exact 12 USDC
+
+    // Large SOL output (> Number.MAX_SAFE_INTEGER = 9_007_199_254_740_991, within Solana u64)
+    const largeSolRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.SOL,
+        makingAmountAtomic: '5000000000000', // 5M tokens (6 dec)
+        inputDecimals: 6,
+        currentPriceUsd: 150,
+        targetPriceUsd: 300, // $1.5B / $150 SOL = 10_000_000 SOL = 10_000_000_000_000_000 lamports
+      },
+      env,
+      { fetchFn, nowFn: () => FIXED_NOW_MS },
+    );
+    expect(largeSolRes.takingAmountAtomic).toBe('10000000000000000');
+
+    // Zero-rounding output -> 400 INVALID_TAKING_AMOUNT
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          makingAmountAtomic: '1',
+          inputDecimals: 9,
+          currentPriceUsd: 1e-12,
+          targetPriceUsd: 2e-12,
+        },
+        env,
+        { fetchFn, nowFn: () => FIXED_NOW_MS },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_TAKING_AMOUNT' });
+
+    // u64 overflow -> 400 INVALID_TAKING_AMOUNT
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          makingAmountAtomic: '18446744073709551615',
+          inputDecimals: 0,
+          currentPriceUsd: 1,
+          targetPriceUsd: 2,
+        },
+        env,
+        { fetchFn, nowFn: () => FIXED_NOW_MS },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_TAKING_AMOUNT' });
+  });
+
+  it('falls back to Jupiter 1-SOL quote for SOL output price when CoinGecko snapshot is unavailable', async () => {
+    const solFallbackFetch = (quoteOk: boolean): typeof fetch => {
+      return async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+          return jsonResponse({ error: 'rate limited' }, 429);
+        }
+        if (url.includes('/swap/v1/quote')) {
+          if (!quoteOk) return jsonResponse({ error: 'quote down' }, 503);
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.SOL,
+            outputMint: SAMPLE_MINTS.USDC,
+            inAmount: '1000000000',
+            outAmount: '200000000', // $200 / SOL
+          });
+        }
+        if (url.includes('/trigger/v1/createOrder')) {
+          return jsonResponse({
+            order: ORDER_PUBKEY,
+            transaction: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+            requestId: 'req-sol-fallback',
+          });
+        }
+        return buildMockTriggerFetch({ jupPriceUsd: '1.50' })(input, init);
+      };
+    };
+
+    const okRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.SOL,
+        makingAmountAtomic: '100000000', // 100 JUP
+        inputDecimals: 6,
+        currentPriceUsd: 1.5,
+        targetPriceUsd: 4.0, // $400 / $200 SOL = 2 SOL
+      },
+      env,
+      { fetchFn: solFallbackFetch(true), nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+    );
+    expect(okRes.takingAmountAtomic).toBe('2000000000');
+
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.SOL,
+          makingAmountAtomic: '100000000',
+          inputDecimals: 6,
+          currentPriceUsd: 1.5,
+          targetPriceUsd: 4.0,
+        },
+        env,
+        { fetchFn: solFallbackFetch(false), nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+      ),
+    ).rejects.toMatchObject({ status: 502, code: 'OUTPUT_PRICE_UNAVAILABLE' });
+  });
 });

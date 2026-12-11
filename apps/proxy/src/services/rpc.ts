@@ -482,6 +482,7 @@ export interface RpcTokenHolding {
   mint: string;
   amount: number;
   decimals: number;
+  amountAtomic?: string;
 }
 
 interface JsonRpcResponse<T> {
@@ -643,6 +644,7 @@ interface TokenAccountsResult {
           info?: {
             mint?: string;
             tokenAmount?: {
+              amount?: string;
               uiAmount?: number | null;
               uiAmountString?: string;
               decimals?: number;
@@ -688,7 +690,7 @@ export async function getWalletSplHoldingsRpc(
   fetchFn: typeof fetch = defaultFetch,
 ): Promise<RpcTokenHolding[]> {
   const rpcUrl = resolveMainnetRpcUrl(env);
-  const [splRes, token2022Res] = await Promise.all([
+  const [splSettled, token2022Settled] = await Promise.allSettled([
     solanaJsonRpc<TokenAccountsResult>(
       rpcUrl,
       'getTokenAccountsByOwner',
@@ -700,28 +702,58 @@ export async function getWalletSplHoldingsRpc(
       'getTokenAccountsByOwner',
       [walletAddress, { programId: TOKEN_2022_PROGRAM_ID }, { encoding: 'jsonParsed' }],
       fetchFn,
-    ).catch(() => ({ value: [] }) as TokenAccountsResult),
+    ),
   ]);
 
-  const byMint = new Map<string, RpcTokenHolding>();
-  for (const item of [...(splRes.value ?? []), ...(token2022Res.value ?? [])]) {
+  if (splSettled.status === 'rejected' && token2022Settled.status === 'rejected') {
+    throw splSettled.reason;
+  }
+
+  const splItems = splSettled.status === 'fulfilled' ? (splSettled.value.value ?? []) : [];
+  const token2022Items =
+    token2022Settled.status === 'fulfilled' ? (token2022Settled.value.value ?? []) : [];
+
+  const byMint = new Map<
+    string,
+    { mint: string; amount: number; decimals: number; atomicSum: bigint | null }
+  >();
+  for (const item of [...splItems, ...token2022Items]) {
     const info = item.account?.data?.parsed?.info;
     const mint = info?.mint;
     if (!mint) continue;
     const decimals = typeof info?.tokenAmount?.decimals === 'number' ? info.tokenAmount.decimals : 0;
-    const amount =
+    const rawAtomicStr =
+      typeof info?.tokenAmount?.amount === 'string' ? info.tokenAmount.amount.trim() : '';
+    const parsedAtomic = /^[0-9]+$/.test(rawAtomicStr) ? BigInt(rawAtomicStr) : null;
+    const parsedUi =
       typeof info?.tokenAmount?.uiAmount === 'number'
         ? info.tokenAmount.uiAmount
         : Number(info?.tokenAmount?.uiAmountString ?? 0);
+    const amount =
+      Number.isFinite(parsedUi) && parsedUi > 0
+        ? parsedUi
+        : parsedAtomic !== null && parsedAtomic > 0n
+          ? Number(parsedAtomic) / 10 ** decimals
+          : 0;
     if (!Number.isFinite(amount) || amount <= 0) continue;
 
     const existing = byMint.get(mint);
     if (existing) {
       existing.amount += amount;
+      if (existing.atomicSum !== null && parsedAtomic !== null) {
+        existing.atomicSum += parsedAtomic;
+      } else {
+        existing.atomicSum = null;
+      }
     } else {
-      byMint.set(mint, { mint, amount, decimals });
+      byMint.set(mint, { mint, amount, decimals, atomicSum: parsedAtomic });
     }
   }
 
-  return Array.from(byMint.values());
+  return Array.from(byMint.values()).map((entry) => ({
+    mint: entry.mint,
+    amount: entry.amount,
+    decimals: entry.decimals,
+    ...(entry.atomicSum !== null ? { amountAtomic: entry.atomicSum.toString() } : {}),
+  }));
 }

@@ -91,7 +91,7 @@ const PRESET_CHIPS: readonly PresetConfig[] = [
 ]
 
 function priceToPlotY(price: number, minBound: number, maxBound: number): number {
-  const range = Math.max(1e-12, maxBound - minBound)
+  const range = Math.max(1e-18, maxBound - minBound)
   const norm = Math.max(0, Math.min(1, (price - minBound) / range))
   return PLOT_TOP + (1 - norm) * PLOT_HEIGHT
 }
@@ -393,7 +393,7 @@ export function DraggableTargetChart({
         const minB = minBoundSv.get()
         const maxB = maxBoundSv.get()
         const nextPrice = plotYToPrice(nextY, minB, maxB)
-        const minDelta = Math.max(1e-12, Math.abs(maxB - minB) * 0.004)
+        const minDelta = Math.max(1e-18, Math.abs(maxB - minB) * 0.004)
         if (Math.abs(nextPrice - lastCommittedPriceSv.get()) >= minDelta) {
           lastCommittedPriceSv.set(nextPrice)
           scheduleOnRN(handleCommitTargetY, nextPrice)
@@ -531,12 +531,43 @@ export function DraggableTargetChart({
       : `Stop ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%)`
 
   const tpZoneLabelText =
-    validTp1 !== null && validTp2 !== null && Math.abs(validTp2 - validTp1) > 1e-12
+    validTp1 !== null &&
+    validTp2 !== null &&
+    Math.abs(validTp2 - validTp1) > Math.max(1e-18, validTp1 * 1e-6)
       ? `Target ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
       : validTp1 !== null
         ? `Target ${formatUsd(validTp1)}`
         : 'Target'
   const slZoneLabelText = validSl !== null ? `Stop ${formatUsd(validSl)}` : 'Stop'
+
+  const badgeMaxWidth = Math.max(110, Math.round(usableWidth * 0.56))
+  const tpLabelTop = tpZoneRect
+    ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, tpZoneRect.y + 3))
+    : PLOT_TOP
+  let slLabelTop = slZoneRect
+    ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, slZoneRect.y + 3))
+    : CHART_HEIGHT - 22
+  if (tpZoneRect && slZoneRect && Math.abs(slLabelTop - tpLabelTop) < 20) {
+    slLabelTop = Math.min(CHART_HEIGHT - 22, tpLabelTop + 20)
+  }
+
+  let entryLabelTop =
+    entryY !== null ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, entryY - 9)) : PLOT_TOP
+  if (entryY !== null) {
+    const targetRailTop = Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, propTargetY - 9))
+    if (Math.abs(entryLabelTop - targetRailTop) < 22) {
+      const preferDown = entryLabelTop >= targetRailTop
+      const downCandidate = targetRailTop + 22
+      const upCandidate = targetRailTop - 22
+      if (preferDown && downCandidate <= CHART_HEIGHT - 22) {
+        entryLabelTop = downCandidate
+      } else if (upCandidate >= PLOT_TOP) {
+        entryLabelTop = upCandidate
+      } else {
+        entryLabelTop = Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, downCandidate))
+      }
+    }
+  }
 
   const railColor = isAboveOrEqual ? SUNLIT_COLORS.safe : SKY_BLUE
   const railTextColor = isAboveOrEqual ? SUNLIT_COLORS.safeFg : SKY_BLUE_DARK
@@ -666,10 +697,12 @@ export function DraggableTargetChart({
               style={[
                 styles.zoneBadge,
                 styles.zoneBadgeTp,
-                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, tpZoneRect.y + 3)) },
+                { top: tpLabelTop, maxWidth: badgeMaxWidth },
               ]}
             >
-              <Text style={styles.zoneTextTp}>{tpZoneLabelText}</Text>
+              <Text style={styles.zoneTextTp} numberOfLines={1}>
+                {tpZoneLabelText}
+              </Text>
             </View>
           ) : null}
 
@@ -680,10 +713,12 @@ export function DraggableTargetChart({
               style={[
                 styles.zoneBadge,
                 styles.zoneBadgeSl,
-                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, slZoneRect.y + 3)) },
+                { top: slLabelTop, maxWidth: badgeMaxWidth },
               ]}
             >
-              <Text style={styles.zoneTextSl}>{slZoneLabelText}</Text>
+              <Text style={styles.zoneTextSl} numberOfLines={1}>
+                {slZoneLabelText}
+              </Text>
             </View>
           ) : null}
 
@@ -693,10 +728,12 @@ export function DraggableTargetChart({
               testID="chart-entry-label"
               style={[
                 styles.entryBadge,
-                { top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, entryY - 9)) },
+                { top: entryLabelTop, maxWidth: badgeMaxWidth },
               ]}
             >
-              <Text style={styles.entryBadgeText}>{`Entry ${formatUsd(validEntry)}`}</Text>
+              <Text style={styles.entryBadgeText} numberOfLines={1}>
+                {`Entry ${formatUsd(validEntry)}`}
+              </Text>
             </View>
           ) : null}
 
@@ -837,28 +874,28 @@ const styles = StyleSheet.create({
   },
   zoneBadge: {
     position: 'absolute',
-    right: PAD_HORIZONTAL + 6,
-    paddingHorizontal: 5,
+    right: PAD_HORIZONTAL + RAIL_HEIGHT + 8,
+    paddingHorizontal: 6,
     paddingVertical: 1,
-    borderRadius: 4,
+    borderRadius: 6,
     borderWidth: 1,
   },
   zoneBadgeTp: {
-    backgroundColor: 'rgba(220, 252, 231, 0.9)',
-    borderColor: 'rgba(22, 163, 74, 0.35)',
+    backgroundColor: 'rgba(220, 252, 231, 0.82)',
+    borderColor: 'rgba(22, 163, 74, 0.28)',
   },
   zoneBadgeSl: {
-    backgroundColor: 'rgba(255, 228, 230, 0.9)',
-    borderColor: 'rgba(220, 38, 38, 0.35)',
+    backgroundColor: 'rgba(255, 228, 230, 0.82)',
+    borderColor: 'rgba(220, 38, 38, 0.28)',
   },
   zoneTextTp: {
-    fontSize: 9,
-    fontWeight: '800',
+    fontSize: 9.5,
+    fontWeight: '700',
     color: SUNLIT_COLORS.safeFg,
   },
   zoneTextSl: {
-    fontSize: 9,
-    fontWeight: '800',
+    fontSize: 9.5,
+    fontWeight: '700',
     color: SUNLIT_COLORS.dangerFg,
   },
   entryBadge: {
@@ -866,14 +903,14 @@ const styles = StyleSheet.create({
     left: PAD_HORIZONTAL + 6,
     paddingHorizontal: 6,
     paddingVertical: 1,
-    borderRadius: 4,
+    borderRadius: 6,
     borderWidth: 1,
-    backgroundColor: 'rgba(238, 242, 255, 0.94)',
-    borderColor: 'rgba(99, 102, 241, 0.42)',
+    backgroundColor: 'rgba(238, 242, 255, 0.88)',
+    borderColor: 'rgba(99, 102, 241, 0.34)',
   },
   entryBadgeText: {
-    fontSize: 9,
-    fontWeight: '800',
+    fontSize: 9.5,
+    fontWeight: '700',
     color: '#4338CA',
     ...TABULAR_NUMS_STYLE,
   },

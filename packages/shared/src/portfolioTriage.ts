@@ -8,6 +8,12 @@ import type {
   PortfolioTriageResponse,
 } from './schemas';
 
+export const PORTFOLIO_TRIAGE_DUST_USD = 5;
+
+export interface PortfolioTriageOptions {
+  dustThresholdUsd?: number;
+}
+
 export interface PortfolioTriageHoldingInput {
   mint: string;
   symbol: string;
@@ -27,7 +33,9 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function round2(value: number): number {
-  return Number(value.toFixed(2));
+  if (!Number.isFinite(value)) return 0;
+  const r = Number(value.toFixed(2));
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function toFiniteNonNegative(value: number | null | undefined, fallback = 0): number {
@@ -103,9 +111,18 @@ function classifyHolding(
     } else if (safetyCapApplied) {
       reason = `Safety cap active (${forecast?.safetyCapReason ?? 'risk override'}). Exit before liquidity thins.`;
     } else if (isThinSlip && estimatedSlippagePct !== null) {
-      reason = `${Math.round(drop24 ?? 0)}% 24h drop odds into ~${estimatedSlippagePct.toFixed(1)}% exit slippage. Split or exit now.`;
+      reason =
+        drop24 !== null
+          ? `${Math.round(drop24)}% 24h drop odds into ~${estimatedSlippagePct.toFixed(1)}% exit slippage. Split or exit now.`
+          : `High exit risk into ~${estimatedSlippagePct.toFixed(1)}% exit slippage. Split or exit now.`;
+    } else if (drop24 !== null && drop4 !== null) {
+      reason = `High downside risk (${Math.round(drop24)}% 24h / ${Math.round(drop4)}% 4h drop odds). Cut exposure now.`;
+    } else if (drop24 !== null) {
+      reason = `High downside risk (${Math.round(drop24)}% 24h drop odds). Cut exposure now.`;
+    } else if (drop4 !== null) {
+      reason = `High downside risk (${Math.round(drop4)}% 4h drop odds). Cut exposure now.`;
     } else {
-      reason = `High downside risk (${Math.round(drop24 ?? 0)}% 24h / ${Math.round(drop4 ?? 0)}% 4h drop odds). Cut exposure now.`;
+      reason = 'High downside risk flagged. Cut exposure now.';
     }
 
     return {
@@ -138,10 +155,11 @@ function classifyHolding(
       estimatedSlippagePct !== null && estimatedSlippagePct >= 2
         ? ` (~${estimatedSlippagePct.toFixed(1)}% est. slippage)`
         : '';
+    const dropNote = drop24 !== null ? ` (${Math.round(drop24)}% 24h drop odds)` : '';
     const reason =
       action === 'TAKE_PROFIT'
-        ? `Take-profit zone (${Math.round(drop24 ?? 0)}% 24h drop odds)${slipNote}. Lock in gains.`
-        : `Scale-out zone (${Math.round(drop24 ?? 0)}% 24h drop odds)${slipNote}. Trim part of the bag.`;
+        ? `Take-profit zone${dropNote}${slipNote}. Lock in gains.`
+        : `Scale-out zone${dropNote}${slipNote}. Trim part of the bag.`;
 
     return {
       triageBucket: 'TRIM_PROFIT',
@@ -203,10 +221,12 @@ function classifyHolding(
   if (drop24 !== null) {
     holdScore = Math.round(clamp(drop24 * 0.45, 4, 24));
   }
+  const dropHoldText =
+    drop24 !== null ? `${Math.round(drop24)}% 24h drop odds` : 'low near-term drop risk';
   const reason =
     estimatedSlippagePct !== null
-      ? `Low downside pressure (${Math.round(drop24 ?? 0)}% 24h drop odds, ~${estimatedSlippagePct.toFixed(1)}% exit slippage). Hold with target orders.`
-      : `Low downside pressure (${Math.round(drop24 ?? 0)}% 24h drop odds). Hold and monitor.`;
+      ? `Low downside pressure (${dropHoldText}, ~${estimatedSlippagePct.toFixed(1)}% exit slippage). Hold with target orders.`
+      : `Low downside pressure (${dropHoldText}). Hold and monitor.`;
 
   return {
     triageBucket: 'HOLD',
@@ -224,13 +244,28 @@ function classifyHolding(
 export function rankPortfolioExitTriage(
   holdings: readonly PortfolioTriageHoldingInput[],
   evaluatedAt = new Date().toISOString(),
+  options?: PortfolioTriageOptions,
 ): PortfolioTriageResponse {
+  const dustThresholdUsd =
+    typeof options?.dustThresholdUsd === 'number' &&
+    Number.isFinite(options.dustThresholdUsd) &&
+    options.dustThresholdUsd >= 0
+      ? options.dustThresholdUsd
+      : PORTFOLIO_TRIAGE_DUST_USD;
   const items: PortfolioTriageItem[] = [];
 
-  for (const holding of holdings) {
-    if (!holding || typeof holding.mint !== 'string' || holding.mint.trim().length === 0) {
-      continue;
-    }
+  if (Array.isArray(holdings)) {
+    for (const holding of holdings) {
+      if (!holding || typeof holding.mint !== 'string' || holding.mint.trim().length === 0) {
+        continue;
+      }
+      if (
+        typeof holding.valueUsd !== 'number' ||
+        !Number.isFinite(holding.valueUsd) ||
+        holding.valueUsd < dustThresholdUsd
+      ) {
+        continue;
+      }
 
     const mint = holding.mint.trim();
     const symbol =
@@ -261,7 +296,7 @@ export function rankPortfolioExitTriage(
           : null;
     const estimatedNetExitUsd =
       estimatedSlippagePct !== null
-        ? round2(Math.max(0, valueUsd * (1 - estimatedSlippagePct / 100)))
+        ? Math.min(valueUsd, round2(Math.max(0, valueUsd * (1 - estimatedSlippagePct / 100))))
         : valueUsd;
 
     const classified = classifyHolding(
@@ -290,6 +325,7 @@ export function rankPortfolioExitTriage(
       rugCritical,
       reason: classified.reason,
     });
+    }
   }
 
   items.sort((a, b) => {
@@ -299,11 +335,13 @@ export function rankPortfolioExitTriage(
     if (b.valueUsd !== a.valueUsd) {
       return b.valueUsd - a.valueUsd;
     }
-    const symCmp = a.symbol.localeCompare(b.symbol);
-    if (symCmp !== 0) {
-      return symCmp;
+    if (a.symbol !== b.symbol) {
+      return a.symbol < b.symbol ? -1 : 1;
     }
-    return a.mint.localeCompare(b.mint);
+    if (a.mint !== b.mint) {
+      return a.mint < b.mint ? -1 : 1;
+    }
+    return 0;
   });
 
   const totalValueUsd = round2(items.reduce((acc, item) => acc + item.valueUsd, 0));
@@ -316,8 +354,9 @@ export function rankPortfolioExitTriage(
       0,
     ),
   );
-  const estimatedTotalNetExitUsd = round2(
-    items.reduce((acc, item) => acc + item.estimatedNetExitUsd, 0),
+  const estimatedTotalNetExitUsd = Math.min(
+    totalValueUsd,
+    round2(items.reduce((acc, item) => acc + item.estimatedNetExitUsd, 0)),
   );
   const urgentCount = items.filter((item) => item.triageBucket === 'EXIT_NOW').length;
   const trimCount = items.filter((item) => item.triageBucket === 'TRIM_PROFIT').length;
@@ -331,7 +370,9 @@ export function rankPortfolioExitTriage(
   } else if (trimCount > 0) {
     headline = `${trimCount} bag${trimCount === 1 ? '' : 's'} in profit-trim zone · $${Math.round(atRiskValueUsd).toLocaleString('en-US')} ready to lock in.`;
   } else {
-    headline = `All ${items.length} bags look steady · Est. net exit $${Math.round(estimatedTotalNetExitUsd).toLocaleString('en-US')}.`;
+    const prefix =
+      items.length === 1 ? '1 bag looks steady' : `All ${items.length} bags look steady`;
+    headline = `${prefix} · Est. net exit ${Math.round(estimatedTotalNetExitUsd).toLocaleString('en-US')}.`;
   }
 
   return {

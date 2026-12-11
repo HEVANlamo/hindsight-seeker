@@ -35,6 +35,8 @@ import {
 
 export type TrackRecordFilter = 'all' | 'graded' | 'pending'
 
+const INITIAL_VISIBLE_ROWS = 10
+
 export interface TrackRecordScreenProps {
   onSelectMint?: (mint: string) => void
 }
@@ -133,6 +135,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<TrackRecordFilter>('all')
+  const [showAll, setShowAll] = useState(false)
   const [lockingId, setLockingId] = useState<string | null>(null)
   const [memoError, setMemoError] = useState<string | null>(null)
 
@@ -177,6 +180,11 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
     }
     return entries
   }, [entries, filter])
+
+  const visibleEntries = useMemo(
+    () => (showAll ? filteredEntries : filteredEntries.slice(0, INITIAL_VISIBLE_ROWS)),
+    [filteredEntries, showAll],
+  )
 
   const gradedDisplayCount = useMemo(() => {
     if (!trackRecord) return 0
@@ -318,7 +326,10 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                   testID={item.testID}
                   tone={active ? 'accent' : 'neutral'}
                   active={active}
-                  onPress={() => setFilter(item.id)}
+                  onPress={() => {
+                    setFilter(item.id)
+                    setShowAll(false)
+                  }}
                   style={styles.filterPill}
                 >
                   <Text
@@ -365,7 +376,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
             </GlassCard>
           ) : (
             <View style={styles.rowsList}>
-              {filteredEntries.map((entry) => {
+              {visibleEntries.map((entry) => {
                 const grade = entry.grade24h ?? entry.grade4h
                 const isHit = grade?.grade === 'HIT'
                 const isMiss = grade?.grade === 'MISS'
@@ -398,7 +409,20 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                       <View style={styles.rowTop}>
                         <View style={styles.symbolGroup}>
                           <Text style={styles.rowSymbol}>{formatTicker(entry.symbol)}</Text>
-                          <Text style={styles.rowTime}>{formatEntryDate(entry.lockedAt)}</Text>
+                          <View
+                            testID={`track-action-${entry.id}`}
+                            style={[
+                              styles.actionBadge,
+                              {
+                                backgroundColor: actionMeta.bg,
+                                borderColor: actionMeta.border,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.actionBadgeText, { color: actionMeta.fg }]}>
+                              {actionMeta.label}
+                            </Text>
+                          </View>
                         </View>
 
                         <View
@@ -406,42 +430,20 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           style={[styles.gradeBadge, { backgroundColor: badgeBg }]}
                         >
                           <Text style={[styles.gradeBadgeText, { color: badgeFg }]}>
-                            {grade ? grade.grade : 'Tracking'}
+                            {grade ? `${grade.grade} ${formatPct(grade.realizedPct)}` : 'Tracking'}
                           </Text>
                         </View>
                       </View>
 
-                      <View style={styles.verdictRow}>
-                        <View
-                          testID={`track-action-${entry.id}`}
-                          style={[
-                            styles.actionBadge,
-                            {
-                              backgroundColor: actionMeta.bg,
-                              borderColor: actionMeta.border,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.actionBadgeText, { color: actionMeta.fg }]}>
-                            {actionMeta.label}
-                          </Text>
-                        </View>
-
-                        <View
-                          testID={`track-agree-${entry.id}`}
-                          style={[
-                            styles.agreeChip,
-                            isFullAgree ? styles.agreeChipStrong : styles.agreeChipNeutral,
-                          ]}
-                        >
+                      <View style={styles.metaLine}>
+                        <Text style={styles.metaText} numberOfLines={1}>
+                          {`Entry ${formatUsd(entry.entryPriceUsd)} · 24h Risk ${Math.round(entry.dropProb24hPct)}% · ${formatEntryDate(entry.lockedAt)}`}
+                        </Text>
+                        <View testID={`track-agree-${entry.id}`}>
                           <Text
                             style={[
-                              styles.agreeChipText,
-                              {
-                                color: isFullAgree
-                                  ? SUNLIT_COLORS.accent
-                                  : SUNLIT_COLORS.textSecondary,
-                              },
+                              styles.agreeInlineText,
+                              isFullAgree ? { color: SUNLIT_COLORS.accent } : undefined,
                             ]}
                           >
                             {`${entry.agreementCount}/3 Agree`}
@@ -450,20 +452,14 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                       </View>
 
                       {entry.grade4h || entry.grade24h ? (
-                        <View style={styles.horizonGradesRow}>
+                        <View style={styles.horizonStrip}>
                           {entry.grade4h && grade4hMeta ? (
                             <View
                               testID={`track-grade-4h-${entry.id}`}
-                              style={[
-                                styles.horizonGradePill,
-                                {
-                                  backgroundColor: grade4hMeta.bg,
-                                  borderColor: grade4hMeta.border,
-                                },
-                              ]}
+                              style={[styles.horizonTag, { backgroundColor: grade4hMeta.bg }]}
                             >
-                              <Text style={[styles.horizonGradeText, { color: grade4hMeta.fg }]}>
-                                {`4h ${entry.grade4h.grade} · ${formatPct(entry.grade4h.realizedPct)} (${formatUsd(entry.grade4h.resolvedPriceUsd)})`}
+                              <Text style={[styles.horizonTagText, { color: grade4hMeta.fg }]}>
+                                {`4h ${entry.grade4h.grade} · ${formatPct(entry.grade4h.realizedPct)}`}
                               </Text>
                             </View>
                           ) : null}
@@ -471,32 +467,23 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           {entry.grade24h && grade24hMeta ? (
                             <View
                               testID={`track-grade-24h-${entry.id}`}
-                              style={[
-                                styles.horizonGradePill,
-                                {
-                                  backgroundColor: grade24hMeta.bg,
-                                  borderColor: grade24hMeta.border,
-                                },
-                              ]}
+                              style={[styles.horizonTag, { backgroundColor: grade24hMeta.bg }]}
                             >
-                              <Text style={[styles.horizonGradeText, { color: grade24hMeta.fg }]}>
-                                {`24h ${entry.grade24h.grade} · ${formatPct(entry.grade24h.realizedPct)} (${formatUsd(entry.grade24h.resolvedPriceUsd)})`}
+                              <Text style={[styles.horizonTagText, { color: grade24hMeta.fg }]}>
+                                {`24h ${entry.grade24h.grade} · ${formatPct(entry.grade24h.realizedPct)}`}
                               </Text>
                             </View>
                           ) : entry.grade4h ? (
                             <View
                               testID={`track-grade-24h-pending-${entry.id}`}
                               style={[
-                                styles.horizonGradePill,
-                                {
-                                  backgroundColor: SUNLIT_COLORS.recessedTrack,
-                                  borderColor: SUNLIT_COLORS.border,
-                                },
+                                styles.horizonTag,
+                                { backgroundColor: SUNLIT_COLORS.recessedTrack },
                               ]}
                             >
                               <Text
                                 style={[
-                                  styles.horizonGradeText,
+                                  styles.horizonTagText,
                                   { color: SUNLIT_COLORS.textSecondary },
                                 ]}
                               >
@@ -506,24 +493,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           ) : null}
                         </View>
                       ) : null}
-
-                      <View style={styles.metricsLine}>
-                        <Text style={styles.metricItem}>
-                          {`Entry ${formatUsd(entry.entryPriceUsd)}`}
-                        </Text>
-                        <Text style={styles.metricItem}>
-                          {`24h Risk ${Math.round(entry.dropProb24hPct)}%`}
-                        </Text>
-                        {grade ? (
-                          <Text style={styles.metricRealized}>
-                            {`Now ${formatUsd(grade.resolvedPriceUsd)} (${formatPct(grade.realizedPct)})`}
-                          </Text>
-                        ) : (
-                          <Text style={styles.metricMuted}>
-                            {`Target ${formatUsd(entry.tp1Usd)} · Stop ${formatUsd(entry.slUsd)}`}
-                          </Text>
-                        )}
-                      </View>
                     </SpringPressable>
 
                     <View style={styles.rowFooter}>
@@ -544,8 +513,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           onPress={() => handleOpenSolscan(entry.memoTxSignature!)}
                           style={styles.solscanPill}
                         >
-                          <Ionicons name="open-outline" size={12} color={SUNLIT_COLORS.safeFg} />
-                          <Text style={styles.solscanText}>Solscan</Text>
+                          <Text style={styles.solscanText}>Solscan ↗</Text>
                         </SpringPressable>
                       ) : (
                         <SpringPressable
@@ -559,13 +527,26 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           ) : (
                             <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
                           )}
-                          <Text style={styles.lockMemoText}>Verify On-Chain</Text>
+                          <Text style={styles.lockMemoText}>Lock Memo</Text>
                         </SpringPressable>
                       )}
                     </View>
                   </GlassCard>
                 )
               })}
+
+              {filteredEntries.length > INITIAL_VISIBLE_ROWS ? (
+                <GlassPill
+                  testID={showAll ? 'track-record-show-less-btn' : 'track-record-show-all-btn'}
+                  frosted
+                  onPress={() => setShowAll((prev) => !prev)}
+                  style={styles.showAllBtn}
+                >
+                  <Text style={styles.showAllText}>
+                    {showAll ? 'Show less' : `Show all (${filteredEntries.length})`}
+                  </Text>
+                </GlassPill>
+              ) : null}
             </View>
           )}
 
@@ -703,10 +684,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
   },
-  rowTime: {
-    fontSize: 11,
-    color: SUNLIT_COLORS.textMuted,
-  },
   gradeBadge: {
     paddingHorizontal: 9,
     paddingVertical: 4,
@@ -715,80 +692,63 @@ const styles = StyleSheet.create({
   gradeBadgeText: {
     fontSize: 11,
     fontWeight: '800',
-  },
-  verdictRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: 6,
+    ...TABULAR_NUMS_STYLE,
   },
   actionBadge: {
     paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingVertical: 3,
     borderRadius: GLASS_RADII.pill,
     borderWidth: 1,
   },
   actionBadgeText: {
     fontSize: 11,
     fontWeight: '800',
-    letterSpacing: 0.3,
+    letterSpacing: 0.2,
   },
-  agreeChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
+  metaLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  agreeChipStrong: {
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    borderColor: 'rgba(0, 122, 255, 0.28)',
-  },
-  agreeChipNeutral: {
-    backgroundColor: SUNLIT_COLORS.recessedTrack,
-    borderColor: SUNLIT_COLORS.border,
-  },
-  agreeChipText: {
-    fontSize: 11,
-    fontWeight: '700',
+  metaText: {
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textSecondary,
     ...TABULAR_NUMS_STYLE,
   },
-  horizonGradesRow: {
+  agreeInlineText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textMuted,
+    ...TABULAR_NUMS_STYLE,
+  },
+  horizonStrip: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
   },
-  horizonGradePill: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+  horizonTag: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
   },
-  horizonGradeText: {
+  horizonTagText: {
     fontSize: 11,
     fontWeight: '700',
     ...TABULAR_NUMS_STYLE,
   },
-  metricsLine: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10,
+  showAllBtn: {
+    width: '100%',
+    minHeight: 40,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  metricItem: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  metricRealized: {
-    fontSize: 12,
+  showAllText: {
+    fontSize: 13,
     fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  metricMuted: {
-    fontSize: 12,
-    color: SUNLIT_COLORS.textMuted,
-    ...TABULAR_NUMS_STYLE,
+    color: SUNLIT_COLORS.accent,
   },
   rowFooter: {
     flexDirection: 'row',

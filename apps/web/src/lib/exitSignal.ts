@@ -496,7 +496,9 @@ function isPositiveFinite(value: unknown): value is number {
 }
 
 function round2(n: number): number {
-  return Math.round(n * 100) / 100;
+  if (!Number.isFinite(n)) return 0;
+  const rounded = Math.round(n * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function formatEnsembleActionLabel(action: EnsembleAction): string {
@@ -555,12 +557,22 @@ export function computePositionPlan(
     };
   }
 
-  const tp1Usd = safeCurrent * (1 + forecast.takeProfitZone.tp1Pct / 100);
-  const tp2Usd = safeCurrent * (1 + forecast.takeProfitZone.tp2Pct / 100);
-  let slUsd = safeCurrent * (1 - forecast.stopLossZone.slPct / 100);
+  const rawTp1Pct = forecast.takeProfitZone.tp1Pct;
+  const safeTp1Pct = Number.isFinite(rawTp1Pct) ? Math.max(0, rawTp1Pct) : 0;
+  const rawTp2Pct = forecast.takeProfitZone.tp2Pct;
+  const safeTp2Pct = Number.isFinite(rawTp2Pct) ? Math.max(safeTp1Pct, rawTp2Pct) : safeTp1Pct;
+  const rawSlPct = forecast.stopLossZone.slPct;
+  const safeSlPct = Number.isFinite(rawSlPct) ? clampValue(Math.abs(rawSlPct), 0.1, 95) : 6;
+
+  const tp1Usd = safeCurrent * (1 + safeTp1Pct / 100);
+  const tp2Usd = safeCurrent * (1 + safeTp2Pct / 100);
+  let slUsd = Math.max(safeCurrent * 0.05, safeCurrent * (1 - safeSlPct / 100));
 
   let recommendation: EnsembleAction = forecast.action;
-  const drop24 = forecast.dropProb24hPct ?? 50;
+  const drop24 =
+    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clampValue(forecast.dropProb24hPct, 0, 100)
+      : 50;
 
   if (!forecast.safetyCapApplied) {
     if (unrealizedPnlPct >= 50) {
@@ -653,8 +665,12 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
     }
   }
 
-  const low24hUsd = lowCandidates.length > 0 ? Math.min(...lowCandidates) : validPrice;
-  const high24hUsd = highCandidates.length > 0 ? Math.max(...highCandidates) : validPrice;
+  const rawLow24h = lowCandidates.length > 0 ? Math.min(...lowCandidates) : validPrice;
+  const rawHigh24h = highCandidates.length > 0 ? Math.max(...highCandidates) : validPrice;
+  const low24hUsd =
+    rawLow24h !== null && rawHigh24h !== null ? Math.min(rawLow24h, rawHigh24h) : rawLow24h;
+  const high24hUsd =
+    rawLow24h !== null && rawHigh24h !== null ? Math.max(rawLow24h, rawHigh24h) : rawHigh24h;
 
   let rangePositionPct = 50;
   if (validPrice !== null && low24hUsd !== null && high24hUsd !== null) {
@@ -678,7 +694,9 @@ export function computeExitTimingSignal(input: ExitTimingSignalInput): ExitTimin
   const suggestedStopAlertUsd = validPrice !== null ? validPrice * 0.94 : null;
 
   const validLiquidity =
-    typeof input.liquidityUsd === 'number' && Number.isFinite(input.liquidityUsd)
+    typeof input.liquidityUsd === 'number' &&
+    Number.isFinite(input.liquidityUsd) &&
+    input.liquidityUsd >= 0
       ? input.liquidityUsd
       : null;
 
@@ -782,7 +800,9 @@ export const BLINK_API_ORIGIN = 'https://tapcheck-proxy.tapcheck-proxy.workers.d
 const SKR_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.skr$/i;
 
 export function buildExitBlinkUrl(mint: string): string {
-  return `${BLINK_API_ORIGIN}/api/actions/sell/${encodeURIComponent(mint.trim())}`;
+  const raw = typeof mint === 'string' ? mint.trim() : '';
+  const resolved = extractSolanaMintFromInput(raw) ?? raw;
+  return `${BLINK_API_ORIGIN}/api/actions/sell/${encodeURIComponent(resolved)}`;
 }
 
 export function isValidWalletOrSkrInput(value: string): boolean {
@@ -938,7 +958,9 @@ function clampValue(value: number, min: number, max: number): number {
 }
 
 function round1(value: number): number {
-  return Number(value.toFixed(1));
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Number(value.toFixed(1));
+  return rounded === 0 ? 0 : rounded;
 }
 
 function formatLadderAmount(amount: number): string {
@@ -1168,7 +1190,10 @@ function deriveLadderRecommendation(
     return forecast.action;
   }
   let recommendation = forecast.action;
-  const drop24 = forecast.dropProb24hPct ?? 50;
+  const drop24 =
+    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clampValue(forecast.dropProb24hPct, 0, 100)
+      : 50;
 
   if (unrealizedPnlPct >= 100) {
     if (drop24 >= 45 || forecast.action === 'SCALE_OUT' || forecast.action === 'TAKE_PROFIT') {
@@ -1199,12 +1224,14 @@ function buildTranche(
   exitReality: ExitReality | null | undefined,
   rationale: string,
 ): ExitLadderTranche {
+  const safeCurrent = isPositiveFinite(currentPriceUsd) ? currentPriceUsd : 1;
+  const safeTarget = isPositiveFinite(targetPriceUsd) ? targetPriceUsd : safeCurrent;
   const clampedSellPct = round2(clampValue(sellPct, 0, 100));
-  const priceDeltaPct = round2(((targetPriceUsd - currentPriceUsd) / currentPriceUsd) * 100);
+  const priceDeltaPct = round2(((safeTarget - safeCurrent) / safeCurrent) * 100);
   const grossUsd =
     positionUsd !== null
       ? round2(
-          Math.max(0, positionUsd * (clampedSellPct / 100) * (targetPriceUsd / currentPriceUsd)),
+          Math.max(0, positionUsd * (clampedSellPct / 100) * (safeTarget / safeCurrent)),
         )
       : null;
 
@@ -1259,7 +1286,10 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       ? round2(Math.max(0, safePositionUsd - initialsRecoverySellUsd))
       : null;
 
-  const drop24 = forecast?.dropProb24hPct ?? 0;
+  const drop24 =
+    typeof forecast?.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clampValue(forecast.dropProb24hPct, 0, 100)
+      : 0;
   let roundTripWarning: string | null = null;
   if (
     unrealizedPnlPct >= 30 &&
@@ -1341,13 +1371,23 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   }
 
   const recommendation = deriveLadderRecommendation(forecast, unrealizedPnlPct);
-  const tp1Pct = forecast.takeProfitZone?.tp1Pct ?? 10;
-  const tp2Pct = forecast.takeProfitZone?.tp2Pct ?? round1(tp1Pct * 1.75);
-  const slPct = forecast.stopLossZone?.slPct ?? 8;
+  const rawTp1Pct = forecast.takeProfitZone?.tp1Pct;
+  const tp1Pct =
+    typeof rawTp1Pct === 'number' && Number.isFinite(rawTp1Pct) ? Math.max(0, rawTp1Pct) : 10;
+  const rawTp2Pct = forecast.takeProfitZone?.tp2Pct;
+  const tp2Pct =
+    typeof rawTp2Pct === 'number' && Number.isFinite(rawTp2Pct)
+      ? Math.max(tp1Pct, rawTp2Pct)
+      : round1(tp1Pct * 1.75);
+  const rawSlPct = forecast.stopLossZone?.slPct;
+  const slPct =
+    typeof rawSlPct === 'number' && Number.isFinite(rawSlPct)
+      ? clampValue(Math.abs(rawSlPct), 0.1, 95)
+      : 8;
 
   const tp1Usd = safeCurrent * (1 + tp1Pct / 100);
   const tp2Usd = safeCurrent * (1 + tp2Pct / 100);
-  let stopFloorUsd = safeCurrent * (1 - slPct / 100);
+  let stopFloorUsd = Math.max(safeCurrent * 0.05, safeCurrent * (1 - slPct / 100));
 
   if (!forecast.safetyCapApplied) {
     if (unrealizedPnlPct >= 100) {

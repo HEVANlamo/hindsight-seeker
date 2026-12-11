@@ -22,7 +22,6 @@ import {
 } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Circle, Line, Path } from 'react-native-svg'
-import { AlarmProgressRail } from '@/src/components/AlarmProgressRail'
 import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import { InteractiveLiquidSheet } from '@/src/components/InteractiveLiquidSheet'
@@ -79,6 +78,30 @@ function formatRiskRuleLabel(
   const horizon = metric === 'drop_prob_4h' ? '4h' : '24h'
   const op = condition === 'below' ? '<=' : '>='
   return `${horizon} Risk ${op} ${Math.round(threshold)}%`
+}
+
+function computePriceProgressPct(
+  condition: AlertCondition,
+  livePrice: number | null,
+  threshold: number,
+): number {
+  if (
+    livePrice === null ||
+    !Number.isFinite(livePrice) ||
+    livePrice <= 0 ||
+    !Number.isFinite(threshold) ||
+    threshold <= 0
+  ) {
+    return 0
+  }
+  if (condition === 'above') {
+    return livePrice >= threshold
+      ? 100
+      : Math.max(6, Math.min(100, Math.round((livePrice / threshold) * 100)))
+  }
+  return livePrice <= threshold
+    ? 100
+    : Math.max(6, Math.min(100, Math.round((threshold / livePrice) * 100)))
 }
 
 export interface WatchPrefillAlert {
@@ -931,334 +954,243 @@ export function WatchScreen({
                 {rules.map((rule) => {
                   const livePrice = priceByMint[rule.mint] ?? null
                   const ruleMetric = rule.metric as string
+                  const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
+                  const openSellGuard = () => {
+                    setGuardTarget({
+                      mint: rule.mint,
+                      symbol: rule.symbol || shortenAddress(rule.mint, 4),
+                    })
+                    setGuardSheetOpen(true)
+                  }
 
-                  if (isRiskMetric(ruleMetric)) {
+                  const riskMode = isRiskMetric(ruleMetric)
+                  let badgeText = ''
+                  let badgeBg: string = SUNLIT_COLORS.safeBg
+                  let badgeFg: string = SUNLIT_COLORS.safeFg
+                  let badgeBorder = 'rgba(22, 163, 74, 0.28)'
+                  let badgeTestId: string | undefined
+                  let isTriggered = false
+                  let triggeredLabel = 'TARGET HIT'
+                  let isUrgent = false
+                  let urgentBg: string = SUNLIT_COLORS.safe
+                  let progressPct = 0
+                  let trackColor: string = SUNLIT_COLORS.safe
+                  let nowCopy = ''
+                  let distanceLabel = ''
+                  let distanceColor: string = SUNLIT_COLORS.textSecondary
+
+                  if (riskMode) {
                     const horizon = ruleMetric === 'drop_prob_4h' ? '4h' : '24h'
                     const liveRisk =
                       ruleMetric === 'drop_prob_4h'
                         ? (dropProb4hByMint[rule.mint] ?? null)
                         : (dropProb24hByMint[rule.mint] ?? null)
                     const hasLiveRisk = liveRisk !== null && Number.isFinite(liveRisk)
-                    const isRiskHit =
+                    isTriggered =
                       (rule as { active?: boolean }).active !== false &&
                       hasLiveRisk &&
                       (rule.condition === 'below'
                         ? liveRisk <= rule.threshold
                         : liveRisk >= rule.threshold)
                     const isRiskClose =
-                      !isRiskHit && hasLiveRisk && Math.abs(rule.threshold - liveRisk) <= 5
-                    const ticker = formatTicker(rule.symbol?.trim() || shortenAddress(rule.mint, 4))
-                    const ruleLabel = formatRiskRuleLabel(ruleMetric, rule.condition, rule.threshold)
-                    const progressPct = hasLiveRisk
+                      !isTriggered && hasLiveRisk && Math.abs(rule.threshold - liveRisk) <= 5
+
+                    badgeText = formatRiskRuleLabel(ruleMetric, rule.condition, rule.threshold)
+                    badgeBg = isTriggered ? SUNLIT_COLORS.dangerBg : SUNLIT_COLORS.warnBg
+                    badgeFg = isTriggered ? SUNLIT_COLORS.dangerFg : SUNLIT_COLORS.warnFg
+                    badgeBorder = isTriggered
+                      ? 'rgba(220, 38, 38, 0.30)'
+                      : 'rgba(217, 119, 6, 0.30)'
+                    badgeTestId = `watch-risk-rule-label-${rule.id}`
+                    triggeredLabel = 'RISK SPIKE'
+                    isUrgent = isTriggered || isRiskClose
+                    urgentBg = SUNLIT_COLORS.danger
+                    progressPct = hasLiveRisk
                       ? Math.max(4, Math.min(100, Math.round(liveRisk)))
                       : 0
-                    const distanceLabel = isRiskHit
-                      ? 'Risk Threshold Hit'
+                    trackColor = isTriggered ? SUNLIT_COLORS.danger : SUNLIT_COLORS.warn
+                    nowCopy = hasLiveRisk
+                      ? `Now ${horizon} Risk ${Math.round(liveRisk)}%`
+                      : `${horizon} Risk monitoring`
+                    distanceLabel = isTriggered
+                      ? 'Triggered'
                       : hasLiveRisk
-                        ? `${Math.max(0, Math.round(rule.threshold - liveRisk))}% below trigger`
-                        : 'Model check pending'
+                        ? `${Math.max(0, Math.round(rule.threshold - liveRisk))}% away`
+                        : 'Pending'
+                    distanceColor =
+                      isTriggered || isRiskClose
+                        ? SUNLIT_COLORS.dangerFg
+                        : SUNLIT_COLORS.textSecondary
+                  } else {
+                    const isPriceRule = ruleMetric === 'price_usd'
+                    const isTakeProfit = rule.condition === 'above'
+                    const hasLivePrice =
+                      isPriceRule &&
+                      livePrice !== null &&
+                      Number.isFinite(livePrice) &&
+                      livePrice > 0 &&
+                      Number.isFinite(rule.threshold) &&
+                      rule.threshold > 0
+                    isTriggered =
+                      isPriceRule &&
+                      (rule as { active?: boolean }).active !== false &&
+                      hasLivePrice &&
+                      (isTakeProfit ? livePrice >= rule.threshold : livePrice <= rule.threshold)
+                    const deltaPct = hasLivePrice
+                      ? ((rule.threshold - livePrice) / livePrice) * 100
+                      : null
+                    const isClose = !isTriggered && deltaPct !== null && Math.abs(deltaPct) <= 5
 
-                    return (
-                      <View key={rule.id} style={styles.ruleCardWrap}>
-                        <GlassCard testID={`watch-rule-${rule.id}`} style={styles.riskRuleCard}>
-                          <View style={styles.riskRuleTopRow}>
-                            <View style={styles.riskRuleIdentity}>
-                              <Text style={styles.riskRuleTicker}>{ticker}</Text>
-                              <View
-                                testID={`watch-risk-rule-label-${rule.id}`}
-                                style={[
-                                  styles.riskRuleBadge,
-                                  {
-                                    backgroundColor: isRiskHit
-                                      ? SUNLIT_COLORS.dangerBg
-                                      : SUNLIT_COLORS.warnBg,
-                                    borderColor: isRiskHit
-                                      ? 'rgba(220, 38, 38, 0.30)'
-                                      : 'rgba(217, 119, 6, 0.30)',
-                                  },
-                                ]}
-                              >
-                                <Text
-                                  style={[
-                                    styles.riskRuleBadgeText,
-                                    TABULAR_NUMS_STYLE,
-                                    {
-                                      color: isRiskHit
-                                        ? SUNLIT_COLORS.dangerFg
-                                        : SUNLIT_COLORS.warnFg,
-                                    },
-                                  ]}
-                                >
-                                  {ruleLabel}
-                                </Text>
-                              </View>
-                              {isRiskHit ? (
-                                <View
-                                  testID={`watch-triggered-${rule.id}`}
-                                  style={styles.riskTriggeredBadge}
-                                >
-                                  <Text style={styles.riskTriggeredText}>RISK SPIKE</Text>
-                                </View>
-                              ) : null}
-                            </View>
-
-                            <View style={styles.riskRuleActions}>
-                              <SpringPressable
-                                testID={`watch-guard-${rule.id}`}
-                                haptic={false}
-                                accessibilityRole="button"
-                                accessibilityLabel={`Trade Guard for ${ticker}`}
-                                onPress={() => {
-                                  setGuardTarget({
-                                    mint: rule.mint,
-                                    symbol: rule.symbol || shortenAddress(rule.mint, 4),
-                                  })
-                                  setGuardSheetOpen(true)
-                                }}
-                                style={styles.riskActionGuardPill}
-                              >
-                                <Text style={styles.riskActionGuardText}>Trade Guard</Text>
-                              </SpringPressable>
-
-                              <SpringPressable
-                                testID={`watch-test-push-${rule.id}`}
-                                haptic={false}
-                                accessibilityRole="button"
-                                accessibilityLabel="Send test preview notification"
-                                hitSlop={4}
-                                onPress={() => void handleTestPush(rule)}
-                                style={styles.riskActionTestPill}
-                              >
-                                <Ionicons
-                                  name="notifications-outline"
-                                  size={13}
-                                  color={SUNLIT_COLORS.textPrimary}
-                                />
-                                <Text style={styles.riskActionTestText}>Test</Text>
-                              </SpringPressable>
-
-                              <SpringPressable
-                                testID={`watch-delete-${rule.id}`}
-                                haptic={false}
-                                accessibilityRole="button"
-                                accessibilityLabel={`Delete alert for ${ticker}`}
-                                hitSlop={6}
-                                onPress={() => void handleDeleteAlert(rule.id)}
-                                style={styles.riskDeleteBtn}
-                              >
-                                <Ionicons
-                                  name="trash-outline"
-                                  size={16}
-                                  color={SUNLIT_COLORS.dangerFg}
-                                />
-                              </SpringPressable>
-                            </View>
-                          </View>
-
-                          <View style={styles.riskTrackWrap}>
-                            <View style={styles.riskTrackBase}>
-                              <View
-                                style={[
-                                  styles.riskTrackFill,
-                                  {
-                                    width: `${progressPct}%`,
-                                    backgroundColor: isRiskHit
-                                      ? SUNLIT_COLORS.danger
-                                      : SUNLIT_COLORS.warn,
-                                  },
-                                ]}
-                              />
-                            </View>
-                            <View style={styles.riskMetricsRow}>
-                              <Text style={[styles.riskNowText, TABULAR_NUMS_STYLE]}>
-                                {hasLiveRisk
-                                  ? `Now ${horizon} Risk ${Math.round(liveRisk)}%`
-                                  : `${horizon} Risk monitoring`}
-                              </Text>
-                              <Text style={[styles.riskTriggerText, TABULAR_NUMS_STYLE]}>
-                                {livePrice !== null ? `Spot ${formatUsd(livePrice)}` : ruleLabel}
-                              </Text>
-                            </View>
-                          </View>
-                        </GlassCard>
-
-                        <View style={styles.ruleActionBar}>
-                          <View
-                            testID={`watch-distance-${rule.id}`}
-                            style={[
-                              styles.distancePill,
-                              {
-                                backgroundColor:
-                                  isRiskHit || isRiskClose
-                                    ? SUNLIT_COLORS.dangerBg
-                                    : SUNLIT_COLORS.recessedTrack,
-                                borderColor:
-                                  isRiskHit || isRiskClose
-                                    ? 'rgba(220, 38, 38, 0.28)'
-                                    : SUNLIT_COLORS.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.distancePillText,
-                                {
-                                  color:
-                                    isRiskHit || isRiskClose
-                                      ? SUNLIT_COLORS.dangerFg
-                                      : SUNLIT_COLORS.textSecondary,
-                                },
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {distanceLabel}
-                            </Text>
-                          </View>
-
-                          {isRiskHit || isRiskClose ? (
-                            <SpringPressable
-                              testID={`watch-sell-now-${rule.id}`}
-                              haptic
-                              accessibilityRole="button"
-                              accessibilityLabel={`Sell Now for ${rule.symbol || rule.mint}`}
-                              onPress={() => {
-                                setGuardTarget({
-                                  mint: rule.mint,
-                                  symbol: rule.symbol || shortenAddress(rule.mint, 4),
-                                })
-                                setGuardSheetOpen(true)
-                              }}
-                              style={[
-                                styles.sellNowBtn,
-                                { backgroundColor: SUNLIT_COLORS.danger },
-                              ]}
-                            >
-                              <Ionicons name="flash" size={13} color="#FFFFFF" />
-                              <Text style={styles.sellNowBtnText}>Sell</Text>
-                            </SpringPressable>
-                          ) : null}
-                        </View>
-                      </View>
-                    )
+                    badgeText = isPriceRule
+                      ? `${isTakeProfit ? 'Target' : 'Stop'} ${formatUsd(rule.threshold)}`
+                      : `${ruleMetric.replace('_', ' ')} ${rule.condition}`
+                    badgeBg = isTakeProfit ? SUNLIT_COLORS.safeBg : '#E0F2FE'
+                    badgeFg = isTakeProfit ? SUNLIT_COLORS.safeFg : '#0369A1'
+                    badgeBorder = isTakeProfit
+                      ? 'rgba(22, 163, 74, 0.28)'
+                      : 'rgba(14, 165, 233, 0.30)'
+                    triggeredLabel = 'TARGET HIT'
+                    isUrgent = isPriceRule && (isTriggered || isClose)
+                    urgentBg = isTakeProfit ? SUNLIT_COLORS.safe : SUNLIT_COLORS.danger
+                    progressPct = isPriceRule
+                      ? computePriceProgressPct(rule.condition, livePrice, rule.threshold)
+                      : 50
+                    trackColor = isTakeProfit ? SUNLIT_COLORS.safe : '#0EA5E9'
+                    nowCopy = `Now ${formatUsd(livePrice)}`
+                    distanceLabel = isTriggered
+                      ? isTakeProfit
+                        ? 'Target Triggered'
+                        : 'Stop Triggered'
+                      : deltaPct !== null
+                        ? `${deltaPct > 0 ? '+' : ''}${deltaPct.toFixed(1)}% to ${isTakeProfit ? 'Target' : 'Stop'}`
+                        : 'Price pending'
+                    distanceColor =
+                      isTriggered || isClose
+                        ? isTakeProfit
+                          ? SUNLIT_COLORS.safeFg
+                          : SUNLIT_COLORS.dangerFg
+                        : SUNLIT_COLORS.textSecondary
                   }
 
-                  const isHit =
-                    ruleMetric === 'price_usd' &&
-                    (rule as { active?: boolean }).active !== false &&
-                    livePrice !== null &&
-                    Number.isFinite(livePrice) &&
-                    livePrice > 0 &&
-                    (rule.condition === 'above'
-                      ? livePrice >= rule.threshold
-                      : livePrice <= rule.threshold)
-
-                  const isPriceRule = ruleMetric === 'price_usd'
-                  const hasLivePrice =
-                    isPriceRule &&
-                    livePrice !== null &&
-                    Number.isFinite(livePrice) &&
-                    livePrice > 0 &&
-                    Number.isFinite(rule.threshold) &&
-                    rule.threshold > 0
-                  const isTakeProfit = rule.condition === 'above'
-                  const deltaPct = hasLivePrice
-                    ? ((rule.threshold - livePrice) / livePrice) * 100
-                    : null
-                  const isClose = !isHit && deltaPct !== null && Math.abs(deltaPct) <= 5
-                  const distanceLabel = isHit
-                    ? isTakeProfit
-                      ? 'Target Triggered'
-                      : 'Stop Triggered'
-                    : deltaPct !== null
-                      ? `${deltaPct > 0 ? '+' : ''}${deltaPct.toFixed(1)}% to ${isTakeProfit ? 'Target' : 'Stop'}`
-                      : 'Price pending'
-
-                  const distancePillColors =
-                    isHit || isClose
-                      ? isTakeProfit
-                        ? {
-                            bg: SUNLIT_COLORS.safeBg,
-                            fg: SUNLIT_COLORS.safeFg,
-                            border: 'rgba(22, 163, 74, 0.28)',
-                          }
-                        : {
-                            bg: SUNLIT_COLORS.dangerBg,
-                            fg: SUNLIT_COLORS.dangerFg,
-                            border: 'rgba(220, 38, 38, 0.28)',
-                          }
-                      : {
-                          bg: SUNLIT_COLORS.recessedTrack,
-                          fg: SUNLIT_COLORS.textSecondary,
-                          border: SUNLIT_COLORS.border,
-                        }
-
                   return (
-                    <View key={rule.id} style={styles.ruleCardWrap}>
-                      <AlarmProgressRail
-                        testID={`watch-rule-${rule.id}`}
-                        rule={rule}
-                        currentPriceUsd={livePrice}
-                        triggered={isHit}
-                        onOpenTradeGuard={(targetRule) => {
-                          setGuardTarget({
-                            mint: targetRule.mint,
-                            symbol: targetRule.symbol || shortenAddress(targetRule.mint, 4),
-                          })
-                          setGuardSheetOpen(true)
-                        }}
-                        onTestPush={(targetRule) => void handleTestPush(targetRule)}
-                        onDelete={(ruleId) => void handleDeleteAlert(ruleId)}
-                      />
-
-                      {isPriceRule ? (
-                        <View style={styles.ruleActionBar}>
+                    <GlassCard
+                      key={rule.id}
+                      testID={`watch-rule-${rule.id}`}
+                      style={styles.alertCard}
+                    >
+                      <View style={styles.alertTopRow}>
+                        <View style={styles.alertIdentity}>
+                          <Text style={styles.alertTicker}>{ticker}</Text>
                           <View
-                            testID={`watch-distance-${rule.id}`}
+                            testID={badgeTestId}
                             style={[
-                              styles.distancePill,
-                              {
-                                backgroundColor: distancePillColors.bg,
-                                borderColor: distancePillColors.border,
-                              },
+                              styles.alertBadge,
+                              { backgroundColor: badgeBg, borderColor: badgeBorder },
                             ]}
                           >
+                            <Text style={[styles.alertBadgeText, { color: badgeFg }]}>
+                              {badgeText}
+                            </Text>
+                          </View>
+                          {isTriggered ? (
+                            <View
+                              testID={`watch-triggered-${rule.id}`}
+                              style={[
+                                styles.alertTriggeredBadge,
+                                riskMode ? styles.alertTriggeredDanger : styles.alertTriggeredSafe,
+                              ]}
+                            >
+                              <Text style={styles.alertTriggeredText}>{triggeredLabel}</Text>
+                            </View>
+                          ) : null}
+                        </View>
+
+                        <View style={styles.alertIconActions}>
+                          <SpringPressable
+                            testID={`watch-test-push-${rule.id}`}
+                            haptic={false}
+                            accessibilityRole="button"
+                            accessibilityLabel="Send test preview notification"
+                            hitSlop={4}
+                            onPress={() => void handleTestPush(rule)}
+                            style={styles.iconCircleBtn}
+                          >
+                            <Ionicons
+                              name="notifications-outline"
+                              size={15}
+                              color={SUNLIT_COLORS.textSecondary}
+                            />
+                          </SpringPressable>
+
+                          <SpringPressable
+                            testID={`watch-delete-${rule.id}`}
+                            haptic={false}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Delete alert for ${ticker}`}
+                            hitSlop={6}
+                            onPress={() => void handleDeleteAlert(rule.id)}
+                            style={styles.iconCircleBtn}
+                          >
+                            <Ionicons
+                              name="trash-outline"
+                              size={15}
+                              color={SUNLIT_COLORS.dangerFg}
+                            />
+                          </SpringPressable>
+                        </View>
+                      </View>
+
+                      <View style={styles.alertRailTrack}>
+                        <View
+                          style={[
+                            styles.alertRailFill,
+                            { width: `${progressPct}%`, backgroundColor: trackColor },
+                          ]}
+                        />
+                      </View>
+
+                      <View style={styles.alertFooterRow}>
+                        <View style={styles.alertStatusGroup}>
+                          <Text style={styles.alertNowText} numberOfLines={1}>
+                            {nowCopy}
+                          </Text>
+                          <Text style={styles.alertStatusSep}>·</Text>
+                          <View testID={`watch-distance-${rule.id}`}>
                             <Text
-                              style={[styles.distancePillText, { color: distancePillColors.fg }]}
+                              style={[styles.alertDistanceText, { color: distanceColor }]}
                               numberOfLines={1}
                             >
                               {distanceLabel}
                             </Text>
                           </View>
-
-                          {isHit || isClose ? (
-                            <SpringPressable
-                              testID={`watch-sell-now-${rule.id}`}
-                              haptic
-                              accessibilityRole="button"
-                              accessibilityLabel={`Sell Now for ${rule.symbol || rule.mint}`}
-                              onPress={() => {
-                                setGuardTarget({
-                                  mint: rule.mint,
-                                  symbol: rule.symbol || shortenAddress(rule.mint, 4),
-                                })
-                                setGuardSheetOpen(true)
-                              }}
-                              style={[
-                                styles.sellNowBtn,
-                                {
-                                  backgroundColor: isTakeProfit
-                                    ? SUNLIT_COLORS.safe
-                                    : SUNLIT_COLORS.danger,
-                                },
-                              ]}
-                            >
-                              <Ionicons name="flash" size={13} color="#FFFFFF" />
-                              <Text style={styles.sellNowBtnText}>Sell</Text>
-                            </SpringPressable>
-                          ) : null}
                         </View>
-                      ) : null}
-                    </View>
+
+                        {isUrgent ? (
+                          <SpringPressable
+                            testID={`watch-sell-now-${rule.id}`}
+                            haptic
+                            accessibilityRole="button"
+                            accessibilityLabel={`Sell ${ticker}`}
+                            onPress={openSellGuard}
+                            style={[styles.sellNowBtn, { backgroundColor: urgentBg }]}
+                          >
+                            <Ionicons name="flash" size={12} color="#FFFFFF" />
+                            <Text style={styles.sellNowBtnText}>Sell</Text>
+                          </SpringPressable>
+                        ) : (
+                          <SpringPressable
+                            testID={`watch-guard-${rule.id}`}
+                            haptic={false}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Sell ${ticker}`}
+                            onPress={openSellGuard}
+                            style={styles.sellQuietBtn}
+                          >
+                            <Text style={styles.sellQuietBtnText}>Sell</Text>
+                          </SpringPressable>
+                        )}
+                      </View>
+                    </GlassCard>
                   )
                 })}
               </View>
@@ -1689,25 +1621,106 @@ const styles = StyleSheet.create({
   rulesList: {
     gap: 10,
   },
-  ruleCardWrap: {
-    gap: 6,
+  alertCard: {
+    padding: 14,
+    gap: 10,
   },
-  ruleActionBar: {
+  alertTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    paddingHorizontal: 4,
   },
-  distancePill: {
+  alertIdentity: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
     flexShrink: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+  },
+  alertTicker: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  alertBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
     borderRadius: GLASS_RADII.pill,
     borderWidth: 1,
   },
-  distancePillText: {
+  alertBadgeText: {
     fontSize: 11,
+    fontWeight: '700',
+    ...TABULAR_NUMS_STYLE,
+  },
+  alertTriggeredBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: GLASS_RADII.pill,
+  },
+  alertTriggeredSafe: {
+    backgroundColor: SUNLIT_COLORS.safe,
+  },
+  alertTriggeredDanger: {
+    backgroundColor: SUNLIT_COLORS.danger,
+  },
+  alertTriggeredText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+    color: '#FFFFFF',
+  },
+  alertIconActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  iconCircleBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  alertRailTrack: {
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+    overflow: 'hidden',
+  },
+  alertRailFill: {
+    height: 5,
+    borderRadius: 999,
+  },
+  alertFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  alertStatusGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+  },
+  alertNowText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  alertStatusSep: {
+    fontSize: 12,
+    color: SUNLIT_COLORS.textMuted,
+  },
+  alertDistanceText: {
+    fontSize: 12,
     fontWeight: '700',
     ...TABULAR_NUMS_STYLE,
   },
@@ -1726,27 +1739,21 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#FFFFFF',
   },
-  walletActions: {
-    gap: 10,
-  },
-  connectedRow: {
-    flexDirection: 'row',
+  sellQuietBtn: {
+    minHeight: 28,
+    paddingHorizontal: 11,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.8)',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
+    justifyContent: 'center',
   },
-  connectedInfo: {
-    gap: 2,
-  },
-  connectedLabel: {
+  sellQuietBtnText: {
     fontSize: 11,
     fontWeight: '700',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  connectedAddress: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
+    color: SUNLIT_COLORS.textSecondary,
   },
   connectBtn: {
     minHeight: 44,
@@ -1757,33 +1764,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
   },
-  verifyBtn: {
-    minHeight: 44,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.textPrimary,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
   connectBtnText: {
     fontSize: 13,
     fontWeight: '700',
     color: '#FFFFFF',
-  },
-  verifiedBadge: {
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 10,
-  },
-  verifiedBadgeText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.safeFg,
-  },
-  airdropPill: {
-    alignSelf: 'flex-start',
-    gap: 6,
   },
   noticeText: {
     fontSize: 12,
@@ -1937,131 +1921,5 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: SUNLIT_COLORS.warnFg,
-  },
-  riskRuleCard: {
-    padding: 14,
-    gap: 12,
-  },
-  riskRuleTopRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  riskRuleIdentity: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 1,
-  },
-  riskRuleTicker: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  riskRuleBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-  },
-  riskRuleBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  riskTriggeredBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.danger,
-    borderWidth: 1,
-    borderColor: '#B91C1C',
-  },
-  riskTriggeredText: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.4,
-    color: '#FFFFFF',
-  },
-  riskRuleActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  riskActionGuardPill: {
-    minHeight: 32,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: 'rgba(0, 122, 255, 0.28)',
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  riskActionGuardText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.accent,
-  },
-  riskActionTestPill: {
-    minHeight: 32,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: 'rgba(255, 255, 255, 0.85)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-  },
-  riskActionTestText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  riskDeleteBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: 'rgba(255, 255, 255, 0.85)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  riskTrackWrap: {
-    gap: 7,
-  },
-  riskTrackBase: {
-    height: 5,
-    borderRadius: 999,
-    backgroundColor: SUNLIT_COLORS.recessedTrack,
-    overflow: 'hidden',
-  },
-  riskTrackFill: {
-    height: 5,
-    borderRadius: 999,
-  },
-  riskMetricsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  riskNowText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-  },
-  riskTriggerText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
   },
 })

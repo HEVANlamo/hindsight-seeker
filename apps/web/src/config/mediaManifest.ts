@@ -24,8 +24,8 @@ export const mediaManifest: MediaManifest = {
   apkDownloadUrl: 'https://github.com/HEVANlamo/hindsight-seeker/releases',
   githubRepoUrl: 'https://github.com/HEVANlamo/hindsight-seeker',
   youtubeEmbedUrl: '',
-  localVideoPath: '/media/demo.mp4',
-  appVersion: 'v4.1.0',
+  localVideoPath: '',
+  appVersion: 'v5.0.0',
   screenshots: {
     sellCheck: '/media/01-sell-check.png',
     pastExits: '/media/02-past-exits.png',

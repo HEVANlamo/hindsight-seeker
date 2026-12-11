@@ -102,9 +102,14 @@ const ENV_CRYPTOPANIC_KEY = ['CRYPTOPANIC', 'API', 'KEY'].join('_');
 const ENV_CF_TOKEN = ['CLOUDFLARE', 'API', 'TOKEN'].join('_');
 const ENV_CF_SHORT_TOKEN = ['CF', 'API', 'TOKEN'].join('_');
 const ENV_CF_KEY = ['CLOUDFLARE', 'API', 'KEY'].join('_');
+const ENV_CF_GLOBAL_KEY = ['CLOUDFLARE', 'GLOBAL', 'API', 'KEY'].join('_');
+const ENV_CF_SHORT_KEY = ['CF', 'API', 'KEY'].join('_');
+const ENV_DEVNET_RPC_URL = ['SOLANA', 'DEVNET', 'RPC', 'URL'].join('_');
 const ENV_EXPO_TOKEN = ['EXPO', 'TOKEN'].join('_');
 const ENV_EXPO_ACCESS_TOKEN = ['EXPO', 'ACCESS', 'TOKEN'].join('_');
 const ENV_EAS_TOKEN = ['EAS', 'TOKEN'].join('_');
+const GH_PAT_PREFIX = 'ghp' + '_';
+const GH_FINE_PAT_PREFIX = 'github_pat' + '_';
 
 const PLACEHOLDER_VALUE_RE =
   /^(?:your[_-]|example|placeholder|dummy|mock|fake|test[_-]|changeme|xxx|<[^>]+>|\$\{|ExponentPushToken)/i;
@@ -140,7 +145,19 @@ const PRIVATE_RPC_RULES = [
   },
   {
     name: 'QuickNode private RPC URL',
-    regex: /quiknode\.pro\/([A-Za-z0-9_-]{10,})/gi,
+    regex: /quic?knode\.pro\/([A-Za-z0-9_-]{10,})/gi,
+  },
+  {
+    name: 'Syndica private RPC URL',
+    regex: /syndica\.io\/api-key\/([A-Za-z0-9_-]{12,})/gi,
+  },
+  {
+    name: 'Chainstack / GetBlock / Ankr private RPC URL',
+    regex: /(?:core\.chainstack\.com|go\.getblock\.io|rpc\.ankr\.com\/solana)\/([A-Za-z0-9_-]{16,})/gi,
+  },
+  {
+    name: 'Generic private RPC query param key',
+    regex: /https?:\/\/[^\s"'`]*(?:rpc|solana|mainnet|devnet|syndica|drpc|chainstack|ankr|getblock)[^\s"'`]*[?&](?:api[-_]?key|apikey|auth[-_]?token|access[-_]?token)=([A-Za-z0-9._-]{10,})/gi,
   },
   {
     name: 'Shyft private RPC URL',
@@ -162,6 +179,16 @@ const HARDCODED_HEADER_LITERAL_RE = new RegExp(
   'gi',
 );
 
+const HARDCODED_HEADER_SET_RE = new RegExp(
+  `headers\\.set\\(\\s*['"\`](?:${HEADER_PRO}|${HEADER_DEMO})['"\`]\\s*,\\s*['"\`]([A-Za-z0-9_-]{12,})['"\`]`,
+  'gi',
+);
+
+const CURL_CG_HEADER_RE = new RegExp(
+  `['"\`](?:${HEADER_PRO}|${HEADER_DEMO}):[ \\t]*([A-Za-z0-9_-]{12,})['"\`]`,
+  'gi',
+);
+
 const HARDCODED_ENV_ASSIGN_RE = new RegExp(
   `${ENV_CG_KEY}[ \\t]*[:=][ \\t]*['"\`]?([A-Za-z0-9_-]{12,})['"\`]?`,
   'gi',
@@ -169,6 +196,11 @@ const HARDCODED_ENV_ASSIGN_RE = new RegExp(
 
 const HARDCODED_RPC_ASSIGN_RE = new RegExp(
   `${ENV_RPC_URL}[ \\t]*[:=][ \\t]*['"\`]?(https?:\\/\\/[^\\s'"\`]+)['"\`]?`,
+  'gi',
+);
+
+const HARDCODED_DEVNET_RPC_ASSIGN_RE = new RegExp(
+  `${ENV_DEVNET_RPC_URL}[ \\t]*[:=][ \\t]*['"\`]?(https?:\\/\\/[^\\s'"\`]+)['"\`]?`,
   'gi',
 );
 
@@ -189,6 +221,8 @@ const THIRD_PARTY_ENV_RULES = [
   ENV_CF_TOKEN,
   ENV_CF_SHORT_TOKEN,
   ENV_CF_KEY,
+  ENV_CF_GLOBAL_KEY,
+  ENV_CF_SHORT_KEY,
   ENV_EXPO_TOKEN,
   ENV_EXPO_ACCESS_TOKEN,
   ENV_EAS_TOKEN,
@@ -218,6 +252,17 @@ const JUPITER_X_API_KEY_RE = new RegExp(
 const EXPO_BEARER_TOKEN_RE =
   /expo\.dev[^\n]{0,80}Authorization['"`]?[ \t]*[:=][ \t]*['"`]Bearer[ \t]+([A-Za-z0-9._-]{20,})['"`]/gi;
 
+const CLOUDFLARE_BEARER_TOKEN_RE =
+  /api\.cloudflare\.com[^\n]{0,120}Authorization['"`]?[ \t]*[:=][ \t]*['"`]?Bearer[ \t]+([A-Za-z0-9._-]{24,})(?:['"`\s]|$)/gi;
+
+const CLOUDFLARE_X_AUTH_KEY_RE =
+  /['"`]?X-Auth-Key['"`]?[ \t]*[:=][ \t]*['"`]([0-9a-f]{32,40})['"`]/gi;
+
+const GITHUB_PAT_RE = new RegExp(
+  `(?:${GH_PAT_PREFIX}[A-Za-z0-9]{36}|${GH_FINE_PAT_PREFIX}[A-Za-z0-9_]{22,})`,
+  'g',
+);
+
 const SOLANA_JSON_KEYPAIR_RE =
   /(?:^|[\s:=])\[\s*(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*){63}(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*\]/g;
 
@@ -233,6 +278,12 @@ function isPlaceholder(val) {
 
 function isPublicSolanaRpc(url) {
   return /^https:\/\/api\.(?:mainnet-beta|devnet|testnet)\.solana\.com\/?$/i.test(
+    url.trim(),
+  );
+}
+
+function isExampleOrLocalRpcUrl(url) {
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1|(?:[a-z0-9-]+\.)*example\.(?:com|org|net))(?:[:/?#]|$)/i.test(
     url.trim(),
   );
 }
@@ -274,13 +325,33 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
     }
   }
 
-  // 4. Hardcoded CoinGecko header values (supports dot, object literal, and bracket notation)
+  // 4. Hardcoded CoinGecko header values (dot, object literal, bracket, headers.set, and curl/HTTP string)
   for (const match of content.matchAll(HARDCODED_HEADER_LITERAL_RE)) {
     const val = match[1] ?? '';
     if (!isPlaceholder(val)) {
       findings.push({
         location,
         rule: 'Hardcoded CoinGecko API key header value',
+        sample: `${match[0].slice(0, 32)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(HARDCODED_HEADER_SET_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded CoinGecko API key headers.set value',
+        sample: `${match[0].slice(0, 32)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(CURL_CG_HEADER_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded CoinGecko HTTP header string',
         sample: `${match[0].slice(0, 32)}...`,
       });
     }
@@ -298,13 +369,23 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
     }
   }
 
-  // 6. Hardcoded non-public SOLANA_MAINNET_RPC_URL / HELIUS_RPC_URL assignments
+  // 6. Hardcoded non-public SOLANA_MAINNET_RPC_URL / SOLANA_DEVNET_RPC_URL / HELIUS_RPC_URL assignments
   for (const match of content.matchAll(HARDCODED_RPC_ASSIGN_RE)) {
     const url = match[1] ?? '';
     if (!isPlaceholder(url) && !isPublicSolanaRpc(url)) {
       findings.push({
         location,
         rule: `Non-public ${ENV_RPC_URL} assignment`,
+        sample: url.slice(0, 48),
+      });
+    }
+  }
+  for (const match of content.matchAll(HARDCODED_DEVNET_RPC_ASSIGN_RE)) {
+    const url = match[1] ?? '';
+    if (!isPlaceholder(url) && !isPublicSolanaRpc(url) && !isExampleOrLocalRpcUrl(url)) {
+      findings.push({
+        location,
+        rule: `Non-public ${ENV_DEVNET_RPC_URL} assignment`,
         sample: url.slice(0, 48),
       });
     }
@@ -375,6 +456,35 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
       });
     }
   }
+  for (const match of content.matchAll(CLOUDFLARE_BEARER_TOKEN_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded Cloudflare Bearer token',
+        sample: `Bearer ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(CLOUDFLARE_X_AUTH_KEY_RE)) {
+    const val = match[1] ?? '';
+    if (!isPlaceholder(val)) {
+      findings.push({
+        location,
+        rule: 'Hardcoded Cloudflare X-Auth-Key',
+        sample: `X-Auth-Key: ${val.slice(0, 8)}...`,
+      });
+    }
+  }
+  for (const match of content.matchAll(GITHUB_PAT_RE)) {
+    if (!isPlaceholder(match[0])) {
+      findings.push({
+        location,
+        rule: 'Hardcoded GitHub Personal Access Token',
+        sample: `${match[0].slice(0, 10)}...`,
+      });
+    }
+  }
 
   // 9. Solana private key & mnemonic patterns (64-byte JSON keypair array, base58 secret key, seed phrase)
   for (const match of content.matchAll(SOLANA_JSON_KEYPAIR_RE)) {
@@ -424,6 +534,9 @@ function scanRawContent(content, location, { isApk = false, isMobilePath = false
       { re: new RegExp(ENV_CF_TOKEN), label: `Forbidden mobile reference to ${ENV_CF_TOKEN}` },
       { re: new RegExp(ENV_CF_SHORT_TOKEN), label: `Forbidden mobile reference to ${ENV_CF_SHORT_TOKEN}` },
       { re: new RegExp(ENV_CF_KEY), label: `Forbidden mobile reference to ${ENV_CF_KEY}` },
+      { re: new RegExp(ENV_CF_GLOBAL_KEY), label: `Forbidden mobile reference to ${ENV_CF_GLOBAL_KEY}` },
+      { re: new RegExp(ENV_CF_SHORT_KEY), label: `Forbidden mobile reference to ${ENV_CF_SHORT_KEY}` },
+      { re: new RegExp(ENV_DEVNET_RPC_URL), label: `Forbidden mobile reference to ${ENV_DEVNET_RPC_URL}` },
       { re: new RegExp(ENV_EXPO_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_TOKEN}` },
       { re: new RegExp(ENV_EXPO_ACCESS_TOKEN), label: `Forbidden mobile reference to ${ENV_EXPO_ACCESS_TOKEN}` },
       { re: new RegExp(ENV_EAS_TOKEN), label: `Forbidden mobile reference to ${ENV_EAS_TOKEN}` },

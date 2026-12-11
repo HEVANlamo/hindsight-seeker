@@ -1,6 +1,6 @@
 import { ApiError, getDefaultProxyUrl } from '@/src/services/apiClient'
 import { decodeBase64TransactionBytes, getSolscanTxUrl } from '@/src/services/solanaTx'
-import type { SolanaCluster } from '@tapcheck/shared'
+import { SAMPLE_MINTS, type SolanaCluster } from '@tapcheck/shared'
 
 export type TriggerOrderExpiryPreset = '24h' | '7d' | '30d'
 
@@ -73,10 +73,62 @@ export interface TriggerServiceOptions {
   baseUrl?: string
   fetchFn?: typeof fetch
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
 const SECONDS_PER_DAY = 86_400
+
+const KNOWN_TRIGGER_TOKEN_DECIMALS: Record<string, number> = {
+  [SAMPLE_MINTS.SOL]: 9,
+  [SAMPLE_MINTS.BONK]: 5,
+  [SAMPLE_MINTS.USDC]: 6,
+  [SAMPLE_MINTS.USDT]: 6,
+  [SAMPLE_MINTS.JUP]: 6,
+  [SAMPLE_MINTS.LONG_TAIL_SAMPLE]: 6,
+}
+
+/**
+ * Resolves token decimals with safe known-mint fallbacks (including BONK = 5).
+ */
+export function resolveTriggerTokenDecimals(mint: string, decimals?: number | null): number {
+  if (typeof decimals === 'number' && Number.isFinite(decimals) && decimals >= 0) {
+    return Math.min(18, Math.floor(decimals))
+  }
+  return KNOWN_TRIGGER_TOKEN_DECIMALS[mint] ?? 6
+}
+
+function humanizeTriggerError(code: string, rawMessage: string, status: number): string {
+  if (/insufficient|lamports|rent|not enough sol|accountnotfound|0x1\b/i.test(rawMessage)) {
+    return 'Not enough token balance or SOL for order rent & network fees.'
+  }
+  if (status === 429 || /rate.?limit|too many requests/i.test(rawMessage)) {
+    return 'Jupiter is busy right now. Wait a moment and try again.'
+  }
+  if (code === 'JUPITER_TRIGGER_UNREACHABLE' || status === 503 || status === 504) {
+    return 'Jupiter Limit Orders are temporarily unavailable. Please try again shortly.'
+  }
+  if (
+    code === 'JUPITER_TRIGGER_CREATE_FAILED' ||
+    code === 'JUPITER_TRIGGER_CANCEL_FAILED' ||
+    code === 'JUPITER_TRIGGER_INVALID_RESPONSE'
+  ) {
+    if (/minimum|too small|dust|below min/i.test(rawMessage)) {
+      return 'Order size is below Jupiter minimum limit order amount.'
+    }
+    if (/not found|already closed|already cancel|expired/i.test(rawMessage)) {
+      return 'This limit order is already closed or expired.'
+    }
+    return 'Jupiter could not build this limit order right now. Check amount and target price, then retry.'
+  }
+  if (code === 'DECIMALS_UNAVAILABLE') {
+    return 'Token metadata is still loading. Wait a moment and retry.'
+  }
+  if (code === 'OUTPUT_PRICE_UNAVAILABLE') {
+    return 'Live quote price is temporarily unavailable. Please try again.'
+  }
+  return rawMessage || 'Limit order request failed. Please try again.'
+}
 
 export function computeTriggerExpiryUnixSec(
   preset: TriggerOrderExpiryPreset,
@@ -118,10 +170,30 @@ async function requestTriggerJson<T>(
 ): Promise<T> {
   const baseUrl = (opts.baseUrl?.trim() || getDefaultProxyUrl()).replace(/\/+$/, '')
   const fetchFn: typeof fetch = opts.fetchFn ?? ((input, reqInit) => globalThis.fetch(input, reqInit))
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_TIMEOUT_MS
+
+  if (opts.signal?.aborted) {
+    throw new ApiError({
+      kind: 'OFFLINE',
+      code: 'REQUEST_CANCELLED',
+      message: 'Limit order request was cancelled.',
+    })
+  }
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  const onExternalAbort = () => {
+    controller.abort()
+  }
+  opts.signal?.addEventListener('abort', onExternalAbort, { once: true })
 
   const headers = new Headers(init.headers)
   headers.set('Accept', 'application/json')
@@ -137,7 +209,16 @@ async function requestTriggerJson<T>(
       signal: controller.signal,
     })
   } catch (err) {
-    const isTimeout = err instanceof Error && err.name === 'AbortError'
+    const isExternalAbort = Boolean(opts.signal?.aborted) && !timedOut
+    if (isExternalAbort) {
+      throw new ApiError({
+        kind: 'OFFLINE',
+        code: 'REQUEST_CANCELLED',
+        message: 'Limit order request was cancelled.',
+        cause: err,
+      })
+    }
+    const isTimeout = timedOut || (err instanceof Error && err.name === 'AbortError')
     throw new ApiError({
       kind: 'OFFLINE',
       code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
@@ -148,6 +229,7 @@ async function requestTriggerJson<T>(
     })
   } finally {
     clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onExternalAbort)
   }
 
   const text = await response.text().catch(() => '')
@@ -165,10 +247,11 @@ async function requestTriggerJson<T>(
 
   if (!response.ok) {
     const code = typeof body?.error === 'string' ? body.error : `HTTP_${response.status}`
-    const message =
+    const rawMessage =
       typeof body?.message === 'string' && body.message.trim().length > 0
-        ? body.message
-        : `Request failed with HTTP ${response.status}`
+        ? body.message.trim()
+        : ''
+    const message = humanizeTriggerError(code, rawMessage, response.status)
     throw new ApiError({
       kind: response.status === 400 ? 'VALIDATION_ERROR' : 'HTTP_ERROR',
       code,
@@ -200,11 +283,18 @@ export async function fetchActiveTriggerOrders(
   opts: TriggerServiceOptions = {},
 ): Promise<TriggerOrdersListResponse> {
   try {
-    return await requestTriggerJson<TriggerOrdersListResponse>(
+    const res = await requestTriggerJson<TriggerOrdersListResponse>(
       `/api/trade/trigger/orders?wallet=${encodeURIComponent(wallet.trim())}`,
       { method: 'GET' },
       opts,
     )
+    if (!res.available && typeof res.reason === 'string' && /^Jupiter Trigger/i.test(res.reason.trim())) {
+      return {
+        ...res,
+        reason: 'Open limit orders are temporarily unavailable.',
+      }
+    }
+    return res
   } catch (err) {
     return {
       available: false,
@@ -240,9 +330,26 @@ export async function createAndSignTriggerOrder({
   baseUrl,
   fetchFn,
   timeoutMs,
+  signal,
   ...payload
 }: CreateAndSignTriggerOrderParams): Promise<TriggerExecutionResult> {
-  const created = await requestCreateTriggerOrder(payload, { baseUrl, fetchFn, timeoutMs })
+  const normalizedPayload: CreateTriggerOrderPayload = {
+    ...payload,
+    inputDecimals: resolveTriggerTokenDecimals(payload.inputMint, payload.inputDecimals),
+  }
+  const created = await requestCreateTriggerOrder(normalizedPayload, {
+    baseUrl,
+    fetchFn,
+    timeoutMs,
+    signal,
+  })
+  if (typeof created.transactionBase64 !== 'string' || created.transactionBase64.trim().length === 0) {
+    throw new ApiError({
+      kind: 'HTTP_ERROR',
+      code: 'JUPITER_TRIGGER_INVALID_RESPONSE',
+      message: 'Jupiter could not build this limit order right now. Please retry.',
+    })
+  }
   const txBytes = decodeBase64TransactionBytes(created.transactionBase64)
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster: 'mainnet-beta',
@@ -274,8 +381,19 @@ export async function cancelAndSignTriggerOrder({
   baseUrl,
   fetchFn,
   timeoutMs,
+  signal,
 }: CancelAndSignTriggerOrderParams): Promise<CancelTriggerExecutionResult> {
-  const cancelled = await requestCancelTriggerOrder({ maker, order }, { baseUrl, fetchFn, timeoutMs })
+  const cancelled = await requestCancelTriggerOrder(
+    { maker, order },
+    { baseUrl, fetchFn, timeoutMs, signal },
+  )
+  if (typeof cancelled.transactionBase64 !== 'string' || cancelled.transactionBase64.trim().length === 0) {
+    throw new ApiError({
+      kind: 'HTTP_ERROR',
+      code: 'JUPITER_TRIGGER_INVALID_RESPONSE',
+      message: 'Jupiter could not build the cancel transaction right now. Please retry.',
+    })
+  }
   const txBytes = decodeBase64TransactionBytes(cancelled.transactionBase64)
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster: 'mainnet-beta',

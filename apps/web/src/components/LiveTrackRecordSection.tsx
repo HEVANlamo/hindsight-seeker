@@ -5,7 +5,6 @@ import {
   Clock,
   ExternalLink,
   RefreshCw,
-  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -21,6 +20,8 @@ export interface LiveTrackRecordSectionProps {
 }
 
 type TrackFilter = 'all' | 'graded' | 'pending';
+
+const INITIAL_VISIBLE_COUNT = 5;
 
 function isEntryGraded(entry: PredictionLedgerEntry): boolean {
   return (
@@ -46,12 +47,10 @@ function GradeBadge({
   label,
   grade,
   realizedPct,
-  resolvedPriceUsd,
 }: {
   label: string;
   grade: 'HIT' | 'MISS' | 'NEUTRAL';
   realizedPct: number;
-  resolvedPriceUsd: number;
 }) {
   const tone =
     grade === 'HIT'
@@ -72,7 +71,7 @@ function GradeBadge({
         <Clock className="h-3 w-3" aria-hidden="true" />
       )}
       <span>
-        {label} {grade} ({formatPct(realizedPct)} · {formatUsd(resolvedPriceUsd)})
+        {label} {grade} ({formatPct(realizedPct)})
       </span>
     </span>
   );
@@ -83,6 +82,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<TrackFilter>('all');
+  const [showAll, setShowAll] = useState<boolean>(false);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   const loadTrackRecord = useCallback(async (signal?: AbortSignal) => {
@@ -129,24 +129,28 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
     };
   }, [entries, filter, data?.graded24hCount]);
 
+  const visibleEntries = showAll
+    ? filteredEntries
+    : filteredEntries.slice(0, INITIAL_VISIBLE_COUNT);
+
+  const handleFilterChange = (nextFilter: TrackFilter) => {
+    setFilter(nextFilter);
+    setShowAll(false);
+  };
+
   return (
     <section
       id="track-record"
-      className="scroll-mt-16 border-b border-[#E2E8F0] bg-white py-16 sm:py-20"
+      className="scroll-mt-16 border-b border-[#E2E8F0] bg-white py-14 sm:py-16"
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="max-w-[60ch]">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-[#F7F9FC] px-3 py-1 text-xs font-semibold text-[#0062CC]">
-              <ShieldCheck className="h-3.5 w-3.5 text-[#007AFF]" aria-hidden="true" />
-              <span>SHA-256 Ledger</span>
-            </div>
-            <h2 className="mt-3 font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
-              Public track record, graded every 5 minutes.
+          <div className="max-w-[58ch]">
+            <h2 className="font-[family-name:var(--font-display)] text-[26px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[32px]">
+              Live Track Record
             </h2>
-            <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
-              Every call locks a timestamped SHA-256 receipt before 4h and 24h prices are graded
-              automatically against CoinGecko spot.
+            <p className="mt-2 text-[15px] leading-[1.55] text-[#475569]">
+              Timestamped SHA-256 calls graded every 5 minutes against live CoinGecko spot.
             </p>
           </div>
 
@@ -155,69 +159,79 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             onClick={() => setReloadNonce((n) => n + 1)}
             className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-3.5 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#007AFF]' : ''}`} aria-hidden="true" />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#007AFF]' : ''}`}
+              aria-hidden="true"
+            />
             <span className="tabular-nums">
               {loading ? 'Syncing' : `Updated ${formatUpdatedTime(data?.updatedAt)}`}
             </span>
           </button>
         </div>
 
-        {/* Summary KPI Strip */}
-        <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="sunlit-glass rounded-2xl p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Win Rate</div>
-            <div
-              data-testid="track-record-win-rate"
-              className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#15803D]"
-            >
-              {data?.overallWinRatePct !== null && data?.overallWinRatePct !== undefined
-                ? `${data.overallWinRatePct.toFixed(1)}%`
-                : 'Tracking'}
+        {/* Calm 1-row inline KPI strip */}
+        <div
+          data-testid="track-record-kpi-strip"
+          className="sunlit-glass mt-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl px-5 py-3.5"
+        >
+          <div className="flex flex-wrap items-center gap-x-7 gap-y-2">
+            <div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Win Rate</div>
+              <div
+                data-testid="track-record-win-rate"
+                className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#15803D]"
+              >
+                {data?.overallWinRatePct !== null && data?.overallWinRatePct !== undefined
+                  ? `${data.overallWinRatePct.toFixed(1)}%`
+                  : 'Tracking'}
+              </div>
             </div>
-            <div className="tabular-nums mt-1 text-xs text-[#64748B]">
-              {data
-                ? `4h ${data.hits4h}/${data.graded4hCount} · 24h ${data.hits24h}/${data.graded24hCount}`
-                : 'Awaiting 4h/24h resolution'}
+
+            <div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Graded</div>
+              <div
+                data-testid="track-record-graded-count"
+                className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#0B1220]"
+              >
+                {data ? gradedEntriesCount : '--'}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Pending</div>
+              <div
+                data-testid="track-record-active-count"
+                className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#007AFF]"
+              >
+                {data ? activeTrackedCount : '--'}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Total</div>
+              <div
+                data-testid="track-record-total-count"
+                className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#0B1220]"
+              >
+                {data ? data.totalLocked : '--'}
+              </div>
             </div>
           </div>
 
-          <div className="sunlit-glass rounded-2xl p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Graded</div>
-            <div
-              data-testid="track-record-graded-count"
-              className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#0B1220]"
-            >
-              {data ? gradedEntriesCount : '--'}
+          {data && (
+            <div className="tabular-nums text-xs font-medium text-[#64748B]">
+              4h {data.hits4h}/{data.graded4hCount} · 24h {data.hits24h}/{data.graded24hCount}
             </div>
-            <div className="mt-1 text-xs text-[#64748B]">4h & 24h resolved</div>
-          </div>
-
-          <div className="sunlit-glass rounded-2xl p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Active</div>
-            <div
-              data-testid="track-record-active-count"
-              className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#007AFF]"
-            >
-              {data ? activeTrackedCount : '--'}
-            </div>
-            <div className="mt-1 text-xs text-[#64748B]">Awaiting horizon window</div>
-          </div>
-
-          <div className="sunlit-glass rounded-2xl p-5">
-            <div className="text-xs font-semibold text-[#64748B]">Total Logged</div>
-            <div
-              data-testid="track-record-total-count"
-              className="tabular-nums mt-1.5 font-[family-name:var(--font-display)] text-3xl font-extrabold text-[#0B1220]"
-            >
-              {data ? data.totalLocked : '--'}
-            </div>
-            <div className="mt-1 text-xs text-[#64748B]">SHA-256 receipts</div>
-          </div>
+          )}
         </div>
 
-        {/* Filter Pills */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter track record entries">
+        {/* Filter Pills + CoinGecko Attribution */}
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="flex flex-wrap items-center gap-2"
+            role="group"
+            aria-label="Filter track record entries"
+          >
             {(
               [
                 { id: 'all', label: 'All' },
@@ -230,7 +244,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                 <button
                   key={pill.id}
                   type="button"
-                  onClick={() => setFilter(pill.id)}
+                  onClick={() => handleFilterChange(pill.id)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                     active
                       ? 'bg-[#0B1220] text-white'
@@ -253,18 +267,17 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
           </a>
         </div>
 
-        {/* Loading / Error / Entries */}
         {loading && !data && (
-          <div data-testid="track-record-loading" className="mt-5 space-y-3" aria-busy="true">
-            <div className="h-24 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
-            <div className="h-24 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
+          <div data-testid="track-record-loading" className="mt-4 space-y-2.5" aria-busy="true">
+            <div className="h-16 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
+            <div className="h-16 animate-pulse rounded-2xl bg-[#E6ECF5]/75" />
           </div>
         )}
 
         {!loading && error && (
           <div
             role="alert"
-            className="mt-5 rounded-2xl border border-[#D97706]/30 bg-[#FEF3C7]/45 p-5"
+            className="mt-4 rounded-2xl border border-[#D97706]/30 bg-[#FEF3C7]/45 p-5"
           >
             <div className="flex items-start gap-3">
               <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" />
@@ -287,119 +300,124 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
         )}
 
         {data && (
-          <div data-testid="track-record-list" className="mt-5 space-y-3">
+          <div data-testid="track-record-list" className="mt-4">
             {filteredEntries.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-[#DCE5F2] bg-[#FAFBFD] p-6 text-center text-sm text-[#64748B]">
                 No {filter === 'all' ? '' : `${filter} `}predictions in this window yet.
               </div>
             ) : (
-              filteredEntries.map((entry) => {
-                const graded = isEntryGraded(entry);
-                const actionColor =
-                  entry.action === 'TAKE_PROFIT'
-                    ? 'bg-[#DCFCE7] text-[#15803D]'
-                    : entry.action === 'STOP_LOSS_RISK'
-                      ? 'bg-[#FFE4E6] text-[#B91C1C]'
-                      : entry.action === 'SCALE_OUT'
-                        ? 'bg-[#FEF3C7] text-[#B45309]'
-                        : entry.action === 'HOLD'
-                          ? 'bg-[#E0F2FE] text-[#0369A1]'
-                          : 'bg-[#F1F5F9] text-[#475569]';
+              <>
+                <div className="sunlit-glass divide-y divide-[#E6ECF5] overflow-hidden rounded-2xl">
+                  {visibleEntries.map((entry) => {
+                    const graded = isEntryGraded(entry);
+                    const actionColor =
+                      entry.action === 'TAKE_PROFIT'
+                        ? 'bg-[#DCFCE7] text-[#15803D]'
+                        : entry.action === 'STOP_LOSS_RISK'
+                          ? 'bg-[#FFE4E6] text-[#B91C1C]'
+                          : entry.action === 'SCALE_OUT'
+                            ? 'bg-[#FEF3C7] text-[#B45309]'
+                            : entry.action === 'HOLD'
+                              ? 'bg-[#E0F2FE] text-[#0369A1]'
+                              : 'bg-[#F1F5F9] text-[#475569]';
 
-                return (
-                  <article
-                    key={entry.id}
-                    data-testid={`track-entry-${entry.symbol}`}
-                    className="sunlit-glass flex flex-col justify-between gap-3 rounded-2xl p-4 sm:flex-row sm:items-center"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelectMint?.(entry.mint);
-                            const heroEl = document.querySelector('#live-sell-check');
-                            if (heroEl && typeof heroEl.scrollIntoView === 'function') {
-                              heroEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 font-[family-name:var(--font-display)] text-base font-extrabold text-[#0B1220] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF] hover:decoration-[#007AFF]"
-                        >
-                          <span>{entry.symbol}</span>
-                          <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                    return (
+                      <article
+                        key={entry.id}
+                        data-testid={`track-entry-${entry.symbol}`}
+                        className="flex flex-col justify-between gap-2.5 bg-white/85 px-4 py-3 transition-colors hover:bg-white sm:flex-row sm:items-center sm:px-5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectMint?.(entry.mint);
+                                const heroEl = document.querySelector('#live-sell-check');
+                                if (heroEl && typeof heroEl.scrollIntoView === 'function') {
+                                  heroEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 font-[family-name:var(--font-display)] text-[15px] font-extrabold text-[#0B1220] transition-colors hover:text-[#007AFF]"
+                            >
+                              <span>{entry.symbol}</span>
+                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
 
-                        <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${actionColor}`}>
-                          {formatEnsembleActionLabel(entry.action)}
-                        </span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${actionColor}`}
+                            >
+                              {formatEnsembleActionLabel(entry.action)}
+                            </span>
 
-                        <span className="rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-2 py-0.5 text-[11px] font-semibold text-[#475569] tabular-nums">
-                          {entry.agreementCount}/3 agree
-                        </span>
+                            <span className="tabular-nums text-xs font-semibold text-[#0B1220]">
+                              {formatUsd(entry.entryPriceUsd)}
+                            </span>
 
-                        <span className="text-xs text-[#64748B] tabular-nums">
-                          {formatShortTimestamp(entry.lockedAt)}
-                        </span>
-                      </div>
+                            <span className="tabular-nums text-[11px] text-[#64748B]">
+                              {formatShortTimestamp(entry.lockedAt)}
+                            </span>
+                          </div>
 
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569] tabular-nums">
-                        <span>
-                          Entry <strong className="text-[#0B1220]">{formatUsd(entry.entryPriceUsd)}</strong>
-                        </span>
-                        <span>24h Risk {entry.dropProb24hPct.toFixed(1)}%</span>
-                        {entry.tp1Usd !== null && <span>Target {formatUsd(entry.tp1Usd)}</span>}
-                        {entry.slUsd !== null && <span>Stop {formatUsd(entry.slUsd)}</span>}
-                      </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2.5 text-[11px] text-[#64748B]">
+                            <span title={entry.receiptSha256} className="font-mono">
+                              SHA-256: {entry.receiptSha256.slice(0, 12)}…
+                            </span>
 
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        <span
-                          title={entry.receiptSha256}
-                          className="rounded-md border border-[#E2E8F0] bg-[#FAFBFD] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#475569]"
-                        >
-                          SHA-256: {entry.receiptSha256.slice(0, 12)}…
-                        </span>
+                            {entry.memoTxSignature && (
+                              <a
+                                href={`https://solscan.io/tx/${encodeURIComponent(entry.memoTxSignature)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-semibold text-[#0062CC] hover:text-[#007AFF]"
+                              >
+                                <span>Solscan</span>
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              </a>
+                            )}
+                          </div>
+                        </div>
 
-                        {entry.memoTxSignature && (
-                          <a
-                            href={`https://solscan.io/tx/${encodeURIComponent(entry.memoTxSignature)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-full border border-[#007AFF]/25 bg-[#007AFF]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#0062CC] hover:bg-[#007AFF]/15"
-                          >
-                            <span>Solscan Memo</span>
-                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                          </a>
-                        )}
-                      </div>
-                    </div>
+                        <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                          {entry.grade24h && (
+                            <GradeBadge
+                              label="24h"
+                              grade={entry.grade24h.grade}
+                              realizedPct={entry.grade24h.realizedPct}
+                            />
+                          )}
+                          {entry.grade4h && (
+                            <GradeBadge
+                              label="4h"
+                              grade={entry.grade4h.grade}
+                              realizedPct={entry.grade4h.realizedPct}
+                            />
+                          )}
+                          {!graded && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-[#0EA5E9]/30 bg-[#E0F2FE] px-2.5 py-0.5 text-[11px] font-bold text-[#0369A1]">
+                              <Clock className="h-3 w-3" aria-hidden="true" />
+                              Tracking…
+                            </span>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
 
-                    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-                      {entry.grade24h && (
-                        <GradeBadge
-                          label="24h"
-                          grade={entry.grade24h.grade}
-                          realizedPct={entry.grade24h.realizedPct}
-                          resolvedPriceUsd={entry.grade24h.resolvedPriceUsd}
-                        />
-                      )}
-                      {entry.grade4h && (
-                        <GradeBadge
-                          label="4h"
-                          grade={entry.grade4h.grade}
-                          realizedPct={entry.grade4h.realizedPct}
-                          resolvedPriceUsd={entry.grade4h.resolvedPriceUsd}
-                        />
-                      )}
-                      {!graded && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-[#0EA5E9]/30 bg-[#E0F2FE] px-3 py-1 text-xs font-bold text-[#0369A1]">
-                          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                          Tracking…
-                        </span>
-                      )}
-                    </div>
-                  </article>
-                );
-              })
+                {filteredEntries.length > INITIAL_VISIBLE_COUNT && (
+                  <div className="mt-4 flex justify-center">
+                    <button
+                      type="button"
+                      data-testid="track-record-toggle-all"
+                      onClick={() => setShowAll((prev) => !prev)}
+                      className="rounded-full border border-[#DCE5F2] bg-white px-5 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+                    >
+                      {showAll ? 'Show fewer' : `Show all (${filteredEntries.length})`}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

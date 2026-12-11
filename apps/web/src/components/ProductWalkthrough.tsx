@@ -11,60 +11,52 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 
-type V5TabKey = 'forecast' | 'trackRecord' | 'alerts';
+export type WalkthroughTabKey = 'forecast' | 'trackRecord' | 'alerts';
 
-interface FeaturePillar {
-  readonly id: string;
-  readonly tabKey: V5TabKey;
-  readonly screenshotSrc: string;
+interface FeatureTab {
+  readonly tabKey: WalkthroughTabKey;
+  readonly tabLabel: string;
   readonly title: string;
   readonly summary: string;
   readonly details: readonly string[];
-  readonly screenshotAlt: string;
 }
 
-const FEATURE_PILLARS: readonly FeaturePillar[] = [
+const FEATURE_TABS: readonly FeatureTab[] = [
   {
-    id: 'forecast',
     tabKey: 'forecast',
-    screenshotSrc: '/media/01-sell-check.png',
-    title: '1. Check — Targets, Ladder & Safe Sell',
+    tabLabel: 'Check',
+    title: 'Check — Targets, Ladder & Safe Sell',
     summary:
-      'Share any Solana token link or mint into Hindsight to inspect 24h Risk, Target and Stop zones, House-Money exit ladders, Auto-TP Limit Orders, and guarded Jupiter execution.',
+      'Share any Solana token or mint straight into Hindsight for instant 24h risk, Target and Stop zones, and guarded Jupiter execution.',
     details: [
-      'Android Share Intent & QR scanner open straight to the token check',
-      'Entry presets (-20%, Even, +50%, 2x, Custom) & size tiers ($1k/$5k/$25k) calculate clip-split savings',
-      'Auto-TP Limit Orders on Jupiter Trigger plus 1-click Solana Blinks to sell from X or Telegram',
+      'Android Share Intent & QR scanner open straight to the live token check',
+      'House-Money exit ladders and clip-split sizing ($1k / $5k / $25k)',
+      'Auto-TP Limit Orders on Jupiter Trigger plus 1-click Solana Blinks',
     ],
-    screenshotAlt: 'Hindsight Tab 1 Check screen with Target and Stop zones and Jupiter sell controls',
   },
   {
-    id: 'track-record',
     tabKey: 'trackRecord',
-    screenshotSrc: '/media/02-track-record.png',
-    title: '2. Track Record — Verified Ledger',
+    tabLabel: 'Track Record',
+    title: 'Track Record — Verified Ledger',
     summary:
-      'Every call locks a SHA-256 receipt before real 4h and 24h outcomes are graded every 5 minutes against CoinGecko spot prices, with optional Solana Memo proof.',
+      'Every call locks a SHA-256 receipt before 4h and 24h outcomes are graded every 5 minutes against CoinGecko spot prices.',
     details: [
-      'Live win rate, graded count, and active tokens with All / Graded / Pending filters',
-      'Solana Memo lock records an immutable receipt verifiable on Solscan',
-      'Tap any ledger row or Portfolio Radar holding to reopen that token in Tab 1',
+      'Live win rate, graded count, and All / Graded / Pending filters',
+      'Optional Solana Memo lock verifiable on Solscan',
+      'Tap any ledger row or Portfolio Radar bag to reopen it in Check',
     ],
-    screenshotAlt: 'Hindsight Tab 2 Track Record ledger showing SHA-256 receipts and HIT/MISS grades',
   },
   {
-    id: 'alerts',
     tabKey: 'alerts',
-    screenshotSrc: '/media/04-widget-alarms.png',
-    title: '3. Alerts — Model-Risk Alerts & Widget',
+    tabLabel: 'Alerts',
+    title: 'Alerts — Model-Risk Alerts & Widget',
     summary:
-      'Turn any Target, Stop, or 4h/24h Model-Risk threshold into a background push alert checked every 5 minutes, and pin the live target rail to your Android Seeker home-screen widget.',
+      'Turn any Target, Stop, or 4h/24h Model-Risk threshold into a push alert and pin the live target rail to your Seeker home screen.',
     details: [
-      'Model-Risk Alerts fire when 4h or 24h drop odds spike alongside Target and Stop price triggers',
-      'Android Seeker home widget displays live sparkline, spot price, and target line',
-      'Mobile Wallet Adapter, Seeker Genesis Token (SGT) SIWS, and Mainnet/Devnet toggle',
+      'Model-Risk Alerts fire when 4h or 24h drop odds spike alongside price triggers',
+      'Android Seeker home widget displays live sparkline, spot price, and target',
+      'Mobile Wallet Adapter & Seeker Genesis Token (SGT) SIWS sign-in',
     ],
-    screenshotAlt: 'Hindsight Tab 3 Alerts and synced Android Seeker home-screen widget',
   },
 ];
 
@@ -253,21 +245,11 @@ function AlertsTabPreview() {
   );
 }
 
-function V5TabDeviceFrame({
-  tabKey,
-  src,
-  alt,
-}: {
-  tabKey: V5TabKey;
-  src: string;
-  alt: string;
-}) {
-  const [status, setStatus] = useState<'loading' | 'loaded' | 'fallback'>('loading');
-
+function V5TabDeviceFrame({ tabKey }: { tabKey: WalkthroughTabKey }) {
   return (
-    <div className="mx-auto w-full max-w-[292px]" data-testid={`v5-device-frame-${tabKey}`}>
-      <div className="rounded-[38px] border border-[#CBD5E1] bg-[#0F172A] p-2.5 shadow-[0_18px_42px_rgba(11,18,32,0.14)]">
-        <div className="relative overflow-hidden rounded-[30px] bg-[#F7F9FC]">
+    <div className="mx-auto w-full max-w-[276px]" data-testid={`v5-device-frame-${tabKey}`}>
+      <div className="rounded-[36px] border border-[#CBD5E1] bg-[#0F172A] p-2.5 shadow-[0_18px_42px_rgba(11,18,32,0.14)]">
+        <div className="relative overflow-hidden rounded-[28px] bg-[#F7F9FC]">
           <div className="flex items-center justify-between bg-[#F7F9FC] px-5 pb-1.5 pt-2.5 text-[10px] font-semibold text-[#475569]">
             <span className="tabular-nums">9:41</span>
             <span className="h-3.5 w-16 rounded-full bg-[#0F172A]" aria-hidden="true" />
@@ -275,46 +257,23 @@ function V5TabDeviceFrame({
           </div>
 
           <div className="relative aspect-[9/14.5] w-full overflow-hidden">
-            {status !== 'loaded' && (
-              <div className="flex h-full w-full flex-col" data-testid={`v5-fallback-${tabKey}`}>
-                <div
-                  data-testid={`v5-preview-label-${tabKey}`}
-                  className="flex items-center justify-center border-y border-[#E2E8F0] bg-white px-3 py-1 text-[9px] font-bold uppercase tracking-wider text-[#64748B]"
-                >
-                  Illustrative UI Preview
-                </div>
-                <div className="min-h-0 flex-1">
-                  {tabKey === 'forecast' ? (
-                    <ForecastTabPreview />
-                  ) : tabKey === 'trackRecord' ? (
-                    <TrackRecordTabPreview />
-                  ) : (
-                    <AlertsTabPreview />
-                  )}
-                </div>
+            <div className="flex h-full w-full flex-col" data-testid={`v5-fallback-${tabKey}`}>
+              <div
+                data-testid={`v5-preview-label-${tabKey}`}
+                className="flex items-center justify-center border-y border-[#E2E8F0] bg-white px-3 py-1 text-[9px] font-bold uppercase tracking-wider text-[#64748B]"
+              >
+                Illustrative UI Preview
               </div>
-            )}
-
-            {status !== 'fallback' && src && (
-              <img
-                src={src}
-                alt={alt}
-                loading="lazy"
-                onLoad={(e) => {
-                  if (e.currentTarget.naturalWidth > 0) {
-                    setStatus('loaded');
-                  } else {
-                    setStatus('fallback');
-                  }
-                }}
-                onError={() => setStatus('fallback')}
-                className={
-                  status === 'loaded'
-                    ? 'h-full w-full object-cover object-top'
-                    : 'pointer-events-none absolute inset-0 h-full w-full opacity-0'
-                }
-              />
-            )}
+              <div className="min-h-0 flex-1">
+                {tabKey === 'forecast' ? (
+                  <ForecastTabPreview />
+                ) : tabKey === 'trackRecord' ? (
+                  <TrackRecordTabPreview />
+                ) : (
+                  <AlertsTabPreview />
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -322,94 +281,100 @@ function V5TabDeviceFrame({
   );
 }
 
+function TabIcon({ tabKey }: { tabKey: WalkthroughTabKey }) {
+  if (tabKey === 'forecast') {
+    return <TrendingUp className="h-4 w-4" aria-hidden="true" />;
+  }
+  if (tabKey === 'trackRecord') {
+    return <Activity className="h-4 w-4" aria-hidden="true" />;
+  }
+  return <Bell className="h-4 w-4" aria-hidden="true" />;
+}
+
 export function ProductWalkthrough() {
+  const [activeTab, setActiveTab] = useState<WalkthroughTabKey>('forecast');
+  const activeFeature = FEATURE_TABS.find((t) => t.tabKey === activeTab) ?? FEATURE_TABS[0];
+
   return (
-    <section id="inside" className="scroll-mt-16 py-16 sm:py-20">
+    <section id="inside" className="scroll-mt-16 py-14 sm:py-16">
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="max-w-[60ch]">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3 py-1 text-xs font-semibold text-[#0062CC]">
-            <span>Solana Seeker App</span>
-          </div>
-          <h2 className="mt-3 font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-[1.14] tracking-[-0.03em] text-[#0B1220] sm:text-[36px]">
-            Built for Solana Seeker.
-          </h2>
-          <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
-            Three focused tabs — Check, Track Record, and Alerts — paired with Auto-TP Limit
-            Orders, Model-Risk Alerts, Solana Blinks, and{' '}
-            <a
-              href="#portfolio-triage"
-              className="font-semibold text-[#0062CC] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
-            >
-              Portfolio Radar
-            </a>{' '}
-            for fast one-handed decisions.
-          </p>
-        </div>
-
-        <div className="mt-8 grid gap-3 sm:grid-cols-3">
-          <div className="flex items-center gap-2.5 rounded-2xl border border-[#E2E8F0] bg-white px-4 py-3 text-sm font-bold text-[#0B1220]">
-            <TrendingUp className="h-4 w-4 text-[#007AFF]" aria-hidden="true" />
-            <span>1. Check</span>
-          </div>
-          <div className="flex items-center gap-2.5 rounded-2xl border border-[#E2E8F0] bg-white px-4 py-3 text-sm font-bold text-[#0B1220]">
-            <Activity className="h-4 w-4 text-[#16A34A]" aria-hidden="true" />
-            <span>2. Track Record</span>
-          </div>
-          <div className="flex items-center gap-2.5 rounded-2xl border border-[#E2E8F0] bg-white px-4 py-3 text-sm font-bold text-[#0B1220]">
-            <Bell className="h-4 w-4 text-[#0EA5E9]" aria-hidden="true" />
-            <span>3. Alerts</span>
-          </div>
-        </div>
-
-        <div className="mt-10 space-y-10 sm:space-y-14">
-          {FEATURE_PILLARS.map((pillar, index) => {
-            const reverseOnDesktop = index % 2 === 1;
-            return (
-              <article
-                key={pillar.id}
-                className="sunlit-glass grid items-center gap-8 rounded-[24px] p-6 sm:p-10 lg:grid-cols-12 lg:gap-12"
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="max-w-[58ch]">
+            <h2 className="font-[family-name:var(--font-display)] text-[26px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[32px]">
+              Built for Solana Seeker.
+            </h2>
+            <p className="mt-2 text-[15px] leading-[1.55] text-[#475569]">
+              Three one-handed mobile tabs paired with{' '}
+              <a
+                href="#portfolio-triage"
+                className="font-semibold text-[#0062CC] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
               >
-                <div
-                  className={
-                    reverseOnDesktop ? 'lg:order-2 lg:col-span-6' : 'lg:order-1 lg:col-span-6'
-                  }
-                >
-                  <h3 className="font-[family-name:var(--font-display)] text-[22px] font-bold leading-[1.2] tracking-[-0.03em] text-[#0B1220] sm:text-[26px]">
-                    {pillar.title}
-                  </h3>
-                  <p className="mt-3 max-w-[54ch] text-[15px] leading-[1.65] text-[#475569]">
-                    {pillar.summary}
-                  </p>
-                  <ul className="mt-5 space-y-2.5">
-                    {pillar.details.map((item) => (
-                      <li
-                        key={item}
-                        className="flex items-start gap-2.5 text-sm leading-[1.55] text-[#0B1220]"
-                      >
-                        <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#007AFF]/10 text-[#007AFF]">
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        </span>
-                        <span>{item}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+                Portfolio Radar
+              </a>{' '}
+              and Solana Blinks.
+            </p>
+          </div>
 
-                <div
-                  className={
-                    reverseOnDesktop ? 'lg:order-1 lg:col-span-6' : 'lg:order-2 lg:col-span-6'
-                  }
+          <div
+            role="tablist"
+            aria-label="Hindsight Seeker mobile app tabs"
+            className="inline-flex rounded-full border border-[#DCE5F2] bg-white p-1"
+          >
+            {FEATURE_TABS.map((tab) => {
+              const selected = tab.tabKey === activeTab;
+              return (
+                <button
+                  key={tab.tabKey}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  data-testid={`walkthrough-tab-${tab.tabKey}`}
+                  onClick={() => setActiveTab(tab.tabKey)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                    selected
+                      ? 'bg-[#0B1220] text-white'
+                      : 'text-[#475569] hover:text-[#0B1220]'
+                  }`}
                 >
-                  <V5TabDeviceFrame
-                    tabKey={pillar.tabKey}
-                    src={pillar.screenshotSrc}
-                    alt={pillar.screenshotAlt}
-                  />
-                </div>
-              </article>
-            );
-          })}
+                  <TabIcon tabKey={tab.tabKey} />
+                  <span>{tab.tabLabel}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        <article
+          role="tabpanel"
+          data-testid={`walkthrough-panel-${activeFeature.tabKey}`}
+          className="sunlit-glass mt-6 grid items-center gap-8 rounded-[24px] p-6 sm:p-8 lg:grid-cols-12 lg:gap-10"
+        >
+          <div className="lg:col-span-7">
+            <h3 className="font-[family-name:var(--font-display)] text-[22px] font-bold leading-[1.2] tracking-[-0.03em] text-[#0B1220] sm:text-[26px]">
+              {activeFeature.title}
+            </h3>
+            <p className="mt-2.5 max-w-[54ch] text-[15px] leading-[1.6] text-[#475569]">
+              {activeFeature.summary}
+            </p>
+            <ul className="mt-5 space-y-2.5">
+              {activeFeature.details.map((item) => (
+                <li
+                  key={item}
+                  className="flex items-start gap-2.5 text-sm leading-[1.55] text-[#0B1220]"
+                >
+                  <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#007AFF]/10 text-[#007AFF]">
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  </span>
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="lg:col-span-5">
+            <V5TabDeviceFrame tabKey={activeFeature.tabKey} />
+          </div>
+        </article>
       </div>
     </section>
   );

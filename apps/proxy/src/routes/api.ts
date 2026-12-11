@@ -61,6 +61,7 @@ import {
   buildActionsJson,
   buildSellActionTransaction,
   getSellActionMetadata,
+  setSolanaActionHeadersOnResponse,
   type BlinksServiceOptions,
 } from '../services/blinks';
 
@@ -389,9 +390,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       return c.body(null, 204);
     }
     await next();
-    for (const [key, val] of Object.entries(SOLANA_ACTION_HEADERS)) {
-      c.res.headers.set(key, val);
-    }
+    c.res = setSolanaActionHeadersOnResponse(c.res);
   };
 
   api.use('/actions.json', applyActionHeaders);

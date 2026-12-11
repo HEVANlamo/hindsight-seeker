@@ -211,17 +211,22 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function sigmoid(x: number): number {
+  if (!Number.isFinite(x)) return x > 0 ? 1 : x < 0 ? 0 : 0.5;
   if (x >= 30) return 1;
   if (x <= -30) return 0;
   return 1 / (1 + Math.exp(-x));
 }
 
 function round1(value: number): number {
-  return Number(value.toFixed(1));
+  if (!Number.isFinite(value)) return 0;
+  const r = Number(value.toFixed(1));
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function round2(value: number): number {
-  return Number(value.toFixed(2));
+  if (!Number.isFinite(value)) return 0;
+  const r = Number(value.toFixed(2));
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function formatUsdPrice(price: number): string {
@@ -370,6 +375,9 @@ export function sha256Hex(input: string): string {
 // ============================================================================
 
 function normalizeCandles(candles: readonly OhlcvCandle[]): OhlcvCandle[] {
+  if (!Array.isArray(candles)) {
+    return [];
+  }
   const byTs = new Map<number, OhlcvCandle>();
   for (const c of candles) {
     if (
@@ -379,7 +387,6 @@ function normalizeCandles(candles: readonly OhlcvCandle[]): OhlcvCandle[] {
       !Number.isFinite(c.high) ||
       !Number.isFinite(c.low) ||
       !Number.isFinite(c.close) ||
-      !Number.isFinite(c.volume) ||
       c.close <= 0 ||
       c.open <= 0 ||
       c.high <= 0 ||
@@ -388,13 +395,15 @@ function normalizeCandles(candles: readonly OhlcvCandle[]): OhlcvCandle[] {
       continue;
     }
     const ts = Math.trunc(c.timestamp);
+    const safeVolume =
+      typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
     byTs.set(ts, {
       timestamp: ts,
       open: c.open,
       high: Math.max(c.high, c.open, c.close),
       low: Math.min(c.low, c.open, c.close),
       close: c.close,
-      volume: Math.max(0, c.volume),
+      volume: safeVolume,
     });
   }
   return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
@@ -406,7 +415,7 @@ function mean(arr: readonly number[]): number {
   for (let i = 0; i < arr.length; i += 1) {
     total += arr[i];
   }
-  return total / arr.length;
+  return Number.isFinite(total) ? total / arr.length : 0;
 }
 
 function stdDev(arr: readonly number[]): number {
@@ -417,7 +426,7 @@ function stdDev(arr: readonly number[]): number {
     const d = arr[i] - m;
     sumSq += d * d;
   }
-  return Math.sqrt(sumSq / arr.length);
+  return Number.isFinite(sumSq) ? Math.sqrt(sumSq / arr.length) : 0;
 }
 
 function computeWilderRsiNorm(closes: readonly number[], period: number): number {
@@ -661,8 +670,12 @@ export function extractEnsembleFeatures(input: {
     if (input.dexFlow.buySellRatio1h !== null && Number.isFinite(input.dexFlow.buySellRatio1h)) {
       buySellRatio1h = clamp(input.dexFlow.buySellRatio1h, 0, 1);
     } else if (
-      input.dexFlow.buys1h !== null &&
-      input.dexFlow.sells1h !== null &&
+      typeof input.dexFlow.buys1h === 'number' &&
+      Number.isFinite(input.dexFlow.buys1h) &&
+      input.dexFlow.buys1h >= 0 &&
+      typeof input.dexFlow.sells1h === 'number' &&
+      Number.isFinite(input.dexFlow.sells1h) &&
+      input.dexFlow.sells1h >= 0 &&
       input.dexFlow.buys1h + input.dexFlow.sells1h > 0
     ) {
       buySellRatio1h = clamp(
@@ -690,13 +703,14 @@ export function extractEnsembleFeatures(input: {
         : 35;
   const top10HoldersPct = clamp(rawTop10 / 100, 0, 1);
 
+  const rawSlip1kCandidate = input.exitReality?.available
+    ? (input.exitReality.exit1kSlippagePct ?? input.exitReality.exitSlippagePct)
+    : null;
   const rawSlip1k =
-    input.exitReality?.available &&
-    (input.exitReality.exit1kSlippagePct ?? input.exitReality.exitSlippagePct) !== null &&
-    (input.exitReality.exit1kSlippagePct ?? input.exitReality.exitSlippagePct) !== undefined
-      ? Math.abs((input.exitReality.exit1kSlippagePct ?? input.exitReality.exitSlippagePct) as number)
+    typeof rawSlip1kCandidate === 'number' && Number.isFinite(rawSlip1kCandidate)
+      ? Math.abs(rawSlip1kCandidate)
       : null;
-  const slippage1kPct = rawSlip1k !== null && Number.isFinite(rawSlip1k) ? clamp(rawSlip1k / 100, 0, 1) : 0.005;
+  const slippage1kPct = rawSlip1k !== null ? clamp(rawSlip1k / 100, 0, 1) : 0.005;
 
   let liquidityCliff5kVs1k = Math.log(2);
   if (input.exitReality?.available) {
@@ -956,7 +970,8 @@ function runCnnForward(
   for (let t = 0; t < seqLen; t += 1) {
     const row = seq[t];
     for (let ic = 0; ic < pCnn.c1InCh; ic += 1) {
-      seqT[ic * seqLen + t] = row[ic];
+      const val = row?.[ic];
+      seqT[ic * seqLen + t] = typeof val === 'number' && Number.isFinite(val) ? val : 0;
     }
   }
 
@@ -1010,24 +1025,28 @@ function runCnnForward(
 
   // GlobalAvgPool + GlobalMaxPool -> 64
   const poolVec = new Float64Array(pCnn.c2OutCh * 2);
-  for (let oc = 0; oc < pCnn.c2OutCh; oc += 1) {
-    const base = oc * seqLen;
-    let sum = 0;
-    let mx = -Infinity;
-    for (let t = 0; t < seqLen; t += 1) {
-      const val = c2[base + t];
-      sum += val;
-      if (val > mx) mx = val;
+  if (seqLen > 0) {
+    for (let oc = 0; oc < pCnn.c2OutCh; oc += 1) {
+      const base = oc * seqLen;
+      let sum = 0;
+      let mx = -Infinity;
+      for (let t = 0; t < seqLen; t += 1) {
+        const val = c2[base + t];
+        sum += val;
+        if (val > mx) mx = val;
+      }
+      poolVec[oc] = sum / seqLen;
+      poolVec[pCnn.c2OutCh + oc] = mx;
     }
-    poolVec[oc] = sum / seqLen;
-    poolVec[pCnn.c2OutCh + oc] = mx;
   }
 
   // Tabular branch: Linear(24->48) -> LayerNorm -> ReLU -> ResBlock + ReLU
   const tabStd = new Float64Array(tab.length);
   for (let i = 0; i < tab.length; i += 1) {
     const s = Math.abs(tabNorm.std[i]) > 1e-8 ? tabNorm.std[i] : 1;
-    tabStd[i] = (tab[i] - tabNorm.mean[i]) / s;
+    const rawTab = tab[i];
+    const safeTab = typeof rawTab === 'number' && Number.isFinite(rawTab) ? rawTab : 0;
+    tabStd[i] = (safeTab - tabNorm.mean[i]) / s;
   }
   const h0 = reluInPlace(
     layerNormForwardPrepared(
@@ -1125,7 +1144,8 @@ function evalLgbmHead(feats: readonly number[], head: LgbmHeadArtifacts): number
         total += thresh[idx];
         break;
       }
-      const val = feats[f] ?? 0;
+      const rawVal = feats[f];
+      const val = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : 0;
       idx = start + (val <= thresh[idx] ? left[idx] : right[idx]);
     }
   }
@@ -1205,11 +1225,31 @@ function getPreparedAnalogBank(analog: AnalogArtifacts): PreparedAnalogBank {
 
 function runAnalogEngine(feats: readonly number[], analog: AnalogArtifacts): AnalogEvalResult {
   const bank = getPreparedAnalogBank(analog);
+  if (bank.count === 0) {
+    return {
+      drop4h: 0.5,
+      drop12h: 0.5,
+      drop24h: 0.5,
+      upside24h: 0.5,
+      optTp24h: 0.08,
+      optSl24h: 0.08,
+      summary: {
+        sampleCount: 0,
+        medianReturn24hPct: 0,
+        p25Return24hPct: 0,
+        p75Return24hPct: 0,
+        dropRatePct: 50,
+        medianReturn4hPct: 0,
+      },
+    };
+  }
   const dims = bank.dims;
   const q = new Int32Array(dims);
   let qNormSq = 0;
   for (let k = 0; k < dims; k += 1) {
-    const rawVal = feats[analog.featureIndices[k]] ?? 0;
+    const rawCandidate = feats[analog.featureIndices[k]];
+    const rawVal =
+      typeof rawCandidate === 'number' && Number.isFinite(rawCandidate) ? rawCandidate : 0;
     const s = Math.abs(analog.std[k]) > 1e-8 ? analog.std[k] : 1;
     const z = (rawVal - analog.mean[k]) / s;
     const quantized = clamp(Math.round(z * analog.quantScale), -127, 127);
@@ -1634,25 +1674,43 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
   let safetyCapReason: string | undefined;
   const rc = input.rugCheck;
   if (rc?.available) {
-    const effectiveLiquidityUsd =
-      input.liquidityUsd ??
-      input.dexFlow?.crossPoolLiquidityUsd ??
-      input.proBoosters?.birdeye?.liquidityUsd ??
-      null;
+    const liqCandidates = [
+      input.liquidityUsd,
+      input.dexFlow?.crossPoolLiquidityUsd,
+      input.proBoosters?.birdeye?.liquidityUsd,
+    ];
+    let effectiveLiquidityUsd: number | null = null;
+    for (const candidate of liqCandidates) {
+      if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+        effectiveLiquidityUsd = candidate;
+        break;
+      }
+    }
+    const rcRugScore =
+      typeof rc.rugScore === 'number' && Number.isFinite(rc.rugScore) ? rc.rugScore : null;
+    const rcRugScoreNorm =
+      typeof rc.rugScoreNormalized === 'number' && Number.isFinite(rc.rugScoreNormalized)
+        ? rc.rugScoreNormalized
+        : null;
+    const rcLpLockedPct =
+      typeof rc.lpLockedPct === 'number' && Number.isFinite(rc.lpLockedPct)
+        ? rc.lpLockedPct
+        : null;
+
     const isWrappedSol = input.mint === SAMPLE_MINTS.SOL;
     const isDeepLiquidClean =
       effectiveLiquidityUsd !== null &&
       effectiveLiquidityUsd >= 2_000_000 &&
-      (rc.rugScore === null || rc.rugScore < 1000) &&
+      (rcRugScore === null || rcRugScore < 1000) &&
       !rc.criticalRiskFlag;
     const highRugScore =
-      (rc.rugScoreNormalized !== null && rc.rugScoreNormalized >= 0.25) ||
-      (rc.rugScore !== null && rc.rugScore >= 1000);
+      (rcRugScoreNorm !== null && rcRugScoreNorm >= 0.25) ||
+      (rcRugScore !== null && rcRugScore >= 1000);
     const unlockedLpRisk =
       !isWrappedSol &&
       !isDeepLiquidClean &&
-      rc.lpLockedPct !== null &&
-      rc.lpLockedPct < 10 &&
+      rcLpLockedPct !== null &&
+      rcLpLockedPct < 10 &&
       rc.lpBurned !== true &&
       (highRugScore || effectiveLiquidityUsd === null || effectiveLiquidityUsd < 500_000);
     const reasons: string[] = [];
@@ -1763,7 +1821,10 @@ export function positionPlan(
 ): PositionPlan {
   const safeCurrent = Number.isFinite(currentPriceUsd) && currentPriceUsd > 0 ? currentPriceUsd : 1;
   const safeEntry = Number.isFinite(entryPriceUsd) && entryPriceUsd > 0 ? entryPriceUsd : safeCurrent;
-  const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
+  const rawPnlPct = ((safeCurrent - safeEntry) / safeEntry) * 100;
+  const unrealizedPnlPct = Number.isFinite(rawPnlPct)
+    ? round2(clamp(rawPnlPct, -100, 1e9))
+    : 1e9;
   const pnlTag =
     unrealizedPnlPct > 0.5
       ? `+${unrealizedPnlPct}%`
@@ -1796,12 +1857,31 @@ export function positionPlan(
     };
   }
 
-  const tp1Usd = safeCurrent * (1 + forecast.takeProfitZone.tp1Pct / 100);
-  const tp2Usd = safeCurrent * (1 + forecast.takeProfitZone.tp2Pct / 100);
-  let slUsd = safeCurrent * (1 - forecast.stopLossZone.slPct / 100);
+  const tp1Pct =
+    typeof forecast.takeProfitZone.tp1Pct === 'number' &&
+    Number.isFinite(forecast.takeProfitZone.tp1Pct)
+      ? clamp(forecast.takeProfitZone.tp1Pct, 0.5, 500)
+      : 10;
+  const tp2Pct =
+    typeof forecast.takeProfitZone.tp2Pct === 'number' &&
+    Number.isFinite(forecast.takeProfitZone.tp2Pct)
+      ? Math.max(tp1Pct, clamp(forecast.takeProfitZone.tp2Pct, 0.5, 1000))
+      : round1(tp1Pct * 1.75);
+  const slPct =
+    typeof forecast.stopLossZone.slPct === 'number' &&
+    Number.isFinite(forecast.stopLossZone.slPct)
+      ? clamp(forecast.stopLossZone.slPct, 0.5, 95)
+      : 8;
+
+  const tp1Usd = safeCurrent * (1 + tp1Pct / 100);
+  const tp2Usd = safeCurrent * (1 + tp2Pct / 100);
+  let slUsd = safeCurrent * (1 - slPct / 100);
 
   let recommendation: EnsembleAction = forecast.action;
-  const drop24 = forecast.dropProb24hPct ?? 50;
+  const drop24 =
+    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
+      ? clamp(forecast.dropProb24hPct, 0, 100)
+      : 50;
 
   if (!forecast.safetyCapApplied) {
     if (unrealizedPnlPct >= 100) {
@@ -1827,10 +1907,12 @@ export function positionPlan(
       recommendation = 'STOP_LOSS_RISK';
     }
   }
+  slUsd = clamp(slUsd, safeCurrent * 0.05, safeCurrent * 0.995);
 
   const reward = tp1Usd - safeCurrent;
   const risk = safeCurrent - slUsd;
-  const riskRewardRatio = risk > 0 && reward >= 0 ? round2(reward / risk) : null;
+  const riskRewardRatio =
+    risk > 0 && reward >= 0 && Number.isFinite(reward / risk) ? round2(reward / risk) : null;
 
   let suggestedSellPct: number;
   if (forecast.safetyCapApplied) {
@@ -1922,6 +2004,11 @@ export function runTokenCausalProof(
     const futureCandle = sorted[t + 24];
     const solSlice = solSorted.filter((sc) => sc.timestamp <= stepCandle.timestamp);
 
+    const stepDate = new Date(stepCandle.timestamp * 1000);
+    const evaluatedAt = Number.isFinite(stepDate.getTime())
+      ? stepDate.toISOString()
+      : new Date(0).toISOString();
+
     const forecast = runEnsembleExitForecast({
       mint: baseInput.mint ?? 'CAUSAL_PROOF',
       symbol: baseInput.symbol,
@@ -1936,7 +2023,7 @@ export function runTokenCausalProof(
       top10HolderPct: baseInput.top10HolderPct,
       poolAgeHours: baseInput.poolAgeHours,
       liquidityUsd: baseInput.liquidityUsd ?? baseInput.dexFlow?.crossPoolLiquidityUsd ?? null,
-      evaluatedAt: new Date(stepCandle.timestamp * 1000).toISOString(),
+      evaluatedAt,
       artifacts,
     });
 

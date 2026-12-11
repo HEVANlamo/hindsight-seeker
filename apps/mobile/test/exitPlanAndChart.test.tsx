@@ -439,6 +439,64 @@ describe('exitPlanMath', () => {
     expect(singleShotHighPlan.clipSplit.clipsCount).toBe(3)
     expect(singleShotHighPlan.clipSplit.message).toContain('split into 3 clips')
   })
+
+  it('handles tiny memecoin prices (1e-8) without precision collapse or NaN', () => {
+    const plan = computeExitLadderPlan({
+      currentPriceUsd: 2e-8,
+      entryPriceUsd: 1e-8,
+      positionUsd: 1000,
+      forecast: makeForecast({
+        currentPriceUsd: 2e-8,
+        action: 'TAKE_PROFIT',
+        dropProb24hPct: 62,
+        takeProfitZone: { tp1Usd: 2.3e-8, tp2Usd: 2.8e-8, tp1Pct: 15, tp2Pct: 40 },
+        stopLossZone: { slUsd: 1.7e-8, slPct: 15 },
+      }),
+      exitReality: DEEP_EXIT_REALITY,
+    })
+
+    expect(plan.houseMoney.inProfit).toBe(true)
+    expect(plan.houseMoney.unrealizedPnlPct).toBe(100)
+    expect(plan.houseMoney.initialsRecoverySellPct).toBe(50)
+    expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 30, 20])
+    expect(plan.tranches[1].priceUsd).toBeCloseTo(2.3e-8, 12)
+    expect(plan.tranches[2].priceUsd).toBeCloseTo(2.8e-8, 12)
+    expect(plan.stopPriceUsd).toBeCloseTo(1.7e-8, 12)
+    expect(JSON.stringify(plan)).not.toContain('NaN')
+  })
+
+  it('guards zero, NaN, and inverted stop-loss inputs cleanly', () => {
+    const zeroPlan = computeExitLadderPlan({
+      currentPriceUsd: 0,
+      entryPriceUsd: Number.NaN,
+      positionUsd: Number.NaN,
+      forecast: makeForecast({
+        dropProb24hPct: Number.NaN,
+      }),
+      exitReality: DEEP_EXIT_REALITY,
+    })
+
+    expect(zeroPlan.currentPriceUsd).toBe(0)
+    expect(zeroPlan.tranches.every((t) => t.netUsd === 0 && Number.isFinite(t.priceUsd))).toBe(true)
+    expect(zeroPlan.stopPriceUsd).toBe(0)
+    expect(zeroPlan.stopNetUsd).toBe(0)
+    expect(JSON.stringify(zeroPlan)).not.toContain('NaN')
+
+    const invertedSlPlan = computeExitLadderPlan({
+      currentPriceUsd: 1.5,
+      entryPriceUsd: 1.5,
+      positionUsd: 1000,
+      forecast: makeForecast({
+        dropProb24hPct: Number.NaN,
+        stopLossZone: { slUsd: 2.1, slPct: 10 }, // invalid sl >= spot
+      }),
+      exitReality: DEEP_EXIT_REALITY,
+    })
+
+    expect(invertedSlPlan.stopPriceUsd).toBeCloseTo(1.35, 6)
+    expect(invertedSlPlan.roundTripAlert.active).toBe(false)
+    expect(JSON.stringify(invertedSlPlan)).not.toContain('NaN')
+  })
 })
 
 describe('DraggableTargetChart entryPriceUsd', () => {
@@ -530,9 +588,47 @@ describe('DraggableTargetChart entryPriceUsd', () => {
     expect(topStyle?.top).toBeLessThanOrEqual(178)
     expect(JSON.stringify(extremeEntryScreen.toJSON())).not.toContain('NaN')
   })
+
+  it('renders tiny memecoin prices cleanly on a narrow 320px viewport without overlapping TP/SL labels', async () => {
+    const microCandles: OhlcvCandle[] = [
+      { timestamp: 1700000000, open: 0.000018, high: 0.00002, low: 0.000017, close: 0.000018, volume: 900 },
+      { timestamp: 1700003600, open: 0.000018, high: 0.000021, low: 0.000018, close: 0.00002, volume: 1100 },
+    ]
+    const screen = await wrapSafe(
+      <DraggableTargetChart
+        symbol="BONK"
+        candles={microCandles}
+        currentPriceUsd={0.00002}
+        targetPriceUsd={0.0000216}
+        tp1Usd={0.0000216}
+        tp2Usd={0.000024}
+        slUsd={0.0000212}
+        entryPriceUsd={0.0000216}
+        exit1kSlippagePct={-0.4}
+        onTargetPriceChange={vi.fn()}
+      />,
+    )
+
+    await fireEvent(screen.getByTestId('draggable-target-canvas'), 'layout', {
+      nativeEvent: { layout: { width: 320, height: 200 } },
+    })
+
+    const tpLabel = screen.getByTestId('chart-tp-label')
+    const slLabel = screen.getByTestId('chart-sl-label')
+    const entryLabel = screen.getByTestId('chart-entry-label')
+    const tpTop = (tpLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
+    const slTop = (slLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
+    const entryTop =
+      (entryLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
+
+    expect(Math.abs(slTop - tpTop)).toBeGreaterThanOrEqual(20)
+    expect(entryTop).toBeGreaterThanOrEqual(16)
+    expect(entryTop).toBeLessThanOrEqual(178)
+    expect(JSON.stringify(screen.toJSON())).not.toContain('NaN')
+  })
 })
 
-describe('ForecastScreen Entry Cushion, Exit Ladder & Share Blink', () => {
+describe('ForecastScreen Calm 2-Second View, Collapsible Drawers & Share Blink', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     await AsyncStorage.clear()
@@ -544,14 +640,67 @@ describe('ForecastScreen Entry Cushion, Exit Ladder & Share Blink', () => {
     })
   })
 
-  it('renders Entry line on chart, House-Money Exit Ladder, $5k clip-split advice, and shares Solana Action Blink', async () => {
+  it('defaults to calm 2-second view (icon Share Blink, 3 hero stats, collapsed Exit Plan & Details)', async () => {
+    const onSetTpSlAlert = vi.fn()
+    const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
+
+    const hero = await screen.findByTestId('forecast-hero-card')
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take Profit')).toBeTruthy()
+    expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
+
+    // Compact icon-only Share Blink pill in header
+    const shareBtn = screen.getByTestId('forecast-share-blink-btn')
+    expect(shareBtn.props.accessibilityLabel).toBe('Share Exit Blink')
+    expect(screen.queryByText('Share Blink')).toBeNull()
+
+    // 3 essential stats only (24h Risk, Target, Stop); no 24h Upside, TP2 chip, or agreement badge above the fold
+    const statsStrip = screen.getByTestId('forecast-exit-levels-strip')
+    expect(within(statsStrip).getByText('24h Risk')).toBeTruthy()
+    expect(within(statsStrip).getByText('Target')).toBeTruthy()
+    expect(within(statsStrip).getByText('Stop')).toBeTruthy()
+    expect(within(statsStrip).queryByText('24h Upside')).toBeNull()
+    expect(within(hero).queryByTestId('forecast-level-tp2')).toBeNull()
+    expect(screen.queryByTestId('forecast-agreement-badge')).toBeNull()
+
+    // Primary Actions Row
+    const sellBtn = screen.getByTestId('forecast-sell-now-btn')
+    expect(within(sellBtn).getByText('Sell')).toBeTruthy()
+    expect(within(sellBtn).getByText('Est. $992 / $1k')).toBeTruthy()
+    expect(screen.getByTestId('forecast-set-alert-btn')).toBeTruthy()
+
+    // Exit Plan & Ladder collapsed by default with clean teaser
+    expect(screen.getByTestId('forecast-exit-ladder')).toBeTruthy()
+    expect(screen.getByTestId('exit-ladder-teaser').props.children).toBe('Entry Even · 3-step targets')
+    expect(screen.queryByTestId('exit-ladder-body')).toBeNull()
+
+    // Market & Safety Details collapsed by default with 1-line health summary
+    expect(screen.getByTestId('forecast-proof-strip')).toBeTruthy()
+    expect(screen.getByTestId('forecast-details-summary').props.children).toBe(
+      'Safe · $992/$1k · 60% Buys',
+    )
+    expect(screen.queryByTestId('forecast-details-body')).toBeNull()
+
+    const treeJson = JSON.stringify(screen.toJSON())
+    expect(treeJson).not.toMatch(/TapCheck/i)
+    expect(treeJson).not.toMatch(/1-Tap/i)
+    expect(treeJson).not.toMatch(/Neural Ensemble/i)
+    expect(treeJson).not.toMatch(/Causal Proof/i)
+  })
+
+  it('expands Exit Plan & Ladder for Entry presets, House-Money, $5k clip-split, chart snap, and updates teaser', async () => {
+    const onSetTpSlAlert = vi.fn()
     const shareSpy = vi
       .spyOn(Share, 'share')
       .mockResolvedValue({ action: 'sharedAction', activityType: undefined })
 
     try {
-      const screen = await wrapSafe(<ForecastScreen />)
+      const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
       await screen.findByTestId('forecast-exit-ladder')
+
+      // Expand Exit Plan & Ladder drawer
+      await fireEvent.press(screen.getByTestId('exit-ladder-toggle'))
+      expect(screen.getByTestId('exit-ladder-body')).toBeTruthy()
+      expect(screen.getByTestId('forecast-position-plan')).toBeTruthy()
 
       // Initially Even -> no Entry line or House-Money banner
       expect(screen.queryByTestId('chart-entry-label')).toBeNull()
@@ -581,6 +730,24 @@ describe('ForecastScreen Entry Cushion, Exit Ladder & Share Blink', () => {
       expect(within(clipSplit).getByText(/Thin pool: split into 5 clips of \$1,000/)).toBeTruthy()
       expect(within(screen.getByTestId('exit-ladder-row-now')).getByText('Est. $2,468')).toBeTruthy()
 
+      // Tap Target 2 row -> snaps chart target & Alert prefill to $1.80
+      await fireEvent.press(screen.getByTestId('exit-ladder-row-tp2'))
+      await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
+      expect(onSetTpSlAlert).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          mint: SAMPLE_MINTS.JUP,
+          targetPriceUsd: 1.8,
+          condition: 'above',
+        }),
+      )
+
+      // Collapse drawer -> House-Money teaser surfaces in collapsed header
+      await fireEvent.press(screen.getByTestId('exit-ladder-toggle'))
+      expect(screen.queryByTestId('exit-ladder-body')).toBeNull()
+      expect(screen.getByTestId('exit-ladder-teaser').props.children).toBe(
+        'Up +100% · Pull 50% initials',
+      )
+
       // Press Share Blink button -> calls Share.share with Blink Actions URL
       await fireEvent.press(screen.getByTestId('forecast-share-blink-btn'))
       expect(shareSpy).toHaveBeenCalledTimes(1)
@@ -592,5 +759,42 @@ describe('ForecastScreen Entry Cushion, Exit Ladder & Share Blink', () => {
     } finally {
       shareSpy.mockRestore()
     }
+  })
+
+  it('expands Market & Safety Details to show Est. Receive, Safety, Order Flow, Upside, and Model Breakdown, and flags High Risk when collapsed', async () => {
+    const screen = await wrapSafe(<ForecastScreen />)
+    await screen.findByTestId('forecast-details-toggle')
+
+    await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
+    expect(screen.getByTestId('forecast-details-body')).toBeTruthy()
+    expect(screen.getByTestId('proof-tile-exit')).toBeTruthy()
+    expect(screen.getByTestId('proof-tile-safety')).toBeTruthy()
+    expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
+    expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3')).toBeTruthy()
+    expect(screen.getByText('24h Upside: 35%')).toBeTruthy()
+    expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
+    expect(screen.getByText('4h Risk: 24%')).toBeTruthy()
+    expect(screen.getByText('12h Risk: 40%')).toBeTruthy()
+    expect(screen.getByText('24h Risk: 62%')).toBeTruthy()
+    expect(screen.getByText('1D-CNN: 60%')).toBeTruthy()
+    expect(screen.getByText('LightGBM: 64%')).toBeTruthy()
+    expect(screen.getByText('Analogs: 62%')).toBeTruthy()
+
+    // High-risk token shows "High Risk" in collapsed details summary bar
+    const base = buildAudit(SAMPLE_MINTS.BONK, 'BONK', 'Bonk')
+    mocks.getTokenAudit.mockResolvedValueOnce({
+      ...base,
+      rugCheck: {
+        ...base.rugCheck!,
+        criticalRiskFlag: true,
+      },
+    })
+    await fireEvent.press(screen.getByTestId('forecast-coin-pill-BONK'))
+    expect(
+      await within(await screen.findByTestId('forecast-details-toggle')).findByText(
+        /High Risk · \$992\/\$1k · 60% Buys/,
+      ),
+    ).toBeTruthy()
   })
 })

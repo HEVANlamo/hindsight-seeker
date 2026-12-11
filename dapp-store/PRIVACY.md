@@ -21,7 +21,7 @@ Hindsight is built with a strict **zero-custody, zero-secret-leakage** architect
 
 ### A. Public Wallet Address (Only When You Connect or Scan Portfolio Exit Radar)
 - When you choose to connect a wallet via Seeker Connect or Mobile Wallet Adapter, resolve a `.skr` domain, or run **Portfolio Exit Radar** (`GET /api/wallet/:addr/triage`), Hindsight reads only your **public Solana wallet address** to:
-  - Display your SOL balance, SPL token balances, realized/unrealized PnL, recent DEX trades, and per-holding exit urgency (`EXIT_NOW`, `TRIM_PROFIT`, `WATCH_RISK`, `HOLD`) with estimated net exit USD after Jupiter slippage (used for `25% / 50% / 100%` sizing on Jupiter Sell quotes and House-Money Exit Ladders).
+  - Display your SOL balance, non-dust SPL token holdings (`>= $5` in triage), realized/unrealized PnL, recent DEX trades, and per-holding exit urgency (`EXIT_NOW`, `TRIM_PROFIT`, `WATCH_RISK`, `HOLD`) with estimated net exit USD after Jupiter slippage (used for `25% / 50% / 100%` sizing on Jupiter Sell quotes and House-Money Exit Ladders).
   - Fetch your open non-custodial **Jupiter Trigger Auto-TP limit orders** (`GET /api/trade/trigger/orders`) or construct unsigned create/cancel limit-order transactions (`POST /api/trade/trigger/create`, `POST /api/trade/trigger/cancel`) and **Solana Actions / Blinks** sell transactions (`POST /api/actions/sell/:mint`).
   - Verify wallet ownership via Ed25519 Sign-In-With-Solana (SIWS) and check Mainnet Seeker Genesis Token (`SGT`) / `SKR` holdings.
   - Scope your TP/SL price, liquidity, and `4h` / `24h` model-risk alert rules.
