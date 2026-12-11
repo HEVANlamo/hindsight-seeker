@@ -5,7 +5,7 @@ import {
   TokenSearchResponseSchema,
   WalletShieldResponseSchema,
 } from '@tapcheck/shared';
-import { clearMemoryCache } from '../src/services/cache';
+import { cacheGet, clearMemoryCache } from '../src/services/cache';
 import { getMarketRegime, getTokenAudit, getWalletShield, searchSolanaTokens } from '../src/services/coingecko';
 import { AppError, RateLimitError, type Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
@@ -1360,7 +1360,8 @@ describe('Phase 1 Market Regime & Multi-Source Audit Fusion', () => {
     expect(audit.dexFlow?.buySellRatio5m).toBeCloseTo(0.2, 4);
     expect(audit.dexFlow?.buySellRatio1h).toBeCloseTo(0.5, 4);
     expect(audit.dexFlow?.sellAccel5mVs1h).toBeCloseTo(0.3, 4);
-    expect(await kv.get(`token_audit:v7:pro_analyst:${SAMPLE_MINTS.JUP}`)).not.toBeNull();
+    expect(await cacheGet(`token_audit:v7:pro_analyst:${SAMPLE_MINTS.JUP}`, kv)).not.toBeNull();
+    expect(await kv.get(`token_audit:v7:pro_analyst:${SAMPLE_MINTS.JUP}`)).toBeNull();
 
     // When pools have NO transactions data and DexScreener 429s, dexFlow remains unavailable (RATE_LIMITED)
     clearMemoryCache();

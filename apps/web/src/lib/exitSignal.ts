@@ -328,6 +328,9 @@ export interface TokenCausalProof {
   evaluatedSignals: number;
   correctSignals: number;
   hitRatePct: number | null;
+  frictionBpsAssumed?: number;
+  frictionAdjustedCorrectSignals?: number;
+  frictionAdjustedHitRatePct?: number | null;
   recentSignals: TokenCausalSignal[];
   unavailableReason?: string;
 }
@@ -821,7 +824,7 @@ export function buildSmoothChartPaths(
   return { linePath: line, areaPath: area };
 }
 
-export const DEFAULT_HINDSIGHT_ORIGIN = 'https://hindsight.app';
+export const DEFAULT_HINDSIGHT_ORIGIN = 'https://hindsight.tapcheck-proxy.workers.dev';
 
 export function resolveAppOrigin(): string {
   if (
@@ -834,9 +837,30 @@ export function resolveAppOrigin(): string {
   return DEFAULT_HINDSIGHT_ORIGIN;
 }
 
+function resolveShareOrigin(): string {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.location?.origin === 'string' &&
+    window.location.origin.startsWith('https://')
+  ) {
+    const hostname = window.location.hostname?.toLowerCase() ?? '';
+    if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+  }
+  return DEFAULT_HINDSIGHT_ORIGIN;
+}
+
 export const BLINK_API_ORIGIN = DEFAULT_HINDSIGHT_ORIGIN;
 
 const SKR_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.skr$/i;
+
+export function buildShareMintUrl(mint: string, origin?: string): string {
+  const raw = typeof mint === 'string' ? mint.trim() : '';
+  const resolved = extractSolanaMintFromInput(raw) ?? raw;
+  const resolvedOrigin = origin?.trim().replace(/\/+$/, '') || resolveShareOrigin();
+  return `${resolvedOrigin}/?mint=${encodeURIComponent(resolved)}`;
+}
 
 export function buildExitBlinkUrl(mint: string): string {
   const raw = typeof mint === 'string' ? mint.trim() : '';
@@ -863,6 +887,7 @@ export interface PortfolioTriageHolding {
   valueUsd: number | null;
   estimatedNetExitUsd: number | null;
   exitSlippagePct: number | null;
+  estimatedSlippagePct?: number | null;
   urgency: TriageUrgency;
   urgencyScore: number;
   suggestedSellPct: number;
@@ -886,6 +911,8 @@ export interface WalletTriageResponse {
   totalValueUsd: number;
   atRiskValueUsd: number;
   estimatedTotalNetExitUsd: number;
+  unquotedCount?: number;
+  unquotedValueUsd?: number;
   urgentCount: number;
   headline: string;
   holdings: PortfolioTriageHolding[];
@@ -900,11 +927,11 @@ export function formatTriageUrgencyLabel(
 ): string {
   switch (urgency) {
     case 'EXIT_NOW':
-      return 'Exit Risk';
+      return 'Sell now';
     case 'TRIM_PROFIT':
-      return action === 'TAKE_PROFIT' ? 'Take Profit' : 'Trim';
+      return action === 'TAKE_PROFIT' ? 'Take profit' : 'Sell some';
     case 'WATCH_RISK':
-      return 'Watch';
+      return 'Wait';
     case 'HOLD':
     default:
       return 'Hold';

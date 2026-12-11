@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  formatEnsembleActionLabel,
+  formatPlainVerdictLabel,
   type EnsembleAction,
   type PredictionLedgerEntry,
   type TrackRecordResponse,
@@ -30,6 +30,7 @@ type LedgerEntryWithCluster = PredictionLedgerEntry & {
 
 const INITIAL_VISIBLE_COUNT = 5;
 const MIN_SAMPLE_FOR_HEADLINE_PCT = 10;
+const TRACK_RECORD_FETCH_TIMEOUT_MS = 12_000;
 const BEARISH_ACTIONS = new Set<EnsembleAction>([
   'TAKE_PROFIT',
   'SCALE_OUT',
@@ -187,32 +188,56 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
   const [expandedReceipts, setExpandedReceipts] = useState<Record<string, boolean>>({});
 
   const requestSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadTrackRecord = useCallback(async (signal: AbortSignal) => {
     const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
+    let timedOut = false;
+    const timeoutController = new AbortController();
+    const abortFromParent = () => timeoutController.abort();
+    signal.addEventListener('abort', abortFromParent, { once: true });
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, TRACK_RECORD_FETCH_TIMEOUT_MS);
+
     try {
       const response = await fetch('/api/predictions/track-record', {
-        signal,
+        signal: timeoutController.signal,
         headers: { accept: 'application/json' },
       });
-      if (signal.aborted || seq !== requestSeqRef.current) return;
+      if (signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return;
       if (!response.ok) {
         throw new Error(`Track record returned HTTP ${response.status}`);
       }
       const payload = (await response.json()) as TrackRecordResponse;
-      if (signal.aborted || seq !== requestSeqRef.current) return;
+      if (signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return;
       setData(payload);
     } catch (err) {
-      if (signal.aborted || seq !== requestSeqRef.current) return;
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (timedOut) {
+        setData(null);
+        setError('Track record timed out after 12 seconds. Please try again.');
+        return;
+      }
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
       setData(null);
       setError(
         err instanceof Error ? err.message : 'Unable to load live prediction ledger.',
       );
     } finally {
-      if (!signal.aborted && seq === requestSeqRef.current) {
+      window.clearTimeout(timeoutId);
+      signal.removeEventListener('abort', abortFromParent);
+      if (mountedRef.current && seq === requestSeqRef.current && (!signal.aborted || timedOut)) {
         setLoading(false);
       }
     }
@@ -259,7 +284,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
               Live Track Record
             </h2>
             <p className="mt-2 text-[15px] leading-[1.55] text-[#475569]">
-              Timestamped SHA-256 calls graded every 5 minutes against live CoinGecko spot.
+              Every past call is checked against real prices every 5 minutes.
             </p>
           </div>
 
@@ -472,7 +497,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                               <span
                                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${actionColor}`}
                               >
-                                {formatEnsembleActionLabel(entry.action)}
+                                {formatPlainVerdictLabel(entry.action)}
                               </span>
 
                               <span className="tabular-nums text-xs font-semibold text-[#0B1220]">

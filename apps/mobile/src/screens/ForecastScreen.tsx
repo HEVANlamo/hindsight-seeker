@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons'
+import Clipboard from '@react-native-clipboard/clipboard'
 import {
   CLASSIC_RADAR_TOKENS,
   computeExitLadderPlan,
@@ -70,7 +71,7 @@ import {
 import { savePinnedWidgetSnapshot, snapshotFromTokenAudit } from '@/src/widget/widgetStorage'
 
 const PUBLIC_WEB_ORIGIN = (
-  process.env.EXPO_PUBLIC_WEB_ORIGIN?.trim() || 'https://hindsight.app'
+  process.env.EXPO_PUBLIC_WEB_ORIGIN?.trim() || 'https://hindsight.tapcheck-proxy.workers.dev'
 ).replace(/\/+$/, '')
 const BLINK_SELL_BASE_URL = `${PUBLIC_WEB_ORIGIN}/api/actions/sell`
 
@@ -652,7 +653,7 @@ export function ForecastScreen({
   const handleSubmitAnyCoin = () => {
     const extracted = extractSolanaMintFromInput(anyCoinQuery) ?? anyCoinQuery.trim()
     if (!isValidSolanaAddress(extracted)) {
-      setAnyCoinError('Enter a valid Solana mint address.')
+      setAnyCoinError('Enter a valid coin address.')
       return
     }
     setAnyCoinError(null)
@@ -746,29 +747,39 @@ export function ForecastScreen({
     if (!activeAudit) {
       return
     }
-    const blinkUrl = `${BLINK_SELL_BASE_URL}/${encodeURIComponent(selectedMint)}`
+    const shareUrl = `${PUBLIC_WEB_ORIGIN}/?mint=${encodeURIComponent(selectedMint)}`
     const ticker = formatTicker(symbol)
     const actionLabel = getActionMeta(forecast?.action ?? 'WAIT_NO_EDGE').label
     const dropText =
       forecast?.dropProb24hPct !== null && forecast?.dropProb24hPct !== undefined
-        ? ` (${Math.round(forecast.dropProb24hPct)}% chance of 5% dip)`
+        ? ` (${Math.round(forecast.dropProb24hPct)}% chance of 5%+ dip)`
         : ''
     const levelsLine =
       tp1Usd !== null && slUsd !== null
         ? `Sell target ${formatUsd(tp1Usd)} · Safety floor ${formatUsd(slUsd)}\n`
         : ''
-    const message = `${ticker} — ${actionLabel}${dropText}\n${levelsLine}Sell link: ${blinkUrl}`
+    const message = `${ticker} — ${actionLabel}${dropText}\n${levelsLine}Check link: ${shareUrl}`
 
     void triggerSelectionHaptic()
     try {
       await Share.share({
         title: `${ticker} Sell Check`,
         message,
-        url: blinkUrl,
+        url: shareUrl,
       })
     } catch {
       // User dismissed share sheet or share unavailable
     }
+  }
+
+  const handleCopySolanaBlink = () => {
+    if (!activeAudit) {
+      return
+    }
+    const blinkUrl = `${BLINK_SELL_BASE_URL}/${encodeURIComponent(selectedMint)}`
+    Clipboard.setString(blinkUrl)
+    void triggerSelectionHaptic()
+    setPinNotice('Solana Blink link copied')
   }
 
   const handleSetTpSlAlert = () => {
@@ -819,17 +830,24 @@ export function ForecastScreen({
     ? activeAudit.historicalProof.evaluatedSignals
     : 0
   const correctSignals = activeAudit?.historicalProof?.available
-    ? activeAudit.historicalProof.correctSignals
+    ? (activeAudit.historicalProof.frictionAdjustedCorrectSignals ??
+        activeAudit.historicalProof.correctSignals)
     : 0
   const tokenHitRate = activeAudit?.historicalProof?.available
-    ? activeAudit.historicalProof.hitRatePct
+    ? (activeAudit.historicalProof.frictionAdjustedHitRatePct ??
+        activeAudit.historicalProof.hitRatePct)
     : null
   const hasReliableTokenSample =
     activeAudit?.historicalProof?.available === true &&
     evaluatedSignals >= 5 &&
     tokenHitRate !== null
 
-  const exit1k = activeAudit?.exitReality?.available ? activeAudit.exitReality.exit1kUsd : null
+  const exit1k =
+    activeAudit?.exitReality?.available &&
+    typeof activeAudit.exitReality.exit1kUsd === 'number' &&
+    Number.isFinite(activeAudit.exitReality.exit1kUsd)
+      ? Math.min(1000, Math.max(0, activeAudit.exitReality.exit1kUsd))
+      : null
   const rawExit1kSlip = activeAudit?.exitReality?.available
     ? (activeAudit.exitReality.exit1kSlippagePct ?? activeAudit.exitReality.exitSlippagePct)
     : null
@@ -837,7 +855,12 @@ export function ForecastScreen({
     typeof rawExit1kSlip === 'number' && Number.isFinite(rawExit1kSlip)
       ? Math.max(0, rawExit1kSlip)
       : null
-  const exit5k = activeAudit?.exitReality?.available ? (activeAudit.exitReality.exit5kUsd ?? null) : null
+  const exit5k =
+    activeAudit?.exitReality?.available &&
+    typeof activeAudit.exitReality.exit5kUsd === 'number' &&
+    Number.isFinite(activeAudit.exitReality.exit5kUsd)
+      ? Math.min(5000, Math.max(0, activeAudit.exitReality.exit5kUsd))
+      : null
   const rawExit5kSlip = activeAudit?.exitReality?.available
     ? (activeAudit.exitReality.exit5kSlippagePct ?? null)
     : null
@@ -845,9 +868,12 @@ export function ForecastScreen({
     typeof rawExit5kSlip === 'number' && Number.isFinite(rawExit5kSlip)
       ? Math.max(0, rawExit5kSlip)
       : null
-  const exit25k = activeAudit?.exitReality?.available
-    ? (activeAudit.exitReality.exit25kUsd ?? null)
-    : null
+  const exit25k =
+    activeAudit?.exitReality?.available &&
+    typeof activeAudit.exitReality.exit25kUsd === 'number' &&
+    Number.isFinite(activeAudit.exitReality.exit25kUsd)
+      ? Math.min(25000, Math.max(0, activeAudit.exitReality.exit25kUsd))
+      : null
   const rawExit25kSlip = activeAudit?.exitReality?.available
     ? (activeAudit.exitReality.exit25kSlippagePct ?? null)
     : null
@@ -863,7 +889,10 @@ export function ForecastScreen({
   )
   const estimatedCashOutUsd = useMemo(() => {
     if (selectedCostPct !== null) {
-      return Math.max(0, selectedPositionUsd * (1 - Math.max(0, selectedCostPct) / 100))
+      return Math.min(
+        selectedPositionUsd,
+        Math.max(0, selectedPositionUsd * (1 - Math.max(0, selectedCostPct) / 100)),
+      )
     }
     if (selectedPositionUsd === 1000 && exit1k !== null) {
       return Math.min(1000, Math.max(0, exit1k))
@@ -983,7 +1012,7 @@ export function ForecastScreen({
                 </Text>
                 {verification?.verified ? (
                   <View testID="forecast-sgt-badge" style={styles.sgtMiniBadge}>
-                    <Text style={styles.sgtMiniText}>SGT</Text>
+                    <Text style={styles.sgtMiniText}>Verified</Text>
                   </View>
                 ) : null}
               </GlassPill>
@@ -1226,7 +1255,7 @@ export function ForecastScreen({
                     {/* Clean 3-Slot Money Readout */}
                     <View testID="forecast-exit-levels-strip" style={styles.keyStatsRow}>
                       <View style={styles.keyStatCell}>
-                        <Text style={styles.keyStatLabel}>Chance of 5% dip (24h)</Text>
+                        <Text style={styles.keyStatLabel}>Chance of 5%+ dip (24h)</Text>
                         <Text style={styles.keyStatValue}>
                           {forecast.dropProb24hPct !== null
                             ? `${Math.round(forecast.dropProb24hPct)}%`
@@ -1234,7 +1263,7 @@ export function ForecastScreen({
                         </Text>
                         <Text style={styles.keyStatSub}>
                           {forecast.upsideProb24hPct !== null
-                            ? `${Math.round(forecast.upsideProb24hPct)}% chance of 5% rise`
+                            ? `${Math.round(forecast.upsideProb24hPct)}% chance of 5%+ rise`
                             : '48h history needed'}
                         </Text>
                       </View>
@@ -1864,12 +1893,12 @@ export function ForecastScreen({
                         {hasReliableTokenSample
                           ? `${Math.round(tokenHitRate)}% hit rate (${correctSignals}/${evaluatedSignals}) · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'}`
                           : forecast?.analogSummary
-                            ? `${analogSampleCount} similar setups · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'} (${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped)`
+                            ? `${analogSampleCount} similar setups · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'} (${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped 5%+)`
                             : `History building for ${formatTicker(symbol)}`}
                       </Text>
                       <Text testID="proof-analogs-subline" style={styles.marketSubLine}>
                         {hasReliableTokenSample
-                          ? `${analogDroppedCount ?? '--'}/${analogSampleCount} similar setups dropped`
+                          ? `${analogDroppedCount ?? '--'}/${analogSampleCount} similar setups dropped 5%+`
                           : evaluatedSignals > 0
                             ? `${correctSignals}/${evaluatedSignals} coin checks (5+ needed for hit rate)`
                             : `Based on ${analogSampleCount} historical setups`}
@@ -1880,19 +1909,19 @@ export function ForecastScreen({
                           <>
                             <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
                               <Text style={styles.horizonInlineItem}>
-                                {`4h Dip: ${forecast.dropProb4hPct !== null ? `${Math.round(forecast.dropProb4hPct)}%` : '--'}`}
+                                {`4h 5%+ Dip: ${forecast.dropProb4hPct !== null ? `${Math.round(forecast.dropProb4hPct)}%` : '--'}`}
                               </Text>
                               <Text style={styles.horizonInlineItem}>
-                                {`12h Dip: ${forecast.dropProb12hPct !== null ? `${Math.round(forecast.dropProb12hPct)}%` : '--'}`}
+                                {`12h 5%+ Dip: ${forecast.dropProb12hPct !== null ? `${Math.round(forecast.dropProb12hPct)}%` : '--'}`}
                               </Text>
                               <Text style={styles.horizonInlineItem}>
-                                {`24h Dip: ${forecast.dropProb24hPct !== null ? `${Math.round(forecast.dropProb24hPct)}%` : '--'}`}
+                                {`24h 5%+ Dip: ${forecast.dropProb24hPct !== null ? `${Math.round(forecast.dropProb24hPct)}%` : '--'}`}
                               </Text>
                             </View>
 
                             <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
                               <Text style={styles.horizonInlineItem}>
-                                {`24h Rise: ${forecast.upsideProb24hPct !== null ? `${Math.round(forecast.upsideProb24hPct)}%` : '--'}`}
+                                {`24h 5%+ Rise: ${forecast.upsideProb24hPct !== null ? `${Math.round(forecast.upsideProb24hPct)}%` : '--'}`}
                               </Text>
                               {tp2Usd !== null ? (
                                 <Text style={styles.horizonInlineItem}>
@@ -1923,42 +1952,58 @@ export function ForecastScreen({
 
                         {recentSignals.length > 0 ? (
                           <View style={styles.recentSignalsList}>
-                            {recentSignals.map((sig, idx) => (
-                              <View key={`${sig.timestamp}-${idx}`} style={styles.signalRow}>
-                                <Text style={styles.signalDate}>{formatSignalDate(sig.timestamp)}</Text>
-                                <Text style={styles.signalAction}>{getActionMeta(sig.action).label}</Text>
-                                <Text style={styles.signalOutcome}>
-                                  {formatPct(sig.outcome24hPct)}
-                                </Text>
-                                <View
-                                  style={[
-                                    styles.hitMissPill,
-                                    {
-                                      backgroundColor: sig.hit
-                                        ? SUNLIT_COLORS.safeBg
-                                        : SUNLIT_COLORS.dangerBg,
-                                    },
-                                  ]}
-                                >
-                                  <Text
+                            {recentSignals.map((sig, idx) => {
+                              const isHit = sig.frictionAdjustedHit ?? sig.hit
+                              return (
+                                <View key={`${sig.timestamp}-${idx}`} style={styles.signalRow}>
+                                  <Text style={styles.signalDate}>{formatSignalDate(sig.timestamp)}</Text>
+                                  <Text style={styles.signalAction}>{getActionMeta(sig.action).label}</Text>
+                                  <Text style={styles.signalOutcome}>
+                                    {formatPct(sig.outcome24hPct)}
+                                  </Text>
+                                  <View
                                     style={[
-                                      styles.hitMissText,
+                                      styles.hitMissPill,
                                       {
-                                        color: sig.hit
-                                          ? SUNLIT_COLORS.safeFg
-                                          : SUNLIT_COLORS.dangerFg,
+                                        backgroundColor: isHit
+                                          ? SUNLIT_COLORS.safeBg
+                                          : SUNLIT_COLORS.dangerBg,
                                       },
                                     ]}
                                   >
-                                    {sig.hit ? 'Right' : 'Missed'}
-                                  </Text>
+                                    <Text
+                                      style={[
+                                        styles.hitMissText,
+                                        {
+                                          color: isHit
+                                            ? SUNLIT_COLORS.safeFg
+                                            : SUNLIT_COLORS.dangerFg,
+                                        },
+                                      ]}
+                                    >
+                                      {isHit ? 'Right' : 'Missed'}
+                                    </Text>
+                                  </View>
                                 </View>
-                              </View>
-                            ))}
+                              )
+                            })}
                           </View>
                         ) : (
                           <Text style={styles.marketSubLine}>No graded checks yet.</Text>
                         )}
+                      </View>
+
+                      <View style={styles.sectionDivider} />
+                      <View style={styles.marketSection}>
+                        <SpringPressable
+                          testID="forecast-copy-blink-btn"
+                          accessibilityRole="button"
+                          onPress={handleCopySolanaBlink}
+                          style={styles.copyBlinkBtn}
+                        >
+                          <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
+                          <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
+                        </SpringPressable>
                       </View>
                     </View>
                   </View>
@@ -2069,7 +2114,7 @@ export function ForecastScreen({
           visible={radarSheetOpen}
           onClose={() => setRadarSheetOpen(false)}
           title="Solana Markets"
-          subtitle="Active pools via CoinGecko"
+          subtitle="Popular Solana coins"
           testID="forecast-radar-sheet"
         >
           <ScrollView
@@ -2092,7 +2137,7 @@ export function ForecastScreen({
                   <View style={{ flex: 1, gap: 2 }}>
                     <Text style={styles.radarSymbol}>{formatTicker(item.symbol)}</Text>
                     <Text style={styles.radarMeta} numberOfLines={1}>
-                      {`${item.name} · Liq ${formatCompactUsd(item.liquidityUsd)}`}
+                      {`${item.name} · Depth ${formatCompactUsd(item.liquidityUsd)}`}
                     </Text>
                   </View>
                   <View style={{ alignItems: 'flex-end', gap: 2 }}>
@@ -2134,6 +2179,7 @@ export function ForecastScreen({
             decimals={activeAudit.token?.decimals ?? null}
             priceUsd={spotPrice}
             suggestedTargetUsd={effectiveTargetPrice}
+            initialPositionUsd={selectedPositionUsd}
             onClose={() => setGuardSheetOpen(false)}
           />
         ) : null}
@@ -2959,6 +3005,23 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     color: SUNLIT_COLORS.textMuted,
+  },
+  copyBlinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 36,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+    paddingHorizontal: 12,
+  },
+  copyBlinkText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
   },
   flowBadgesRow: {
     flexDirection: 'row',

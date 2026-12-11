@@ -297,7 +297,7 @@ export function rankPortfolioExitTriage(
     const estimatedNetExitUsd =
       estimatedSlippagePct !== null
         ? Math.min(valueUsd, round2(Math.max(0, valueUsd * (1 - estimatedSlippagePct / 100))))
-        : valueUsd;
+        : 0;
 
     const classified = classifyHolding(
       holding,
@@ -354,9 +354,14 @@ export function rankPortfolioExitTriage(
       0,
     ),
   );
+  const quotedItems = items.filter((item) => item.estimatedSlippagePct !== null);
+  const unquotedItems = items.filter((item) => item.estimatedSlippagePct === null);
+  const quotedValueUsd = round2(quotedItems.reduce((acc, item) => acc + item.valueUsd, 0));
+  const unquotedCount = unquotedItems.length;
+  const unquotedValueUsd = round2(unquotedItems.reduce((acc, item) => acc + item.valueUsd, 0));
   const estimatedTotalNetExitUsd = Math.min(
-    totalValueUsd,
-    round2(items.reduce((acc, item) => acc + item.estimatedNetExitUsd, 0)),
+    quotedValueUsd,
+    round2(quotedItems.reduce((acc, item) => acc + item.estimatedNetExitUsd, 0)),
   );
   const urgentCount = items.filter((item) => item.triageBucket === 'EXIT_NOW').length;
   const trimCount = items.filter((item) => item.triageBucket === 'TRIM_PROFIT').length;
@@ -380,6 +385,8 @@ export function rankPortfolioExitTriage(
     totalValueUsd,
     atRiskValueUsd,
     estimatedTotalNetExitUsd,
+    unquotedCount,
+    unquotedValueUsd,
     urgentCount,
     headline,
     evaluatedAt,

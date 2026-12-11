@@ -388,6 +388,8 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(body1.totalValueUsd).toBe(2500);
       expect(body1.atRiskValueUsd).toBe(1500); // WIF ($1000) + POPCAT ($500)
       expect(body1.urgentCount).toBe(2);
+      expect(body1.unquotedCount).toBe(0);
+      expect(body1.unquotedValueUsd).toBe(0);
       expect(body1.estimatedTotalNetExitUsd).toBeLessThan(body1.totalValueUsd);
       expect(body1.headline).toContain('WIF');
 
@@ -484,6 +486,9 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(degradedRay).toBeDefined();
       expect(degradedRay?.auditAvailable).toBe(false);
       expect(degradedRay?.urgency).toBe('WATCH_RISK');
+      expect(degradedRay?.estimatedNetExitUsd).toBe(0);
+      expect(body.unquotedCount).toBe(1);
+      expect(body.unquotedValueUsd).toBe(150);
       expect(body.holdings[0].mint).toBe(MINT_WIF);
       expect(body.holdings[0].urgency).toBe('EXIT_NOW');
     });
@@ -578,8 +583,59 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       const wif = body.holdings.find((h) => h.mint === MINT_WIF);
       expect(pop?.auditAvailable).toBe(false);
       expect(pop?.urgency).toBe('WATCH_RISK');
+      expect(pop?.estimatedNetExitUsd).toBe(0);
       expect(wif?.auditAvailable).toBe(true);
+      expect(body.unquotedCount).toBe(1);
+      expect(body.unquotedValueUsd).toBe(250);
       expect(body.warnings.some((w) => w.includes('AUDIT_PARTIAL_FAILURE (POPCAT)') && w.includes('timed out'))).toBe(true);
+    });
+
+    it('sets estimatedNetExitUsd=0 and tracks unquotedCount/unquotedValueUsd when exitReality.available is false', async () => {
+      const app = createApp({
+        triageOpts: {
+          getWalletShieldFn: async (addr) =>
+            buildShieldResponse(addr, [
+              { mint: MINT_WIF, symbol: 'WIF', name: 'dogwifhat', amount: 100, priceUsd: 2.0, valueUsd: 200 },
+              { mint: MINT_POP, symbol: 'POPCAT', name: 'Popcat', amount: 300, priceUsd: 1.0, valueUsd: 300 },
+            ]),
+          getTokenAuditFn: async (mint) => {
+            if (mint === MINT_WIF) {
+              return buildStubAudit(mint, 'WIF', {
+                priceUsd: 2.0,
+                action: 'HOLD',
+                exit1kSlippagePct: 2.0,
+              });
+            }
+            const unroutable = buildStubAudit(mint, 'POPCAT', {
+              priceUsd: 1.0,
+              action: 'SCALE_OUT',
+            });
+            unroutable.exitReality = {
+              available: false,
+              tradeSizeUsd: 1000,
+              exit1kUsd: null,
+              exitSlippagePct: null,
+              exitLossUsd: null,
+              priceImpactPct: null,
+              unavailableReason: 'NO_JUPITER_EXIT_ROUTE',
+            };
+            return unroutable;
+          },
+        },
+      });
+
+      const res = await app.request(`http://localhost/api/wallet/${WALLET_A}/triage`, {}, {});
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as WalletTriageResponse;
+
+      expect(body.totalValueUsd).toBe(500);
+      expect(body.estimatedTotalNetExitUsd).toBe(196);
+      expect(body.unquotedCount).toBe(1);
+      expect(body.unquotedValueUsd).toBe(300);
+
+      const pop = body.holdings.find((h) => h.mint === MINT_POP);
+      expect(pop?.exitSlippagePct).toBeNull();
+      expect(pop?.estimatedNetExitUsd).toBe(0);
     });
   });
 

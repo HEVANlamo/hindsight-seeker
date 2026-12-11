@@ -7,6 +7,7 @@ import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from './components/PortfolioTriageSection';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
+import { isValidSolanaMint } from './lib/exitSignal';
 import { FEATURED_SOLANA_COINS } from './lib/tokens';
 
 function normalizeRoute(pathname: string): '/' | '/privacy' | '/terms' {
@@ -16,11 +17,22 @@ function normalizeRoute(pathname: string): '/' | '/privacy' | '/terms' {
   return '/';
 }
 
+function readMintFromSearch(search: string): string | null {
+  if (!search) return null;
+  const raw = new URLSearchParams(search).get('mint')?.trim() ?? '';
+  return isValidSolanaMint(raw) ? raw : null;
+}
+
 export function App() {
   const [route, setRoute] = useState<'/' | '/privacy' | '/terms'>(() =>
     normalizeRoute(typeof window !== 'undefined' ? window.location.pathname : '/'),
   );
-  const [selectedMint, setSelectedMint] = useState<string>(FEATURED_SOLANA_COINS[0].mint);
+  const [selectedMint, setSelectedMint] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return readMintFromSearch(window.location.search) ?? FEATURED_SOLANA_COINS[0].mint;
+    }
+    return FEATURED_SOLANA_COINS[0].mint;
+  });
   const [inspectedPositionUsd, setInspectedPositionUsd] = useState<number | null>(null);
   const [navNonce, setNavNonce] = useState(0);
   const pendingHashRef = useRef<string | null>(
@@ -30,7 +42,13 @@ export function App() {
   useEffect(() => {
     const handlePopState = () => {
       pendingHashRef.current = window.location.hash || null;
-      setRoute(normalizeRoute(window.location.pathname));
+      const nextRoute = normalizeRoute(window.location.pathname);
+      setRoute(nextRoute);
+      if (nextRoute === '/') {
+        const mintFromUrl = readMintFromSearch(window.location.search);
+        setSelectedMint(mintFromUrl ?? FEATURED_SOLANA_COINS[0].mint);
+        setInspectedPositionUsd(null);
+      }
       setNavNonce((n) => n + 1);
     };
     window.addEventListener('popstate', handlePopState);
@@ -72,10 +90,28 @@ export function App() {
     }
   }, []);
 
-  const handleHeroSelectMint = useCallback((mint: string) => {
-    setSelectedMint(mint);
-    setInspectedPositionUsd(null);
+  const syncMintUrl = useCallback((mint: string) => {
+    if (
+      typeof window === 'undefined' ||
+      !window.history?.replaceState ||
+      normalizeRoute(window.location.pathname) !== '/' ||
+      !isValidSolanaMint(mint)
+    ) {
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set('mint', mint);
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
   }, []);
+
+  const handleHeroSelectMint = useCallback(
+    (mint: string) => {
+      setSelectedMint(mint);
+      setInspectedPositionUsd(null);
+      syncMintUrl(mint);
+    },
+    [syncMintUrl],
+  );
 
   const handleWalletSelectMint = useCallback(
     (mint: string, holdingUsd?: number | null) => {
@@ -85,18 +121,20 @@ export function App() {
           ? holdingUsd
           : null,
       );
+      syncMintUrl(mint);
       scrollToHero();
     },
-    [scrollToHero],
+    [scrollToHero, syncMintUrl],
   );
 
   const handleTrackRecordSelectMint = useCallback(
     (mint: string) => {
       setSelectedMint(mint);
       setInspectedPositionUsd(null);
+      syncMintUrl(mint);
       scrollToHero();
     },
-    [scrollToHero],
+    [scrollToHero, syncMintUrl],
   );
 
   return (

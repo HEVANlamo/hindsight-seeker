@@ -57,6 +57,7 @@ import {
   buildRiskAttestationMemoText,
   confirmSignature,
   executeMainnetSafeSwap,
+  QuoteWorsenedError,
   sendDevnetRiskAttestationMemo,
   verifyAndSimulateTransactionBytes,
 } from './solanaTx'
@@ -327,6 +328,68 @@ describe('apiClient', () => {
       s.extraCheck?.(apiErr)
     }
   })
+
+  it('threads AbortSignal through checkTradeGuard, distinguishes caller cancel from timeout, and cleans up listeners', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const fetchSpy = vi.fn()
+    const client = createApiClient({
+      baseUrl: 'https://example.workers.dev',
+      fetchFn: fetchSpy as never,
+    })
+
+    await expect(
+      client.checkTradeGuard(
+        {
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          amountAtomic: '1000000',
+        },
+        { signal: preAborted.signal },
+      ),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      kind: 'OFFLINE',
+      code: 'REQUEST_CANCELLED',
+    })
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    const inFlightController = new AbortController()
+    const removeListenerSpy = vi.spyOn(inFlightController.signal, 'removeEventListener')
+    const clientAbortable = createApiClient({
+      baseUrl: 'https://example.workers.dev',
+      timeoutMs: 10_000,
+      fetchFn: ((_url: unknown, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              const abortErr = new Error('The operation was aborted')
+              abortErr.name = 'AbortError'
+              reject(abortErr)
+            },
+            { once: true },
+          )
+        })) as never,
+    })
+
+    const promise = clientAbortable.checkTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '1000000',
+      },
+      { signal: inFlightController.signal },
+    )
+    inFlightController.abort()
+
+    await expect(promise).rejects.toMatchObject({
+      name: 'ApiError',
+      kind: 'OFFLINE',
+      code: 'REQUEST_CANCELLED',
+    })
+    expect(removeListenerSpy).toHaveBeenCalledWith('abort', expect.any(Function))
+  })
 })
 
 describe('shareIntent', () => {
@@ -426,7 +489,12 @@ function buildDummyCompiledTxBytes(feePayer: string = SAMPLE_MINTS.SOL): Uint8Ar
       ),
     (msg) =>
       appendTransactionMessageInstructions(
-        [getAddMemoInstruction({ memo: 'Hindsight|test' })],
+        [
+          getAddMemoInstruction(
+            { memo: 'Hindsight|test' },
+            { programAddress: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr' as Address },
+          ),
+        ],
         msg,
       ),
     compileTransaction,
@@ -1354,6 +1422,236 @@ describe('solanaTx', () => {
       }),
     ).rejects.toThrow(/Transaction simulation failed/i)
     expect(signAndSend).not.toHaveBeenCalled()
+  })
+
+  it('verifyAndSimulateTransactionBytes enforces top-level program allowlist on decoded v0 & legacy fixtures and blocks unknown/malformed/permission-changing instructions', async () => {
+    const buildTxWithInstructions = (
+      version: 'legacy' | 0,
+      ixs: { programAddress: Address; data?: Uint8Array }[],
+      feePayer: string = SAMPLE_MINTS.SOL,
+    ): Uint8Array => {
+      const compiled = pipe(
+        createTransactionMessage({ version }),
+        (msg) => setTransactionMessageFeePayer(feePayer as Address, msg),
+        (msg) =>
+          setTransactionMessageLifetimeUsingBlockhash(
+            {
+              blockhash: '11111111111111111111111111111111' as never,
+              lastValidBlockHeight: 500n,
+            },
+            msg,
+          ),
+        (msg) => appendTransactionMessageInstructions(ixs as never, msg),
+        compileTransaction,
+      )
+      return new Uint8Array(getTransactionEncoder().encode(compiled))
+    }
+
+    const simOk = vi.fn(() => ({ send: async () => ({ value: { err: null } }) }))
+
+    // 1. v0 Jupiter v6 Swap fixture passes (ComputeBudget + JUP6 + ATA + SPL Token Transfer opcode 3)
+    const v0JupSwapTx = buildTxWithInstructions(0, [
+      {
+        programAddress: 'ComputeBudget111111111111111111111111111111' as Address,
+        data: new Uint8Array([2, 0, 1, 0, 0]),
+      },
+      {
+        programAddress: 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL' as Address,
+        data: new Uint8Array([0]),
+      },
+      {
+        programAddress: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4' as Address,
+        data: new Uint8Array([229, 23, 203, 151, 122, 227, 173, 42]),
+      },
+      {
+        programAddress: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' as Address,
+        data: new Uint8Array([3, 1, 0, 0, 0, 0, 0, 0, 0]), // Transfer (opcode 3)
+      },
+    ])
+    await verifyAndSimulateTransactionBytes({
+      txBytes: v0JupSwapTx,
+      expectedFeePayer: SAMPLE_MINTS.SOL,
+      rpc: { simulateTransaction: simOk } as never,
+    })
+    expect(simOk).toHaveBeenCalledTimes(1)
+
+    // 2. Legacy Jupiter Trigger fixture passes (ComputeBudget + j1o2 + SystemProgram)
+    const legacyTriggerTx = buildTxWithInstructions('legacy', [
+      {
+        programAddress: 'ComputeBudget111111111111111111111111111111' as Address,
+        data: new Uint8Array([3, 1, 0, 0, 0]),
+      },
+      {
+        programAddress: '11111111111111111111111111111111' as Address,
+        data: new Uint8Array([2, 0, 0, 0]),
+      },
+      {
+        programAddress: 'j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X' as Address,
+        data: new Uint8Array([42, 1, 2, 3]),
+      },
+    ])
+    await verifyAndSimulateTransactionBytes({
+      txBytes: legacyTriggerTx,
+      expectedFeePayer: SAMPLE_MINTS.SOL,
+      rpc: { simulateTransaction: simOk } as never,
+    })
+    expect(simOk).toHaveBeenCalledTimes(2)
+
+    // 3. Rejects out-of-bounds programAddressIndex before simulation
+    simOk.mockClear()
+    const singleIxV0 = buildTxWithInstructions(0, [
+      {
+        programAddress: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4' as Address,
+        data: new Uint8Array([1, 2, 3]),
+      },
+    ])
+    const patchedOob = new Uint8Array(singleIxV0)
+    // Offset in compiled v0 tx: 65 (sig) + 1 (0x80) + 3 (header) + 1 (acct len) + 64 (2 accts) + 32 (blockhash) + 1 (ix len) = 167
+    patchedOob[167] = 9
+    await expect(
+      verifyAndSimulateTransactionBytes({
+        txBytes: patchedOob,
+        expectedFeePayer: SAMPLE_MINTS.SOL,
+        rpc: { simulateTransaction: simOk } as never,
+      }),
+    ).rejects.toThrow(/invalid program reference/i)
+    expect(simOk).not.toHaveBeenCalled()
+
+    // 4. Rejects unknown top-level program ID before simulation
+    const unknownProgramTx = buildTxWithInstructions(0, [
+      {
+        programAddress: SAMPLE_MINTS.BONK as Address,
+        data: new Uint8Array([1, 2, 3]),
+      },
+    ])
+    await expect(
+      verifyAndSimulateTransactionBytes({
+        txBytes: unknownProgramTx,
+        expectedFeePayer: SAMPLE_MINTS.SOL,
+        rpc: { simulateTransaction: simOk } as never,
+      }),
+    ).rejects.toThrow(/unexpected program/i)
+    expect(simOk).not.toHaveBeenCalled()
+
+    // 5. Rejects top-level SPL Token / Token-2022 Approve (4), SetAuthority (6), ApproveChecked (13)
+    for (const [tokenProgram, opcode] of [
+      ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', 4],
+      ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', 6],
+      ['TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', 13],
+    ] as const) {
+      const dangerousTx = buildTxWithInstructions(0, [
+        {
+          programAddress: tokenProgram as Address,
+          data: new Uint8Array([opcode, 1, 2, 3]),
+        },
+      ])
+      await expect(
+        verifyAndSimulateTransactionBytes({
+          txBytes: dangerousTx,
+          expectedFeePayer: SAMPLE_MINTS.SOL,
+          rpc: { simulateTransaction: simOk } as never,
+        }),
+      ).rejects.toThrow(/unexpected token permission change/i)
+      expect(simOk).not.toHaveBeenCalled()
+    }
+  })
+
+  it('executeMainnetSafeSwap pins reviewed minOutAmountAtomic and aborts before signing if fresh quote worsens', async () => {
+    const sig = '3'.repeat(88)
+    const txBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.SOL)
+    const validTxB64 = Buffer.from(txBytes).toString('base64')
+    const makeGuard = (minOutAtomic: string) => ({
+      available: true,
+      allowed: true,
+      severity: 'SAFE' as const,
+      deviationBps: 12,
+      thresholdBps: 300 as const,
+      priceImpactPct: 0.2,
+      coingeckoPriceUsd: 1.5,
+      jupiterImpliedPriceUsd: 1.501,
+      quote: { outAmount: minOutAtomic, otherAmountThreshold: minOutAtomic },
+      reasons: [],
+      checkedAt: new Date().toISOString(),
+    })
+
+    const signAndSend = vi.fn(async () => sig)
+    const rpc = {
+      simulateTransaction: vi.fn(() => ({ send: async () => ({ value: { err: null } }) })),
+      getLatestBlockhash: vi.fn(() => ({
+        send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 900n } }),
+      })),
+      getSignatureStatuses: vi.fn(() => ({
+        send: async () => ({ value: [{ err: null, confirmationStatus: 'confirmed' }] }),
+      })),
+      getBlockHeight: vi.fn(() => ({ send: async () => 850n })),
+    }
+
+    // 1. Fresh quote worsens on checkTradeGuard -> aborts before buildTradeSwap & sign
+    const worsenedGuard = makeGuard('140000000')
+    const buildTradeSwapMock = vi.fn()
+    await expect(
+      executeMainnetSafeSwap({
+        userPublicKey: SAMPLE_MINTS.SOL,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '100000000',
+        pinnedMinOutAmountAtomic: '145000000',
+        signAndSendTransactionBytes: signAndSend,
+        api: {
+          checkTradeGuard: vi.fn(async () => worsenedGuard),
+          buildTradeSwap: buildTradeSwapMock,
+        } as never,
+        rpc: rpc as never,
+        pollIntervalMs: 1,
+      }),
+    ).rejects.toBeInstanceOf(QuoteWorsenedError)
+    expect(buildTradeSwapMock).not.toHaveBeenCalled()
+    expect(signAndSend).not.toHaveBeenCalled()
+
+    // 2. Fresh quote worsens on buildTradeSwap -> aborts before sign
+    await expect(
+      executeMainnetSafeSwap({
+        userPublicKey: SAMPLE_MINTS.SOL,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '100000000',
+        pinnedMinOutAmountAtomic: '145000000',
+        signAndSendTransactionBytes: signAndSend,
+        api: {
+          checkTradeGuard: vi.fn(async () => makeGuard('146000000')),
+          buildTradeSwap: vi.fn(async () => ({
+            swapTransactionBase64: validTxB64,
+            lastValidBlockHeight: 900,
+            guard: makeGuard('142000000'),
+          })),
+        } as never,
+        rpc: rpc as never,
+        pollIntervalMs: 1,
+      }),
+    ).rejects.toBeInstanceOf(QuoteWorsenedError)
+    expect(signAndSend).not.toHaveBeenCalled()
+
+    // 3. Equal or improved quote proceeds normally
+    const okRes = await executeMainnetSafeSwap({
+      userPublicKey: SAMPLE_MINTS.SOL,
+      inputMint: SAMPLE_MINTS.JUP,
+      outputMint: SAMPLE_MINTS.USDC,
+      amountAtomic: '100000000',
+      pinnedMinOutAmountAtomic: '145000000',
+      signAndSendTransactionBytes: signAndSend,
+      api: {
+        checkTradeGuard: vi.fn(async () => makeGuard('145000000')),
+        buildTradeSwap: vi.fn(async () => ({
+          swapTransactionBase64: validTxB64,
+          lastValidBlockHeight: 900,
+          guard: makeGuard('145500000'),
+        })),
+      } as never,
+      rpc: rpc as never,
+      pollIntervalMs: 1,
+    })
+    expect(okRes.signature).toBe(sig)
+    expect(signAndSend).toHaveBeenCalledTimes(1)
   })
 
   it('createAndSignTriggerOrder and cancelAndSignTriggerOrder enforce pre-sign verification, simulation, and bounded confirmSignature', async () => {

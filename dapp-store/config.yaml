@@ -38,59 +38,62 @@ release:
   catalog:
     en-US:
       name: Hindsight
-      short_description: Profit-first Solana exit timing, portfolio radar, house-money ladders & Auto-TP limits.
+      short_description: Profit-first Solana exit timing, wallet triage, house-money ladders & Auto-Sell orders.
       long_description: |
         Hindsight helps Solana traders protect profits in 2 seconds on Seeker:
-        open any token to see a single clear call (Sell, Trim, Hold, or Wait),
-        your Target and Stop zones, and real net exit cash after Jupiter
-        slippage — with deeper model checks and analytics neatly tucked away
-        until you tap to inspect them.
+        open any token to see a single clear verdict (Sell now, Take profit,
+        Sell some, Hold, or Wait), your Sell target and Safety floor zones, and
+        real net cash after Jupiter slippage — with deeper model checks and
+        safety details tucked away until you tap to inspect them.
 
         Key Features:
-        - Portfolio Exit Radar: Scan any Solana wallet or .skr domain to rank
-          real holdings (>= $5, dust filtered) into EXIT_NOW, TRIM_PROFIT,
-          WATCH_RISK, and HOLD buckets with net exit USD after Jupiter slippage.
-        - House-Money Exit Ladder & Slippage Clip-Splitter: Calculate exact
+        - Wallet Triage: Scan your Solana wallet holdings (>= $5, dust
+          filtered) to see which positions need action first and net exit USD
+          after Jupiter slippage, with honest "No live exit route" notices when
+          no route exists.
+        - House-Money Exit Ladder & Clip-Splitter: Calculate exact
           initials-out sizing to recover cost basis and split exits across
-          Jupiter $1k, $5k, and $25k Est. Receive quotes to avoid slippage
-          cliffs.
-        - Forecast & Safety Checks (Tab 1): Clear Sell, Trim, Hold, or Wait
-          signal backed by calibrated 4h, 12h, and 24h drop risk and 24h
-          upside odds, interactive Target (green) and Stop (red) zones,
+          Jupiter $1k, $5k, and $25k quotes to avoid slippage cliffs.
+        - Check & Safety Breakdown (Tab 1): Clear Sell now, Take profit, Sell
+          some, Hold, or Wait signal backed by calibrated 4h, 12h, and 24h 5%+
+          dip/rise odds, conservative 50-bps friction-adjusted historical
+          proof, interactive Sell target (green) and Safety floor (red) zones,
           Entry presets (-20%, Even, +50%, 2x, custom), RugCheck LP and
           mint/freeze checks, CoinGecko Pro Top-10 holder concentration, and
-          5m vs. 1h DexScreener order flow.
-        - Sleep-Safe Auto-TP Limit Orders & Mainnet Sell: Execute guarded
-          Mainnet swaps (Token -> USDC or Token -> SOL at 25%, 50%, or 100%)
-          or sign non-custodial Jupiter Trigger Auto-TP limit orders with
-          Seed Vault / MWA and cancel anytime.
-        - Solana Actions / Blinks: Share or open 1-click guarded sell Blinks
-          backed by /actions.json and /api/actions/sell/:mint.
-        - Track Record (Tab 2): Public SHA-256 forecast ledger auto-graded
-          every 5 minutes against live CoinGecko spot prices (HIT / MISS /
-          Tracking), with optional Solana Memo on-chain receipts.
-        - Proactive Model-Risk Push Alerts & Home Widget (Tab 3): Background
-          4h/24h drop risk spike alerts and TP/SL price triggers (Expo Push)
-          synced with the Seeker home-screen widget.
+          5m vs. 1h order flow.
+        - Auto-Sell Limit Orders & Guarded Sell: Execute immediate Mainnet
+          swaps (Token -> Dollars (USDC) or Token -> SOL at 25%, 50%, or 100%)
+          with quote pinning and transaction verification, or sign non-custodial
+          Jupiter Trigger Auto-Sell limit orders that hold your coins in the
+          order until filled or cancelled anytime.
+        - Share Links & Solana Actions: Share readable web links (?mint=)
+          or copy 1-click Solana Blinks from More Details.
+        - Track Record (Tab 2): Public SHA-256 forecast ledger checked every
+          5 minutes against real CoinGecko prices, with an optional Lock Memo
+          action inside the Verify receipt drawer to attach an on-chain Solana
+          Memo directly to that entry.
+        - Price & Dip Alerts + Home Widget (Tab 3): Price, 24h 5%+ Dip, and
+          4h 5%+ Dip push notifications (free limit of 3 alerts) synced with
+          the Seeker home-screen widget.
         - Seeker Native: Seeker Connect & Mobile Wallet Adapter, Ed25519 SIWS +
-          Seeker Genesis Token (SGT) and .skr domain resolution, plus Android
-          Share Intent from any Solana token link or QR code.
+          Seeker Genesis Token verification, plus Android Share Intent from
+          any Solana token link or QR code.
 
         Data powered by CoinGecko & GeckoTerminal.
       new_in_version: |
         Hindsight v5.0.0 streamlines the primary screen to a 2-second
-        profit-first view with progressive disclosure for deep checks, adds
-        dust-free Portfolio Exit Radar for wallets and .skr domains, a
-        House-Money Exit Ladder with Jupiter slippage clip-splitting,
-        non-custodial Jupiter Trigger Auto-TP limit orders, proactive 4h/24h
-        model-risk push alerts, and Solana Actions / Blinks (/actions.json),
-        alongside calibrated Target/Stop zones, a 5-minute auto-graded SHA-256
-        Track Record, and the Seeker home-screen widget.
+        profit-first view with plain verdicts (Sell now, Take profit, Sell
+        some, Hold, Wait), adds dust-free wallet triage with "No live exit
+        route" honesty, a House-Money Exit Ladder with Jupiter clip-splitting,
+        non-custodial Jupiter Trigger Auto-Sell orders, quote pinning and
+        top-level transaction verification, Price / 24h 5%+ Dip / 4h 5%+ Dip
+        push alerts, shareable ?mint= links, a 5-minute SHA-256 Track Record
+        with non-duplicating on-chain memo receipts, and the Seeker home
+        widget.
       saga_features: >-
-        Seeker Connect, Mobile Wallet Adapter, Seed Vault Auto-TP Trigger
-        Orders, Seeker Genesis Token (SGT) SIWS verification, .skr domain
-        resolution, Solana Actions / Blinks, Android Share Intent, Android Home
-        Widget
+        Seeker Connect, Mobile Wallet Adapter, Seed Vault Auto-Sell Trigger
+        Orders, Seeker Genesis Token SIWS verification, Solana Actions /
+        Blinks, Android Share Intent, Android Home Widget
   android_details:
     android_package: com.tapcheck.app
     min_sdk: 24
@@ -112,21 +115,22 @@ license:
 solana_mobile_dapp_publisher_portal:
   google_store_package: ""
   testing_instructions: |
-    1. Launch Hindsight to Tab 1 (Forecast) to inspect the calm 2-second exit
-       signal, Target/Stop chart, Entry presets (-20%, Even, +50%, 2x), and
-       expandable deep checks (House-Money Exit Ladder, Jupiter $1k/$5k/$25k
-       Est. Receive, RugCheck + CoinGecko Pro holders, Top-100 historical
-       analogs, and 5m/1h flow).
-    2. Open the top-right Wallet & Seeker sheet to connect MWA / Seeker Connect
-       (or scan a wallet / .skr domain) and run dust-free Portfolio Exit Radar
-       rankings (EXIT_NOW, TRIM_PROFIT, WATCH_RISK, HOLD).
+    1. Launch Hindsight to Tab 1 (Check) to inspect the 2-second exit verdict
+       (Sell now / Take profit / Sell some / Hold / Wait), Sell target / Safety
+       floor chart, Entry presets (-20%, Even, +50%, 2x), 50-bps historical
+       proof, and expandable More Details (House-Money Exit Ladder, Jupiter
+       $1k/$5k/$25k net receive, RugCheck + CoinGecko Pro holders, Top-100
+       historical analogs, Copy Solana Blink, and 5m/1h flow).
+    2. Open the top-right Wallet sheet to connect MWA / Seeker Connect (or
+       paste a wallet address) and run dust-free wallet triage.
     3. Switch quick tokens (SOL, JUP, WIF, BONK), tap "+ Add" (search or QR
        scan), or share a Solana token URL via Android Share Intent to open
-       Forecast directly for that mint.
-    4. Tap Sell to inspect Token -> USDC/SOL quotes (25%/50%/100% sizing), switch
-       to Jupiter Limit to create or cancel a non-custodial Auto-TP limit
-       order, or run the 0-SOL Devnet test.
+       Tab 1 directly for that mint.
+    4. Tap Sell to inspect Token -> Dollars (USDC) / SOL quotes (25%/50%/100%
+       sizing) with quote pinning, switch to Auto-Sell (Jupiter Trigger) to
+       create or cancel a non-custodial limit order, or run the 0-SOL Devnet
+       test.
     5. Swipe to Tab 2 (Track Record) to inspect live SHA-256 receipts, filter
-       All/Graded/Pending, and tap "Verify On-Chain". Swipe to Tab 3 (Alerts)
-       to create a 4h/24h model-risk spike or TP/SL push alert and confirm the
-       Hindsight Home Widget updates with the target.
+       All/Graded/Pending, and open "Verify receipt" to inspect 3/3 Agree and
+       tap "Lock Memo". Swipe to Tab 3 (Alerts) to create a Price, 24h 5%+ Dip,
+       or 4h 5%+ Dip push alert and confirm the Hindsight Home Widget updates.

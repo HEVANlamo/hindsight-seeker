@@ -668,15 +668,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
 
     expect(await screen.findByTestId('watch-rule-rule-1')).toBeTruthy()
 
-    // Inline Test pill triggers local [Test] push & Trade Guard opens sheet
-    await fireEvent.press(screen.getByTestId('watch-test-push-rule-1'))
-    await waitFor(() => expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledOnce())
-    expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: '[Test] $JUP Alert',
-        body: expect.stringContaining('Test preview · Fires when $JUP rises above'),
-      }),
-    )
+    // Test Push clutter removed; Trade Guard opens sheet
+    expect(screen.queryByTestId('watch-test-push-rule-1')).toBeNull()
 
     await fireEvent.press(screen.getByTestId('watch-guard-rule-1'))
     expect(await screen.findByTestId('pretrade-guard-sheet')).toBeTruthy()

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AlertMetricSchema,
   ExitLadderPlanSchema,
+  PortfolioTriageResponseSchema,
   PredictionLedgerEntrySchema,
   RecordPredictionRequestSchema,
   SAMPLE_MINTS,
@@ -100,7 +101,8 @@ describe('interpolateExitSlippagePct & resolveLiquidityCliffRatio', () => {
   it('matches exact $1k/$5k/$25k tiers and interpolates monotonically between them', () => {
     const exitReality = makeExitReality();
     expect(interpolateExitSlippagePct(0, exitReality)).toBe(0);
-    expect(interpolateExitSlippagePct(500, exitReality)).toBeCloseTo(0.4, 2);
+    expect(interpolateExitSlippagePct(100, exitReality)).toBe(0.3);
+    expect(interpolateExitSlippagePct(500, exitReality)).toBeCloseTo(0.53, 2);
     expect(interpolateExitSlippagePct(1000, exitReality)).toBe(0.8);
     expect(interpolateExitSlippagePct(3000, exitReality)).toBe(2.15);
     expect(interpolateExitSlippagePct(5000, exitReality)).toBe(3.5);
@@ -129,6 +131,14 @@ describe('interpolateExitSlippagePct & resolveLiquidityCliffRatio', () => {
     expect(at25k).not.toBeNull();
     expect(at5k!).toBeGreaterThan(2.0);
     expect(at25k!).toBeGreaterThan(at5k!);
+
+    // Sub-$1k AMM LP fee floor caps at min(s1k, 0.25%) and preserves 0% when s1k=0
+    const shallowFee = makeExitReality({ exit1kSlippagePct: 0.15, exitSlippagePct: 0.15 });
+    expect(interpolateExitSlippagePct(100, shallowFee)).toBe(0.15);
+    expect(interpolateExitSlippagePct(500, shallowFee)).toBe(0.15);
+    const zeroFee = makeExitReality({ exit1kSlippagePct: 0, exitSlippagePct: 0 });
+    expect(interpolateExitSlippagePct(100, zeroFee)).toBe(0);
+    expect(interpolateExitSlippagePct(500, zeroFee)).toBe(0);
   });
 });
 
@@ -760,41 +770,58 @@ describe('computeExitLadderPlan', () => {
     expect(buildPredictionReceiptHash(hashInput)).toBe(sha256Hex(expectedCanonical));
     expect(buildPredictionReceiptHash(hashInput)).toBe(buildPredictionReceiptHash({ ...hashInput }));
 
-    // Backward-compatible memoCluster schema support
-    expect(
-      RecordPredictionRequestSchema.parse({
-        mint: SAMPLE_MINTS.JUP,
-        entryPriceUsd: 1.0,
-        action: 'HOLD',
-        dropProb4hPct: 20,
-        dropProb24hPct: 30,
-        upsideProb24hPct: 60,
-        agreementCount: 3,
-        convictionTier: 'MEDIUM',
-        memoCluster: 'devnet',
-      }).memoCluster,
-    ).toBe('devnet');
-    expect(
-      PredictionLedgerEntrySchema.parse({
-        id: 'pred-1',
-        mint: SAMPLE_MINTS.JUP,
-        symbol: 'JUP',
-        lockedAt: '2026-12-10T12:00:00.000Z',
-        entryPriceUsd: 1.0,
-        action: 'HOLD',
-        dropProb4hPct: 20,
-        dropProb24hPct: 30,
-        upsideProb24hPct: 60,
-        agreementCount: 3,
-        convictionTier: 'MEDIUM',
-        tp1Usd: 1.1,
-        slUsd: 0.9,
-        receiptSha256: 'a'.repeat(64),
-        memoCluster: 'mainnet-beta',
-        status: 'LOCKED',
-        grade4h: null,
-        grade24h: null,
-      }).memoCluster,
-    ).toBe('mainnet-beta');
+    // Backward-compatible memoCluster, entryId, safetyCapApplied, and unquoted triage schema support
+    const recParsed = RecordPredictionRequestSchema.parse({
+      entryId: 'pred-existing-1',
+      mint: SAMPLE_MINTS.JUP,
+      entryPriceUsd: 1.0,
+      action: 'HOLD',
+      dropProb4hPct: 20,
+      dropProb24hPct: 30,
+      upsideProb24hPct: 60,
+      agreementCount: 3,
+      convictionTier: 'MEDIUM',
+      memoCluster: 'devnet',
+    });
+    expect(recParsed.memoCluster).toBe('devnet');
+    expect(recParsed.entryId).toBe('pred-existing-1');
+
+    const ledgerParsed = PredictionLedgerEntrySchema.parse({
+      id: 'pred-1',
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      lockedAt: '2026-12-10T12:00:00.000Z',
+      entryPriceUsd: 1.0,
+      action: 'HOLD',
+      dropProb4hPct: 20,
+      dropProb24hPct: 30,
+      upsideProb24hPct: 60,
+      agreementCount: 3,
+      convictionTier: 'MEDIUM',
+      safetyCapApplied: true,
+      tp1Usd: 1.1,
+      slUsd: 0.9,
+      receiptSha256: 'a'.repeat(64),
+      memoCluster: 'mainnet-beta',
+      status: 'LOCKED',
+      grade4h: null,
+      grade24h: null,
+    });
+    expect(ledgerParsed.memoCluster).toBe('mainnet-beta');
+    expect(ledgerParsed.safetyCapApplied).toBe(true);
+
+    const triageParsed = PortfolioTriageResponseSchema.parse({
+      items: [],
+      totalValueUsd: 500,
+      atRiskValueUsd: 0,
+      estimatedTotalNetExitUsd: 0,
+      unquotedCount: 1,
+      unquotedValueUsd: 500,
+      urgentCount: 0,
+      headline: 'No live exit route',
+      evaluatedAt: '2026-12-10T12:00:00.000Z',
+    });
+    expect(triageParsed.unquotedCount).toBe(1);
+    expect(triageParsed.unquotedValueUsd).toBe(500);
   });
 });

@@ -150,13 +150,15 @@ describe('rankPortfolioExitTriage', () => {
       expect(result.items[i - 1].urgencyScore).toBeGreaterThanOrEqual(result.items[i].urgencyScore);
     }
 
-    // RUGX ($1,000 * (1 - 0.05) = $950), BONK ($1,000 * (1 - 0.01) = $990), JUP ($500 * (1 - 0.001) = $499.5), SOL ($2,000 * (1 - 0.0006) = $1998.8)
+    // RUGX ($1,000 * (1 - 0.05) = $950), BONK ($1,000 * (1 - 0.01) = $990), JUP ($500 * (1 - 0.002) = $499), SOL ($2,000 * (1 - 0.0006) = $1998.8)
     expect(result.totalValueUsd).toBe(4500);
     expect(result.atRiskValueUsd).toBe(2000);
     expect(result.urgentCount).toBe(1);
     expect(result.items[0].estimatedNetExitUsd).toBe(950);
     expect(result.items[1].estimatedNetExitUsd).toBe(990);
-    expect(result.estimatedTotalNetExitUsd).toBe(4438.3);
+    expect(result.estimatedTotalNetExitUsd).toBe(4437.8);
+    expect(result.unquotedCount).toBe(0);
+    expect(result.unquotedValueUsd).toBe(0);
     expect(result.headline).toContain('1 urgent exit flagged (RUGX leads)');
 
     const allCopy = [result.headline, ...result.items.map((i) => i.reason)].join(' ');
@@ -189,10 +191,55 @@ describe('rankPortfolioExitTriage', () => {
 
     expect(result.items.map((i) => i.symbol)).toEqual(['BIG', 'SMALL']);
     expect(result.items[0].estimatedSlippagePct).toBeNull();
-    expect(result.items[0].estimatedNetExitUsd).toBe(4000);
+    expect(result.items[0].estimatedNetExitUsd).toBe(0);
+    expect(result.items[1].estimatedNetExitUsd).toBe(0);
     expect(result.totalValueUsd).toBe(4250);
+    expect(result.estimatedTotalNetExitUsd).toBe(0);
+    expect(result.unquotedCount).toBe(2);
+    expect(result.unquotedValueUsd).toBe(4250);
     expect(result.atRiskValueUsd).toBe(0);
     expect(result.urgentCount).toBe(0);
+  });
+
+  it('excludes unroutable holdings from estimatedTotalNetExitUsd and reports unquotedCount/unquotedValueUsd in mixed portfolios', () => {
+    const mixed = rankPortfolioExitTriage([
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        balanceUi: 1000,
+        valueUsd: 1000,
+        priceUsd: 1.0,
+        forecast: makeForecast({ mint: SAMPLE_MINTS.JUP, action: 'HOLD' }),
+        exitReality: makeExitReality(1.0, 2.0, 5.0),
+        liquidityUsd: 500_000,
+      },
+      {
+        mint: 'UNROUTABLE111111111111111111111111111111111',
+        symbol: 'DEAD',
+        balanceUi: 500,
+        valueUsd: 750,
+        priceUsd: 1.5,
+        forecast: makeForecast({ mint: 'UNROUTABLE111111111111111111111111111111111', action: 'SCALE_OUT' }),
+        exitReality: {
+          available: false,
+          tradeSizeUsd: 1000,
+          exit1kUsd: null,
+          exitSlippagePct: null,
+          exitLossUsd: null,
+          priceImpactPct: null,
+        },
+        liquidityUsd: 10_000,
+      },
+    ]);
+
+    expect(PortfolioTriageResponseSchema.parse(mixed)).toBeTruthy();
+    expect(mixed.totalValueUsd).toBe(1750);
+    expect(mixed.estimatedTotalNetExitUsd).toBe(990);
+    expect(mixed.unquotedCount).toBe(1);
+    expect(mixed.unquotedValueUsd).toBe(750);
+    const dead = mixed.items.find((i) => i.symbol === 'DEAD');
+    expect(dead?.estimatedSlippagePct).toBeNull();
+    expect(dead?.estimatedNetExitUsd).toBe(0);
   });
 
   it('handles empty holdings cleanly', () => {

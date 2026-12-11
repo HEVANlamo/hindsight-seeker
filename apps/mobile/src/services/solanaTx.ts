@@ -305,6 +305,55 @@ export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uin
   return new Uint8Array(getBase64Encoder().encode(swapTransactionBase64))
 }
 
+export const ALLOWED_TOP_LEVEL_PROGRAM_IDS: ReadonlySet<string> = new Set([
+  'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4', // Jupiter v6 Swap
+  'j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X', // Jupiter Trigger
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', // SPL Token
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022
+  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL', // Associated Token Account
+  'ComputeBudget111111111111111111111111111111', // Compute Budget
+  '11111111111111111111111111111111', // System Program
+  'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr', // SPL Memo v2
+  'Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo', // SPL Memo v1
+])
+
+const SPL_TOKEN_PROGRAM_IDS: ReadonlySet<string> = new Set([
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
+])
+
+// SPL Token / Token-2022 opcodes: Approve (4), SetAuthority (6), ApproveChecked (13)
+const BLOCKED_SPL_TOKEN_OPCODES: ReadonlySet<number> = new Set([4, 6, 13])
+
+export class QuoteWorsenedError extends Error {
+  public readonly latestGuard?: TradeGuardResponse
+
+  constructor(message: string, latestGuard?: TradeGuardResponse) {
+    super(message)
+    this.name = 'QuoteWorsenedError'
+    this.latestGuard = latestGuard
+  }
+}
+
+function parsePositiveAtomicBigInt(raw: unknown): bigint | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return /^[1-9][0-9]*$/.test(trimmed) ? BigInt(trimmed) : null
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return BigInt(Math.floor(raw))
+  }
+  return null
+}
+
+function extractMinOutAtomicBigInt(guard?: TradeGuardResponse | null): bigint | null {
+  const quoteObj =
+    guard?.quote && typeof guard.quote === 'object'
+      ? (guard.quote as Record<string, unknown>)
+      : null
+  return parsePositiveAtomicBigInt(quoteObj?.otherAmountThreshold)
+}
+
 export async function verifyAndSimulateTransactionBytes(params: {
   txBytes: Uint8Array
   expectedFeePayer: string
@@ -319,20 +368,18 @@ export async function verifyAndSimulateTransactionBytes(params: {
   }
 
   let decodedFeePayer: string | undefined
-  let instructionCount = 0
-  let staticAccountCount = 0
+  let staticAccounts: readonly unknown[] = []
+  let instructions: readonly { programAddressIndex: number; data?: Uint8Array }[] = []
   try {
     const decodedTx = getTransactionDecoder().decode(params.txBytes)
     const compiledMsg = getCompiledTransactionMessageDecoder().decode(decodedTx.messageBytes)
-    staticAccountCount = Array.isArray(compiledMsg.staticAccounts)
-      ? compiledMsg.staticAccounts.length
-      : 0
-    instructionCount =
+    staticAccounts = Array.isArray(compiledMsg.staticAccounts) ? compiledMsg.staticAccounts : []
+    instructions =
       'instructions' in compiledMsg && Array.isArray(compiledMsg.instructions)
-        ? compiledMsg.instructions.length
-        : 0
+        ? (compiledMsg.instructions as readonly { programAddressIndex: number; data?: Uint8Array }[])
+        : []
     decodedFeePayer =
-      staticAccountCount > 0 ? String(compiledMsg.staticAccounts[0]).trim() : undefined
+      staticAccounts.length > 0 ? String(staticAccounts[0]).trim() : undefined
   } catch {
     throw new Error(
       'Transaction safety check failed: unexpected fee payer or malformed transaction. Signing was blocked.',
@@ -340,14 +387,44 @@ export async function verifyAndSimulateTransactionBytes(params: {
   }
 
   if (
-    staticAccountCount === 0 ||
-    instructionCount === 0 ||
+    staticAccounts.length === 0 ||
+    instructions.length === 0 ||
     !decodedFeePayer ||
     decodedFeePayer !== expectedPayer
   ) {
     throw new Error(
       'Transaction safety check failed: unexpected fee payer or malformed transaction. Signing was blocked.',
     )
+  }
+
+  for (const ix of instructions) {
+    const idx = ix.programAddressIndex
+    if (
+      typeof idx !== 'number' ||
+      !Number.isInteger(idx) ||
+      idx < 0 ||
+      idx >= staticAccounts.length
+    ) {
+      throw new Error(
+        'Transaction safety check failed: invalid program reference in transaction. Signing was blocked.',
+      )
+    }
+
+    const programId = String(staticAccounts[idx]).trim()
+    if (!ALLOWED_TOP_LEVEL_PROGRAM_IDS.has(programId)) {
+      throw new Error(
+        'Transaction safety check failed: unexpected program in transaction. Signing was blocked.',
+      )
+    }
+
+    if (SPL_TOKEN_PROGRAM_IDS.has(programId)) {
+      const data = 'data' in ix ? ix.data : undefined
+      if (data instanceof Uint8Array && data.length > 0 && BLOCKED_SPL_TOKEN_OPCODES.has(data[0])) {
+        throw new Error(
+          'Transaction safety check failed: unexpected token permission change in transaction. Signing was blocked.',
+        )
+      }
+    }
   }
 
   const base64Tx = (params.txBase64?.trim() ||
@@ -433,6 +510,7 @@ export interface ExecuteMainnetSafeSwapParams {
   amountAtomic: string
   slippageBps?: number
   overrideWarn?: boolean
+  pinnedMinOutAmountAtomic?: string | null
   targetCluster?: SolanaCluster
   signAndSendTransactionBytes: (
     txBytes: Uint8Array,
@@ -458,8 +536,9 @@ export async function precheckTradeGuard(
     slippageBps?: number
   },
   api: ReturnType<typeof createApiClient> = apiClient,
+  opts?: { signal?: AbortSignal },
 ): Promise<TradeGuardResponse> {
-  return api.checkTradeGuard(params)
+  return opts?.signal ? api.checkTradeGuard(params, opts) : api.checkTradeGuard(params)
 }
 
 export async function executeMainnetSafeSwap({
@@ -469,12 +548,15 @@ export async function executeMainnetSafeSwap({
   amountAtomic,
   slippageBps,
   overrideWarn,
+  pinnedMinOutAmountAtomic,
   targetCluster = 'mainnet-beta',
   signAndSendTransactionBytes,
   api = apiClient,
   rpc = createSolanaRpc(AppConfig.getRpcUrl(targetCluster)),
   pollIntervalMs,
 }: ExecuteMainnetSafeSwapParams): Promise<MainnetSafeSwapResult> {
+  const pinnedMinOut = parsePositiveAtomicBigInt(pinnedMinOutAmountAtomic)
+
   // Step 1: Explicit Pre-Trade Guard check against CoinGecko spot vs Jupiter quote
   const guard = await api.checkTradeGuard({
     inputMint,
@@ -487,6 +569,16 @@ export async function executeMainnetSafeSwap({
     throw new Error(guard.reasons[0] ?? 'Trade blocked by Hindsight Pre-Trade Price Guard.')
   }
 
+  if (pinnedMinOut !== null) {
+    const freshMinOut = extractMinOutAtomicBigInt(guard)
+    if (freshMinOut === null || freshMinOut < pinnedMinOut) {
+      throw new QuoteWorsenedError(
+        'Price moved lower than the quote you reviewed. Review the updated quote and tap sell again.',
+        guard,
+      )
+    }
+  }
+
   // Step 2: Request guarded Jupiter swap transaction (enforces 422 on BLOCK, 409 on WARN unless overrideWarn)
   const swap: TradeSwapResponse = await api.buildTradeSwap({
     userPublicKey,
@@ -496,6 +588,16 @@ export async function executeMainnetSafeSwap({
     slippageBps,
     overrideWarn,
   })
+
+  if (pinnedMinOut !== null) {
+    const swapMinOut = extractMinOutAtomicBigInt(swap.guard)
+    if (swapMinOut === null || swapMinOut < pinnedMinOut) {
+      throw new QuoteWorsenedError(
+        'Price moved lower than the quote you reviewed. Review the updated quote and tap sell again.',
+        swap.guard,
+      )
+    }
+  }
 
   // Step 3: Decode serialized transaction, verify fee payer + simulate, then submit via active wallet adapter
   const txBytes = decodeBase64TransactionBytes(swap.swapTransactionBase64)

@@ -1,3 +1,6 @@
+import { generateKeyPairSync, sign as ed25519Sign } from 'node:crypto';
+import { getBase58Decoder } from '@solana/kit';
+import { createSignInMessage } from '@solana/wallet-standard-util';
 import { describe, expect, it, beforeEach } from 'vitest';
 import {
   HealthResponseSchema,
@@ -8,7 +11,16 @@ import {
 } from '@tapcheck/shared';
 import { createApp } from '../src/index';
 import { clearAlertsMemoryStore } from '../src/services/alerts';
-import { clearMemoryCache, clearRateLimitMemoryStore } from '../src/services/cache';
+import {
+  cacheDelete,
+  cacheGet,
+  cacheGetStale,
+  cacheSet,
+  cacheSetWithStale,
+  clearMemoryCache,
+  clearRateLimitMemoryStore,
+  enforceKvIpRateLimit,
+} from '../src/services/cache';
 import {
   ALLOWED_RPC_METHODS,
   DEVNET_ONLY_RPC_METHODS,
@@ -237,15 +249,18 @@ describe('Hono API routes', () => {
     }
   });
 
-  it('POST /api/seeker/nonce issues pinned mainnet SIWS payload and /verify rejects malformed body', async () => {
+  it('POST /api/seeker/nonce issues pinned mainnet SIWS payload with Hindsight branding and /verify rejects malformed body', async () => {
     const app = createApp();
-    const env: Env = { TAPCHECK_KV: createMockKv(), SIWS_DOMAIN: 'tapcheck.app', SIWS_URI: 'https://tapcheck.app' };
+    const env: Env = { TAPCHECK_KV: createMockKv() };
 
     const nonceRes = await app.request('http://localhost/api/seeker/nonce', { method: 'POST' }, env);
     expect(nonceRes.status).toBe(200);
     const nonceJson = (await nonceRes.json()) as Record<string, unknown>;
     expect(nonceJson.chainId).toBe('solana:mainnet');
-    expect(nonceJson.domain).toBe('tapcheck.app');
+    expect(nonceJson.domain).toBe('hindsight.tapcheck-proxy.workers.dev');
+    expect(nonceJson.uri).toBe('https://hindsight.tapcheck-proxy.workers.dev');
+    expect(String(nonceJson.statement)).toContain('Hindsight');
+    expect(String(nonceJson.statement)).not.toMatch(/TapCheck|tapcheck\.app/i);
 
     const badVerify = await app.request(
       'http://localhost/api/seeker/verify',
@@ -1450,5 +1465,297 @@ describe('Hono API routes', () => {
     );
     expect(blocked.status).toBe(429);
     expect(((await blocked.json()) as { error: string }).error).toBe('RATE_LIMITED');
+  });
+
+  it('cacheSet, cacheSetWithStale, and enforceKvIpRateLimit perform 0 TAPCHECK_KV puts/gets (uses caches.default + isolate memory)', async () => {
+    const baseKv = createMockKv();
+    let kvGets = 0;
+    let kvPuts = 0;
+    let kvDeletes = 0;
+    const countedKv: KVNamespace = {
+      ...baseKv,
+      async get(key: string, type?: any) {
+        kvGets += 1;
+        return baseKv.get(key, type);
+      },
+      async put(key: string, value: any, opts?: any) {
+        kvPuts += 1;
+        return baseKv.put(key, value, opts);
+      },
+      async delete(key: string) {
+        kvDeletes += 1;
+        return baseKv.delete(key);
+      },
+    } as unknown as KVNamespace;
+
+    const edgeStore = new Map<string, Response>();
+    let edgePuts = 0;
+    let edgeMatches = 0;
+    let edgeDeletes = 0;
+    const originalCaches = (globalThis as { caches?: unknown }).caches;
+    (globalThis as { caches?: unknown }).caches = {
+      default: {
+        async match(req: Request | string) {
+          edgeMatches += 1;
+          const k = typeof req === 'string' ? req : req.url;
+          const hit = edgeStore.get(k);
+          return hit ? hit.clone() : undefined;
+        },
+        async put(req: Request | string, res: Response) {
+          edgePuts += 1;
+          const k = typeof req === 'string' ? req : req.url;
+          edgeStore.set(k, res.clone());
+        },
+        async delete(req: Request | string) {
+          edgeDeletes += 1;
+          const k = typeof req === 'string' ? req : req.url;
+          return edgeStore.delete(k);
+        },
+      },
+    };
+
+    try {
+      const nowMs = 1_700_000_000_000;
+      await cacheSet('ephemeral:audit:SOL', { price: 150 }, 60, countedKv, nowMs);
+      await cacheSetWithStale('ephemeral:search:jup', { items: ['JUP'] }, 60, countedKv, nowMs, 300);
+
+      // Clear isolate memory only (keep edgeStore) to verify caches.default read path works without KV
+      clearMemoryCache();
+      const fromEdge = await cacheGet<{ price: number }>('ephemeral:audit:SOL', countedKv, nowMs + 1000);
+      expect(fromEdge).toEqual({ price: 150 });
+      const staleFromEdge = await cacheGetStale<{ items: string[] }>(
+        'ephemeral:search:jup',
+        countedKv,
+        nowMs + 120_000,
+      );
+      expect(staleFromEdge).toEqual({ items: ['JUP'] });
+
+      await cacheDelete('ephemeral:audit:SOL', countedKv);
+      clearMemoryCache();
+      expect(await cacheGet('ephemeral:audit:SOL', countedKv, nowMs + 1000)).toBeNull();
+
+      for (let i = 0; i < 3; i += 1) {
+        await enforceKvIpRateLimit('search', '198.51.100.7', countedKv, {
+          nowMs,
+          maxRequests: 5,
+          windowSec: 60,
+        });
+      }
+
+      const app = createApp({
+        hindsightOpts: { nowFn: () => nowMs, rateLimitMax: 5, rateLimitWindowSec: 60 },
+        coingeckoOpts: {
+          sleepFn: async () => undefined,
+          fetchFn: async () => jsonResponse({ data: [] }),
+        },
+      });
+      const searchRes = await app.request(
+        'http://localhost/api/tokens/search?q=bonk',
+        { headers: { 'CF-Connecting-IP': '198.51.100.8' } },
+        { TAPCHECK_KV: countedKv },
+      );
+      expect(searchRes.status).toBe(200);
+
+      expect(edgePuts).toBeGreaterThanOrEqual(3);
+      expect(edgeMatches).toBeGreaterThanOrEqual(2);
+      expect(edgeDeletes).toBe(1);
+      expect(kvGets).toBe(0);
+      expect(kvPuts).toBe(0);
+      expect(kvDeletes).toBe(0);
+    } finally {
+      if (originalCaches === undefined) {
+        delete (globalThis as { caches?: unknown }).caches;
+      } else {
+        (globalThis as { caches?: unknown }).caches = originalCaches;
+      }
+    }
+  });
+
+  it('CORS preflight includes X-Alert-Token in Access-Control-Allow-Headers', async () => {
+    const app = createApp();
+    const res = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://hindsight.tapcheck-proxy.workers.dev',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, X-Alert-Token',
+        },
+      },
+      {},
+    );
+    expect(res.status).toBe(204);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    const allowHeaders = res.headers.get('Access-Control-Allow-Headers') ?? '';
+    expect(allowHeaders).toContain('X-Alert-Token');
+    expect(allowHeaders).toContain('Authorization');
+    expect(allowHeaders).toContain('Content-Type');
+  });
+
+  it('rejects anonymous X-Alert-Token TOFU hijacking on wallet buckets and requires SIWS session token after verify', async () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+    const rawPub = new Uint8Array(spki.subarray(spki.length - 32));
+    const verifiedWallet = getBase58Decoder().decode(rawPub);
+
+    const kv = createMockKv();
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      ALLOWED_DEV_SGT_WALLETS: WALLET_PRO,
+    };
+    const app = createApp({
+      seekerOpts: {
+        getSgtMintsFn: async () => [],
+        getSkrBalanceFn: async () => 0,
+      },
+    });
+
+    // 1. Anonymous X-Alert-Token TOFU on dev-allowlisted wallet or SAMPLE_MINTS.SOL MUST fail 403
+    const hijackPro = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': 'attacker-token' },
+        body: JSON.stringify({
+          walletAddress: WALLET_PRO,
+          mint: SAMPLE_MINTS.JUP,
+          metric: 'price_usd',
+          condition: 'above',
+          threshold: 1.0,
+        }),
+      },
+      env,
+    );
+    expect(hijackPro.status).toBe(403);
+    expect(((await hijackPro.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+    const hijackSolMint = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': 'attacker-token' },
+        body: JSON.stringify({
+          walletAddress: SAMPLE_MINTS.SOL,
+          mint: SAMPLE_MINTS.JUP,
+          metric: 'price_usd',
+          condition: 'above',
+          threshold: 1.0,
+        }),
+      },
+      env,
+    );
+    expect(hijackSolMint.status).toBe(403);
+
+    // 2. Even if an attacker pre-squatted a wallet bucket via alert_auth before SIWS, SIWS verification reclaims it
+    await kv.put(`alert_auth:${verifiedWallet}`, 'a'.repeat(64));
+
+    const nonceRes = await app.request('http://localhost/api/seeker/nonce', { method: 'POST' }, env);
+    expect(nonceRes.status).toBe(200);
+    const issued = (await nonceRes.json()) as {
+      nonce: string;
+      domain: string;
+      uri: string;
+      statement: string;
+      version: string;
+      chainId: string;
+      issuedAt: string;
+      expirationTime: string;
+    };
+    const signedMessage = createSignInMessage({ ...issued, address: verifiedWallet });
+    const sigBuf = ed25519Sign(null, Buffer.from(signedMessage), privateKey);
+
+    const verifyRes = await app.request(
+      'http://localhost/api/seeker/verify',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          address: verifiedWallet,
+          nonce: issued.nonce,
+          signature: Array.from(new Uint8Array(sigBuf)),
+          signedMessage: Array.from(signedMessage),
+        }),
+      },
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as { verified: boolean; alertSessionToken?: string };
+    expect(verifyJson.verified).toBe(true);
+    expect(typeof verifyJson.alertSessionToken).toBe('string');
+    const sessionToken = verifyJson.alertSessionToken!;
+
+    // 3. Unauthenticated and arbitrary X-Alert-Token requests on verified wallet bucket are rejected
+    const unauthList = await app.request(
+      `http://localhost/api/alerts?wallet=${verifiedWallet}`,
+      {},
+      env,
+    );
+    expect(unauthList.status).toBe(401);
+
+    const bogusCreate = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': 'bogus-guest-token' },
+        body: JSON.stringify({
+          walletAddress: verifiedWallet,
+          mint: SAMPLE_MINTS.JUP,
+          metric: 'price_usd',
+          condition: 'above',
+          threshold: 1.5,
+        }),
+      },
+      env,
+    );
+    expect(bogusCreate.status).toBe(403);
+
+    // 4. SIWS-verified session token succeeds across POST, GET, push-token, DELETE
+    const createOk = await app.request(
+      'http://localhost/api/alerts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': sessionToken },
+        body: JSON.stringify({
+          walletAddress: verifiedWallet,
+          mint: SAMPLE_MINTS.JUP,
+          metric: 'price_usd',
+          condition: 'above',
+          threshold: 1.5,
+        }),
+      },
+      env,
+    );
+    expect(createOk.status).toBe(201);
+    const createdRuleId = ((await createOk.json()) as { rule: { id: string } }).rule.id;
+
+    const pushOk = await app.request(
+      'http://localhost/api/alerts/push-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Alert-Token': sessionToken },
+        body: JSON.stringify({
+          walletAddress: verifiedWallet,
+          expoPushToken: 'ExponentPushToken[siws-verified]',
+        }),
+      },
+      env,
+    );
+    expect(pushOk.status).toBe(200);
+
+    const listOk = await app.request(
+      `http://localhost/api/alerts?wallet=${verifiedWallet}`,
+      { headers: { Authorization: `Bearer ${sessionToken}` } },
+      env,
+    );
+    expect(listOk.status).toBe(200);
+    expect(((await listOk.json()) as { rules: unknown[] }).rules).toHaveLength(1);
+
+    const delOk = await app.request(
+      `http://localhost/api/alerts/${createdRuleId}?wallet=${verifiedWallet}`,
+      { method: 'DELETE', headers: { 'X-Alert-Token': sessionToken } },
+      env,
+    );
+    expect(delOk.status).toBe(200);
   });
 });

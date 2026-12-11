@@ -226,8 +226,26 @@ export function createApiClient(options: ApiClientOptions = {}) {
   const timeoutMs = options.timeoutMs ?? 15_000
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const externalSignal = init.signal ?? undefined
+    if (externalSignal?.aborted) {
+      throw new ApiError({
+        kind: 'OFFLINE',
+        code: 'REQUEST_CANCELLED',
+        message: 'Request was cancelled.',
+      })
+    }
+
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+
+    const onExternalAbort = () => {
+      controller.abort()
+    }
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
 
     const headers = new Headers(init.headers)
     headers.set('Accept', 'application/json')
@@ -243,7 +261,16 @@ export function createApiClient(options: ApiClientOptions = {}) {
         signal: controller.signal,
       })
     } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError'
+      const isExternalAbort = Boolean(externalSignal?.aborted) && !timedOut
+      if (isExternalAbort) {
+        throw new ApiError({
+          kind: 'OFFLINE',
+          code: 'REQUEST_CANCELLED',
+          message: 'Request was cancelled.',
+          cause: err,
+        })
+      }
+      const isTimeout = timedOut || (err instanceof Error && err.name === 'AbortError')
       throw new ApiError({
         kind: 'OFFLINE',
         code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
@@ -254,6 +281,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       })
     } finally {
       clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
     }
 
     let body: unknown = null
@@ -311,10 +339,14 @@ export function createApiClient(options: ApiClientOptions = {}) {
         { method: 'GET' },
       )
     },
-    checkTradeGuard(payload: TradeGuardRequest): Promise<TradeGuardResponse> {
+    checkTradeGuard(
+      payload: TradeGuardRequest,
+      opts?: { signal?: AbortSignal },
+    ): Promise<TradeGuardResponse> {
       return request<TradeGuardResponse>('/api/trade/guard', {
         method: 'POST',
         body: JSON.stringify(payload),
+        signal: opts?.signal,
       })
     },
     buildTradeSwap(payload: TradeSwapRequest): Promise<TradeSwapResponse> {
@@ -358,7 +390,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return request<TrackRecordResponse>('/api/predictions/track-record', { method: 'GET' })
     },
     recordPrediction(
-      payload: RecordPredictionRequest,
+      payload: RecordPredictionRequest & { entryId?: string },
     ): Promise<{ entry: PredictionLedgerEntry; trackRecord: TrackRecordResponse }> {
       return request<{ entry: PredictionLedgerEntry; trackRecord: TrackRecordResponse }>(
         '/api/predictions/record',

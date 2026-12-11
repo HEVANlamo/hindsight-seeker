@@ -363,7 +363,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(chopForecast.available).toBe(true);
     expect(chopForecast.action).toBe('WAIT_NO_EDGE');
     expect(chopForecast.modelBreakdown?.convictionTier).toBe('LOW_NO_EDGE');
-    expect(chopForecast.plainSummary).toContain('Low-conviction range.');
+    expect(chopForecast.plainSummary).toContain('No clear edge yet.');
 
     const proof = runTokenCausalProof(candles, {
       mint: SAMPLE_MINTS.BONK,
@@ -640,7 +640,7 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(bear3.action).toBe('STOP_LOSS_RISK');
     expect(bear3.modelBreakdown?.agreementLabel).toBe('3/3 bearish');
-    expect(bear3.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Cut size or protect below \$/);
+    expect(bear3.plainSummary).toMatch(/^\d+(\.\d+)?% 24h 5%\+ dip chance\. Sell now or watch safety floor \$/);
     expect(positionPlan(bear3, 2.0, 2.5).plainSummary).toMatch(
       /^-20% · Cut 100% or stop at \$.*\(\d+\.\d+:1 R:R\)$/,
     );
@@ -661,7 +661,7 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(bear2TakeProfit.action).toBe('TAKE_PROFIT');
     expect(bear2TakeProfit.modelBreakdown?.agreementLabel).toBe('2/3 bearish');
-    expect(bear2TakeProfit.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Take profit near \$/);
+    expect(bear2TakeProfit.plainSummary).toMatch(/^\d+(\.\d+)?% 24h 5%\+ dip chance\. Take profit near \$/);
     expect(positionPlan(bear2TakeProfit, 2.0, 2.0).plainSummary).toMatch(
       /^Even · Take 40% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
     );
@@ -682,7 +682,9 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(bear1ScaleOut.action).toBe('SCALE_OUT');
     expect(bear1ScaleOut.modelBreakdown?.agreementLabel).toBe('Split · bearish tilt');
-    expect(bear1ScaleOut.plainSummary).toMatch(/^\d+(\.\d+)?% 24h drop risk\. Trim near \$/);
+    expect(bear1ScaleOut.plainSummary).toMatch(
+      /^Higher chance of a 5%\+ dip — consider selling some\. Sell target \$.* · Safety floor \$/,
+    );
     expect(positionPlan(bear1ScaleOut, 2.0, 2.0).plainSummary).toMatch(
       /^Even · Trim 30% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
     );
@@ -703,7 +705,7 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(bull3.action).toBe('HOLD');
     expect(bull3.modelBreakdown?.agreementLabel).toBe('3/3 bullish');
-    expect(bull3.plainSummary).toMatch(/^65% 24h upside vs 25% risk\. Target \$/);
+    expect(bull3.plainSummary).toMatch(/^65% 24h 5%\+ rise vs 25% dip chance\. Hold toward \$/);
     expect(positionPlan(bull3, 2.0, 2.0).plainSummary).toMatch(
       /^Even · Hold · Target \$.* \/ \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
     );
@@ -756,7 +758,7 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(lowConv.action).toBe('WAIT_NO_EDGE');
     expect(lowConv.modelBreakdown?.agreementLabel).toBe('Low conviction');
-    expect(lowConv.plainSummary).toMatch(/^Low-conviction range\. Target \$/);
+    expect(lowConv.plainSummary).toMatch(/^No clear edge yet\. Sell target \$/);
     expect(positionPlan(lowConv, 2.0, 2.0).plainSummary).toMatch(
       /^Even · Wait · Target \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
     );
@@ -777,7 +779,7 @@ describe('exitEnsemble pure TS engine', () => {
     });
     expect(splitSignal.action).toBe('WAIT_NO_EDGE');
     expect(splitSignal.modelBreakdown?.agreementLabel).toBe('Split signals');
-    expect(splitSignal.plainSummary).toMatch(/^Mixed signal \(55% risk \/ 55% upside\)\. Target \$/);
+    expect(splitSignal.plainSummary).toMatch(/^Mixed signal \(55% dip \/ 55% rise\)\. Sell target \$/);
 
     const safetyCapped = runEnsembleExitForecast({
       mint: SAMPLE_MINTS.JUP,
@@ -807,10 +809,51 @@ describe('exitEnsemble pure TS engine', () => {
       }),
     });
     expect(safetyCapped.safetyCapApplied).toBe(true);
-    expect(safetyCapped.plainSummary).toMatch(/^Contract risk \(critical contract risk\)\. Exit or set stop near \$/);
+    expect(safetyCapped.plainSummary).toMatch(
+      /^Contract warning overrides price odds\. Sell now or watch safety floor \$/,
+    );
     expect(positionPlan(safetyCapped, 2.0, 2.0).plainSummary).toMatch(
       /^Safety cap: sell 100% or stop at \$.*$/,
     );
+
+    const nonCriticalSafetyCapped = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: 2.0,
+      candlesHourly: candles,
+      liquidityUsd: 40_000,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 900,
+        rugScoreNormalized: 0.2,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: true,
+        criticalRiskFlag: false,
+        topRiskFlags: ['Insider supply risk'],
+      },
+      artifacts: makeSubModelFixture({
+        cnnBear: false,
+        lgbmBear: false,
+        analogBear: false,
+        drop4: 0.15,
+        drop12: 0.2,
+        drop24: 0.25,
+        upside24: 0.65,
+      }),
+    });
+    expect(nonCriticalSafetyCapped.safetyCapApplied).toBe(true);
+    expect(nonCriticalSafetyCapped.action).toBe('SCALE_OUT');
+    expect(nonCriticalSafetyCapped.plainSummary).toMatch(
+      /^Contract warning overrides price odds\. Sell some or watch safety floor \$/,
+    );
+    expect(nonCriticalSafetyCapped.upsideProb24hPct).toBe(bull3.upsideProb24hPct);
+    expect(nonCriticalSafetyCapped.dropProb24hPct).toBe(bull3.dropProb24hPct);
+
+    const zeroJargonForecastPattern =
+      /Low-conviction range|\bTrim\b|\bStop\b|unlocked LP|active mint authority/i;
 
     for (const f of [
       unavailable,
@@ -823,8 +866,10 @@ describe('exitEnsemble pure TS engine', () => {
       lowConv,
       splitSignal,
       safetyCapped,
+      nonCriticalSafetyCapped,
     ]) {
       expect(f.plainSummary).not.toMatch(bannedCopyPattern);
+      expect(f.plainSummary).not.toMatch(zeroJargonForecastPattern);
       if (f.modelBreakdown) {
         expect(f.modelBreakdown.agreementLabel).not.toMatch(bannedCopyPattern);
       }

@@ -801,6 +801,7 @@ export const PredictionLedgerEntrySchema = z.object({
   upsideProb24hPct: z.number(),
   agreementCount: z.number().int().min(0).max(3),
   convictionTier: ConvictionTierSchema,
+  safetyCapApplied: z.boolean().optional(),
   tp1Usd: z.number().nullable(),
   slUsd: z.number().nullable(),
   receiptSha256: z.string(),
@@ -828,6 +829,7 @@ export const TrackRecordResponseSchema = z.object({
 export type TrackRecordResponse = z.infer<typeof TrackRecordResponseSchema>;
 
 export const RecordPredictionRequestSchema = z.object({
+  entryId: z.string().min(1).max(128).optional(),
   mint: SolanaAddressSchema,
   symbol: z.string().max(24).optional(),
   walletAddress: SolanaAddressSchema.optional(),
@@ -954,6 +956,8 @@ export const PortfolioTriageResponseSchema = z.object({
   totalValueUsd: z.number().finite().nonnegative(),
   atRiskValueUsd: z.number().finite().nonnegative(),
   estimatedTotalNetExitUsd: z.number().finite().nonnegative(),
+  unquotedCount: z.number().int().nonnegative().optional(),
+  unquotedValueUsd: z.number().finite().nonnegative().optional(),
   urgentCount: z.number().int().nonnegative(),
   headline: z.string(),
   evaluatedAt: z.string(),

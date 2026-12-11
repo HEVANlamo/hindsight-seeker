@@ -9,7 +9,7 @@ import {
   SolscanBoosterSchema,
 } from '@tapcheck/shared';
 import { fetchBirdeyeBooster } from '../src/services/birdeye';
-import { clearMemoryCache } from '../src/services/cache';
+import { cacheGet, cacheSet, clearMemoryCache } from '../src/services/cache';
 import { fetchCryptoPanicAlerts } from '../src/services/cryptopanic';
 import { fetchDexScreenerFlow } from '../src/services/dexscreener';
 import { fetchRugCheckSummary } from '../src/services/rugcheck';
@@ -220,12 +220,12 @@ describe('multi-source Phase 1 connectors', () => {
       clearMemoryCache();
       const kv = createMockKv();
       // Seed poisoned legacy v1 entry that should be ignored by v2 cache key
-      await kv.put(
+      await cacheSet(
         `rugcheck:summary:${SAMPLE_MINTS.SOL}`,
-        JSON.stringify({
-          value: { available: true, mint: SAMPLE_MINTS.SOL, rugScoreNormalized: 1, criticalRiskFlag: true },
-          expiresAt: 9_999_999_999_999,
-        }),
+        { available: true, mint: SAMPLE_MINTS.SOL, rugScoreNormalized: 1, criticalRiskFlag: true },
+        3600,
+        kv,
+        1_000_000,
       );
       let seenUa: string | null = null;
       const fresh = await fetchRugCheckSummary(
@@ -242,7 +242,8 @@ describe('multi-source Phase 1 connectors', () => {
       expect(seenUa).toBe('Hindsight-Proxy/5.0');
       expect(fresh.rugScoreNormalized).toBe(0.01);
       expect(fresh.criticalRiskFlag).toBe(false);
-      expect(await kv.get(`rugcheck:summary:v2:${SAMPLE_MINTS.SOL}`)).not.toBeNull();
+      expect(await cacheGet(`rugcheck:summary:v2:${SAMPLE_MINTS.SOL}`, kv, 1_000_000)).not.toBeNull();
+      expect(await kv.get(`rugcheck:summary:v2:${SAMPLE_MINTS.SOL}`)).toBeNull();
     });
   });
 
@@ -407,7 +408,8 @@ describe('multi-source Phase 1 connectors', () => {
           ]),
       });
       expect(seedRes.available).toBe(true);
-      expect(await kv.get(`dexscreener:flow:stale:${SAMPLE_MINTS.JUP}`)).not.toBeNull();
+      expect(await cacheGet(`dexscreener:flow:stale:${SAMPLE_MINTS.JUP}`, kv, 2_000_000)).not.toBeNull();
+      expect(await kv.get(`dexscreener:flow:stale:${SAMPLE_MINTS.JUP}`)).toBeNull();
 
       // 3. After 90s fresh TTL expires (t + 120s), 429 fires only 1 request and returns stale snapshot
       const staleHitUrls: string[] = [];

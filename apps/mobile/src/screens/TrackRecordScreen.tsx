@@ -139,32 +139,6 @@ function getActionBadgeMeta(action: EnsembleAction): {
   }
 }
 
-function getGradeBadgeMeta(grade: PredictionHorizonGrade['grade']): {
-  bg: string
-  fg: string
-  border: string
-} {
-  if (grade === 'HIT') {
-    return {
-      bg: SUNLIT_COLORS.safeBg,
-      fg: SUNLIT_COLORS.safeFg,
-      border: 'rgba(22, 163, 74, 0.28)',
-    }
-  }
-  if (grade === 'MISS') {
-    return {
-      bg: SUNLIT_COLORS.dangerBg,
-      fg: SUNLIT_COLORS.dangerFg,
-      border: 'rgba(220, 38, 38, 0.28)',
-    }
-  }
-  return {
-    bg: SUNLIT_COLORS.recessedTrack,
-    fg: SUNLIT_COLORS.textSecondary,
-    border: SUNLIT_COLORS.border,
-  }
-}
-
 export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
@@ -258,6 +232,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
       )
       const sig = await wallet.sendInstructions([getAddMemoInstruction({ memo: memoText })])
       const updated = await apiClient.recordPrediction({
+        entryId: entry.id,
         mint: entry.mint,
         symbol: entry.symbol,
         walletAddress: walletAddr,
@@ -402,12 +377,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                 </Text>
               </View>
             </View>
-
-            <View style={styles.horizonBreakdownRow}>
-              <Text testID="track-record-horizon-breakdown" style={styles.horizonBreakdownText}>
-                {`4h ${trackRecord?.hits4h ?? 0}/${trackRecord?.graded4hCount ?? 0} · 24h ${trackRecord?.hits24h ?? 0}/${trackRecord?.graded24hCount ?? 0}`}
-              </Text>
-            </View>
           </GlassCard>
 
           {/* Filter Pills */}
@@ -492,8 +461,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                     : SUNLIT_COLORS.textSecondary
                 const actionMeta = getActionBadgeMeta(entry.action)
                 const isFullAgree = entry.agreementCount === 3
-                const grade4hMeta = entry.grade4h ? getGradeBadgeMeta(entry.grade4h.grade) : null
-                const grade24hMeta = entry.grade24h ? getGradeBadgeMeta(entry.grade24h.grade) : null
                 const receiptExpanded = Boolean(expandedReceipts[entry.id])
                 const computedReceiptHash = receiptExpanded
                   ? buildPredictionReceiptHash({
@@ -556,60 +523,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                         <Text style={styles.metaText} numberOfLines={1}>
                           {`Entry ${formatUsd(entry.entryPriceUsd)} · 24h Dip ${Math.round(entry.dropProb24hPct)}% · ${formatEntryDate(entry.lockedAt)}`}
                         </Text>
-                        <View testID={`track-agree-${entry.id}`}>
-                          <Text
-                            style={[
-                              styles.agreeInlineText,
-                              isFullAgree ? { color: SUNLIT_COLORS.accent } : undefined,
-                            ]}
-                          >
-                            {`${entry.agreementCount}/3 Agree`}
-                          </Text>
-                        </View>
                       </View>
-
-                      {entry.grade4h || entry.grade24h ? (
-                        <View style={styles.horizonStrip}>
-                          {entry.grade4h && grade4hMeta ? (
-                            <View
-                              testID={`track-grade-4h-${entry.id}`}
-                              style={[styles.horizonTag, { backgroundColor: grade4hMeta.bg }]}
-                            >
-                              <Text style={[styles.horizonTagText, { color: grade4hMeta.fg }]}>
-                                {`4h · ${formatPlainOutcome(entry.action, entry.grade4h.grade, entry.grade4h.realizedPct)}`}
-                              </Text>
-                            </View>
-                          ) : null}
-
-                          {entry.grade24h && grade24hMeta ? (
-                            <View
-                              testID={`track-grade-24h-${entry.id}`}
-                              style={[styles.horizonTag, { backgroundColor: grade24hMeta.bg }]}
-                            >
-                              <Text style={[styles.horizonTagText, { color: grade24hMeta.fg }]}>
-                                {`24h · ${formatPlainOutcome(entry.action, entry.grade24h.grade, entry.grade24h.realizedPct)}`}
-                              </Text>
-                            </View>
-                          ) : entry.grade4h ? (
-                            <View
-                              testID={`track-grade-24h-pending-${entry.id}`}
-                              style={[
-                                styles.horizonTag,
-                                { backgroundColor: SUNLIT_COLORS.recessedTrack },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.horizonTagText,
-                                  { color: SUNLIT_COLORS.textSecondary },
-                                ]}
-                              >
-                                24h Pending
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      ) : null}
                     </SpringPressable>
 
                     <View style={styles.rowFooter}>
@@ -649,43 +563,56 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                         >
                           <Text style={styles.solscanText}>Solscan ↗</Text>
                         </SpringPressable>
-                      ) : (
-                        <SpringPressable
-                          testID={`track-lock-memo-${entry.id}`}
-                          disabled={lockingId === entry.id}
-                          onPress={() => void handleLockOnChain(entry)}
-                          style={styles.lockMemoBtn}
-                        >
-                          {lockingId === entry.id ? (
-                            <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                          ) : (
-                            <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
-                          )}
-                          <Text style={styles.lockMemoText}>Lock Memo</Text>
-                        </SpringPressable>
-                      )}
+                      ) : null}
                     </View>
 
                     {receiptExpanded ? (
                       <View testID={`track-receipt-panel-${entry.id}`} style={styles.receiptPanel}>
-                        <Text
-                          testID={`track-receipt-status-${entry.id}`}
-                          style={[
-                            styles.receiptStatusText,
-                            {
-                              color: receiptMatches
-                                ? SUNLIT_COLORS.safeFg
-                                : SUNLIT_COLORS.dangerFg,
-                            },
-                          ]}
-                        >
-                          {receiptMatches
-                            ? 'Receipt verified (SHA-256 match)'
-                            : 'Receipt mismatch'}
-                        </Text>
+                        <View style={styles.receiptHeaderRow}>
+                          <Text
+                            testID={`track-receipt-status-${entry.id}`}
+                            style={[
+                              styles.receiptStatusText,
+                              {
+                                color: receiptMatches
+                                  ? SUNLIT_COLORS.safeFg
+                                  : SUNLIT_COLORS.dangerFg,
+                              },
+                            ]}
+                          >
+                            {receiptMatches
+                              ? 'Receipt verified (SHA-256 match)'
+                              : 'Receipt mismatch'}
+                          </Text>
+                          <View testID={`track-agree-${entry.id}`}>
+                            <Text
+                              style={[
+                                styles.agreeInlineText,
+                                isFullAgree ? { color: SUNLIT_COLORS.accent } : undefined,
+                              ]}
+                            >
+                              {`${entry.agreementCount}/3 Agree`}
+                            </Text>
+                          </View>
+                        </View>
                         <Text testID={`track-sha-${entry.id}`} style={styles.shaText}>
                           {`SHA-256 · ${entry.receiptSha256.slice(0, 12)}`}
                         </Text>
+                        {!entry.memoTxSignature ? (
+                          <SpringPressable
+                            testID={`track-lock-memo-${entry.id}`}
+                            disabled={lockingId === entry.id}
+                            onPress={() => void handleLockOnChain(entry)}
+                            style={styles.lockMemoBtn}
+                          >
+                            {lockingId === entry.id ? (
+                              <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
+                            ) : (
+                              <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
+                            )}
+                            <Text style={styles.lockMemoText}>Lock Memo</Text>
+                          </SpringPressable>
+                        ) : null}
                       </View>
                     ) : null}
                   </GlassCard>
@@ -799,19 +726,6 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
-  horizonBreakdownRow: {
-    marginTop: 10,
-    paddingTop: 10,
-    borderTopWidth: 1,
-    borderTopColor: SUNLIT_COLORS.hairline,
-    alignItems: 'center',
-  },
-  horizonBreakdownText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
   filterRow: {
     flexDirection: 'row',
     gap: 8,
@@ -911,21 +825,6 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textMuted,
     ...TABULAR_NUMS_STYLE,
   },
-  horizonStrip: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  horizonTag: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: GLASS_RADII.pill,
-  },
-  horizonTagText: {
-    fontSize: 11,
-    fontWeight: '700',
-    ...TABULAR_NUMS_STYLE,
-  },
   showAllBtn: {
     width: '100%',
     minHeight: 40,
@@ -972,6 +871,8 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.safeFg,
   },
   lockMemoBtn: {
+    alignSelf: 'flex-start',
+    marginTop: 4,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
@@ -1000,12 +901,18 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.accent,
   },
   receiptPanel: {
-    gap: 3,
-    padding: 8,
+    gap: 4,
+    padding: 10,
     borderRadius: 10,
     backgroundColor: SUNLIT_COLORS.recessedTrack,
     borderWidth: 1,
     borderColor: SUNLIT_COLORS.border,
+  },
+  receiptHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   receiptStatusText: {
     fontSize: 11,

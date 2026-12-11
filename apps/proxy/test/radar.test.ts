@@ -6,7 +6,7 @@ import {
   isValidSolanaAddress,
 } from '@tapcheck/shared';
 import { createApp } from '../src/index';
-import { CACHE_TTLS, cacheGet, clearMemoryCache } from '../src/services/cache';
+import { CACHE_TTLS, cacheGet, cacheSet, clearMemoryCache } from '../src/services/cache';
 import { getSolanaLongTailRadar } from '../src/services/coingecko';
 import type { Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
@@ -133,13 +133,7 @@ describe('Solana long-tail radar service & route', () => {
         },
       ],
     };
-    await kv.put(
-      'radar:solana:v1',
-      JSON.stringify({
-        value: cachedPayload,
-        expiresAt: Date.now() + 60_000,
-      }),
-    );
+    await cacheSet('radar:solana:v1', cachedPayload, 60, kv);
 
     let fetchCalls = 0;
     const env: Env = {
@@ -158,6 +152,7 @@ describe('Solana long-tail radar service & route', () => {
     expect(fetchCalls).toBe(0);
     expect(radar).toEqual(cachedPayload);
     expect(RadarResponseSchema.safeParse(radar).success).toBe(true);
+    expect(await kv.get('radar:solana:v1')).toBeNull();
   });
 
   it('fetches CoinGecko Pro trending + new pools, excludes SOL/USDC/USDT, dedupes, caps 5+5, and caches in KV', async () => {

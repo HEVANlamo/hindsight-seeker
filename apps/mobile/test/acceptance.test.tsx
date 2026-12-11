@@ -33,7 +33,7 @@ import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
 import { QrScannerModal } from '@/src/components/QrScannerModal'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
-import { AlertsScreen } from '@/src/screens/AlertsScreen'
+import { WatchScreen } from '@/src/screens/WatchScreen'
 import { WalletShieldScreen } from '@/src/screens/WalletShieldScreen'
 import { XRayScreen } from '@/src/screens/XRayScreen'
 import { GLASS_SHELF_STORAGE_KEY } from '@/src/services/auditCache'
@@ -803,7 +803,13 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
           ),
         (msg) =>
           appendTransactionMessageInstructions(
-            [getAddMemoInstruction({ memo: 'Hindsight|cancel-test' })],
+            [
+              {
+                programAddress: 'j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X' as Address,
+                accounts: [],
+                data: new Uint8Array([1, 2, 3]),
+              },
+            ],
             msg,
           ),
         compileTransaction,
@@ -895,7 +901,7 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
       expect(mocks.seekerSignAndSendTransactions).not.toHaveBeenCalled()
     })
 
-    it('supports AlertsScreen Create Alert Sheet, prefillMint auto-open, and ScreenErrorBoundary recovery', async () => {
+    it('supports WatchScreen Create Alert Sheet, prefillAlert auto-open with guest X-Alert-Token, and ScreenErrorBoundary recovery', async () => {
       const createdRule = {
         id: 'acc-alert-1',
         walletAddress: SAMPLE_MINTS.SOL,
@@ -907,20 +913,33 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
         active: true,
         createdAt: '2026-12-06T09:30:00.000Z',
       }
-      fetchSpy
-        .mockResolvedValueOnce(
-          new Response(
+      const solAudit = buildAuditResponse(SAMPLE_MINTS.SOL, 'SOL', 'Wrapped SOL')
+      const jupAudit = buildAuditResponse(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+      let createdPosted = false
+
+      fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url.includes('/api/alerts') && method === 'GET') {
+          return new Response(
             JSON.stringify({
               walletAddress: SAMPLE_MINTS.SOL,
               tier: 'FREE',
               maxRules: 3,
-              rules: [],
+              rules: createdPosted ? [createdRule] : [],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        )
-        .mockResolvedValueOnce(
-          new Response(
+          )
+        }
+        if (url.includes('/api/alerts/push-token')) {
+          return new Response(
+            JSON.stringify({ ok: true, walletAddress: SAMPLE_MINTS.SOL }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.includes('/api/alerts') && method === 'POST') {
+          createdPosted = true
+          return new Response(
             JSON.stringify({
               rule: createdRule,
               list: {
@@ -931,20 +950,53 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
               },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        )
+          )
+        }
+        if (url.includes(`/api/token/${encodeURIComponent(SAMPLE_MINTS.SOL)}/audit`)) {
+          return new Response(JSON.stringify(solAudit), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify(jupAudit), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      })
 
-      const alertsScreen = await renderWithSafeArea(
+      const watchScreen = await renderWithSafeArea(
         <TapCheckWalletProvider initialCluster="devnet">
-          <AlertsScreen prefillMint={SAMPLE_MINTS.SOL} prefillSymbol="SOL" />
+          <WatchScreen
+            prefillAlert={{
+              mint: SAMPLE_MINTS.SOL,
+              symbol: 'SOL',
+              condition: 'above',
+              nonce: 1,
+            }}
+          />
         </TapCheckWalletProvider>,
       )
 
-      expect(alertsScreen.getByTestId('create-alert-sheet')).toBeTruthy()
-      await fireEvent.changeText(alertsScreen.getByTestId('alert-threshold-input'), '250')
-      await fireEvent.press(alertsScreen.getByTestId('create-alert-button'))
-      expect(await alertsScreen.findByTestId('alert-rule-acc-alert-1')).toBeTruthy()
-      expect(alertsScreen.queryByTestId('create-alert-sheet')).toBeNull()
+      expect(watchScreen.getByTestId('watch-create-alert-sheet')).toBeTruthy()
+      await fireEvent.changeText(watchScreen.getByTestId('watch-alert-threshold-input'), '250')
+      await fireEvent.press(watchScreen.getByTestId('watch-submit-alert-btn'))
+      expect(await watchScreen.findByTestId('watch-rule-acc-alert-1')).toBeTruthy()
+      await waitFor(() => {
+        expect(watchScreen.queryByTestId('watch-create-alert-sheet')).toBeNull()
+      })
+
+      const alertPostCall = fetchSpy.mock.calls.find(
+        ([u, init]: unknown[]) =>
+          String(u).endsWith('/api/alerts') &&
+          String((init as RequestInit | undefined)?.method ?? '').toUpperCase() === 'POST',
+      ) as [string, RequestInit] | undefined
+      expect(alertPostCall).toBeTruthy()
+      const postHeaders = new Headers(alertPostCall?.[1]?.headers)
+      expect(postHeaders.get('X-Alert-Token')?.length).toBeGreaterThanOrEqual(32)
+      const postBody = JSON.parse(String(alertPostCall?.[1]?.body ?? '{}')) as {
+        walletAddress?: string
+      }
+      expect(postBody.walletAddress).not.toBe(SAMPLE_MINTS.SOL)
 
       // Verify ScreenErrorBoundary catches and recovers
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)

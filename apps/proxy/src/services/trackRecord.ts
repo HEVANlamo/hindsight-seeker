@@ -13,7 +13,12 @@ import {
   type TokenAuditResponse,
   type TrackRecordResponse,
 } from '@tapcheck/shared';
-import { AppError, type Env } from '../types';
+import {
+  AppError,
+  resolveDevnetRpcUrls,
+  resolveMainnetRpcUrl,
+  type Env,
+} from '../types';
 import { fetchBatchSpotPrices } from './alerts';
 import {
   getSolanaLongTailRadar,
@@ -27,10 +32,21 @@ export { buildPredictionReceiptHash, sha256Hex };
 export type PredictionMemoCluster = 'devnet' | 'mainnet-beta';
 export type StoredPredictionLedgerEntry = PredictionLedgerEntry & {
   memoCluster?: PredictionMemoCluster | null;
+  safetyCapApplied?: boolean;
 };
-export type RecordUserPredictionInput = RecordPredictionRequest & {
+export type AttachPredictionMemoInput = {
+  entryId: string;
+  mint: string;
+  memoTxSignature?: string;
   memoCluster?: PredictionMemoCluster | null;
+  walletAddress?: string;
 };
+export type RecordUserPredictionInput =
+  | (RecordPredictionRequest & {
+      memoCluster?: PredictionMemoCluster | null;
+      entryId?: string;
+    })
+  | (Partial<RecordPredictionRequest> & AttachPredictionMemoInput);
 
 export const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
 export const CORE_TRACKED_MINTS = [
@@ -45,10 +61,12 @@ const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const MAX_LEDGER_ENTRIES = 200;
 
-let memLedger: PredictionLedgerEntry[] | null = null;
+let memLedger: StoredPredictionLedgerEntry[] | null = null;
+let memLedgerKvFailed = false;
 
 export function clearTrackRecordMemoryStore(): void {
   memLedger = null;
+  memLedgerKvFailed = false;
 }
 
 export interface LockPredictionInput {
@@ -69,6 +87,13 @@ export interface LockPredictionInput {
   memoTxSignature?: string | null;
   memoCluster?: PredictionMemoCluster | null;
   walletAddress?: string | null;
+  safetyCapApplied?: boolean;
+}
+
+export interface MemoVerificationResult {
+  verified: boolean;
+  reason?: string;
+  code?: string;
 }
 
 export interface TrackRecordOptions extends CoingeckoServiceOptions {
@@ -77,6 +102,12 @@ export interface TrackRecordOptions extends CoingeckoServiceOptions {
   getTokenAuditFn?: typeof getTokenAudit;
   auditFn?: (mint: string, env: Env, opts: CoingeckoServiceOptions) => Promise<TokenAuditResponse>;
   radarFn?: (env: Env, opts: CoingeckoServiceOptions) => Promise<RadarResponse>;
+  verifyMemoTxFn?: (params: {
+    signature: string;
+    cluster: PredictionMemoCluster;
+    expectedReceiptPrefix: string;
+    env: Env;
+  }) => Promise<MemoVerificationResult>;
 }
 
 function resolveAuditFn(opts: TrackRecordOptions) {
@@ -91,6 +122,8 @@ function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntr
     e.memoCluster === null ||
     e.memoCluster === 'devnet' ||
     e.memoCluster === 'mainnet-beta';
+  const validSafetyCap =
+    e.safetyCapApplied === undefined || typeof e.safetyCapApplied === 'boolean';
   return (
     typeof e.id === 'string' &&
     e.id.length > 0 &&
@@ -101,22 +134,33 @@ function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntr
     typeof e.entryPriceUsd === 'number' &&
     Number.isFinite(e.entryPriceUsd) &&
     e.entryPriceUsd > 0 &&
-    validCluster
+    validCluster &&
+    validSafetyCap
   );
 }
 
-async function readLedger(kv?: KVNamespace): Promise<PredictionLedgerEntry[]> {
+async function readLedger(kv?: KVNamespace): Promise<StoredPredictionLedgerEntry[]> {
   if (kv) {
-    const kvVal = await kv.get<unknown[]>(PREDICTIONS_LEDGER_KV_KEY, 'json').catch(() => null);
-    if (Array.isArray(kvVal)) {
-      return kvVal.filter(isValidLedgerEntry);
+    try {
+      const kvVal = await kv.get<unknown[]>(PREDICTIONS_LEDGER_KV_KEY, 'json');
+      if (Array.isArray(kvVal)) {
+        return kvVal.filter(isValidLedgerEntry);
+      }
+      if (kvVal === null && memLedgerKvFailed && memLedger) {
+        return memLedger.filter(isValidLedgerEntry);
+      }
+      return [];
+    } catch {
+      return memLedger ? memLedger.filter(isValidLedgerEntry) : [];
     }
-    return [];
   }
   return memLedger ? memLedger.filter(isValidLedgerEntry) : [];
 }
 
-async function writeLedger(entries: PredictionLedgerEntry[], kv?: KVNamespace): Promise<void> {
+async function writeLedger(
+  entries: StoredPredictionLedgerEntry[],
+  kv?: KVNamespace,
+): Promise<void> {
   const sorted = [...entries].sort((a, b) => Date.parse(b.lockedAt) - Date.parse(a.lockedAt));
   // Preserve pending/locked entries first if trimming, plus newest entries
   let trimmed = sorted;
@@ -131,15 +175,23 @@ async function writeLedger(entries: PredictionLedgerEntry[], kv?: KVNamespace): 
 
   memLedger = trimmed;
   if (kv) {
-    await kv.put(PREDICTIONS_LEDGER_KV_KEY, JSON.stringify(trimmed));
+    try {
+      await kv.put(PREDICTIONS_LEDGER_KV_KEY, JSON.stringify(trimmed));
+      memLedgerKvFailed = false;
+    } catch (err) {
+      memLedgerKvFailed = true;
+      console.warn(
+        'KV put failed in writeLedger:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 }
 
-export async function lockPrediction(
+function buildLedgerEntry(
   entryInput: LockPredictionInput,
-  env: Env,
-  opts: TrackRecordOptions = {},
-): Promise<PredictionLedgerEntry> {
+  nowMs: number,
+): StoredPredictionLedgerEntry {
   if (!isValidSolanaAddress(entryInput.mint)) {
     throw new AppError(400, 'INVALID_MINT', 'Invalid Solana mint address');
   }
@@ -147,7 +199,6 @@ export async function lockPrediction(
     throw new AppError(400, 'INVALID_PRICE', 'entryPriceUsd must be a positive number');
   }
 
-  const nowMs = opts.nowFn?.() ?? Date.now();
   const lockedAt = entryInput.lockedAt ?? new Date(nowMs).toISOString();
   const symbol = entryInput.symbol?.trim() || entryInput.mint.slice(0, 6);
 
@@ -163,14 +214,6 @@ export async function lockPrediction(
       upsideProb24hPct: entryInput.upsideProb24hPct,
     });
 
-  const existing = await readLedger(env.TAPCHECK_KV);
-  if (entryInput.memoTxSignature) {
-    const dup = existing.find((e) => e.memoTxSignature === entryInput.memoTxSignature);
-    if (dup) {
-      return dup;
-    }
-  }
-
   const memoCluster: PredictionMemoCluster | null =
     entryInput.memoCluster === 'devnet' || entryInput.memoCluster === 'mainnet-beta'
       ? entryInput.memoCluster
@@ -178,7 +221,7 @@ export async function lockPrediction(
         ? 'devnet'
         : null;
 
-  const entry: StoredPredictionLedgerEntry = {
+  return {
     id: entryInput.id ?? crypto.randomUUID(),
     mint: entryInput.mint,
     symbol,
@@ -196,10 +239,30 @@ export async function lockPrediction(
     memoTxSignature: entryInput.memoTxSignature ?? null,
     memoCluster,
     walletAddress: entryInput.walletAddress ?? null,
+    ...(entryInput.safetyCapApplied !== undefined
+      ? { safetyCapApplied: Boolean(entryInput.safetyCapApplied) }
+      : {}),
     status: 'LOCKED',
     grade4h: null,
     grade24h: null,
   };
+}
+
+export async function lockPrediction(
+  entryInput: LockPredictionInput,
+  env: Env,
+  opts: TrackRecordOptions = {},
+): Promise<StoredPredictionLedgerEntry> {
+  const nowMs = opts.nowFn?.() ?? Date.now();
+  const entry = buildLedgerEntry(entryInput, nowMs);
+
+  const existing = await readLedger(env.TAPCHECK_KV);
+  if (entry.memoTxSignature) {
+    const dup = existing.find((e) => e.memoTxSignature === entry.memoTxSignature);
+    if (dup) {
+      return dup;
+    }
+  }
 
   await writeLedger([entry, ...existing], env.TAPCHECK_KV);
   return entry;
@@ -403,36 +466,41 @@ export async function lockScheduledPredictions(
     mintsNeedingLock.map((mint) => auditFn(mint, env, opts)),
   );
 
-  const lockedEntries: PredictionLedgerEntry[] = [];
+  const lockedEntries: StoredPredictionLedgerEntry[] = [];
   for (const res of auditResults) {
     if (res.status !== 'fulfilled') continue;
     const audit = res.value;
     const forecast = audit.ensembleForecast;
     if (!forecast || !forecast.available) continue;
 
-    const entryPriceUsd = forecast.currentPriceUsd ?? audit.token?.priceUsd ?? audit.primaryPool?.priceUsd;
+    const entryPriceUsd =
+      forecast.currentPriceUsd ?? audit.token?.priceUsd ?? audit.primaryPool?.priceUsd;
     if (entryPriceUsd === null || entryPriceUsd === undefined || entryPriceUsd <= 0) continue;
 
-    const locked = await lockPrediction(
-      {
-        mint: audit.mint,
-        symbol: audit.token?.symbol ?? audit.mint.slice(0, 6),
-        lockedAt: new Date(nowMs).toISOString(),
-        entryPriceUsd,
-        action: forecast.action,
-        dropProb4hPct: forecast.dropProb4hPct ?? 50,
-        dropProb24hPct: forecast.dropProb24hPct ?? 50,
-        upsideProb24hPct: forecast.upsideProb24hPct ?? 50,
-        agreementCount: forecast.modelBreakdown?.agreementCount ?? 1,
-        convictionTier: forecast.modelBreakdown?.convictionTier ?? 'LOW_NO_EDGE',
-        tp1Usd: forecast.takeProfitZone?.tp1Usd ?? null,
-        slUsd: forecast.stopLossZone?.slUsd ?? null,
-        receiptSha256: forecast.receiptSha256,
-      },
-      env,
-      opts,
+    lockedEntries.push(
+      buildLedgerEntry(
+        {
+          mint: audit.mint,
+          symbol: audit.token?.symbol ?? audit.mint.slice(0, 6),
+          lockedAt: new Date(nowMs).toISOString(),
+          entryPriceUsd,
+          action: forecast.action,
+          dropProb4hPct: forecast.dropProb4hPct ?? 50,
+          dropProb24hPct: forecast.dropProb24hPct ?? 50,
+          upsideProb24hPct: forecast.upsideProb24hPct ?? 50,
+          agreementCount: forecast.modelBreakdown?.agreementCount ?? 1,
+          convictionTier: forecast.modelBreakdown?.convictionTier ?? 'LOW_NO_EDGE',
+          tp1Usd: forecast.takeProfitZone?.tp1Usd ?? null,
+          slUsd: forecast.stopLossZone?.slUsd ?? null,
+          safetyCapApplied: Boolean(forecast.safetyCapApplied),
+        },
+        nowMs,
+      ),
     );
-    lockedEntries.push(locked);
+  }
+
+  if (lockedEntries.length > 0) {
+    await writeLedger([...lockedEntries, ...existing], env.TAPCHECK_KV);
   }
 
   return {
@@ -442,12 +510,16 @@ export async function lockScheduledPredictions(
 }
 
 export function summarizeTrackRecord(
-  entries: readonly PredictionLedgerEntry[],
+  entries: readonly StoredPredictionLedgerEntry[],
   nowMs: number = Date.now(),
 ): TrackRecordResponse {
   const sorted = [...entries].sort((a, b) => Date.parse(b.lockedAt) - Date.parse(a.lockedAt));
-  const directional4h = sorted.filter((e) => e.grade4h !== null && e.grade4h.grade !== 'NEUTRAL');
-  const directional24h = sorted.filter((e) => e.grade24h !== null && e.grade24h.grade !== 'NEUTRAL');
+  const directional4h = sorted.filter(
+    (e) => e.safetyCapApplied !== true && e.grade4h !== null && e.grade4h.grade !== 'NEUTRAL',
+  );
+  const directional24h = sorted.filter(
+    (e) => e.safetyCapApplied !== true && e.grade24h !== null && e.grade24h.grade !== 'NEUTRAL',
+  );
 
   const graded4hCount = directional4h.length;
   const graded24hCount = directional24h.length;
@@ -497,6 +569,152 @@ function resolvePositiveFinitePrice(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+const MEMO_RETRY_DELAYS_MS = [500, 800, 1100, 1400] as const;
+const MEMO_VERIFY_BUDGET_MS = 4000;
+
+function collectTransactionMemoStrings(txResult: Record<string, unknown>): string[] {
+  const collected: string[] = [];
+  const pushVal = (val: unknown) => {
+    if (typeof val === 'string' && val.length > 0) {
+      collected.push(val);
+    } else if (val && typeof val === 'object') {
+      try {
+        collected.push(JSON.stringify(val));
+      } catch {
+        // Ignore non-serializable values
+      }
+    }
+  };
+
+  const meta = txResult.meta as { logMessages?: unknown; innerInstructions?: unknown } | null | undefined;
+  if (Array.isArray(meta?.logMessages)) {
+    for (const msg of meta.logMessages) {
+      pushVal(msg);
+    }
+  }
+  if (Array.isArray(meta?.innerInstructions)) {
+    for (const inner of meta.innerInstructions) {
+      const ixs = (inner as { instructions?: unknown[] } | null)?.instructions;
+      if (Array.isArray(ixs)) {
+        for (const ix of ixs) {
+          const obj = ix as { parsed?: unknown; data?: unknown } | null;
+          if (obj?.parsed !== undefined) pushVal(obj.parsed);
+          if (obj?.data !== undefined) pushVal(obj.data);
+        }
+      }
+    }
+  }
+
+  const tx = txResult.transaction as
+    | { message?: { instructions?: unknown[] } }
+    | null
+    | undefined;
+  if (Array.isArray(tx?.message?.instructions)) {
+    for (const ix of tx.message.instructions) {
+      const obj = ix as { parsed?: unknown; data?: unknown } | null;
+      if (obj?.parsed !== undefined) pushVal(obj.parsed);
+      if (obj?.data !== undefined) pushVal(obj.data);
+    }
+  }
+
+  return collected;
+}
+
+export async function verifyPredictionMemoOnChain(
+  signature: string,
+  cluster: PredictionMemoCluster,
+  expectedReceiptPrefix: string,
+  env: Env,
+  opts: TrackRecordOptions = {},
+): Promise<MemoVerificationResult> {
+  const fetchFn = opts.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+  const sleepFn =
+    opts.sleepFn ?? ((ms: number) => new Promise((resolve) => globalThis.setTimeout(resolve, ms)));
+  const nowFn = opts.nowFn ?? (() => Date.now());
+  const startMs = nowFn();
+
+  const rpcUrls =
+    cluster === 'mainnet-beta'
+      ? Array.from(new Set([resolveMainnetRpcUrl(env), 'https://api.mainnet-beta.solana.com']))
+      : resolveDevnetRpcUrls(env);
+
+  const normalizedPrefix = expectedReceiptPrefix.trim().toLowerCase();
+
+  for (let attempt = 0; attempt <= MEMO_RETRY_DELAYS_MS.length; attempt += 1) {
+    for (const rpcUrl of rpcUrls) {
+      try {
+        const res = await fetchFn(rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getTransaction',
+            params: [
+              signature,
+              {
+                encoding: 'jsonParsed',
+                commitment: 'confirmed',
+                maxSupportedTransactionVersion: 0,
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          continue;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          result?: Record<string, unknown> | null;
+          error?: unknown;
+        } | null;
+
+        if (!json || json.error || json.result === undefined || json.result === null) {
+          continue;
+        }
+
+        const meta = json.result.meta as { err?: unknown } | null | undefined;
+        if (!meta || meta.err !== null) {
+          throw new AppError(422, 'MEMO_TX_FAILED', 'On-chain memo transaction failed');
+        }
+
+        const memoStrings = collectTransactionMemoStrings(json.result);
+        const matches = memoStrings.some((s) => s.toLowerCase().includes(normalizedPrefix));
+        if (!matches) {
+          throw new AppError(
+            422,
+            'MEMO_RECEIPT_MISMATCH',
+            'On-chain memo transaction does not contain the expected prediction receipt hash',
+          );
+        }
+
+        return { verified: true };
+      } catch (err) {
+        if (err instanceof AppError) {
+          throw err;
+        }
+        // Transient RPC/network error; try next URL or retry after backoff
+      }
+    }
+
+    if (attempt < MEMO_RETRY_DELAYS_MS.length) {
+      const elapsed = nowFn() - startMs;
+      if (elapsed >= MEMO_VERIFY_BUDGET_MS) {
+        break;
+      }
+      const delayMs = Math.min(MEMO_RETRY_DELAYS_MS[attempt], Math.max(0, MEMO_VERIFY_BUDGET_MS - elapsed));
+      if (delayMs > 0) {
+        await sleepFn(delayMs);
+      }
+    }
+  }
+
+  throw new AppError(
+    422,
+    'MEMO_TX_NOT_FOUND',
+    'Unable to confirm memo transaction on Solana RPC within verification window',
+  );
+}
+
 export async function recordUserPrediction(
   req: RecordUserPredictionInput,
   env: Env,
@@ -507,6 +725,102 @@ export async function recordUserPrediction(
   }
 
   const nowMs = opts.nowFn?.() ?? Date.now();
+
+  if (typeof req.entryId === 'string' && req.entryId.trim().length > 0) {
+    const entryId = req.entryId.trim();
+    const trimmedSig = typeof req.memoTxSignature === 'string' ? req.memoTxSignature.trim() : '';
+    if (trimmedSig.length < 32 || trimmedSig.length > 128) {
+      throw new AppError(
+        400,
+        'INVALID_MEMO_SIGNATURE',
+        'memoTxSignature must be between 32 and 128 characters when attaching to entryId',
+      );
+    }
+    if (req.walletAddress !== undefined && !isValidSolanaAddress(req.walletAddress)) {
+      throw new AppError(400, 'INVALID_ADDRESS', 'Invalid Solana wallet address');
+    }
+
+    const entries = await readLedger(env.TAPCHECK_KV);
+    const idx = entries.findIndex((e) => e.id === entryId);
+    if (idx === -1) {
+      throw new AppError(404, 'PREDICTION_NOT_FOUND', `Prediction entry ${entryId} not found`);
+    }
+
+    const existingEntry = entries[idx];
+    if (existingEntry.mint !== req.mint) {
+      throw new AppError(
+        400,
+        'MINT_MISMATCH',
+        'Prediction entry mint does not match request mint',
+      );
+    }
+
+    const memoCluster: PredictionMemoCluster =
+      req.memoCluster === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
+
+    if (
+      existingEntry.memoTxSignature === trimmedSig &&
+      existingEntry.memoCluster === memoCluster
+    ) {
+      return {
+        ok: true,
+        entry: existingEntry,
+        trackRecord: summarizeTrackRecord(entries, nowMs),
+      };
+    }
+
+    const usedElsewhere = entries.find(
+      (e) => e.id !== entryId && e.memoTxSignature === trimmedSig,
+    );
+    if (usedElsewhere) {
+      throw new AppError(
+        409,
+        'MEMO_SIGNATURE_ALREADY_USED',
+        'Memo transaction signature is already attached to another prediction entry',
+      );
+    }
+
+    const expectedReceiptPrefix = existingEntry.receiptSha256.slice(0, 16);
+    const verification = opts.verifyMemoTxFn
+      ? await opts.verifyMemoTxFn({
+          signature: trimmedSig,
+          cluster: memoCluster,
+          expectedReceiptPrefix,
+          env,
+        })
+      : await verifyPredictionMemoOnChain(
+          trimmedSig,
+          memoCluster,
+          expectedReceiptPrefix,
+          env,
+          opts,
+        );
+
+    if (!verification.verified) {
+      throw new AppError(
+        422,
+        verification.code ?? 'MEMO_TX_UNVERIFIED',
+        verification.reason ?? 'Memo transaction verification failed',
+      );
+    }
+
+    const updatedEntry: StoredPredictionLedgerEntry = {
+      ...existingEntry,
+      memoTxSignature: trimmedSig,
+      memoCluster,
+      ...(req.walletAddress ? { walletAddress: req.walletAddress } : {}),
+    };
+    const updatedEntries = [...entries];
+    updatedEntries[idx] = updatedEntry;
+    await writeLedger(updatedEntries, env.TAPCHECK_KV);
+
+    return {
+      ok: true,
+      entry: updatedEntry,
+      trackRecord: summarizeTrackRecord(updatedEntries, nowMs),
+    };
+  }
+
   const lockedAt = new Date(nowMs).toISOString();
   const auditFn = resolveAuditFn(opts);
   const audit = await auditFn(req.mint, env, {
@@ -573,6 +887,7 @@ export async function recordUserPrediction(
       receiptSha256,
       memoTxSignature: req.memoTxSignature ?? null,
       memoCluster,
+      safetyCapApplied: Boolean(forecast.safetyCapApplied),
     },
     env,
     opts,

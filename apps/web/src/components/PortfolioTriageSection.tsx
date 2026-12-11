@@ -11,6 +11,7 @@ import {
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildExitBlinkUrl,
+  buildJupiterSwapUrl,
   formatTriageUrgencyLabel,
   isValidWalletOrSkrInput,
   sortTriageHoldings,
@@ -218,6 +219,33 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
     return sortTriageHoldings(data.holdings);
   }, [data]);
 
+  const { unquotedCount, unquotedValueUsd } = useMemo(() => {
+    if (!data) {
+      return { unquotedCount: 0, unquotedValueUsd: 0 };
+    }
+    if (
+      typeof data.unquotedCount === 'number' &&
+      Number.isFinite(data.unquotedCount) &&
+      typeof data.unquotedValueUsd === 'number' &&
+      Number.isFinite(data.unquotedValueUsd)
+    ) {
+      return {
+        unquotedCount: Math.max(0, data.unquotedCount),
+        unquotedValueUsd: Math.max(0, data.unquotedValueUsd),
+      };
+    }
+    let count = 0;
+    let valueUsd = 0;
+    for (const holding of data.holdings ?? []) {
+      const slip = holding.exitSlippagePct ?? holding.estimatedSlippagePct ?? null;
+      if (slip === null) {
+        count += 1;
+        valueUsd += holding.valueUsd ?? 0;
+      }
+    }
+    return { unquotedCount: count, unquotedValueUsd: valueUsd };
+  }, [data]);
+
   return (
     <section
       id="portfolio-triage"
@@ -354,7 +382,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                   Could not check wallet holdings
                 </h3>
                 <p className="mt-1 text-sm text-[#475569]">
-                  {error} Holdings and risk metrics are never fabricated when live RPC or market
+                  {error} Holdings and risk metrics are never fabricated when live wallet or market
                   data is unavailable.
                 </p>
                 {activeTarget && (
@@ -398,6 +426,14 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                   >
                     {formatUsd(data.estimatedTotalNetExitUsd)}
                   </div>
+                  {unquotedCount > 0 && (
+                    <div
+                      data-testid="triage-unquoted-note"
+                      className="tabular-nums text-[11px] font-medium text-[#B45309]"
+                    >
+                      {unquotedCount} unquoted ({formatUsd(unquotedValueUsd)})
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -435,7 +471,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
 
             {sortedHoldings.length === 0 ? (
               <div className="mt-4 rounded-2xl border border-dashed border-[#DCE5F2] bg-white p-6 text-center text-sm text-[#64748B]">
-                No non-stable token positions above $5 were found for this wallet.
+                No tradeable coins above $5 were found in this wallet.
               </div>
             ) : (
               <div
@@ -449,12 +485,16 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                     copyBlinkState?.mint === holding.mint && copyBlinkState.status === 'copied';
                   const isCopyFailed =
                     copyBlinkState?.mint === holding.mint && copyBlinkState.status === 'failed';
+                  const resolvedSlippagePct =
+                    holding.exitSlippagePct ?? holding.estimatedSlippagePct ?? null;
+                  const isUnroutable = resolvedSlippagePct === null;
+                  const swapUrl = buildJupiterSwapUrl(resolveInspectableMint(holding.mint));
                   const subParts: string[] = [];
                   if (holding.dropProb24hPct !== null) {
                     subParts.push(`24h dip chance ${holding.dropProb24hPct.toFixed(1)}%`);
                   }
-                  if (holding.exitSlippagePct !== null) {
-                    subParts.push(`Est. cost ${Math.max(0, holding.exitSlippagePct).toFixed(2)}%`);
+                  if (resolvedSlippagePct !== null) {
+                    subParts.push(`Est. cost ${Math.max(0, resolvedSlippagePct).toFixed(2)}%`);
                   }
                   if (holding.slUsd !== null) {
                     subParts.push(`Safety floor ${formatUsd(holding.slUsd)}`);
@@ -504,23 +544,41 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
 
                       <div className="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
                         <div className="tabular-nums text-left sm:text-right">
-                          <div className="text-sm font-extrabold text-[#0B1220]">
-                            {formatUsd(holding.valueUsd)}{' '}
-                            <span className="text-xs font-semibold text-[#15803D]">
-                              → {formatUsd(holding.estimatedNetExitUsd)}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-[#64748B]">Est. cash out</div>
+                          {isUnroutable ? (
+                            <>
+                              <div className="text-sm font-extrabold text-[#0B1220]">
+                                {formatUsd(holding.valueUsd)}
+                              </div>
+                              <div
+                                data-testid={`triage-exit-status-${holding.symbol}`}
+                                className="text-[11px] font-semibold text-[#B45309]"
+                              >
+                                No live exit route
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="text-sm font-extrabold text-[#0B1220]">
+                                {formatUsd(holding.valueUsd)}{' '}
+                                <span className="text-xs font-semibold text-[#15803D]">
+                                  → {formatUsd(holding.estimatedNetExitUsd)}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[#64748B]">Est. cash out</div>
+                            </>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleInspectMint(holding.mint, holding.valueUsd ?? null)}
+                          <a
+                            data-testid={`triage-cash-out-${holding.symbol}`}
+                            href={swapUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 rounded-full bg-[#007AFF] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC]"
                           >
-                            <span>Inspect</span>
-                          </button>
+                            <span>Cash Out ↗</span>
+                          </a>
 
                           <button
                             type="button"

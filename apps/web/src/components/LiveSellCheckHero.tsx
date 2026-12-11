@@ -26,6 +26,7 @@ import { mediaManifest } from '../config/mediaManifest';
 import {
   buildExitBlinkUrl,
   buildJupiterSwapUrl,
+  buildShareMintUrl,
   buildSmoothChartPaths,
   computeExitLadderPlan,
   computeExitTimingSignal,
@@ -97,14 +98,6 @@ const HERO_AMOUNT_PRESETS = [
   { id: '100', label: '$100', usd: 100 },
   { id: '500', label: '$500', usd: 500 },
   { id: '1000', label: '$1,000', usd: 1000 },
-] as const;
-
-const POSITION_SIZE_PRESETS = [
-  { id: '100', label: '$100', usd: 100 },
-  { id: '500', label: '$500', usd: 500 },
-  { id: '1k', label: '$1k', usd: 1000 },
-  { id: '5k', label: '$5k', usd: 5000 },
-  { id: '25k', label: '$25k', usd: 25000 },
 ] as const;
 
 function verdictStyle(verdict: ExitTimingVerdict): {
@@ -229,6 +222,16 @@ function formatWholeUsd(value: number): string {
   return formatUsd(value);
 }
 
+function formatSignedUsdDelta(delta: number): string {
+  if (!Number.isFinite(delta) || Math.abs(delta) < 0.005) return '$0';
+  const sign = delta > 0 ? '+' : '-';
+  const abs = Math.abs(delta);
+  if (abs >= 10) {
+    return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+  }
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
 function buildPlainContractWarnings(
   forecast: EnsembleExitForecast | null,
   rugCheck: RugCheckSummary | undefined,
@@ -332,8 +335,10 @@ export function LiveSellCheckHero({
       ? Math.round(initialPositionUsd * 100) / 100
       : 1000,
   );
+  const [customSizeInput, setCustomSizeInput] = useState<string>('');
   const [customEntryInput, setCustomEntryInput] = useState<string>('');
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [blinkCopyStatus, setBlinkCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<TokenSearchItem[]>([]);
@@ -345,6 +350,7 @@ export function LiveSellCheckHero({
   const draggingRef = useRef<boolean>(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const blinkCopyTimerRef = useRef<number | null>(null);
+  const solanaBlinkTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (
@@ -353,17 +359,22 @@ export function LiveSellCheckHero({
       initialPositionUsd > 0
     ) {
       setPositionSizeUsd(Math.round(initialPositionUsd * 100) / 100);
+      setCustomSizeInput('');
     }
   }, [initialPositionUsd]);
 
   useEffect(() => {
     setCopyStatus('idle');
+    setBlinkCopyStatus('idle');
   }, [selectedMint]);
 
   useEffect(() => {
     return () => {
       if (blinkCopyTimerRef.current !== null) {
         window.clearTimeout(blinkCopyTimerRef.current);
+      }
+      if (solanaBlinkTimerRef.current !== null) {
+        window.clearTimeout(solanaBlinkTimerRef.current);
       }
     };
   }, []);
@@ -803,13 +814,13 @@ export function LiveSellCheckHero({
     });
   }, [spotPrice, resolvedEntryPrice, positionSizeUsd, audit?.ensembleForecast, audit?.exitReality]);
 
-  const handleCopyExitBlink = useCallback(async () => {
+  const handleCopyShareLink = useCallback(async () => {
     if (isSyncingNewCoin) return;
-    const blinkUrl = buildExitBlinkUrl(selectedMint);
+    const shareUrl = buildShareMintUrl(selectedMint);
     let succeeded = false;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
-        await navigator.clipboard.writeText(blinkUrl);
+        await navigator.clipboard.writeText(shareUrl);
         succeeded = true;
       } catch {
         succeeded = false;
@@ -821,6 +832,27 @@ export function LiveSellCheckHero({
     }
     blinkCopyTimerRef.current = window.setTimeout(() => {
       setCopyStatus('idle');
+    }, 2000);
+  }, [isSyncingNewCoin, selectedMint]);
+
+  const handleCopySolanaBlink = useCallback(async () => {
+    if (isSyncingNewCoin) return;
+    const blinkUrl = buildExitBlinkUrl(selectedMint);
+    let succeeded = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(blinkUrl);
+        succeeded = true;
+      } catch {
+        succeeded = false;
+      }
+    }
+    setBlinkCopyStatus(succeeded ? 'copied' : 'failed');
+    if (solanaBlinkTimerRef.current !== null) {
+      window.clearTimeout(solanaBlinkTimerRef.current);
+    }
+    solanaBlinkTimerRef.current = window.setTimeout(() => {
+      setBlinkCopyStatus('idle');
     }, 2000);
   }, [isSyncingNewCoin, selectedMint]);
 
@@ -856,16 +888,23 @@ export function LiveSellCheckHero({
   const targetPillX = PLOT_RIGHT - targetPillWidth - 2;
   const displayedSymbol = audit?.token?.symbol ?? selectedCoin.symbol;
 
-  const analogSampleCount = forecast?.analogSummary?.sampleCount ?? 50;
+  const analogSampleCount = forecast?.analogSummary?.sampleCount ?? 100;
   const analogDropCount =
     forecast?.analogSummary != null
       ? Math.round((forecast.analogSummary.dropRatePct / 100) * analogSampleCount)
       : null;
   const evaluatedCoinSignals = audit?.historicalProof?.evaluatedSignals ?? 0;
-  const correctCoinSignals = audit?.historicalProof?.correctSignals ?? 0;
+  const displayedCoinHitRatePct =
+    audit?.historicalProof?.frictionAdjustedHitRatePct ??
+    audit?.historicalProof?.hitRatePct ??
+    null;
+  const displayedCoinCorrectSignals =
+    audit?.historicalProof?.frictionAdjustedCorrectSignals ??
+    audit?.historicalProof?.correctSignals ??
+    0;
   const hasReliableCoinHistory = Boolean(
     audit?.historicalProof?.available &&
-      audit.historicalProof.hitRatePct !== null &&
+      displayedCoinHitRatePct !== null &&
       evaluatedCoinSignals >= 5,
   );
 
@@ -905,6 +944,24 @@ export function LiveSellCheckHero({
 
   const targetDisplayUsd = tpZone ? tpZone.tp1Usd : signal.suggestedTakeProfitUsd;
   const stopDisplayUsd = slZone ? slZone.slUsd : signal.suggestedStopAlertUsd;
+
+  const targetNetDeltaUsd = useMemo(() => {
+    if (!spotPrice || !targetDisplayUsd || positionSizeUsd <= 0) return null;
+    const gross = positionSizeUsd * (targetDisplayUsd / spotPrice);
+    const slip = interpolateExitSlippagePct(gross, audit?.exitReality);
+    if (slip === null) return null;
+    const net = gross * (1 - Math.max(0, slip) / 100);
+    return net - positionSizeUsd;
+  }, [spotPrice, targetDisplayUsd, positionSizeUsd, audit?.exitReality]);
+
+  const stopNetDeltaUsd = useMemo(() => {
+    if (!spotPrice || !stopDisplayUsd || positionSizeUsd <= 0) return null;
+    const gross = positionSizeUsd * (stopDisplayUsd / spotPrice);
+    const slip = interpolateExitSlippagePct(gross, audit?.exitReality);
+    if (slip === null) return null;
+    const net = gross * (1 - Math.max(0, slip) / 100);
+    return net - positionSizeUsd;
+  }, [spotPrice, stopDisplayUsd, positionSizeUsd, audit?.exitReality]);
 
   const contractWarnings = useMemo(
     () => buildPlainContractWarnings(forecast, rugCheck),
@@ -1273,12 +1330,15 @@ export function LiveSellCheckHero({
                     className="flex flex-wrap items-center gap-1.5"
                   >
                     {HERO_AMOUNT_PRESETS.map((preset) => {
-                      const active = positionSizeUsd === preset.usd;
+                      const active = customSizeInput === '' && positionSizeUsd === preset.usd;
                       return (
                         <button
                           key={preset.id}
                           type="button"
-                          onClick={() => setPositionSizeUsd(preset.usd)}
+                          onClick={() => {
+                            setCustomSizeInput('');
+                            setPositionSizeUsd(preset.usd);
+                          }}
                           className={`tabular-nums rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                             active
                               ? 'bg-[#0B1220] text-white'
@@ -1293,11 +1353,12 @@ export function LiveSellCheckHero({
                       <button
                         type="button"
                         data-testid="hero-amount-holding"
-                        onClick={() =>
-                          setPositionSizeUsd(Math.round(initialPositionUsd * 100) / 100)
-                        }
+                        onClick={() => {
+                          setCustomSizeInput('');
+                          setPositionSizeUsd(Math.round(initialPositionUsd * 100) / 100);
+                        }}
                         className={`tabular-nums rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
-                          Math.abs(positionSizeUsd - initialPositionUsd) < 1
+                          customSizeInput === '' && Math.abs(positionSizeUsd - initialPositionUsd) < 1
                             ? 'bg-[#007AFF] text-white'
                             : 'border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
                         }`}
@@ -1305,6 +1366,28 @@ export function LiveSellCheckHero({
                         Holding ({formatWholeUsd(initialPositionUsd)})
                       </button>
                     )}
+                    <label className="inline-flex items-center gap-1 rounded-full border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-semibold text-[#475569] focus-within:border-[#007AFF]">
+                      <span className="text-[#64748B]">$</span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min="1"
+                        step="any"
+                        data-testid="hero-custom-amount-input"
+                        aria-label="Custom cash out amount in dollars"
+                        value={customSizeInput}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setCustomSizeInput(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed > 0) {
+                            setPositionSizeUsd(Math.round(parsed * 100) / 100);
+                          }
+                        }}
+                        placeholder="Custom"
+                        className="tabular-nums w-16 bg-transparent text-xs font-semibold text-[#0B1220] placeholder:text-[#94A3B8] focus:outline-none"
+                      />
+                    </label>
                   </div>
                 </div>
 
@@ -1314,10 +1397,10 @@ export function LiveSellCheckHero({
                     data-testid="key-metrics-bar"
                     className="grid grid-cols-1 gap-3 sm:grid-cols-3"
                   >
-                    {/* Slot 1: Chance of 5% dip (24h) */}
+                    {/* Slot 1: Chance of 5%+ dip (24h) */}
                     <div className="rounded-xl border border-[#E6ECF5] bg-[#FAFBFD] p-3">
                       <div className="text-[11px] font-medium text-[#64748B]">
-                        Chance of 5% dip (24h)
+                        Chance of 5%+ dip (24h)
                       </div>
                       <div className="tabular-nums mt-1 text-lg font-extrabold text-[#B91C1C]">
                         {forecast?.dropProb24hPct != null && Number.isFinite(forecast.dropProb24hPct)
@@ -1327,7 +1410,7 @@ export function LiveSellCheckHero({
                       <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                         {forecast?.upsideProb24hPct != null &&
                         Number.isFinite(forecast.upsideProb24hPct)
-                          ? `${forecast.upsideProb24hPct.toFixed(1)}% chance of 5% rise`
+                          ? `${forecast.upsideProb24hPct.toFixed(1)}% chance of 5%+ rise`
                           : 'Waiting for 48h history'}
                       </div>
                     </div>
@@ -1344,12 +1427,30 @@ export function LiveSellCheckHero({
                             · +{tpZone.tp1Pct.toFixed(1)}%
                           </span>
                         )}
+                        {targetNetDeltaUsd !== null && (
+                          <span
+                            data-testid="target-level-net-delta"
+                            title="If price reaches Sell target (net of est. fee)"
+                            className="ml-1 text-[11px] font-semibold text-[#15803D]"
+                          >
+                            ({formatSignedUsdDelta(targetNetDeltaUsd)})
+                          </span>
+                        )}
                       </div>
                       <div className="tabular-nums mt-0.5 text-xs font-semibold text-[#475569]">
                         <span>{formatUsd(stopDisplayUsd)}</span>
                         {slZone && (
                           <span className="ml-1 text-[#B91C1C]">
                             · -{Math.abs(slZone.slPct).toFixed(1)}%
+                          </span>
+                        )}
+                        {stopNetDeltaUsd !== null && (
+                          <span
+                            data-testid="stop-level-net-delta"
+                            title="If price hits Safety floor (net of est. fee)"
+                            className="ml-1 text-[11px] font-semibold text-[#B91C1C]"
+                          >
+                            ({formatSignedUsdDelta(stopNetDeltaUsd)})
                           </span>
                         )}
                       </div>
@@ -1658,59 +1759,54 @@ export function LiveSellCheckHero({
                       </span>
                     </span>
 
-                    <div className="flex flex-col items-end gap-0.5">
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          data-testid="copy-exit-blink-btn"
-                          disabled={isSyncingNewCoin}
-                          onClick={() => void handleCopyExitBlink()}
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                            copyStatus === 'failed'
-                              ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
-                              : 'border-[#DCE5F2] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                          }`}
-                        >
-                          {copyStatus === 'copied' ? (
-                            <>
-                              <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
-                              <span>Copied link</span>
-                            </>
-                          ) : copyStatus === 'failed' ? (
-                            <>
-                              <AlertCircle className="h-3.5 w-3.5 text-[#B91C1C]" aria-hidden="true" />
-                              <span>Copy failed</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Share link</span>
-                            </>
-                          )}
-                        </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="copy-exit-blink-btn"
+                        disabled={isSyncingNewCoin}
+                        onClick={() => void handleCopyShareLink()}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                          copyStatus === 'failed'
+                            ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
+                            : 'border-[#DCE5F2] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                        }`}
+                      >
+                        {copyStatus === 'copied' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
+                            <span>Copied link</span>
+                          </>
+                        ) : copyStatus === 'failed' ? (
+                          <>
+                            <AlertCircle className="h-3.5 w-3.5 text-[#B91C1C]" aria-hidden="true" />
+                            <span>Copy failed</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Share link</span>
+                          </>
+                        )}
+                      </button>
 
-                        <a
-                          data-testid="cash-out-cta"
-                          href={swapUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-disabled={isSyncingNewCoin ? 'true' : undefined}
-                          tabIndex={isSyncingNewCoin ? -1 : undefined}
-                          onClick={(e) => {
-                            if (isSyncingNewCoin) {
-                              e.preventDefault();
-                            }
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-full bg-[#007AFF] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC] ${
-                            isSyncingNewCoin ? 'pointer-events-none opacity-50' : ''
-                          }`}
-                        >
-                          <span>Cash Out ↗</span>
-                        </a>
-                      </div>
-                      <span className="text-[10px] font-medium text-[#64748B]">
-                        Opens swap on jup.ag
-                      </span>
+                      <a
+                        data-testid="cash-out-cta"
+                        href={swapUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-disabled={isSyncingNewCoin ? 'true' : undefined}
+                        tabIndex={isSyncingNewCoin ? -1 : undefined}
+                        onClick={(e) => {
+                          if (isSyncingNewCoin) {
+                            e.preventDefault();
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-full bg-[#007AFF] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC] ${
+                          isSyncingNewCoin ? 'pointer-events-none opacity-50' : ''
+                        }`}
+                      >
+                        <span>Cash Out ↗</span>
+                      </a>
                     </div>
                   </div>
                 </div>
@@ -1768,29 +1864,6 @@ export function LiveSellCheckHero({
                                       }`}
                                     >
                                       {preset.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-semibold text-[#0B1220]">Size</span>
-                              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Position size">
-                                {POSITION_SIZE_PRESETS.map((sizePreset) => {
-                                  const active = positionSizeUsd === sizePreset.usd;
-                                  return (
-                                    <button
-                                      key={sizePreset.id}
-                                      type="button"
-                                      onClick={() => setPositionSizeUsd(sizePreset.usd)}
-                                      className={`tabular-nums rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                        active
-                                          ? 'bg-[#0B1220] text-white'
-                                          : 'border border-[#E2E8F0] bg-white text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                                      }`}
-                                    >
-                                      {sizePreset.label}
                                     </button>
                                   );
                                 })}
@@ -2055,8 +2128,8 @@ export function LiveSellCheckHero({
                             <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
                               <span>Similar Setups</span>
                               <span className="tabular-nums text-[#0B1220]">
-                                {hasReliableCoinHistory && audit.historicalProof?.hitRatePct != null
-                                  ? `${audit.historicalProof.hitRatePct.toFixed(0)}% hit rate`
+                                {hasReliableCoinHistory && displayedCoinHitRatePct != null
+                                  ? `${displayedCoinHitRatePct.toFixed(0)}% hit rate`
                                   : `${analogSampleCount} matches`}
                               </span>
                             </div>
@@ -2067,9 +2140,9 @@ export function LiveSellCheckHero({
                             </div>
                             <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                               {hasReliableCoinHistory
-                                ? `${analogDropCount ?? '--'}/${analogSampleCount} dropped · ${correctCoinSignals}/${evaluatedCoinSignals} coin checks`
+                                ? `${analogDropCount ?? '--'}/${analogSampleCount} dropped 5%+ · ${displayedCoinCorrectSignals}/${evaluatedCoinSignals} coin checks`
                                 : analogDropCount !== null
-                                  ? `${analogDropCount}/${analogSampleCount} dropped${
+                                  ? `${analogDropCount}/${analogSampleCount} dropped 5%+${
                                       evaluatedCoinSignals > 0
                                         ? ` · ${evaluatedCoinSignals} coin checks`
                                         : ''
@@ -2087,7 +2160,7 @@ export function LiveSellCheckHero({
                           >
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#475569]">
                               <span>
-                                4h Dip Risk:{' '}
+                                4h 5%+ Dip:{' '}
                                 <strong className="text-[#0B1220]">
                                   {forecast.dropProb4hPct !== null
                                     ? `${forecast.dropProb4hPct.toFixed(1)}%`
@@ -2095,7 +2168,7 @@ export function LiveSellCheckHero({
                                 </strong>
                               </span>
                               <span>
-                                12h Dip Risk:{' '}
+                                12h 5%+ Dip:{' '}
                                 <strong className="text-[#0B1220]">
                                   {forecast.dropProb12hPct !== null
                                     ? `${forecast.dropProb12hPct.toFixed(1)}%`
@@ -2103,7 +2176,7 @@ export function LiveSellCheckHero({
                                 </strong>
                               </span>
                               <span>
-                                24h Rise:{' '}
+                                24h 5%+ Rise:{' '}
                                 <strong className="text-[#15803D]">
                                   {forecast.upsideProb24hPct !== null
                                     ? `${forecast.upsideProb24hPct.toFixed(1)}%`
@@ -2123,13 +2196,13 @@ export function LiveSellCheckHero({
                             {forecast.modelBreakdown && (
                               <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[#E2E8F0] pt-2 text-[#475569]">
                                 <span className="font-semibold text-[#0B1220]">
-                                  1D-CNN {forecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
+                                  Chart shape {forecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
                                 </span>
                                 <span className="font-semibold text-[#0B1220]">
-                                  LightGBM {forecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
+                                  Market rules {forecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
                                 </span>
                                 <span className="font-semibold text-[#0B1220]">
-                                  Analogs {forecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
+                                  Past setups {forecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
                                 </span>
                                 <span className="ml-auto font-semibold text-[#0062CC]">
                                   {forecast.modelBreakdown.agreementCount}/3 agree
@@ -2138,6 +2211,37 @@ export function LiveSellCheckHero({
                             )}
                           </div>
                         )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid="copy-solana-blink-btn"
+                            disabled={isSyncingNewCoin}
+                            onClick={() => void handleCopySolanaBlink()}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                              blinkCopyStatus === 'failed'
+                                ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
+                                : 'border-[#DCE5F2] bg-[#FAFBFD] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                            }`}
+                          >
+                            {blinkCopyStatus === 'copied' ? (
+                              <>
+                                <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
+                                <span>Copied Solana Blink</span>
+                              </>
+                            ) : blinkCopyStatus === 'failed' ? (
+                              <>
+                                <AlertCircle className="h-3 w-3 text-[#B91C1C]" aria-hidden="true" />
+                                <span>Copy failed</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                <span>Copy Solana Blink</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>

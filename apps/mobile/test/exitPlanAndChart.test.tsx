@@ -308,7 +308,7 @@ function buildAudit(mint: string, symbol: string, name: string): TokenAuditRespo
 describe('shared exitLadder math', () => {
   it('interpolates slippage across 0, $1k, $5k, and $25k anchors and clamps negative spreads to 0%', () => {
     expect(interpolateExitSlippagePct(0, THIN_CLIFF_EXIT_REALITY)).toBe(0)
-    expect(interpolateExitSlippagePct(500, THIN_CLIFF_EXIT_REALITY)).toBe(0.4)
+    expect(interpolateExitSlippagePct(500, THIN_CLIFF_EXIT_REALITY)).toBe(0.53)
     expect(interpolateExitSlippagePct(1000, THIN_CLIFF_EXIT_REALITY)).toBe(0.8)
     expect(interpolateExitSlippagePct(3000, THIN_CLIFF_EXIT_REALITY)).toBe(1.45)
     expect(interpolateExitSlippagePct(5000, THIN_CLIFF_EXIT_REALITY)).toBe(2.1)
@@ -359,7 +359,7 @@ describe('shared exitLadder math', () => {
     })
 
     expect(plan.unrealizedPnlPct).toBe(50)
-    expect(plan.initialsRecoverySellPct).toBeCloseTo(66.75, 2)
+    expect(plan.initialsRecoverySellPct).toBeCloseTo(66.8, 2)
     expect(plan.stopFloorUsd).toBe(1.35)
     expect(plan.roundTripWarning).toContain('get your starting cash back')
     expect(plan.tranches[0].netReceiveUsd).toBeGreaterThan(0)
@@ -459,7 +459,7 @@ describe('shared exitLadder math', () => {
     })
 
     expect(plan.unrealizedPnlPct).toBe(100)
-    expect(plan.initialsRecoverySellPct).toBeCloseTo(50.05, 2)
+    expect(plan.initialsRecoverySellPct).toBeCloseTo(50.1, 2)
     expect(plan.tranches.map((t) => t.sellPct)).toEqual([50, 20, 15])
     expect(plan.tranches[1].targetPriceUsd).toBeCloseTo(2.3e-8, 12)
     expect(plan.tranches[2].targetPriceUsd).toBeCloseTo(2.8e-8, 12)
@@ -655,8 +655,8 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
 
     // Clean 3-slot money readout above the fold
     const statsStrip = screen.getByTestId('forecast-exit-levels-strip')
-    expect(within(statsStrip).getByText('Chance of 5% dip (24h)')).toBeTruthy()
-    expect(within(statsStrip).getByText('35% chance of 5% rise')).toBeTruthy()
+    expect(within(statsStrip).getByText('Chance of 5%+ dip (24h)')).toBeTruthy()
+    expect(within(statsStrip).getByText('35% chance of 5%+ rise')).toBeTruthy()
     expect(within(statsStrip).getByText('Sell target / Safety floor')).toBeTruthy()
     expect(within(statsStrip).getByText('Cash out $1,000')).toBeTruthy()
     expect(within(hero).queryByTestId('forecast-level-tp2')).toBeNull()
@@ -738,13 +738,14 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
       expect(alertCall.condition).toBe('above')
       expect(alertCall.targetPriceUsd).toBeCloseTo(1.8, 6)
 
-      // Press Share button -> uses canonical hindsight.app URL
+      // Press Share button -> uses human-readable ?mint= URL and keeps Copy Solana Blink inside More Details
+      expect(screen.getByTestId('forecast-copy-blink-btn')).toBeTruthy()
       await fireEvent.press(screen.getByTestId('forecast-share-blink-btn'))
       expect(shareSpy).toHaveBeenCalledTimes(1)
       const shareArg = shareSpy.mock.calls[0]?.[0] as { message?: string; url?: string }
-      const expectedBlinkUrl = `https://hindsight.app/api/actions/sell/${SAMPLE_MINTS.JUP}`
-      expect(shareArg.url).toBe(expectedBlinkUrl)
-      expect(shareArg.message).toContain(expectedBlinkUrl)
+      const expectedShareUrl = `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SAMPLE_MINTS.JUP}`
+      expect(shareArg.url).toBe(expectedShareUrl)
+      expect(shareArg.message).toContain(expectedShareUrl)
       expect(shareArg.message).not.toContain('tapcheck-proxy.tapcheck-proxy.workers.dev')
       expect(shareArg.message).toContain('$JUP')
     } finally {
@@ -763,11 +764,11 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
     expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
     expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
     expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3')).toBeTruthy()
-    expect(screen.getByText('24h Rise: 35%')).toBeTruthy()
+    expect(screen.getByText('24h 5%+ Rise: 35%')).toBeTruthy()
     expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
-    expect(screen.getByText('4h Dip: 24%')).toBeTruthy()
-    expect(screen.getByText('12h Dip: 40%')).toBeTruthy()
-    expect(screen.getByText('24h Dip: 62%')).toBeTruthy()
+    expect(screen.getByText('4h 5%+ Dip: 24%')).toBeTruthy()
+    expect(screen.getByText('12h 5%+ Dip: 40%')).toBeTruthy()
+    expect(screen.getByText('24h 5%+ Dip: 62%')).toBeTruthy()
     expect(screen.getByText('1D-CNN: 60%')).toBeTruthy()
     expect(screen.getByText('LightGBM: 64%')).toBeTruthy()
     expect(screen.getByText('Analogs: 62%')).toBeTruthy()

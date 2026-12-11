@@ -9,6 +9,7 @@ import { LiveTrackRecordSection } from '../components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from '../components/PortfolioTriageSection';
 import {
   buildExitBlinkUrl,
+  buildShareMintUrl,
   computeExitLadderPlan,
   interpolateExitSlippagePct,
   isValidWalletOrSkrInput,
@@ -172,6 +173,9 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
       evaluatedSignals: 24,
       correctSignals: 15,
       hitRatePct: 62.5,
+      frictionBpsAssumed: 50,
+      frictionAdjustedCorrectSignals: 13,
+      frictionAdjustedHitRatePct: 54.2,
       recentSignals: [],
     },
     dataSource: 'coingecko_pro',
@@ -282,9 +286,9 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
 
     // Clean 3-slot money readout
     const metricsBar = screen.getByTestId('key-metrics-bar');
-    expect(metricsBar).toHaveTextContent('Chance of 5% dip (24h)');
+    expect(metricsBar).toHaveTextContent('Chance of 5%+ dip (24h)');
     expect(metricsBar).toHaveTextContent('68.4%');
-    expect(metricsBar).toHaveTextContent('24.2% chance of 5% rise');
+    expect(metricsBar).toHaveTextContent('24.2% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
     expect(metricsBar).toHaveTextContent('$127.87');
     expect(metricsBar).toHaveTextContent('$111.30');
@@ -722,15 +726,23 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(within(tranches).getByTestId('ladder-tranche-target_2')).toHaveTextContent('Target 2');
 
     expect(screen.queryByTestId('clip-split-callout')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '$5k' }));
+    const customAmountInput = screen.getByTestId('hero-custom-amount-input');
+    fireEvent.change(customAmountInput, { target: { value: '5000' } });
     expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Large Order Price Impact/i);
     expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Large sale moves price/i);
 
-    fireEvent.click(screen.getByRole('button', { name: '$25k' }));
+    fireEvent.change(customAmountInput, { target: { value: '25000' } });
     expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Large sale moves price/i);
 
-    const blinkBtn = screen.getByTestId('copy-exit-blink-btn');
-    fireEvent.click(blinkBtn);
+    const shareBtn = screen.getByTestId('copy-exit-blink-btn');
+    fireEvent.click(shareBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        buildShareMintUrl('So11111111111111111111111111111111111111112'),
+      );
+    });
+    const solanaBlinkBtn = screen.getByTestId('copy-solana-blink-btn');
+    fireEvent.click(solanaBlinkBtn);
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(
         buildExitBlinkUrl('So11111111111111111111111111111111111111112'),
@@ -916,9 +928,9 @@ describe('PortfolioTriageSection (Wallet & .skr Portfolio Radar)', () => {
       'triage-holding-JUP',
       'triage-holding-BONK',
     ]);
-    expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Exit Risk');
-    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take Profit');
-    expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Trim');
+    expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Sell now');
+    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Sell some');
     expect(screen.getByTestId('triage-urgency-BONK')).toHaveTextContent('Hold');
 
     // Click Copy Blink on POPCAT
@@ -1067,7 +1079,7 @@ describe('LiveTrackRecordSection', () => {
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('100.0%');
 
     const jupCard = screen.getByTestId('track-entry-JUP');
-    expect(jupCard).toHaveTextContent('Take Profit');
+    expect(jupCard).toHaveTextContent('Take profit');
     expect(jupCard).toHaveTextContent('Warned of drop → fell 4.7% (Right)');
     expect(screen.queryByTestId('verify-receipt-panel-entry-jup-1')).not.toBeInTheDocument();
 
@@ -1243,16 +1255,23 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     // Verify zero banned AI-slop phrases across the entire rendered landing page
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
 
-    // Check a Wallet -> Inspect POPCAT ($1,500) -> passes holding USD into Hero & scrolls ONLY ONCE
+    // Check a Wallet -> Click POPCAT coin title ($1,500) -> passes holding USD into Hero & scrolls ONLY ONCE
     fireEvent.click(screen.getByTestId('portfolio-preset-toly-pub'));
     await waitFor(() => {
       expect(screen.getByTestId('triage-holding-POPCAT')).toBeInTheDocument();
     });
+    expect(
+      within(screen.getByTestId('triage-holding-POPCAT')).getByRole('link', { name: 'Cash Out ↗' }),
+    ).toHaveAttribute(
+      'href',
+      'https://jup.ag/swap/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+    );
     scrollIntoViewMock.mockClear();
     fireEvent.click(
-      within(screen.getByTestId('triage-holding-POPCAT')).getByRole('button', { name: 'Inspect' }),
+      within(screen.getByTestId('triage-holding-POPCAT')).getByRole('button', { name: 'POPCAT' }),
     );
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    expect(window.location.search).toBe('?mint=7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr');
     await waitFor(() => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.5000');
     });
@@ -1262,6 +1281,7 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     scrollIntoViewMock.mockClear();
     fireEvent.click(within(screen.getByTestId('track-entry-JUP')).getByRole('button', { name: 'JUP' }));
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    expect(window.location.search).toBe('?mint=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN');
     await waitFor(() => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.8500');
     });
@@ -1274,14 +1294,16 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
       expect(link).toHaveAttribute('href', COINGECKO_API_URL);
     }
 
-    // Navigate to /privacy
+    // Navigate to /privacy (clean path without ?mint=)
     fireEvent.click(screen.getByRole('link', { name: 'Privacy' }));
     expect(window.location.pathname).toBe('/privacy');
+    expect(window.location.search).toBe('');
     expect(screen.getByRole('heading', { name: 'Privacy Policy' })).toBeInTheDocument();
 
-    // Navigate to /terms
+    // Navigate to /terms (clean path without ?mint=)
     fireEvent.click(screen.getByRole('link', { name: 'Terms' }));
     expect(window.location.pathname).toBe('/terms');
+    expect(window.location.search).toBe('');
     expect(screen.getByRole('heading', { name: 'Terms of Use' })).toBeInTheDocument();
 
     // Return home
@@ -1290,6 +1312,28 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     await waitFor(() => {
       expect(screen.getByTestId('live-spot-price')).toBeInTheDocument();
     });
+  });
+
+  it('hydrates selectedMint from ?mint= query param on mount and updates on popstate', async () => {
+    const jupMint = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
+    const popcatMint = '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr';
+    window.history.pushState({}, '', `/?mint=${jupMint}`);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.8500');
+    });
+    expect(screen.getByRole('tab', { name: 'JUP' })).toHaveAttribute('aria-selected', 'true');
+
+    // Simulate browser back/forward navigation to another ?mint=
+    window.history.pushState({}, '', `/?mint=${popcatMint}`);
+    fireEvent(window, new PopStateEvent('popstate'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.5000');
+    });
+    expect(screen.getByRole('tab', { name: 'POPCAT' })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('scrolls to a landing section hash from /privacy without snapping back to top', async () => {
@@ -1365,6 +1409,8 @@ describe('ArchitectureProofStrip collapsed Judges drawer, out-of-sample metrics 
     expect(pipeline).toHaveTextContent(/1D-CNN/i);
     expect(pipeline).toHaveTextContent(/LightGBM/i);
     expect(pipeline).toHaveTextContent(/Historical Analogs/i);
+    expect(pipeline).toHaveTextContent(/Top-100/i);
+    expect(screen.getByTestId('architecture-dataset-summary')).toHaveTextContent(/Nov 27 – Dec 9/);
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
 
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));

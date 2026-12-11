@@ -134,7 +134,7 @@ describe('estimateExitForAmountUsd', () => {
       expect(res).toEqual({
         available: true,
         amountUsd: res.amountUsd,
-        estimatedReceiveUsd: res.amountUsd === 1000 ? 1001.25 : res.amountUsd,
+        estimatedReceiveUsd: res.amountUsd,
         estimatedImpactPct: 0,
         estimatedLossUsd: 0,
         isExactQuote: res.amountUsd === 1000,
@@ -366,5 +366,41 @@ describe('estimateExitForAmountUsd', () => {
       poolLiquidityUsd: 200_000,
     });
     expect(negSlipWithUnder1k.estimatedImpactPct).toBe(0);
+  });
+
+  it('caps $1,000 receive at positionUsd and applies min(s1k, 0.25%) LP fee floor below $1,000', () => {
+    const arb1k = estimateExitForAmountUsd({
+      amountUsd: 1000,
+      exit1k: makeExitReality({ exit1kUsd: 1012.5, exitLossUsd: -12.5, exitSlippagePct: -1.25 }),
+      poolLiquidityUsd: 500_000,
+    });
+    expect(arb1k.estimatedReceiveUsd).toBe(1000);
+    expect(arb1k.estimatedLossUsd).toBe(0);
+    expect(arb1k.estimatedImpactPct).toBe(0);
+
+    // s1k = 0.40% -> fee floor = 0.25% + scaled 0.15% variable impact
+    const standardPool = makeExitReality({ exit1kUsd: 996, exitLossUsd: 4, exitSlippagePct: 0.4 });
+    const at100 = estimateExitForAmountUsd({
+      amountUsd: 100,
+      exit1k: standardPool,
+      poolLiquidityUsd: 500_000,
+    });
+    const at500 = estimateExitForAmountUsd({
+      amountUsd: 500,
+      exit1k: standardPool,
+      poolLiquidityUsd: 500_000,
+    });
+    expect(at100.estimatedImpactPct).toBeGreaterThanOrEqual(0.25);
+    expect(at500.estimatedImpactPct).toBeGreaterThanOrEqual(at100.estimatedImpactPct!);
+    expect(at500.estimatedImpactPct).toBeLessThanOrEqual(0.4);
+
+    // Shallow s1k = 0.20% -> fee floor capped at min(0.20%, 0.25%) = 0.20%
+    const shallowFeePool = makeExitReality({ exit1kUsd: 998, exitLossUsd: 2, exitSlippagePct: 0.2 });
+    const shallow100 = estimateExitForAmountUsd({
+      amountUsd: 100,
+      exit1k: shallowFeePool,
+      poolLiquidityUsd: 500_000,
+    });
+    expect(shallow100.estimatedImpactPct).toBe(0.2);
   });
 });

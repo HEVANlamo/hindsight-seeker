@@ -532,7 +532,6 @@ describe('HINDSIGHT proxy endpoints', () => {
     // Expire fresh TTLs (mirror=60s, daily=300s) while keeping within 3600s stale TTL, then trigger 429
     now += 400_000;
     return429 = true;
-    clearMemoryCache(); // Force reading from KV (not isolate memory)
 
     const staleMirror = await app.request('http://localhost/api/hindsight/mirror/demo', {}, env);
     expect(staleMirror.status).toBe(200);
@@ -709,7 +708,6 @@ describe('HINDSIGHT proxy endpoints', () => {
     // Expire fresh TTL (1800s) and hit 429 -> serves :stale cleanly
     now += 1_900_000;
     return429 = true;
-    clearMemoryCache();
     const staleRes = await app.request('http://localhost/api/hindsight/endless?cursor=0&limit=5', {}, env);
     expect(staleRes.status).toBe(200);
     const staleJson = EndlessDeckResponseSchema.parse(await staleRes.json());

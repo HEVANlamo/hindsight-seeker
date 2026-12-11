@@ -341,9 +341,7 @@ export async function computeExitRealityMultiSize(
 
   let liquidityCliffRatio: number | null = null;
   const denom1k = Math.max(0.05, parsed1k.slippagePct);
-  if (parsed25k) {
-    liquidityCliffRatio = Number((Math.max(0, parsed25k.slippagePct) / denom1k).toFixed(2));
-  } else if (parsed5k) {
+  if (parsed5k) {
     liquidityCliffRatio = Number((Math.max(0, parsed5k.slippagePct) / denom1k).toFixed(2));
   }
 

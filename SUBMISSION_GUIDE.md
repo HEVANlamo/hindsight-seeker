@@ -1,8 +1,8 @@
 # Submission Guide — Hindsight (`SUBMISSION_GUIDE.md`)
 
-> **Version:** `Hindsight v5.0.0` (`versionCode: 13`, `package: com.tapcheck.app`) — *Calm, Profit-First Exit Timing & Auto-TP for Solana Seeker*  
+> **Version:** `Hindsight v5.0.0` (`versionCode: 13`, `package: com.tapcheck.app`) — *Profit-First Exit Timing & Auto-Sell for Solana Seeker*  
 > **Tracks:** `CoinGecko Long Tail Hackathon on Solana — Seeker Mobile Apps`, `Superteam Vietnam Build Station: Winter Challenge`, & `Solana Seeker dApp Store`  
-> **Live Web App:** [`https://hindsight.tapcheck-proxy.workers.dev`](https://hindsight.tapcheck-proxy.workers.dev)  
+> **Live Web App:** [`https://hindsight.tapcheck-proxy.workers.dev`](https://hindsight.tapcheck-proxy.workers.dev) (`?mint=<mint>` share links)  
 > **Live API Proxy (HTTPS):** [`https://tapcheck-proxy.tapcheck-proxy.workers.dev`](https://tapcheck-proxy.tapcheck-proxy.workers.dev) ([`/health`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/health) • [`/api/model/metrics`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/model/metrics) • [`/api/predictions/track-record`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/predictions/track-record) • [`/actions.json`](https://tapcheck-proxy.tapcheck-proxy.workers.dev/actions.json))  
 > **Android Release APK:** Download **`hindsight-v5.0.0-apk`** artifact from [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml)
 
@@ -14,10 +14,10 @@
 
 | Time | Screen / Action | Spoken Script |
 | :--- | :--- | :--- |
-| **0:00 – 0:30** | Launch **Hindsight** into **Tab 1 (`Forecast`)** — show the calm 2-second profit-first view (verdict, `Target` / `Stop` zones, net Jupiter receive), then open **Portfolio Exit Radar** (Wallet & Seeker sheet or web `#portfolio-triage`) to show dust-free `EXIT_NOW`, `TRIM_PROFIT`, `WATCH_RISK`, and `HOLD` rankings. | *"A trader should know what to do with their money in two seconds. Hindsight shows a single clear exit call, Target and Stop, and real Jupiter cash up front — and scans your whole wallet or .skr domain to rank which real bags need action first."* |
-| **0:30 – 1:15** | Switch **`Entry`** presets (`-20%`, `Even`, `+50%`, `2x`), expand the progressive-disclosure details to inspect the **House-Money Exit Ladder & Slippage Clip-Splitter**, `$1k / $5k / $25k` Jupiter `Est. Receive`, RugCheck + CoinGecko Pro holders, and `Top-100` historical analogs. | *"Set your Entry to see exact initials-out math on the House-Money Ladder, clip-splitting across $1k to $25k Jupiter depth, and deep model and safety checks tucked cleanly below."* |
-| **1:15 – 2:00** | Open **Sell / Auto-TP**: show immediate Mainnet `Token -> USDC` / `Token -> SOL` (`25% / 50% / 100%`) with spread checks, switch to **Jupiter Limit** to sign a non-custodial **Auto-TP** limit order via Seed Vault / MWA, and copy a 1-click **Solana Blink** (`/api/actions/sell/:mint`). | *"Exit immediately with pre-trade spread protection, or sign a non-custodial Jupiter Auto-TP limit order with Seed Vault so profits lock in while you sleep."* |
-| **2:00 – 2:45** | Swipe to **Tab 2 (`Track Record`)**: show 5-minute auto-graded SHA-256 receipts (`HIT / MISS / Tracking`) and **`Verify On-Chain`** Solana Memo. Swipe to **Tab 3 (`Alerts`)**, set a **`4h` Crash / `24h` Risk** push alert, and exit to the **Hindsight Home Screen Widget** showing **`Data powered by CoinGecko`**. | *"Every call is stamped with a SHA-256 receipt graded every 5 minutes against CoinGecko prices, backed by 4h and 24h risk push alerts and a Seeker home widget."* |
+| **0:00 – 0:30** | Launch **Hindsight** into **Tab 1 (`Check` / `ForecastScreen`)** — show the 2-second profit-first view (verdict: `Sell now` / `Take profit` / `Sell some` / `Hold` / `Wait`, `Sell target` / `Safety floor` zones, net Jupiter receive, 50-bps historical proof), then open the **Wallet** sheet (or Web `#portfolio-triage`) to show dust-free wallet triage with `"No live exit route"` honesty for unroutable tokens and 1-click **`Cash Out ↗`** on Web. | *"A trader should know what to do with their position in two seconds. Hindsight shows a single plain verdict, Sell target and Safety floor, and real Jupiter cash up front — and checks your whole wallet to highlight which holdings need action first."* |
+| **0:30 – 1:15** | Enter a custom `$` position size and switch **`Entry`** presets (`-20%`, `Even`, `+50%`, `2x`), expand `More Details` to inspect the **House-Money Exit Ladder & Slippage Clip-Splitter**, `$1k / $5k / $25k` Jupiter net receive, RugCheck + CoinGecko Pro holders, `Top-100` historical analogs (`5%+` thresholds), and `Copy Solana Blink` (alongside consumer `https://hindsight.tapcheck-proxy.workers.dev/?mint=<mint>` share links). | *"Set your size and Entry to see exact initials-out math on the House-Money Ladder, clip-splitting across $1k to $25k Jupiter depth, and deeper model and safety checks tucked cleanly below."* |
+| **1:15 – 2:00** | Open **Sell / Auto-Sell** (`PreTradeGuardSheet`): show immediate Mainnet `Token -> Dollars (USDC)` / `Token -> SOL` (`25% / 50% / 100%`) with quote pinning (`minOutAmountAtomic`) and top-level tx program verification, then switch to **`Auto-Sell`** (Jupiter Trigger) to show the plain-English holding notice and sign a non-custodial limit order via Seed Vault / MWA. | *"Exit immediately with quote pinning and transaction verification, or sign a non-custodial Jupiter Auto-Sell order with Seed Vault that holds coins until it fills or you cancel anytime."* |
+| **2:00 – 2:45** | Swipe to **Tab 2 (`Track Record`)**: show 5-minute auto-graded canonical SHA-256 receipts (`"Verified match"`), expand **`Verify receipt`** to inspect `3/3 Agree` and tap **`Lock Memo`** (non-duplicating `entryId` Solana Memo verified on-chain via RPC). Swipe to **Tab 3 (`Alerts` / `WatchScreen.tsx`)**, set a **`Price` \| `24h 5%+ Dip` \| `4h 5%+ Dip`** push alert, and exit to the **Hindsight Home Screen Widget** showing **`Data powered by CoinGecko`**. | *"Every call is stamped with a SHA-256 receipt checked every 5 minutes against real CoinGecko prices, backed by 4h and 24h 5%+ dip alerts and a Seeker home widget."* |
 
 ---
 
@@ -30,57 +30,57 @@ Hindsight
 
 ### 2. Tagline (One-liner)
 ```text
-Calm, profit-first exit timing for Solana Seeker: Portfolio Exit Radar, House-Money Ladders, non-custodial Jupiter Auto-TP limits, Blinks, and a 5-minute SHA-256 track record — powered by CoinGecko.
+Profit-first exit timing for Solana Seeker: wallet triage, House-Money Ladders, non-custodial Jupiter Auto-Sell orders, share links & Blinks, and a 5-minute SHA-256 track record — powered by CoinGecko.
 ```
 
 ### 3. Project Description
 ```text
 Hindsight (v5.0.0 — versionCode 13) helps Solana traders protect profits in 2 seconds without information overload — from scanning an entire wallet to automating sleep-safe exits on Seeker.
 
-1. Calm 2-Second Forecast + Progressive Disclosure (Tab 1 & Web Hero):
-   - Leads with the single decision traders need (Sell, Trim, Hold, or Wait), interactive Target (green) and Stop (red) chart zones, Entry presets (-20%, Even, +50%, 2x, custom), and real Jupiter Est. Receive cash ($1k / $5k / $25k).
-   - Technical depth — 3-family specialist votes, Top-100 Historical Analogs, House-Money Exit Ladder & Slippage Clip-Splitter (packages/shared/src/exitLadder.ts), CoinGecko Pro Top-10 holders, RugCheck LP/authority checks, and 5m/1h order flow — lives behind clean progressive disclosure for deeper inspection.
-   - Runs <15ms pure TypeScript inference combining 1D-CNN + ResMLP, LightGBM + XGBoost (multi-head XGBoost folded across drop4h, drop12h, drop24h, and optSl24h), and Top-100 Historical Analogs (1,600 quantized Train states), backed by a deterministic RugCheck safety override.
+1. 2-Second Forecast + Progressive Disclosure (Tab 1 Check & Web Hero):
+   - Leads with the single plain verdict traders need (Sell now, Take profit, Sell some, Hold, or Wait), interactive Sell target (green) and Safety floor (red) chart zones, inline custom $ size + Entry presets (-20%, Even, +50%, 2x), real Jupiter net receive cash ($1k / $5k / $25k), and conservative 50-bps friction-adjusted historical proof (frictionAdjustedHitRatePct) with 5%+ dip/rise thresholds explicit.
+   - Deeper details — 3-family specialist votes, Top-100 Historical Analogs, House-Money Exit Ladder & Slippage Clip-Splitter (packages/shared/src/exitLadder.ts with $5k/$1k liquidityCliffRatio and conservative AMM fee floor below $1k), CoinGecko Pro Top-10 holders, RugCheck LP/authority checks, 5m/1h order flow, and Copy Solana Blink — stay tucked inside More Details.
+   - Runs <15ms pure TypeScript inference combining 1D-CNN + ResMLP, LightGBM + XGBoost (multi-head XGBoost folded across drop4h, drop12h, drop24h, and optSl24h), and Top-100 Historical Analogs (1,600 quantized Train states), backed by a deterministic RugCheck safety override (critical flags -> Sell now; non-critical safetyCapApplied warnings -> Sell some with "Contract warning overrides price odds").
 
-2. Dust-Free Portfolio Exit Radar (Whole-Wallet & .skr Triage):
-   - Scans any Solana wallet or .skr domain via GET /api/wallet/:addr/triage, filters out <$5 dust spam, and ranks holdings into EXIT_NOW, TRIM_PROFIT, WATCH_RISK, and HOLD with total at-risk USD, net exit USD after Jupiter slippage, and 1-click Sell Blink links.
+2. Dust-Free Wallet Triage (Whole-Wallet & .skr Support):
+   - Scans any Solana wallet or .skr domain via GET /api/wallet/:addr/triage, filters out <$5 dust spam, excludes unroutable tokens ("No live exit route") from overstated cash-out totals, and provides 1-click "Cash Out ↗" on Web alongside human-readable https://hindsight.tapcheck-proxy.workers.dev/?mint=<mint> share links.
 
-3. Sleep-Safe Auto-TP Limit Orders, Guarded Mainnet Sell & Solana Actions / Blinks:
-   - Execute guarded Mainnet swaps via Jupiter (Token -> USDC or Token -> SOL at 25% / 50% / 100%) or create/list/cancel non-custodial Jupiter Trigger Auto-TP limit orders (/api/trade/trigger/*) signed directly via Seed Vault / MWA.
-   - Exposes Solana Actions v2.2 Blinks (/actions.json and /api/actions/sell/:mint) with X-Action-Version and X-Blockchain-Ids headers, plus a 0-SOL Devnet test, + Add search/QR scanner, and Android Share Intent.
+3. Auto-Sell Limit Orders, Guarded Mainnet Sell & Solana Actions / Blinks:
+   - Execute guarded Mainnet swaps via Jupiter (Token -> Dollars (USDC) or Token -> SOL at 25% / 50% / 100%) with user-reviewed minOutAmountAtomic quote pinning and top-level Solana transaction program allowlist verification, or create/list/cancel non-custodial Jupiter Trigger Auto-Sell limit orders (/api/trade/trigger/*) signed directly via Seed Vault / MWA with a plain-English holding notice.
+   - Exposes Solana Actions v2.2 Blinks (/actions.json and /api/actions/sell/:mint) with X-Action-Version and X-Blockchain-Ids headers inside More Details, plus a 0-SOL Devnet test, + Add search/QR scanner, and Android Share Intent.
 
-4. Tab 2 — Track Record & Tab 3 — Proactive Model-Risk Push Alerts + Home Widget:
-   - Records SHA-256 forecast receipts, grades outcomes every 5 minutes against live CoinGecko spot prices (All / Graded / Pending), and supports on-chain Solana Memo sealing (@solana-program/memo) with Solscan links.
-   - Dispatches background 4h/24h drop risk spike alerts (drop_prob_4h, drop_prob_24h MODEL_RISK_ALERT) and TP/SL triggers via Cloudflare Cron + Expo Push, synced 2-way with the Seeker Android Home Widget, MWA/Seeker Connect, Ed25519 SIWS + SGT anti-Sybil verification, and .skr resolution.
+4. Tab 2 — Track Record & Tab 3 — WatchScreen Alerts + Home Widget:
+   - Sequential 5-minute cron grades pending calls first and locks new calls with canonical SHA-256 receipts ("Verified match"); mobile Track Record places Lock Memo and 3/3 Agree inside a collapsed Verify receipt drawer and attaches memo signatures directly to the existing entryId row after confirmed-commitment Solana RPC verification.
+   - Tab 3 (WatchScreen.tsx) dispatches Price, 24h 5%+ Dip, and 4h 5%+ Dip push alerts via Cloudflare Cron + Expo Push with guest X-Alert-Token isolation, SIWS-authenticated wallet buckets, a free limit of 3 alerts, and 2-way sync with the Seeker Android Home Widget.
 
-All out-of-sample metrics (94 pools, 174,582 hourly states, 24h purge gaps; drop4h AUC 0.7781, drop12h AUC 0.7217, drop24h AUC 0.6932, upside24h AUC 0.7855, ECE 0.0309, Brier 0.1921, 3/3 precision 65.96% across 2,039 signals, +0.2056% after-slippage 24h PnL vs +0.1361% Buy & Hold) are verified in eval/HOW_IT_WORKS.md, eval/BACKTEST_REPORT.md, eval/MODEL_CARD.md, and GET /api/model/metrics, audited by scripts/verify_no_leaked_keys.mjs and scripts/verify_release_readiness.mjs.
+All untouched out-of-sample metrics (94 pools, 174,582 hourly states, 24h purge gaps across the 12-day Nov 27 – Dec 9, 2026 UTC test window; drop4h AUC 0.7781, drop12h AUC 0.7217, drop24h AUC 0.6932, upside24h AUC 0.7855, ECE 0.0309, Brier 0.1921, 3/3 precision 65.96% across 2,039 signals, +0.2056% after-slippage 24h PnL vs +0.1361% Buy & Hold) are verified in eval/HOW_IT_WORKS.md, eval/BACKTEST_REPORT.md, eval/MODEL_CARD.md, and GET /api/model/metrics, audited by scripts/verify_no_leaked_keys.mjs and scripts/verify_release_readiness.mjs.
 ```
 
 ### 4. How CoinGecko API is Used
 ```text
-All CoinGecko Pro and Onchain calls execute strictly server-side inside the Cloudflare Workers proxy (https://tapcheck-proxy.tapcheck-proxy.workers.dev) with exponential backoff + KV caching. Zero API keys ever ship in the Android APK or web client, and every mobile screen, widget, and web section renders clickable "Data powered by CoinGecko" and "GeckoTerminal" attribution.
+All CoinGecko Pro and Onchain calls execute strictly server-side inside the Cloudflare Workers proxy (https://tapcheck-proxy.tapcheck-proxy.workers.dev) with exponential backoff + Cloudflare Cache API (caches.default) and isolate-memory ephemeral caching (reserving TAPCHECK_KV for durable state). Zero API keys ever ship in the Android APK or web client, and every mobile screen, widget, and web section renders clickable "Data powered by CoinGecko" and "GeckoTerminal" attribution.
 
 1. GET /onchain/networks/solana/tokens/{mint}?include=top_pools (plus /tokens/{mint}/pools & /info) — Token metadata, live USD spot prices, and top pools sorted by liquidity.
-2. GET /onchain/networks/solana/pools/{pool}/ohlcv/hour?limit=168 & /ohlcv/day?limit=90 — 7-day hourly and 90-day daily OHLCV candles feeding the exit model, analog matching, and Target/Stop chart (with GeckoTerminal & /coins/{id}/market_chart fallbacks).
+2. GET /onchain/networks/solana/pools/{pool}/ohlcv/hour?limit=168 & /ohlcv/day?limit=90 — 7-day hourly and 90-day daily OHLCV candles feeding the exit model, analog matching, and Sell target / Safety floor chart (with GeckoTerminal & /coins/{id}/market_chart fallbacks).
 3. GET /onchain/networks/solana/tokens/{mint}/top_holders?holders=10 & /holders_chart?days=7 — CoinGecko Pro Top-10 holder concentration and 7-day holder count trends.
-4. GET /onchain/networks/solana/pools/{pool}/trades, /trending_pools, /new_pools & /onchain/search/pools — Live Solana Radar, + Add token search, and pool order flow.
+4. GET /onchain/networks/solana/pools/{pool}/trades, /trending_pools, /new_pools & /onchain/search/pools — Live Solana discovery, + Add token search, and pool order flow.
 5. /coins/solana/market_chart & /coins/bitcoin/market_chart — SOL & BTC market regime classification (RISK_ON / NEUTRAL / RISK_OFF) and SOL-relative features.
-6. /onchain/wallets/{wallet}/balances, /pnl & /trades — Wallet holdings, realized PnL, and token balance loading powering dust-free Portfolio Exit Radar triage, House-Money Exit Ladders, and 25% / 50% / 100% sell sizing.
+6. /onchain/wallets/{wallet}/balances, /pnl & /trades — Wallet holdings, realized PnL, and token balance loading powering dust-free portfolio triage, House-Money Exit Ladders, and 25% / 50% / 100% sell sizing.
 ```
 
 ### 5. How Solana is Used
 ```text
 - Mobile Wallet Adapter (MWA) & Seeker Connect (@solana/kit, @wallet-ui/react-native-kit, @solana-mobile/seeker-connect-react-native) across Mainnet & Devnet.
-- Ed25519 Sign-In-With-Solana (SIWS) + Mainnet Seeker Genesis Token (SGT) verification (@solana-mobile/skr-genesis-token) with single-use KV nonces and anti-Sybil sgt_claim binding.
-- Live Mainnet .skr domain resolution (@solana-mobile/skr-domain) across Wallet & Seeker sheet and Portfolio Exit Radar.
-- Jupiter Mainnet Sell (Mint -> USDC / SOL) with pre-trade spread & price-impact checks, non-custodial Jupiter Trigger Auto-TP limit order create/list/cancel (/api/trade/trigger/*), and a 0-SOL Devnet test.
-- Solana Actions v2.2 Blinks (/actions.json & /api/actions/sell/:mint) with X-Action-Version and X-Blockchain-Ids headers for 1-click guarded sells.
-- On-chain prediction receipt sealing via @solana-program/memo + Solscan verification links.
+- Ed25519 Sign-In-With-Solana (SIWS) bound to live origin hindsight.tapcheck-proxy.workers.dev + Mainnet Seeker Genesis Token (SGT) verification (@solana-mobile/skr-genesis-token) with single-use KV nonces, anti-Sybil sgt_claim binding, and SIWS-authenticated wallet alert buckets.
+- Live Mainnet .skr domain resolution (@solana-mobile/skr-domain) inside wallet search/connection and portfolio triage.
+- Jupiter Mainnet Sell (Mint -> USDC / SOL) with pre-trade spread & price-impact checks, user-reviewed minOutAmountAtomic quote pinning, top-level transaction instruction program allowlist verification (Jupiter v6 Swap, Jupiter Trigger, SPL Token, Token-2022, ATA, ComputeBudget, System, Memo), non-custodial Jupiter Trigger Auto-Sell limit order create/list/cancel (/api/trade/trigger/*), and a 0-SOL Devnet test.
+- Solana Actions v2.2 Blinks (/actions.json & /api/actions/sell/:mint) with X-Action-Version and X-Blockchain-Ids headers inside More Details alongside consumer ?mint=<mint> share links.
+- Non-duplicating entryId on-chain prediction receipt sealing via @solana-program/memo verified against Solana RPC (confirmed commitment) + Solscan verification links.
 ```
 
 ### 6. Live Links & Judge Verification
 ```text
-- Live Web App: https://hindsight.tapcheck-proxy.workers.dev
+- Live Web App: https://hindsight.tapcheck-proxy.workers.dev (and ?mint=<mint> share links)
 - Live API Proxy: https://tapcheck-proxy.tapcheck-proxy.workers.dev (/health, /api/model/metrics, /api/predictions/track-record, /actions.json)
 - Judge 3-Minute Checklist: JUDGES.md
 - Model Walkthrough & Backtests: eval/HOW_IT_WORKS.md, eval/BACKTEST_REPORT.md, eval/MODEL_CARD.md

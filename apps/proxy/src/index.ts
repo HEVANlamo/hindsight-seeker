@@ -46,7 +46,7 @@ export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {
     cors({
       origin: '*',
       allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Alert-Token'],
       maxAge: 86400,
     }),
   );
@@ -118,11 +118,18 @@ export async function runScheduledMaintenance(
   env: Env,
   opts: AlertEvaluationOptions & TrackRecordOptions = {},
 ) {
-  const [alerts, graded, locked] = await Promise.allSettled([
-    evaluateActiveAlertsAndPush(env, opts),
-    gradePendingPredictions(env, opts),
-    lockScheduledPredictions(env, opts),
-  ]);
+  const alertsPromise = Promise.allSettled([evaluateActiveAlertsAndPush(env, opts)]).then(
+    ([res]) => res,
+  );
+
+  // Sequence ledger RMW operations: grade pending predictions FIRST, then batch-lock new predictions.
+  const ledgerPromise = (async () => {
+    const [graded] = await Promise.allSettled([gradePendingPredictions(env, opts)]);
+    const [locked] = await Promise.allSettled([lockScheduledPredictions(env, opts)]);
+    return { graded, locked };
+  })();
+
+  const [alerts, { graded, locked }] = await Promise.all([alertsPromise, ledgerPromise]);
 
   return { alerts, graded, locked };
 }

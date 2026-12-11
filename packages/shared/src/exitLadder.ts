@@ -151,7 +151,8 @@ export function interpolateExitSlippagePct(
   let rawSlipPct: number;
 
   if (tradeSizeUsd <= 1000) {
-    rawSlipPct = lerp(tradeSizeUsd, 0, 0, 1000, s1k);
+    const feeFloorPct = Math.min(s1k, 0.25);
+    rawSlipPct = lerp(tradeSizeUsd, 0, feeFloorPct, 1000, s1k);
   } else if (tradeSizeUsd <= 5000) {
     if (s5k !== null) {
       rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 5000, s5k);

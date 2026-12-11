@@ -333,6 +333,8 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
               amount: 10,
               priceUsd: 150,
               valueUsd: 1500,
+              exitSlippagePct: 0.4,
+              estimatedNetExitUsd: 1494,
               urgency: 'HOLD',
               urgencyScore: 14,
               action: 'HOLD',
@@ -346,6 +348,8 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
               amount: 1000,
               priceUsd: 1.5,
               valueUsd: 1500,
+              exitSlippagePct: null,
+              estimatedNetExitUsd: 0,
               urgency: 'TRIM_PROFIT',
               urgencyScore: 66,
               action: 'TAKE_PROFIT',
@@ -359,6 +363,8 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
               amount: 100_000_000,
               priceUsd: 0.000024,
               valueUsd: 2400,
+              exitSlippagePct: 2.1,
+              estimatedNetExitUsd: 2349.6,
               urgency: 'EXIT_NOW',
               urgencyScore: 94,
               action: 'STOP_LOSS_RISK',
@@ -399,7 +405,10 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
     expect(jsonText.indexOf('$BONK')).toBeLessThan(jsonText.indexOf('$JUP'))
     expect(jsonText.indexOf('$JUP')).toBeLessThan(jsonText.indexOf('$SOL'))
     expect(within(screen.getByTestId(`wallet-holding-risk-${SAMPLE_MINTS.BONK}`)).getByText('81% 24h')).toBeTruthy()
-    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.BONK}`)).getByText('Exit Risk')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.BONK}`)).getByText('Sell now')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.JUP}`)).getByText('Take profit')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.SOL}`)).getByText('Hold')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-row-${SAMPLE_MINTS.JUP}`)).getByText('$1,500 · No live exit route')).toBeTruthy()
 
     await fireEvent.press(screen.getByTestId(`wallet-holding-row-${SAMPLE_MINTS.BONK}`))
     expect(onSelectMint).toHaveBeenCalledWith(SAMPLE_MINTS.BONK)
@@ -553,11 +562,15 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
           condition: 'above',
           threshold: 75,
         }),
+        { alertToken: expect.any(String) },
       )
     })
-    expect(await screen.findByText('24h Risk >= 75%')).toBeTruthy()
+    expect((mocks.createAlert.mock.calls[0]?.[0] as { walletAddress?: string })?.walletAddress).not.toBe(
+      SAMPLE_MINTS.SOL,
+    )
+    expect(await screen.findByText('24h 5%+ Dip >= 75%')).toBeTruthy()
 
-    // Open again, pick BONK, switch to 4h Crash, use default 55% preset, submit
+    // Open again, pick BONK, switch to 4h 5%+ Dip, use default 55% preset, submit
     await fireEvent.press(screen.getByTestId('watch-open-create-btn'))
     await fireEvent.press(await screen.findByTestId('watch-coin-pick-BONK'))
     await fireEvent.press(screen.getByTestId('watch-metric-drop4h'))
@@ -576,18 +589,19 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
           condition: 'above',
           threshold: 55,
         }),
+        { alertToken: expect.any(String) },
       )
     })
 
-    expect(await screen.findByText('4h Risk >= 55%')).toBeTruthy()
+    expect(await screen.findByText('4h 5%+ Dip >= 55%')).toBeTruthy()
     expect(screen.getByTestId('watch-rule-rule-price-1')).toBeTruthy()
 
-    // Hydrated BONK 4h drop risk (62%) crosses >= 55% and fires local risk spike notification
+    // Hydrated BONK 4h drop risk (62%) crosses >= 55% and fires local dip alert notification
     await waitFor(() => {
       expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledWith(
         expect.objectContaining({
           mint: SAMPLE_MINTS.BONK,
-          title: '$BONK 4h Risk Spike',
+          title: '$BONK 4h Dip Alert',
         }),
       )
     })

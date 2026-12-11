@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { SAMPLE_MINTS, isValidSolanaAddress } from '@tapcheck/shared';
-import { AppError, type Env } from '../types';
+import { AppError, resolveMainnetRpcUrl, type Env } from '../types';
 import { getCoinGeckoTokenMarketSnapshot } from './coingecko';
-import { getMintOnchainStatus } from './rpc';
+import { getMintOnchainStatus, solanaJsonRpc } from './rpc';
 
 const DEFAULT_JUPITER_TRIGGER_CREATE_URL = 'https://lite-api.jup.ag/trigger/v1/createOrder';
 const DEFAULT_JUPITER_TRIGGER_CANCEL_URL = 'https://lite-api.jup.ag/trigger/v1/cancelOrder';
@@ -141,6 +141,45 @@ function getWellKnownDecimals(mint: string): number | null {
   return null;
 }
 
+function createTimeoutFetch(fetchFn: typeof fetch, timeoutMs = 2500): typeof fetch {
+  return async (input, init) => {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchFn(input, {
+        ...init,
+        signal: controller.signal,
+      });
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  };
+}
+
+function isValidMintDecimals(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 18;
+}
+
+async function fetchTokenSupplyDecimalsRpc(
+  mint: string,
+  env: JupiterTriggerEnv,
+  fetchFn: typeof fetch,
+): Promise<number | null> {
+  try {
+    const rpcUrl = resolveMainnetRpcUrl(env);
+    const timedFetch = createTimeoutFetch(fetchFn, 2500);
+    const result = await solanaJsonRpc<{ value?: { decimals?: number } }>(
+      rpcUrl,
+      'getTokenSupply',
+      [mint],
+      timedFetch,
+    );
+    return isValidMintDecimals(result?.value?.decimals) ? result.value!.decimals : null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveMintDecimals(
   mint: string,
   hintDecimals: number | undefined,
@@ -148,18 +187,26 @@ async function resolveMintDecimals(
   env: JupiterTriggerEnv,
   fetchFn: typeof fetch,
 ): Promise<number | null> {
-  if (typeof hintDecimals === 'number' && Number.isInteger(hintDecimals)) {
-    return hintDecimals;
-  }
   const known = getWellKnownDecimals(mint);
   if (known !== null) {
     return known;
   }
-  if (typeof snapshotDecimals === 'number' && Number.isInteger(snapshotDecimals)) {
+  if (isValidMintDecimals(snapshotDecimals)) {
     return snapshotDecimals;
   }
-  const rpcStatus = await getMintOnchainStatus(mint, env, fetchFn).catch(() => null);
-  return rpcStatus?.decimals ?? null;
+  const timedFetch = createTimeoutFetch(fetchFn, 2500);
+  const rpcStatus = await getMintOnchainStatus(mint, env, timedFetch).catch(() => null);
+  if (isValidMintDecimals(rpcStatus?.decimals)) {
+    return rpcStatus.decimals;
+  }
+  const supplyDecimals = await fetchTokenSupplyDecimalsRpc(mint, env, fetchFn);
+  if (supplyDecimals !== null) {
+    return supplyDecimals;
+  }
+  if (isValidMintDecimals(hintDecimals)) {
+    return hintDecimals;
+  }
+  return null;
 }
 
 async function fetchWithTimeout(
@@ -362,6 +409,47 @@ async function fetchSolUsdPriceFallback(
   }
 }
 
+async function fetchInputSpotPriceUsdFallback(
+  inputMint: string,
+  inputDecimals: number,
+  env: JupiterTriggerEnv,
+  fetchFn: typeof fetch,
+): Promise<number | null> {
+  if (inputMint === SAMPLE_MINTS.USDC || inputMint === SAMPLE_MINTS.USDT) {
+    return 1.0;
+  }
+  if (inputMint === SAMPLE_MINTS.SOL) {
+    return fetchSolUsdPriceFallback(env, fetchFn);
+  }
+  const baseUrl = env.JUPITER_QUOTE_URL?.trim() || DEFAULT_JUPITER_QUOTE_URL;
+  const url = new URL(baseUrl);
+  url.searchParams.set('inputMint', SAMPLE_MINTS.USDC);
+  url.searchParams.set('outputMint', inputMint);
+  url.searchParams.set('amount', '10000000'); // 10 USDC (6 decimals)
+  url.searchParams.set('slippageBps', '50');
+  try {
+    const res = await fetchWithTimeout(
+      url.toString(),
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      fetchFn,
+      3000,
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { outAmount?: unknown };
+    const outAmountStr =
+      typeof data?.outAmount === 'string' && POSITIVE_INT_REGEX.test(data.outAmount.trim())
+        ? data.outAmount.trim()
+        : null;
+    if (!outAmountStr) return null;
+    const outUi = Number(outAmountStr) / 10 ** inputDecimals;
+    if (!Number.isFinite(outUi) || outUi <= 0) return null;
+    const impliedUsd = 10 / outUi;
+    return Number.isFinite(impliedUsd) && impliedUsd > 0 ? impliedUsd : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validates and builds an unsigned non-custodial Jupiter Trigger v1 Take-Profit limit order transaction.
  */
@@ -399,9 +487,6 @@ export async function createJupiterTriggerOrder(
     expiresAtSec = req.expiredAt;
   }
 
-  const needsInputSnapshot =
-    req.inputDecimals === undefined ||
-    (req.currentPriceUsd === undefined && req.targetPriceUsd !== undefined);
   const needsOutputPrice = req.outputMint === SAMPLE_MINTS.SOL;
 
   const cgOpts = {
@@ -410,9 +495,7 @@ export async function createJupiterTriggerOrder(
   };
 
   const [inSnap, outSnap] = await Promise.all([
-    needsInputSnapshot
-      ? getCoinGeckoTokenMarketSnapshot(req.inputMint, env, cgOpts).catch(() => null)
-      : Promise.resolve(null),
+    getCoinGeckoTokenMarketSnapshot(req.inputMint, env, cgOpts).catch(() => null),
     needsOutputPrice
       ? getCoinGeckoTokenMarketSnapshot(SAMPLE_MINTS.SOL, env, cgOpts).catch(() => null)
       : Promise.resolve(null),
@@ -427,11 +510,19 @@ export async function createJupiterTriggerOrder(
   );
   const outputDecimals = getWellKnownDecimals(req.outputMint) ?? 6;
 
-  const spotInputPriceUsd =
-    req.currentPriceUsd ??
-    (inSnap?.priceUsd !== null && inSnap?.priceUsd !== undefined && inSnap.priceUsd > 0
+  let serverSpotInputPriceUsd: number | null =
+    inSnap?.priceUsd !== null && inSnap?.priceUsd !== undefined && inSnap.priceUsd > 0
       ? inSnap.priceUsd
-      : null);
+      : null;
+  if (serverSpotInputPriceUsd === null && inputDecimals !== null) {
+    serverSpotInputPriceUsd = await fetchInputSpotPriceUsdFallback(
+      req.inputMint,
+      inputDecimals,
+      env,
+      fetchFn,
+    );
+  }
+  const spotInputPriceUsd = serverSpotInputPriceUsd ?? req.currentPriceUsd ?? null;
 
   let outputPriceUsd =
     req.outputMint === SAMPLE_MINTS.USDC

@@ -295,7 +295,7 @@ describe('jupiter pre-trade guard & swap service', () => {
       exit5kSlippagePct: 0.3,
       exit25kUsd: 24750,
       exit25kSlippagePct: 1,
-      liquidityCliffRatio: Number((1 / 0.15).toFixed(2)),
+      liquidityCliffRatio: Number((0.3 / 0.15).toFixed(2)),
     });
 
     // Thin pool with severe liquidity cliff: $1k -> 22% loss, $5k -> 40% loss, $25k unavailable => fallback 5k/1k cliff
@@ -589,6 +589,37 @@ describe('jupiter pre-trade guard & swap service', () => {
     expect(only1k.exit5kUsd).toBeNull();
     expect(only1k.exit25kUsd).toBeNull();
     expect(only1k.liquidityCliffRatio).toBeNull();
+
+    // If $1k and $25k succeed while $5k fails, liquidityCliffRatio must still be null (strictly $5k / $1k)
+    const missing5kFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      const amount = parsed.searchParams.get('amount');
+      if (amount === '5000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '5000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '990000000',
+          priceImpactPct: '0.01',
+        });
+      }
+      if (amount === '125000000000') {
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.JUP,
+          inAmount: '125000000000',
+          outputMint: SAMPLE_MINTS.USDC,
+          outAmount: '20000000000',
+          priceImpactPct: '0.20',
+        });
+      }
+      return jsonResponse({ error: '5k unavailable' }, 404);
+    };
+    const missing5k = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, missing5kFetch);
+    expect(missing5k.available).toBe(true);
+    expect(missing5k.exit1kSlippagePct).toBe(1);
+    expect(missing5k.exit5kSlippagePct).toBeNull();
+    expect(missing5k.exit25kSlippagePct).toBe(20);
+    expect(missing5k.liquidityCliffRatio).toBeNull();
   });
 
   it('rejects zero, negative, non-integer, and u64-overflow amountAtomic in runTradeGuard', async () => {

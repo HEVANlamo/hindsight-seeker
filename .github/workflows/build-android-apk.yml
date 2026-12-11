@@ -83,6 +83,7 @@ jobs:
         working-directory: apps/mobile
         env:
           EXPO_PUBLIC_PROXY_URL: https://tapcheck-proxy.tapcheck-proxy.workers.dev
+          EXPO_PUBLIC_WEB_ORIGIN: https://hindsight.tapcheck-proxy.workers.dev
           EXPO_PUBLIC_SOLANA_CLUSTER: mainnet-beta
           NODE_ENV: production
         run: npx expo prebuild -p android --non-interactive --clean
@@ -163,6 +164,7 @@ jobs:
         working-directory: apps/mobile/android
         env:
           EXPO_PUBLIC_PROXY_URL: https://tapcheck-proxy.tapcheck-proxy.workers.dev
+          EXPO_PUBLIC_WEB_ORIGIN: https://hindsight.tapcheck-proxy.workers.dev
           EXPO_PUBLIC_SOLANA_CLUSTER: mainnet-beta
           NODE_ENV: production
           CMAKE_BUILD_PARALLEL_LEVEL: '2'

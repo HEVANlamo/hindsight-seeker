@@ -1,12 +1,11 @@
 import { Ionicons } from '@expo/vector-icons'
 import {
-  extractSolanaMintFromInput,
   formatTicker,
+  extractSolanaMintFromInput,
   isValidSolanaAddress,
   SAMPLE_MINTS,
   type AlertCondition,
   type AlertMetric,
-  type AlertRule,
   type AlertsListResponse,
   type TokenAuditResponse,
   type TokenSearchItem,
@@ -36,8 +35,8 @@ import { filterPopularCoins, POPULAR_SOLANA_COINS } from '@/src/constants/popula
 import { apiClient, isApiError } from '@/src/services/apiClient'
 import { getCachedTokenAudit, saveCachedTokenAudit } from '@/src/services/auditCache'
 import { triggerSuccessHaptic } from '@/src/services/haptics'
+import { getOrCreateGuestAlertCredentials } from '@/src/services/guestIdentity'
 import {
-  ensureNotificationPermissions,
   getAndRegisterExpoPushToken,
   triggerLocalAlertNotification,
 } from '@/src/services/notifications'
@@ -60,8 +59,8 @@ export type WatchAlertMetric = AlertMetric | 'drop_prob_24h' | 'drop_prob_4h'
 
 const METRIC_OPTIONS: readonly LiquidSegmentOption<WatchAlertMetric>[] = [
   { value: 'price_usd', label: 'Price', testID: 'watch-metric-price' },
-  { value: 'drop_prob_24h', label: '24h Risk', testID: 'watch-metric-drop24h' },
-  { value: 'drop_prob_4h', label: '4h Crash', testID: 'watch-metric-drop4h' },
+  { value: 'drop_prob_24h', label: '24h 5%+ Dip', testID: 'watch-metric-drop24h' },
+  { value: 'drop_prob_4h', label: '4h 5%+ Dip', testID: 'watch-metric-drop4h' },
 ]
 
 const RISK_THRESHOLD_PRESETS = [55, 65, 75] as const
@@ -77,7 +76,7 @@ function formatRiskRuleLabel(
 ): string {
   const horizon = metric === 'drop_prob_4h' ? '4h' : '24h'
   const op = condition === 'below' ? '<=' : '>='
-  return `${horizon} Risk ${op} ${Math.round(threshold)}%`
+  return `${horizon} 5%+ Dip ${op} ${Math.round(threshold)}%`
 }
 
 function computePriceProgressPct(
@@ -183,7 +182,20 @@ export function WatchScreen({
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
 
-  const activeWallet = wallet.account ? String(wallet.account.address) : SAMPLE_MINTS.SOL
+  const connectedWalletAddress = wallet.account ? String(wallet.account.address) : null
+
+  const resolveAlertIdentity = useCallback(async (): Promise<{
+    ownerId: string
+    alertToken?: string
+  }> => {
+    if (connectedWalletAddress) {
+      return { ownerId: connectedWalletAddress }
+    }
+    const creds = await getOrCreateGuestAlertCredentials()
+    return { ownerId: creds.ownerId, alertToken: creds.alertToken }
+  }, [connectedWalletAddress])
+
+  const loadSeqRef = useRef(0)
 
   const [alertsList, setAlertsList] = useState<AlertsListResponse | null>(null)
   const [alertsLoading, setAlertsLoading] = useState(true)
@@ -199,6 +211,7 @@ export function WatchScreen({
   const triggeredAlertKeysRef = useRef<Set<string>>(new Set())
 
   const [createSheetOpen, setCreateSheetOpen] = useState(false)
+  const [showMintInput, setShowMintInput] = useState(false)
   const [coinSearchQuery, setCoinSearchQuery] = useState('')
   const [remoteSearchItems, setRemoteSearchItems] = useState<TokenSearchItem[]>([])
   const [remoteSearchBusy, setRemoteSearchBusy] = useState(false)
@@ -220,22 +233,27 @@ export function WatchScreen({
     symbol: 'JUP',
   })
 
-  const [pushNotice, setPushNotice] = useState<string | null>(null)
-
-  const [prevPrefillNonce, setPrevPrefillNonce] = useState<string | number | null>(null)
-  if (prefillAlert && prefillAlert.nonce !== prevPrefillNonce) {
-    setPrevPrefillNonce(prefillAlert.nonce)
-    setCoinSearchQuery('')
-    setRemoteSearchItems([])
-    setRemoteSearchBusy(false)
-    setFormMint(prefillAlert.mint)
-    setFormSymbol(prefillAlert.symbol || prefillAlert.mint.slice(0, 6))
-    setFormMetric('price_usd')
-    setFormCondition(prefillAlert.condition ?? 'below')
-    if (typeof prefillAlert.targetPriceUsd === 'number' && prefillAlert.targetPriceUsd > 0) {
-      setFormThreshold(String(Number(prefillAlert.targetPriceUsd.toFixed(4))))
+  const prefillKey = prefillAlert
+    ? `${prefillAlert.mint}:${prefillAlert.symbol ?? ''}:${prefillAlert.nonce}`
+    : null
+  const [prevPrefillKey, setPrevPrefillKey] = useState<string | null>(null)
+  if (prefillKey !== prevPrefillKey) {
+    setPrevPrefillKey(prefillKey)
+    if (prefillAlert) {
+      setCoinSearchQuery('')
+      setRemoteSearchItems([])
+      setRemoteSearchBusy(false)
+      setShowMintInput(false)
+      setFormError(null)
+      setFormMint(prefillAlert.mint)
+      setFormSymbol(prefillAlert.symbol || prefillAlert.mint.slice(0, 6))
+      setFormMetric('price_usd')
+      setFormCondition(prefillAlert.condition ?? 'below')
+      if (typeof prefillAlert.targetPriceUsd === 'number' && prefillAlert.targetPriceUsd > 0) {
+        setFormThreshold(String(Number(prefillAlert.targetPriceUsd.toFixed(4))))
+      }
+      setCreateSheetOpen(true)
     }
-    setCreateSheetOpen(true)
   }
 
   useEffect(() => {
@@ -289,34 +307,44 @@ export function WatchScreen({
   }, [applyAuditSnapshot])
 
   const refreshAlerts = useCallback(
-    async (targetWallet: string) => {
+    async () => {
+      const seq = ++loadSeqRef.current
       setAlertsLoading(true)
       setAlertsError(null)
       try {
-        const res = await apiClient.listAlerts(targetWallet)
+        const identity = await resolveAlertIdentity()
+        if (seq !== loadSeqRef.current) return
+        const res = identity.alertToken
+          ? await apiClient.listAlerts(identity.ownerId, { alertToken: identity.alertToken })
+          : await apiClient.listAlerts(identity.ownerId)
+        if (seq !== loadSeqRef.current) return
         setAlertsList(res)
         onAlertsCountChange?.(res.rules.length)
         await syncAlarmsToWidget(res.rules, priceByMintRef.current)
       } catch (err) {
+        if (seq !== loadSeqRef.current) return
         setAlertsError(err instanceof Error ? err.message : 'Unable to load alarms.')
       } finally {
-        setAlertsLoading(false)
+        if (seq === loadSeqRef.current) {
+          setAlertsLoading(false)
+        }
       }
     },
-    [onAlertsCountChange],
+    [onAlertsCountChange, resolveAlertIdentity],
   )
 
   useEffect(() => {
     let cancelled = false
     void Promise.resolve().then(() => {
       if (!cancelled) {
-        void refreshAlerts(activeWallet)
+        void refreshAlerts()
       }
     })
     return () => {
       cancelled = true
+      loadSeqRef.current += 1
     }
-  }, [activeWallet, refreshAlerts])
+  }, [refreshAlerts])
 
   const rules = useMemo(() => alertsList?.rules ?? [], [alertsList?.rules])
 
@@ -435,8 +463,8 @@ export function WatchScreen({
           void triggerLocalAlertNotification({
             mint: rule.mint,
             symbol: rule.symbol ?? ticker,
-            title: `${ticker} ${horizon} Risk Spike`,
-            body: `${ticker} ${horizon} drop risk reached ${Math.round(liveRisk)}% (alert ${Math.round(rule.threshold)}%).`,
+            title: `${ticker} ${horizon} Dip Alert`,
+            body: `${ticker} ${horizon} 5%+ dip chance reached ${Math.round(liveRisk)}% (alert ${Math.round(rule.threshold)}%).`,
           })
         }
       }
@@ -503,36 +531,43 @@ export function WatchScreen({
         jupPrice = await hydrateMintPrice(SAMPLE_MINTS.JUP)
       }
       if (!jupPrice || jupPrice <= 0) {
-        setStarterNotice('Live $JUP price unavailable — use Custom Target below.')
+        setStarterNotice('Live $JUP price unavailable — use New Alert below.')
         return
       }
       const multiplier = kind === 'tp' ? 1.1 : 0.92
       const condition: AlertCondition = kind === 'tp' ? 'above' : 'below'
       const threshold = Number((jupPrice * multiplier).toPrecision(5))
 
-      const expoPushToken = await getAndRegisterExpoPushToken(activeWallet).catch(() => null)
-      const created = await apiClient.createAlert({
-        walletAddress: activeWallet,
+      const identity = await resolveAlertIdentity()
+      const expoPushToken = identity.alertToken
+        ? await getAndRegisterExpoPushToken(identity.ownerId, {
+            alertToken: identity.alertToken,
+          }).catch(() => null)
+        : await getAndRegisterExpoPushToken(identity.ownerId).catch(() => null)
+      const payload = {
+        walletAddress: identity.ownerId,
         mint: SAMPLE_MINTS.JUP,
         symbol: 'JUP',
-        metric: 'price_usd',
+        metric: 'price_usd' as const,
         condition,
         threshold,
         ...(expoPushToken ? { expoPushToken } : {}),
-      })
+      }
+      const created = identity.alertToken
+        ? await apiClient.createAlert(payload, { alertToken: identity.alertToken })
+        : await apiClient.createAlert(payload)
+      loadSeqRef.current += 1
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
       const nextPriceMap = { ...priceByMintRef.current, [SAMPLE_MINTS.JUP]: jupPrice }
       await syncAlarmsToWidget(created.list.rules, nextPriceMap)
       setStarterNotice(
-        `${kind === 'tp' ? 'Target' : 'Stop'} alert set for $JUP at ${formatUsd(threshold)}.`,
+        `${kind === 'tp' ? 'Target' : 'Floor'} alert set for $JUP at ${formatUsd(threshold)}.`,
       )
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
-        setStarterNotice(
-          'Free limit reached (3 alerts). Verify Seeker SGT for unlimited.',
-        )
+        setStarterNotice('Free limit reached (3 alerts)')
       } else {
         setStarterNotice(err instanceof Error ? err.message : 'Unable to create alert.')
       }
@@ -546,12 +581,12 @@ export function WatchScreen({
     const threshold = Number(formThreshold.trim())
     const riskMode = isRiskMetric(formMetric)
     if (!isValidSolanaAddress(extracted)) {
-      setFormError('Enter a valid Solana token mint address.')
+      setFormError('Enter a valid Solana token address.')
       return
     }
     if (riskMode) {
       if (!Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
-        setFormError('Enter a risk threshold between 1 and 100%.')
+        setFormError('Enter a dip chance threshold between 1 and 100%.')
         return
       }
     } else if (!Number.isFinite(threshold) || threshold <= 0) {
@@ -562,16 +597,25 @@ export function WatchScreen({
     setCreateBusy(true)
     setFormError(null)
     try {
-      const expoPushToken = await getAndRegisterExpoPushToken(activeWallet).catch(() => null)
-      const created = await apiClient.createAlert({
-        walletAddress: activeWallet,
+      const identity = await resolveAlertIdentity()
+      const expoPushToken = identity.alertToken
+        ? await getAndRegisterExpoPushToken(identity.ownerId, {
+            alertToken: identity.alertToken,
+          }).catch(() => null)
+        : await getAndRegisterExpoPushToken(identity.ownerId).catch(() => null)
+      const payload = {
+        walletAddress: identity.ownerId,
         mint: extracted,
         symbol: formSymbol.trim() || undefined,
         metric: formMetric as AlertMetric,
-        condition: riskMode ? 'above' : formCondition,
+        condition: riskMode ? ('above' as const) : formCondition,
         threshold,
         ...(expoPushToken ? { expoPushToken } : {}),
-      })
+      }
+      const created = identity.alertToken
+        ? await apiClient.createAlert(payload, { alertToken: identity.alertToken })
+        : await apiClient.createAlert(payload)
+      loadSeqRef.current += 1
       setAlertsList(created.list)
       onAlertsCountChange?.(created.list.rules.length)
       setCreateSheetOpen(false)
@@ -590,7 +634,7 @@ export function WatchScreen({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
-        setFormError('Free limit reached (3 alerts). Verify Seeker SGT for unlimited.')
+        setFormError('Free limit reached (3 alerts)')
       } else {
         setFormError(err instanceof Error ? err.message : 'Unable to create alert.')
       }
@@ -601,56 +645,16 @@ export function WatchScreen({
 
   const handleDeleteAlert = async (ruleId: string) => {
     try {
-      await apiClient.deleteAlert(ruleId, activeWallet)
-      await refreshAlerts(activeWallet)
+      const identity = await resolveAlertIdentity()
+      if (identity.alertToken) {
+        await apiClient.deleteAlert(ruleId, identity.ownerId, { alertToken: identity.alertToken })
+      } else {
+        await apiClient.deleteAlert(ruleId, identity.ownerId)
+      }
+      await refreshAlerts()
     } catch {
       // Ignore transient delete errors
     }
-  }
-
-  const handleTestPush = async (targetRule?: AlertRule) => {
-    setPushNotice(null)
-    const granted = await ensureNotificationPermissions()
-    if (!granted) {
-      setPushNotice('Enable notifications in Android Settings to test push alerts.')
-      return
-    }
-    const rule = targetRule ?? rules[0]
-    const mint = rule?.mint ?? SAMPLE_MINTS.JUP
-    const sym = rule?.symbol ?? 'JUP'
-    const ticker = formatTicker(sym)
-    const ruleCondition: AlertCondition = rule?.condition ?? 'above'
-    const ruleMetric = (rule?.metric ?? 'price_usd') as string
-    if (isRiskMetric(ruleMetric) && rule) {
-      const horizon = ruleMetric === 'drop_prob_4h' ? '4h' : '24h'
-      const liveRisk =
-        ruleMetric === 'drop_prob_4h' ? dropProb4hByMint[mint] : dropProb24hByMint[mint]
-      const nowRiskLabel =
-        typeof liveRisk === 'number' && Number.isFinite(liveRisk)
-          ? `${Math.round(liveRisk)}%`
-          : '--'
-      await triggerLocalAlertNotification({
-        mint,
-        symbol: sym,
-        title: `[Test] ${ticker} ${horizon} Risk Alert`,
-        body: `Test preview · Fires when ${ticker} ${horizon} drop risk reaches ${Math.round(rule.threshold)}% (Now ${nowRiskLabel}).`,
-        delaySeconds: 1,
-      })
-      setPushNotice(`Test alert sent for ${ticker}.`)
-      return
-    }
-
-    const targetLabel = rule ? formatUsd(rule.threshold) : '$0.52'
-    const livePrice = priceByMint[mint] ?? null
-    const nowLabel = livePrice !== null ? formatUsd(livePrice) : '--'
-    await triggerLocalAlertNotification({
-      mint,
-      symbol: sym,
-      title: `[Test] ${ticker} Alert`,
-      body: `Test preview · Fires when ${ticker} ${ruleCondition === 'above' ? 'rises above' : 'drops below'} ${targetLabel} (Now ${nowLabel}).`,
-      delaySeconds: 1,
-    })
-    setPushNotice(`Test alert sent for ${ticker}.`)
   }
 
   const handleOpenCustomSheet = () => {
@@ -658,6 +662,7 @@ export function WatchScreen({
     setCoinSearchQuery('')
     setRemoteSearchItems([])
     setRemoteSearchBusy(false)
+    setShowMintInput(false)
     setFormMint(SAMPLE_MINTS.JUP)
     setFormSymbol('JUP')
     setFormMetric('price_usd')
@@ -786,6 +791,10 @@ export function WatchScreen({
   }, [coinSearchQuery, priceByMint, remoteSearchItems])
 
   const jupLivePrice = priceByMint[SAMPLE_MINTS.JUP] ?? null
+  const atFreeLimit =
+    alertsList?.maxRules !== null &&
+    alertsList?.maxRules !== undefined &&
+    rules.length >= alertsList.maxRules
 
   const triggeredCount = useMemo(
     () =>
@@ -867,10 +876,12 @@ export function WatchScreen({
               ) : null}
             </View>
 
-            {pushNotice ? (
-              <Text selectable testID="watch-push-notice" style={styles.noticeText}>
-                {pushNotice}
-              </Text>
+            {atFreeLimit ? (
+              <View testID="watch-limit-banner" style={styles.limitBanner}>
+                <Text style={styles.limitText}>
+                  {`Free limit reached (${alertsList?.maxRules ?? 3} alerts)`}
+                </Text>
+              </View>
             ) : null}
 
             {starterNotice ? (
@@ -1002,7 +1013,7 @@ export function WatchScreen({
                       ? 'rgba(220, 38, 38, 0.30)'
                       : 'rgba(217, 119, 6, 0.30)'
                     badgeTestId = `watch-risk-rule-label-${rule.id}`
-                    triggeredLabel = 'RISK SPIKE'
+                    triggeredLabel = 'DIP ALERT'
                     isUrgent = isTriggered || isRiskClose
                     urgentBg = SUNLIT_COLORS.danger
                     progressPct = hasLiveRisk
@@ -1010,8 +1021,8 @@ export function WatchScreen({
                       : 0
                     trackColor = isTriggered ? SUNLIT_COLORS.danger : SUNLIT_COLORS.warn
                     nowCopy = hasLiveRisk
-                      ? `Now ${horizon} Risk ${Math.round(liveRisk)}%`
-                      : `${horizon} Risk monitoring`
+                      ? `Now ${horizon} 5%+ Dip ${Math.round(liveRisk)}%`
+                      : `${horizon} 5%+ Dip monitoring`
                     distanceLabel = isTriggered
                       ? 'Triggered'
                       : hasLiveRisk
@@ -1107,22 +1118,6 @@ export function WatchScreen({
 
                         <View style={styles.alertIconActions}>
                           <SpringPressable
-                            testID={`watch-test-push-${rule.id}`}
-                            haptic={false}
-                            accessibilityRole="button"
-                            accessibilityLabel="Send test preview notification"
-                            hitSlop={4}
-                            onPress={() => void handleTestPush(rule)}
-                            style={styles.iconCircleBtn}
-                          >
-                            <Ionicons
-                              name="notifications-outline"
-                              size={15}
-                              color={SUNLIT_COLORS.textSecondary}
-                            />
-                          </SpringPressable>
-
-                          <SpringPressable
                             testID={`watch-delete-${rule.id}`}
                             haptic={false}
                             accessibilityRole="button"
@@ -1204,7 +1199,7 @@ export function WatchScreen({
           visible={createSheetOpen}
           onClose={() => setCreateSheetOpen(false)}
           title="New Alert"
-          subtitle="Price target or drop risk alert"
+          subtitle="Price target or 5%+ dip alert"
           testID="watch-create-alert-sheet"
         >
           <ScrollView
@@ -1226,7 +1221,7 @@ export function WatchScreen({
                 testID="watch-coin-search-input"
                 value={coinSearchQuery}
                 onChangeText={handleSearchQueryChange}
-                placeholder="Search token or paste mint"
+                placeholder="Search coin or paste address"
                 placeholderTextColor={SUNLIT_COLORS.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -1292,7 +1287,7 @@ export function WatchScreen({
                 <Text style={styles.emptySearchText}>
                   {remoteSearchBusy
                     ? 'Searching Solana pools...'
-                    : 'No matches — paste a mint address below.'}
+                    : 'No matches — enter an address below.'}
                 </Text>
               ) : null}
             </ScrollView>
@@ -1312,9 +1307,9 @@ export function WatchScreen({
               <View style={styles.col}>
                 <Text style={styles.fieldLabel}>
                   {formMetric === 'drop_prob_24h'
-                    ? '24h Drop Risk (%)'
+                    ? '24h 5%+ Dip (%)'
                     : formMetric === 'drop_prob_4h'
-                      ? '4h Crash Risk (%)'
+                      ? '4h 5%+ Dip (%)'
                       : 'Price (USD)'}
                 </Text>
                 <TextInput
@@ -1359,7 +1354,7 @@ export function WatchScreen({
                             },
                           ]}
                         >
-                          {`${pct}% Risk`}
+                          {`${pct}% Dip`}
                         </Text>
                       </GlassPill>
                     )
@@ -1369,7 +1364,7 @@ export function WatchScreen({
                 <View testID="watch-risk-condition-banner" style={styles.riskConditionBanner}>
                   <Ionicons name="shield-checkmark-outline" size={14} color={SUNLIT_COLORS.warnFg} />
                   <Text style={[styles.riskConditionBannerText, TABULAR_NUMS_STYLE]}>
-                    {`Push alert when ${formMetric === 'drop_prob_4h' ? '4h Crash' : '24h Drop'} Risk >= ${formThreshold.trim() || '--'}%`}
+                    {`Push alert when ${formMetric === 'drop_prob_4h' ? '4h' : '24h'} 5%+ Dip chance >= ${formThreshold.trim() || '--'}%`}
                   </Text>
                 </View>
               </>
@@ -1425,17 +1420,36 @@ export function WatchScreen({
               </>
             )}
 
-            <Text style={styles.fieldLabel}>Token Mint</Text>
-            <TextInput
-              testID="watch-alert-mint-input"
-              value={formMint}
-              onChangeText={setFormMint}
-              placeholder="Solana mint address"
-              placeholderTextColor={SUNLIT_COLORS.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={styles.textInput}
-            />
+            <SpringPressable
+              testID="watch-toggle-mint-input"
+              haptic={false}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showMintInput }}
+              onPress={() => setShowMintInput((prev) => !prev)}
+              style={styles.mintToggleBtn}
+            >
+              <Text style={styles.mintToggleText}>
+                {showMintInput ? 'Hide token address' : 'Enter token address manually'}
+              </Text>
+              <Ionicons
+                name={showMintInput ? 'chevron-up' : 'chevron-down'}
+                size={14}
+                color={SUNLIT_COLORS.textSecondary}
+              />
+            </SpringPressable>
+
+            {showMintInput ? (
+              <TextInput
+                testID="watch-alert-mint-input"
+                value={formMint}
+                onChangeText={setFormMint}
+                placeholder="Solana token address"
+                placeholderTextColor={SUNLIT_COLORS.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={styles.textInput}
+              />
+            ) : null}
 
             {formError ? (
               <Text selectable style={styles.errorText}>
@@ -1905,6 +1919,31 @@ const styles = StyleSheet.create({
   col: {
     flex: 1,
     gap: 6,
+  },
+  limitBanner: {
+    backgroundColor: SUNLIT_COLORS.warnBg,
+    borderColor: 'rgba(217, 119, 6, 0.34)',
+    borderWidth: 1,
+    borderRadius: GLASS_RADII.inner,
+    borderCurve: 'continuous',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  limitText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.warnFg,
+  },
+  mintToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 6,
+  },
+  mintToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
   },
   riskConditionBanner: {
     flexDirection: 'row',

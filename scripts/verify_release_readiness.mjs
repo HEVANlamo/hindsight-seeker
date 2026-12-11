@@ -147,6 +147,37 @@ function runCheck2LegacyBranding(repoRoot) {
     }
   }
 
+  // SIWS branding guard in proxy wrangler.toml & seeker.ts
+  const wranglerPath = path.join(repoRoot, 'apps', 'proxy', 'wrangler.toml');
+  if (fs.existsSync(wranglerPath)) {
+    scannedFiles += 1;
+    const wranglerSrc = fs.readFileSync(wranglerPath, 'utf8');
+    if (/tapcheck\.app/i.test(wranglerSrc)) {
+      findings.push('apps/proxy/wrangler.toml: contains legacy tapcheck.app SIWS domain/URI');
+    }
+    if (!wranglerSrc.includes('SIWS_DOMAIN = "hindsight.tapcheck-proxy.workers.dev"')) {
+      findings.push('apps/proxy/wrangler.toml: SIWS_DOMAIN must be "hindsight.tapcheck-proxy.workers.dev"');
+    }
+    if (!wranglerSrc.includes('SIWS_URI = "https://hindsight.tapcheck-proxy.workers.dev"')) {
+      findings.push('apps/proxy/wrangler.toml: SIWS_URI must be "https://hindsight.tapcheck-proxy.workers.dev"');
+    }
+  }
+
+  const seekerPath = path.join(repoRoot, 'apps', 'proxy', 'src', 'services', 'seeker.ts');
+  if (fs.existsSync(seekerPath)) {
+    scannedFiles += 1;
+    const seekerSrc = fs.readFileSync(seekerPath, 'utf8');
+    if (/tapcheck\.app/i.test(seekerSrc)) {
+      findings.push('apps/proxy/src/services/seeker.ts: contains legacy tapcheck.app SIWS domain/URI');
+    }
+    if (!seekerSrc.includes('hindsight.tapcheck-proxy.workers.dev')) {
+      findings.push('apps/proxy/src/services/seeker.ts: missing hindsight.tapcheck-proxy.workers.dev SIWS default');
+    }
+    if (!/statement:[^\n]*Hindsight/i.test(seekerSrc) || /statement:[^\n]*TapCheck/i.test(seekerSrc)) {
+      findings.push('apps/proxy/src/services/seeker.ts: SIWS statement must reference Hindsight and not TapCheck');
+    }
+  }
+
   if (findings.length > 0) {
     return {
       ok: false,
@@ -550,9 +581,13 @@ function runCheck6CopyQuality(repoRoot) {
   };
 }
 
-async function fetchJsonWithTimeout(url) {
+async function fetchJsonWithTimeout(url, init = {}) {
   const res = await fetch(url, {
-    headers: { accept: 'application/json' },
+    ...init,
+    headers: {
+      accept: 'application/json',
+      ...(init.headers ?? {}),
+    },
     signal: AbortSignal.timeout(15000),
   });
   const text = await res.text();
@@ -643,6 +678,40 @@ async function runCheck7LiveProbes(apiUrl) {
   } catch (err) {
     failures.push(
       `/api/model/metrics probe failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  try {
+    const nonce = await fetchJsonWithTimeout(`${apiUrl}/api/seeker/nonce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ walletAddress: SOL_MINT }),
+    });
+    if (nonce.status !== 200) {
+      failures.push(`POST /api/seeker/nonce returned HTTP ${nonce.status} (expected 200)`);
+    } else {
+      if (nonce.json?.domain !== 'hindsight.tapcheck-proxy.workers.dev') {
+        failures.push(`POST /api/seeker/nonce domain=${String(nonce.json?.domain)} (expected hindsight.tapcheck-proxy.workers.dev)`);
+      }
+      if (nonce.json?.uri !== 'https://hindsight.tapcheck-proxy.workers.dev') {
+        failures.push(`POST /api/seeker/nonce uri=${String(nonce.json?.uri)} (expected https://hindsight.tapcheck-proxy.workers.dev)`);
+      }
+      const stmt = String(nonce.json?.statement ?? '');
+      if (!stmt.includes('Hindsight') || /tapcheck\.app|\bTapCheck\b/i.test(stmt)) {
+        failures.push(`POST /api/seeker/nonce statement has invalid branding: "${stmt}"`);
+      }
+      if (
+        nonce.json?.domain === 'hindsight.tapcheck-proxy.workers.dev' &&
+        nonce.json?.uri === 'https://hindsight.tapcheck-proxy.workers.dev' &&
+        stmt.includes('Hindsight') &&
+        !/tapcheck\.app|\bTapCheck\b/i.test(stmt)
+      ) {
+        notes.push('siwsNonce=200');
+      }
+    }
+  } catch (err) {
+    failures.push(
+      `POST /api/seeker/nonce probe failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 

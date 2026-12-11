@@ -17,19 +17,19 @@ const CHAPTERS: readonly WalkthroughChapter[] = [
     time: '0:00',
     title: '1. Live Exit Check',
     summary:
-      'Share any Solana link or mint into Tab 1 to check 24h Risk, Target and Stop zones, entry P&L split, and net Jupiter receive.',
+      'Paste any Solana coin or link into Tab 1 to check 24h dip odds, sell target and safety floor, entry P&L plan, and estimated cash out.',
   },
   {
     time: '1:00',
-    title: '2. Safe Sell & Memo Receipt',
+    title: '2. Safe Sell & Receipt',
     summary:
-      'Execute Token to USDC/SOL swaps via Jupiter with 25%/50%/100% sizing and a 300 bps spread guard, then lock a Solana Memo receipt.',
+      'Sell 25%, 50%, or 100% to Dollars (USDC) or SOL via Jupiter with a 3% price-cost guard, then save a verifiable on-chain receipt.',
   },
   {
     time: '2:00',
     title: '3. Track Record & Alerts',
     summary:
-      'Inspect live 4h and 24h HIT/MISS grades, set background push price targets, and sync the home-screen widget.',
+      'Inspect live 4h and 24h Right/Missed outcomes, set background push price alerts, and sync the home-screen widget.',
   },
 ];
 
@@ -110,8 +110,8 @@ export function DemoVideoTheater({
             3-minute Seeker walkthrough.
           </h2>
           <p className="mt-3 text-[15px] leading-[1.6] text-[#475569] sm:text-[16px]">
-            End-to-end on Android: live exit check, guarded Jupiter sell, SHA-256 track record
-            grading, and home-screen widget sync.
+            End-to-end on Android: live sell check, guarded Jupiter swap, verified live track record,
+            and home-screen widget sync.
           </p>
         </div>
 

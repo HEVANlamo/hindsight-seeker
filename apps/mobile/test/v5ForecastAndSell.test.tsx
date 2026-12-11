@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import { act, fireEvent, render, waitFor, within } from '@testing-library/react-native'
+import { fireEvent, render, waitFor, within } from '@testing-library/react-native'
 import {
   buildPredictionReceiptHash,
   CLASSIC_RADAR_TOKENS,
@@ -520,6 +520,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
           amountAtomic: '50000000',
         }),
         expect.anything(),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       )
     })
 
@@ -537,12 +538,16 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
           amountAtomic: '100000000',
         }),
         expect.anything(),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       )
     })
 
     // Size 100% (200 JUP), re-run guard check, and execute Mainnet Safe Sell
     await fireEvent.press(screen.getByTestId('sell-size-100'))
     expect(screen.getByTestId('swap-amount-input').props.value).toBe('200')
+    await waitFor(() => {
+      expect(screen.getByTestId('run-trade-guard-button')).toBeTruthy()
+    })
     await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
     await waitFor(() => {
       expect(mocks.precheckTradeGuard).toHaveBeenCalledTimes(3)
@@ -608,7 +613,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       )).toBeTruthy()
       expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take profit')).toBeTruthy()
       expect(screen.getByText('68%')).toBeTruthy()
-      expect(screen.getByText('31% chance of 5% rise')).toBeTruthy()
+      expect(screen.getByText('31% chance of 5%+ rise')).toBeTruthy()
       expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
       // Progressive disclosure: ONE collapsed More Details drawer (both Exit Plan and market tiles live inside)
@@ -631,10 +636,10 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
       expect(screen.getByText('75% hit rate (15/20) · Median 24h -6.4%')).toBeTruthy()
       expect(screen.getByTestId('proof-analogs-expanded')).toBeTruthy()
-      expect(screen.getByText('4h Dip: 28%')).toBeTruthy()
-      expect(screen.getByText('12h Dip: 44%')).toBeTruthy()
-      expect(screen.getByText('24h Dip: 68%')).toBeTruthy()
-      expect(screen.getByText('24h Rise: 31%')).toBeTruthy()
+      expect(screen.getByText('4h 5%+ Dip: 28%')).toBeTruthy()
+      expect(screen.getByText('12h 5%+ Dip: 44%')).toBeTruthy()
+      expect(screen.getByText('24h 5%+ Dip: 68%')).toBeTruthy()
+      expect(screen.getByText('24h 5%+ Rise: 31%')).toBeTruthy()
       expect(screen.getByText('1D-CNN: 65%')).toBeTruthy()
       expect(screen.getByText('LightGBM: 71%')).toBeTruthy()
       expect(screen.getByText('Analogs: 66%')).toBeTruthy()
@@ -688,11 +693,11 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       expect(guestOpts).toEqual({ alertToken: expect.any(String) })
       expect(mocks.savePinnedWidgetSnapshot).toHaveBeenCalled()
 
-      // Share link never uses legacy workers.dev domain
+      // Share link uses live web origin ?mint= URL
       await fireEvent.press(screen.getByTestId('forecast-share-blink-btn'))
       expect(shareSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          url: `https://hindsight.app/api/actions/sell/${SAMPLE_MINTS.JUP}`,
+          url: `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SAMPLE_MINTS.JUP}`,
         }),
       )
     } finally {
@@ -820,16 +825,19 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
         'https://solscan.io/tx/MainSig11111111111111111111111111111111111111111',
       )
 
-      // Filter Graded / Pending & Lock Memo with memoCluster
+      // Filter Graded / Pending & Lock Memo (inside Verify receipt drawer) with entryId + memoCluster
       await fireEvent.press(screen.getByTestId('track-filter-pending'))
       expect(screen.queryByTestId('track-record-row-pred-graded-1')).toBeNull()
       expect(screen.getByTestId('track-record-row-pred-pending-lock-1')).toBeTruthy()
+      expect(screen.queryByTestId('track-lock-memo-pred-pending-lock-1')).toBeNull()
 
+      await fireEvent.press(screen.getByTestId('track-verify-toggle-pred-pending-lock-1'))
       await fireEvent.press(screen.getByTestId('track-lock-memo-pred-pending-lock-1'))
       await waitFor(() => {
         expect(mocks.walletState.sendInstructions).toHaveBeenCalledOnce()
         expect(mocks.recordPrediction).toHaveBeenCalledWith(
           expect.objectContaining({
+            entryId: 'pred-pending-lock-1',
             mint: SAMPLE_MINTS.SOL,
             memoTxSignature: 'MemoSig111111111111111111111111111111111111111111',
             memoCluster: 'devnet',
@@ -937,7 +945,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     const analogsTile = await screen.findByTestId('proof-tile-analogs')
     expect(within(analogsTile).queryByText(/0% hit rate/i)).toBeNull()
     expect(
-      within(analogsTile).getByText('50 similar setups · Median 24h -6.4% (34/50 dropped)'),
+      within(analogsTile).getByText('50 similar setups · Median 24h -6.4% (34/50 dropped 5%+)'),
     ).toBeTruthy()
     expect(
       within(analogsTile).getByText('0/2 coin checks (5+ needed for hit rate)'),
@@ -988,6 +996,65 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(JSON.stringify(screen.toJSON())).not.toMatch(/CONTRACT SAFETY OVERRIDE|technical votes/i)
   })
 
+  it('ForecastScreen uses 50-bps frictionAdjustedHitRatePct, caps net receive at selectedPositionUsd, shows Verified badge, and hands off selectedPositionUsd to PreTradeGuardSheet', async () => {
+    const base = buildV5Audit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
+    const frictionAudit: TokenAuditResponse = {
+      ...base,
+      exitReality: {
+        ...base.exitReality,
+        exit1kUsd: 1012,
+        exitSlippagePct: -1.2,
+        exit1kSlippagePct: -1.2,
+      },
+      historicalProof: {
+        available: true,
+        evaluatedSignals: 20,
+        correctSignals: 15,
+        hitRatePct: 75,
+        frictionBpsAssumed: 50,
+        frictionAdjustedCorrectSignals: 13,
+        frictionAdjustedHitRatePct: 65,
+        recentSignals: [],
+      },
+    }
+    mocks.getTokenAudit.mockResolvedValueOnce(frictionAudit)
+
+    const screen = await wrapSafe(
+      <ForecastScreen
+        verification={{
+          verified: true,
+          address: SAMPLE_MINTS.SOL,
+          hasSgt: true,
+          sgtMints: [],
+          primarySgtMint: null,
+          isFirstClaimForSgt: true,
+          sgtAlreadyClaimedByOtherWallet: false,
+          skrBalance: 0,
+          tier: 'SEEKER_PRO',
+          devAllowlisted: false,
+          verifiedAt: '2026-12-10T06:00:00.000Z',
+        }}
+      />,
+    )
+
+    // Verified badge replaces unexplained SGT pill
+    expect(within(await screen.findByTestId('forecast-sgt-badge')).getByText('Verified')).toBeTruthy()
+    expect(screen.queryByText('SGT')).toBeNull()
+
+    // Net receive capped at selectedPositionUsd ($1,000, not $1,012)
+    expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe('~$1,000')
+    expect(within(screen.getByTestId('forecast-sell-now-btn')).getByText('~$1,000')).toBeTruthy()
+
+    // Historical proof displays 50-bps frictionAdjustedHitRatePct (65%, not 75%)
+    await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
+    expect(screen.getByText('65% hit rate (13/20) · Median 24h -6.4%')).toBeTruthy()
+    expect(screen.queryByText(/75% hit rate/)).toBeNull()
+
+    // Tapping Sell hands off selectedPositionUsd ($1,000 -> 666.67 JUP at $1.50)
+    await fireEvent.press(screen.getByTestId('forecast-sell-now-btn'))
+    expect(screen.getByTestId('swap-amount-input').props.value).toBe('666.67')
+  })
+
   it('PreTradeGuardSheet shows live USD proceeds, guard pill with zero bps jargon, and zero legacy TapCheck text', async () => {
     mocks.walletState.connected = true
     mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker' }
@@ -1001,7 +1068,10 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       priceImpactPct: 0.4,
       coingeckoPriceUsd: 1.5,
       jupiterImpliedPriceUsd: 1.5,
-      quote: {},
+      quote: {
+        outAmount: '149400000',
+        otherAmountThreshold: '147906000',
+      },
       reasons: [],
       checkedAt: '2026-12-10T06:00:00.000Z',
     }
@@ -1026,11 +1096,12 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     await fireEvent.press(sheetScreen.getByTestId('sell-size-50'))
     const estUsdText = String(sheetScreen.getByTestId('sell-estimated-usd').props.children)
     expect(estUsdText).toContain('$150.00')
-    expect(estUsdText).toContain('USDC')
+    expect(estUsdText).toContain('Dollars (USDC)')
 
     await fireEvent.press(sheetScreen.getByTestId('run-trade-guard-button'))
     const guardCard = await sheetScreen.findByTestId('trade-guard-result')
     expect(within(guardCard).getByTestId('trade-guard-severity-pill')).toBeTruthy()
+    expect(within(guardCard).getByText('Good price')).toBeTruthy()
     const guardCardJson = JSON.stringify(guardCard.toJSON())
     expect(guardCardJson).toContain('0.25%')
     expect(guardCardJson).toContain('0.40%')
@@ -1038,9 +1109,8 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       within(guardCard).getByTestId('trade-guard-net-proceeds').props.children,
     )
     expect(netProceedsText).toContain('$149.40')
-    expect(netProceedsText).toContain('USDC')
-    expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/bps/i)
-    expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/TapCheck/i)
+    expect(netProceedsText).toContain('Dollars (USDC)')
+    expect(JSON.stringify(sheetScreen.toJSON())).not.toMatch(/bps|TapCheck|MWA · Mainnet|Spread:|Impact:/i)
 
     const walletSheet = await wrapSafe(
       <WalletSeekerSheet

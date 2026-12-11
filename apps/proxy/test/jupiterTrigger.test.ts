@@ -98,6 +98,12 @@ function buildMockTriggerFetch(opts: {
       });
     }
 
+    if (url.includes(`/tokens/${SAMPLE_MINTS.BONK}`)) {
+      return jsonResponse({
+        data: { attributes: { decimals: 9, symbol: 'BONK', price_usd: '0.0000000010' } },
+      });
+    }
+
     if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
       return jsonResponse({
         data: { attributes: { decimals: 9, symbol: 'SOL', price_usd: opts.solPriceUsd ?? '150.0' } },
@@ -460,7 +466,7 @@ describe('jupiter trigger limit order service & routes', () => {
     const memeRes = await createJupiterTriggerOrder(
       {
         maker: MAKER_WALLET,
-        inputMint: SAMPLE_MINTS.JUP,
+        inputMint: SAMPLE_MINTS.BONK,
         outputMint: SAMPLE_MINTS.USDC,
         makingAmountAtomic: '10000000000000000000',
         inputDecimals: 9,
@@ -580,5 +586,248 @@ describe('jupiter trigger limit order service & routes', () => {
         { fetchFn: solFallbackFetch(false), nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
       ),
     ).rejects.toMatchObject({ status: 502, code: 'OUTPUT_PRICE_UNAVAILABLE' });
+  });
+
+  it('hardens inputDecimals against client spoofing across CoinGecko, well-known, RPC getAccountInfo/getTokenSupply, and fallback', async () => {
+    // 1. CoinGecko snapshot decimals (6 for JUP) override spoofed inputDecimals=9
+    const cgFetch = buildMockTriggerFetch({ jupPriceUsd: '1.50' });
+    const cgRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '100000000', // 100 JUP at 6 decimals
+        inputDecimals: 9, // spoofed
+        targetPriceUsd: 2.0,
+      },
+      env,
+      { fetchFn: cgFetch, nowFn: () => FIXED_NOW_MS },
+    );
+    expect(cgRes.takingAmountAtomic).toBe('200000000');
+
+    // 2. Well-known decimals (9 for SOL) override spoofed inputDecimals=6
+    const solRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.SOL,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000000', // 1 SOL at 9 decimals
+        inputDecimals: 6, // spoofed
+        targetPriceUsd: 200.0,
+      },
+      env,
+      { fetchFn: cgFetch, nowFn: () => FIXED_NOW_MS },
+    );
+    expect(solRes.takingAmountAtomic).toBe('200000000');
+
+    // 3. RPC getAccountInfo decimals override spoofed inputDecimals when CoinGecko has no decimals
+    const CUSTOM_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
+    const rpcAccountInfoFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tokens/${CUSTOM_MINT}`)) {
+        return jsonResponse({ data: { attributes: { symbol: 'WIF', price_usd: '2.00' } } });
+      }
+      if (init?.body && String(init.body).includes('getAccountInfo')) {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+              data: { parsed: { type: 'mint', info: { decimals: 6 } } },
+            },
+          },
+        });
+      }
+      return cgFetch(input, init);
+    };
+    const acctRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: CUSTOM_MINT,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '50000000', // 50 WIF at 6 decimals
+        inputDecimals: 9, // spoofed
+        targetPriceUsd: 3.0,
+      },
+      env,
+      { fetchFn: rpcAccountInfoFetch, nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+    );
+    expect(acctRes.takingAmountAtomic).toBe('150000000');
+
+    // 4. RPC getTokenSupply fallback overrides spoofed inputDecimals when getAccountInfo fails
+    const rpcSupplyFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tokens/${CUSTOM_MINT}`)) {
+        return jsonResponse({ data: { attributes: { symbol: 'WIF', price_usd: '2.00' } } });
+      }
+      if (init?.body && String(init.body).includes('getAccountInfo')) {
+        return jsonResponse({ error: 'rpc error' }, 500);
+      }
+      if (init?.body && String(init.body).includes('getTokenSupply')) {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { value: { decimals: 6 } },
+        });
+      }
+      return cgFetch(input, init);
+    };
+    clearMemoryCache();
+    const supplyRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: CUSTOM_MINT,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '50000000',
+        inputDecimals: 9, // spoofed
+        targetPriceUsd: 3.0,
+      },
+      env,
+      { fetchFn: rpcSupplyFetch, nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+    );
+    expect(supplyRes.takingAmountAtomic).toBe('150000000');
+
+    // 5. Graceful fallback to req.inputDecimals when all trusted sources are unavailable
+    const allDownDecimalsFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tokens/${CUSTOM_MINT}`)) {
+        return jsonResponse({ error: 'down' }, 503);
+      }
+      if (init?.body && (String(init.body).includes('getAccountInfo') || String(init.body).includes('getTokenSupply'))) {
+        return jsonResponse({ error: 'rpc down' }, 503);
+      }
+      return cgFetch(input, init);
+    };
+    clearMemoryCache();
+    const fallbackRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: CUSTOM_MINT,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '100000000',
+        inputDecimals: 6,
+        targetPriceUsd: 3.0,
+      },
+      env,
+      { fetchFn: allDownDecimalsFetch, nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+    );
+    expect(fallbackRes.takingAmountAtomic).toBe('300000000');
+  });
+
+  it('enforces TARGET_BELOW_SPOT against server spot price (CoinGecko & Jupiter fallback) and stays resilient during upstream outages', async () => {
+    // 1. Client spoofs currentPriceUsd=0.50 while CoinGecko spot is $1.50 -> rejected for targetPriceUsd=1.00
+    const cgFetch = buildMockTriggerFetch({ jupPriceUsd: '1.50' });
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          makingAmountAtomic: '100000000',
+          currentPriceUsd: 0.5, // spoofed low
+          targetPriceUsd: 1.0, // above spoofed 0.50, below real 1.50
+        },
+        env,
+        { fetchFn: cgFetch, nowFn: () => FIXED_NOW_MS },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'TARGET_BELOW_SPOT' });
+
+    // 2. Same spoof bypass attempt using takingAmountAtomic-only (100 JUP -> 100 USDC = $1.00 implied)
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          makingAmountAtomic: '100000000',
+          takingAmountAtomic: '100000000',
+          currentPriceUsd: 0.5, // spoofed low
+        },
+        env,
+        { fetchFn: cgFetch, nowFn: () => FIXED_NOW_MS },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'TARGET_BELOW_SPOT' });
+
+    // 3. CoinGecko down (503) -> Jupiter quote fallback resolves spot ($1.50) and still blocks below-spot spoof
+    const jupSpotFallbackFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({ error: 'cg down' }, 503);
+      }
+      if (url.includes('/swap/v1/quote')) {
+        // 10 USDC -> 6.666667 JUP (~$1.50/JUP)
+        return jsonResponse({
+          inputMint: SAMPLE_MINTS.USDC,
+          outputMint: SAMPLE_MINTS.JUP,
+          inAmount: '10000000',
+          outAmount: '6666667',
+        });
+      }
+      if (init?.body && String(init.body).includes('getAccountInfo')) {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+              data: { parsed: { type: 'mint', info: { decimals: 6 } } },
+            },
+          },
+        });
+      }
+      return cgFetch(input, init);
+    };
+    clearMemoryCache();
+    await expect(
+      createJupiterTriggerOrder(
+        {
+          maker: MAKER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          makingAmountAtomic: '100000000',
+          currentPriceUsd: 0.5, // spoofed
+          targetPriceUsd: 1.2,
+        },
+        env,
+        { fetchFn: jupSpotFallbackFetch, nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'TARGET_BELOW_SPOT' });
+
+    // 4. Transient upstream outage resilience: both CoinGecko and Jupiter quote fail -> valid order succeeds
+    const totalSpotOutageFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`) || url.includes('/swap/v1/quote')) {
+        return jsonResponse({ error: 'upstream outage' }, 503);
+      }
+      if (init?.body && String(init.body).includes('getAccountInfo')) {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+              data: { parsed: { type: 'mint', info: { decimals: 6 } } },
+            },
+          },
+        });
+      }
+      return cgFetch(input, init);
+    };
+    clearMemoryCache();
+    const resilientRes = await createJupiterTriggerOrder(
+      {
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '100000000',
+        currentPriceUsd: 1.5,
+        targetPriceUsd: 2.0,
+      },
+      env,
+      { fetchFn: totalSpotOutageFetch, nowFn: () => FIXED_NOW_MS, sleepFn: async () => undefined },
+    );
+    expect(resilientRes.order).toBe(ORDER_PUBKEY);
+    expect(resilientRes.takingAmountAtomic).toBe('200000000');
   });
 });

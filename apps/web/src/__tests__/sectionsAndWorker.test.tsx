@@ -11,11 +11,13 @@ import { TopNav } from '../components/TopNav';
 import { mediaManifest } from '../config/mediaManifest';
 import {
   buildExitBlinkUrl,
+  SOL_MINT,
   type EnsembleAction,
   type PortfolioTriageHolding,
   type PredictionLedgerEntry,
   type TrackRecordResponse,
   type WalletTriageResponse,
+  USDC_MINT,
 } from '../lib/exitSignal';
 import { COINGECKO_API_URL } from '../lib/tokens';
 
@@ -333,12 +335,13 @@ describe('DemoVideoTheater & mediaManifest v5.0.0', () => {
     );
   });
 
-  it('renders YouTube iframe or verified local video when configured', async () => {
+  it('renders YouTube iframe or verified local video when configured without jargon captions', async () => {
     const { rerender } = render(
       <DemoVideoTheater youtubeEmbedUrl="https://youtu.be/abc123xyz" />,
     );
     const iframe = screen.getByTitle('Hindsight 3-minute Seeker walkthrough');
     expect(iframe).toHaveAttribute('src', 'https://www.youtube.com/embed/abc123xyz');
+    expect(document.body.textContent ?? '').not.toMatch(/300 bps|SHA-256|\bmint\b|HIT\/MISS/);
 
     vi.stubGlobal(
       'fetch',
@@ -402,10 +405,45 @@ describe('PortfolioTriageSection (Check a Wallet)', () => {
     Element.prototype.scrollIntoView = scrollIntoViewMock;
 
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify(buildMockTriageResponse()), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify(
+          buildMockTriageResponse({
+            holdings: [
+              ...buildMockTriageResponse().holdings,
+              {
+                mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+                symbol: 'JUP',
+                name: 'Jupiter',
+                imageUrl: null,
+                amount: 1000,
+                priceUsd: 0.9,
+                valueUsd: 900,
+                estimatedNetExitUsd: 891,
+                exitSlippagePct: 1.0,
+                urgency: 'TRIM_PROFIT',
+                urgencyScore: 58,
+                suggestedSellPct: 25,
+                action: 'SCALE_OUT',
+                actionLabel: 'Sell some',
+                dropProb4hPct: 38.0,
+                dropProb24hPct: 56.0,
+                upsideProb24hPct: 36.0,
+                safetyCapApplied: false,
+                riskScore: 22,
+                tp1Usd: 0.98,
+                slUsd: 0.84,
+                reason: '24h drop risk 56%',
+                auditAvailable: true,
+                blinkUrl: '/api/actions/sell/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+              },
+            ],
+          }),
+        ),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
     );
     vi.stubGlobal('fetch', fetchMock);
     const onSelectMint = vi.fn();
@@ -435,19 +473,35 @@ describe('PortfolioTriageSection (Check a Wallet)', () => {
     expect(summaryBar).toHaveTextContent('$5,900.00');
     expect(summaryBar).toHaveTextContent('2');
 
-    // Ranking order: POPCAT (EXIT_NOW) -> WIF (TRIM_PROFIT) -> SOL (WATCH_RISK) -> BONK (HOLD)
+    // Ranking order: POPCAT (Sell now) -> WIF (Take profit) -> JUP (Sell some) -> SOL (Wait) -> BONK (Hold)
     const articles = within(screen.getByTestId('triage-holdings-list')).getAllByRole('article');
     expect(articles.map((el) => el.getAttribute('data-testid'))).toEqual([
       'triage-holding-POPCAT',
       'triage-holding-WIF',
+      'triage-holding-JUP',
       'triage-holding-SOL',
       'triage-holding-BONK',
     ]);
+    expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Sell now');
+    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Sell some');
+    expect(screen.getByTestId('triage-urgency-SOL')).toHaveTextContent('Wait');
+    expect(screen.getByTestId('triage-urgency-BONK')).toHaveTextContent('Hold');
 
-    // Inspect passes normalized wSOL mint AND holding USD value (600) without calling scrollIntoView directly
+    // Unroutable token (exitSlippagePct === null) shows honest "No live exit route" and summary note
+    expect(screen.getByTestId('triage-exit-status-SOL')).toHaveTextContent('No live exit route');
+    expect(screen.getByTestId('triage-unquoted-note')).toHaveTextContent('1 unquoted ($600.00)');
+
+    // Redundant Inspect button is replaced by 1-click Cash Out ↗ link
+    expect(screen.queryByRole('button', { name: 'Inspect' })).not.toBeInTheDocument();
+    const solCashOut = screen.getByTestId('triage-cash-out-SOL');
+    expect(solCashOut).toHaveTextContent('Cash Out ↗');
+    expect(solCashOut).toHaveAttribute('href', `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`);
+
+    // Clicking coin title SOL passes normalized wSOL mint AND holding USD value (600) without calling scrollIntoView
     const solRow = screen.getByTestId('triage-holding-SOL');
-    fireEvent.click(within(solRow).getByRole('button', { name: 'Inspect' }));
-    expect(onSelectMint).toHaveBeenCalledWith('So11111111111111111111111111111111111111112', 600);
+    fireEvent.click(within(solRow).getByRole('button', { name: 'SOL' }));
+    expect(onSelectMint).toHaveBeenCalledWith(SOL_MINT, 600);
     expect(scrollIntoViewMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId('triage-copy-blink-SOL'));
@@ -458,9 +512,12 @@ describe('PortfolioTriageSection (Check a Wallet)', () => {
       );
     });
     expect(writeText).toHaveBeenCalledWith(
-      buildExitBlinkUrl('So11111111111111111111111111111111111111112'),
+      buildExitBlinkUrl(SOL_MINT),
     );
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
+    expect(document.body.textContent ?? '').not.toMatch(
+      /\.skr|Watch-Only Radar|Portfolio Exit Radar|\bRPC\b|non-stable token positions/i,
+    );
   });
 
   it('aborts stalled wallet check after 12s timeout and shows Retry, and shows Copy failed on clipboard error', async () => {
@@ -546,6 +603,10 @@ describe('Honest LiveTrackRecordSection', () => {
       'Building sample (4 graded)',
     );
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('99.9%');
+
+    expect(
+      screen.getByText('Every past call is checked against real prices every 5 minutes.'),
+    ).toBeInTheDocument();
 
     const list = screen.getByTestId('track-record-list');
     expect(within(list).getAllByRole('article')).toHaveLength(5);
@@ -836,6 +897,50 @@ describe('Honest LiveTrackRecordSection', () => {
     expect(screen.getByTestId('track-entry-FRESH')).toBeInTheDocument();
     expect(screen.queryByTestId('track-entry-STALE')).not.toBeInTheDocument();
   });
+
+  it('aborts stalled track record fetch after 12s timeout and recovers on Retry ledger', async () => {
+    vi.useFakeTimers();
+
+    try {
+      let callCount = 0;
+      const fetchMock = vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(buildMockTrackRecord(3)), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      render(<LiveTrackRecordSection />);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_050);
+      });
+
+      expect(screen.getByRole('alert')).toHaveTextContent(/timed out after 12 seconds/i);
+      const retryBtn = screen.getByRole('button', { name: /Retry ledger/i });
+
+      await act(async () => {
+        fireEvent.click(retryBtn);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId('track-entry-JUP')).toHaveTextContent('Take profit');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('Collapsed Judges Proof Drawer (ArchitectureProofStrip) & SiteFooter', () => {
@@ -942,7 +1047,8 @@ describe('Collapsed Judges Proof Drawer (ArchitectureProofStrip) & SiteFooter', 
     await waitFor(() => {
       expect(screen.getByTestId('backtest-metrics-strip')).toHaveTextContent('0.7842');
     });
-    expect(screen.getByTestId('model-pipeline-flow')).toBeInTheDocument();
+    expect(screen.getByTestId('model-pipeline-flow')).toHaveTextContent(/Top-100/i);
+    expect(screen.getByTestId('architecture-dataset-summary')).toHaveTextContent(/Nov 27 – Dec 9/);
 
     fireEvent.click(screen.getByRole('button', { name: 'GET /health' }));
     await waitFor(() => {

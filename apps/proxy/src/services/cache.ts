@@ -28,6 +28,32 @@ interface CacheEnvelope<T> {
   expiresAt: number;
 }
 
+interface EdgeCacheLike {
+  match(request: Request | string): Promise<Response | undefined>;
+  put(request: Request | string, response: Response): Promise<void>;
+  delete(request: Request | string): Promise<boolean>;
+}
+
+function getDefaultEdgeCache(): EdgeCacheLike | null {
+  const cachesObj = (globalThis as unknown as { caches?: { default?: unknown } }).caches;
+  const edgeCache = cachesObj?.default as Partial<EdgeCacheLike> | undefined;
+  if (
+    edgeCache &&
+    typeof edgeCache.match === 'function' &&
+    typeof edgeCache.put === 'function' &&
+    typeof edgeCache.delete === 'function'
+  ) {
+    return edgeCache as EdgeCacheLike;
+  }
+  return null;
+}
+
+function buildEdgeCacheRequest(key: string): Request {
+  return new Request(`https://cache.hindsight.internal/v1/${encodeURIComponent(key)}`, {
+    method: 'GET',
+  });
+}
+
 const memoryCache = new Map<string, CacheEnvelope<unknown>>();
 const rateLimitMemoryStore = new Map<string, { count: number; expiresAt: number }>();
 
@@ -42,7 +68,7 @@ export function clearMemoryCache(): void {
 
 export async function cacheGet<T>(
   key: string,
-  kv?: KVNamespace,
+  _kv?: KVNamespace,
   nowMs: number = Date.now(),
 ): Promise<T | null> {
   const memEntry = memoryCache.get(key);
@@ -53,12 +79,17 @@ export async function cacheGet<T>(
     memoryCache.delete(key);
   }
 
-  if (!kv) {
+  const edgeCache = getDefaultEdgeCache();
+  if (!edgeCache) {
     return null;
   }
 
   try {
-    const raw = await kv.get(key, 'json');
+    const cachedRes = await edgeCache.match(buildEdgeCacheRequest(key));
+    if (!cachedRes) {
+      return null;
+    }
+    const raw = (await cachedRes.json()) as unknown;
     if (!raw || typeof raw !== 'object') {
       return null;
     }
@@ -80,7 +111,7 @@ export async function cacheSet<T>(
   key: string,
   value: T,
   ttlSeconds: number,
-  kv?: KVNamespace,
+  _kv?: KVNamespace,
   nowMs: number = Date.now(),
 ): Promise<void> {
   const safeTtl = Math.max(1, ttlSeconds);
@@ -89,30 +120,34 @@ export async function cacheSet<T>(
 
   memoryCache.set(key, envelope);
 
-  if (!kv) {
+  const edgeCache = getDefaultEdgeCache();
+  if (!edgeCache) {
     return;
   }
 
   try {
-    // Cloudflare KV enforces a minimum expirationTtl of 60 seconds;
-    // logical TTL is enforced via envelope.expiresAt on read.
-    await kv.put(key, JSON.stringify(envelope), {
-      expirationTtl: Math.max(60, Math.ceil(safeTtl)),
+    const response = new Response(JSON.stringify(envelope), {
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': `public, max-age=${Math.max(1, Math.ceil(safeTtl))}`,
+      },
     });
+    await edgeCache.put(buildEdgeCacheRequest(key), response);
   } catch {
     // Non-fatal: isolate memory cache still holds the entry.
   }
 }
 
-export async function cacheDelete(key: string, kv?: KVNamespace): Promise<void> {
+export async function cacheDelete(key: string, _kv?: KVNamespace): Promise<void> {
   memoryCache.delete(key);
-  if (!kv) {
+  const edgeCache = getDefaultEdgeCache();
+  if (!edgeCache) {
     return;
   }
   try {
-    await kv.delete(key);
+    await edgeCache.delete(buildEdgeCacheRequest(key));
   } catch {
-    // Ignore KV delete errors
+    // Ignore edge cache delete errors
   }
 }
 
@@ -155,12 +190,12 @@ export interface KvRateLimitOptions {
 }
 
 /**
- * Fixed-window per-IP rate limiter backed by Cloudflare KV (plus isolate memory guard).
+ * Fixed-window per-IP rate limiter backed by isolate memory (zero KV reads/writes).
  */
 export async function enforceKvIpRateLimit(
   scope: string,
   clientIp: string | undefined,
-  kv?: KVNamespace,
+  _kv?: KVNamespace,
   opts: KvRateLimitOptions = {},
 ): Promise<void> {
   const nowMs = opts.nowMs ?? Date.now();
@@ -184,17 +219,6 @@ export async function enforceKvIpRateLimit(
     currentCount = memBucket.count;
   }
 
-  if (kv) {
-    try {
-      const raw = (await kv.get(key, 'json')) as { count?: unknown } | null;
-      if (raw && typeof raw.count === 'number' && Number.isFinite(raw.count)) {
-        currentCount = Math.max(currentCount, raw.count);
-      }
-    } catch {
-      // Fall back to isolate memory count on KV read error.
-    }
-  }
-
   if (currentCount >= maxRequests) {
     const retryAfterSeconds = Math.max(1, Math.ceil((windowEndMs - nowMs) / 1000));
     throw new RateLimitError(
@@ -205,16 +229,6 @@ export async function enforceKvIpRateLimit(
 
   const nextCount = currentCount + 1;
   rateLimitMemoryStore.set(key, { count: nextCount, expiresAt: windowEndMs });
-
-  if (kv) {
-    try {
-      await kv.put(key, JSON.stringify({ count: nextCount }), {
-        expirationTtl: Math.max(60, Math.ceil(windowSec)),
-      });
-    } catch {
-      // Non-fatal: isolate memory counter still enforces locally.
-    }
-  }
 }
 
 export interface ConnectorOptions {

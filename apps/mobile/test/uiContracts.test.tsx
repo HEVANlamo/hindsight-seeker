@@ -32,7 +32,6 @@ import { RiskBreakdownCard } from '@/src/components/RiskBreakdownCard'
 import { RiskReceiptCard } from '@/src/components/RiskReceiptCard'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
 import { WalletSeekerSheet } from '@/src/components/WalletSeekerSheet'
-import { AlertsScreen } from '@/src/screens/AlertsScreen'
 import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
 import { WalletShieldScreen } from '@/src/screens/WalletShieldScreen'
 import { WatchScreen } from '@/src/screens/WatchScreen'
@@ -1252,8 +1251,8 @@ describe('Gate 4 UI & Contract Tests', () => {
     })
   })
 
-  describe('AlertsScreen', () => {
-    it('renders CoinGeckoAttribution, shows alert-limit-banner on main screen, creates alert via Create Alert Sheet, and triggers test push', async () => {
+  describe('WatchScreen (Alerts Tab)', () => {
+    it('renders CoinGeckoAttribution, shows watch-limit-banner without Seeker SGT jargon, omits Test Push clutter, and deletes rules with guest alertToken', async () => {
       const ruleBase = {
         walletAddress: SAMPLE_MINTS.SOL,
         mint: SAMPLE_MINTS.JUP,
@@ -1264,7 +1263,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         active: true,
         createdAt: '2026-12-06T09:00:00.000Z',
       }
-      mocks.listAlerts.mockResolvedValueOnce({
+      mocks.listAlerts.mockResolvedValue({
         walletAddress: SAMPLE_MINTS.SOL,
         tier: 'FREE',
         maxRules: 3,
@@ -1274,20 +1273,35 @@ describe('Gate 4 UI & Contract Tests', () => {
           { ...ruleBase, id: 'r3' },
         ],
       })
-
-      const screen = await wrapSafe(<AlertsScreen />)
-      expect(screen.getByTestId('coingecko-attribution')).toBeTruthy()
-      expect(await screen.findByTestId('alert-limit-banner')).toBeTruthy()
-      expect(screen.queryByTestId('create-alert-sheet')).toBeNull()
-
-      await fireEvent.press(screen.getByTestId('test-push-deeplink-button'))
-      await waitFor(() => {
-        expect(mocks.triggerLocalAlertNotification).toHaveBeenCalledOnce()
+      mocks.deleteAlert.mockResolvedValueOnce({
+        deleted: true,
+        id: 'r1',
+        walletAddress: SAMPLE_MINTS.SOL,
       })
-      expect(await screen.findByTestId('push-status-box')).toBeTruthy()
+
+      const screen = await wrapSafe(<WatchScreen />)
+      expect(screen.getByTestId('coingecko-attribution')).toBeTruthy()
+      const limitBanner = await screen.findByTestId('watch-limit-banner')
+      expect(within(limitBanner).getByText('Free limit reached (3 alerts)')).toBeTruthy()
+      expect(screen.queryByText(/Seeker SGT/i)).toBeNull()
+      expect(screen.queryByTestId('watch-create-alert-sheet')).toBeNull()
+      expect(screen.queryByTestId('watch-test-push-r1')).toBeNull()
+      expect(screen.queryByText(/Test Push/i)).toBeNull()
+
+      await fireEvent.press(screen.getByTestId('watch-delete-r1'))
+      await waitFor(() => {
+        expect(mocks.deleteAlert).toHaveBeenCalledWith(
+          'r1',
+          expect.any(String),
+          { alertToken: expect.any(String) },
+        )
+      })
+      const [, deleteOwner] = mocks.deleteAlert.mock.calls[0] as [string, string]
+      expect(deleteOwner).not.toBe(SAMPLE_MINTS.SOL)
+      expect(isValidSolanaAddress(deleteOwner)).toBe(true)
     })
 
-    it('creates a new alert through open-create-alert-sheet -> create-alert-sheet and closes sheet on success', async () => {
+    it('creates a new alert through watch-open-create-btn -> watch-create-alert-sheet with collapsed mint toggle and closes sheet on success', async () => {
       const createdRule = {
         id: 'rule-new-1',
         walletAddress: SAMPLE_MINTS.SOL,
@@ -1315,19 +1329,27 @@ describe('Gate 4 UI & Contract Tests', () => {
         },
       })
 
-      const screen = await wrapSafe(<AlertsScreen />)
+      const screen = await wrapSafe(<WatchScreen />)
       await waitFor(() => expect(mocks.listAlerts).toHaveBeenCalledOnce())
 
-      await fireEvent.press(screen.getByTestId('open-create-alert-sheet'))
-      expect(screen.getByTestId('create-alert-sheet')).toBeTruthy()
+      await fireEvent.press(await screen.findByTestId('watch-open-create-btn'))
+      expect(screen.getByTestId('watch-create-alert-sheet')).toBeTruthy()
+      // Token address input is collapsed by default
+      expect(screen.queryByTestId('watch-alert-mint-input')).toBeNull()
+      await fireEvent.press(screen.getByTestId('watch-toggle-mint-input'))
+      expect(screen.getByTestId('watch-alert-mint-input')).toBeTruthy()
 
-      await fireEvent.changeText(screen.getByTestId('alert-mint-input'), SAMPLE_MINTS.SOL)
-      await fireEvent.changeText(screen.getByTestId('alert-symbol-input'), 'SOL')
-      await fireEvent.press(screen.getByTestId('alert-preset-price_below'))
-      await fireEvent.changeText(screen.getByTestId('alert-threshold-input'), '95')
-      await fireEvent.press(screen.getByTestId('create-alert-button'))
+      await fireEvent.changeText(screen.getByTestId('watch-alert-mint-input'), SAMPLE_MINTS.SOL)
+      await fireEvent.changeText(screen.getByTestId('watch-alert-symbol-input'), 'SOL')
+      await fireEvent.press(screen.getByTestId('watch-cond-below'))
+      await fireEvent.changeText(screen.getByTestId('watch-alert-threshold-input'), '95')
+      await fireEvent.press(screen.getByTestId('watch-submit-alert-btn'))
 
       await waitFor(() => {
+        expect(mocks.getAndRegisterExpoPushToken).toHaveBeenCalledWith(
+          expect.any(String),
+          { alertToken: expect.any(String) },
+        )
         expect(mocks.createAlert).toHaveBeenCalledWith(
           expect.objectContaining({
             mint: SAMPLE_MINTS.SOL,
@@ -1347,12 +1369,12 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(isValidSolanaAddress(createdPayload.walletAddress)).toBe(true)
       expect(createdOpts.alertToken.length).toBeGreaterThanOrEqual(32)
       await waitFor(() => {
-        expect(screen.queryByTestId('create-alert-sheet')).toBeNull()
+        expect(screen.queryByTestId('watch-create-alert-sheet')).toBeNull()
       })
-      expect(await screen.findByTestId('alert-rule-rule-new-1')).toBeTruthy()
+      expect(await screen.findByTestId('watch-rule-rule-new-1')).toBeTruthy()
     })
 
-    it('persists random 32-byte Base58 guest owner ID and sends X-Alert-Token header across alert API calls', async () => {
+    it('persists random 32-byte Base58 guest owner ID, sends X-Alert-Token header across alert API calls, and guards stale loadSeqRef races', async () => {
       const first = await getOrCreateGuestAlertCredentials()
       expect(first.ownerId).not.toBe(SAMPLE_MINTS.SOL)
       expect(isValidSolanaAddress(first.ownerId)).toBe(true)
@@ -1413,9 +1435,75 @@ describe('Gate 4 UI & Contract Tests', () => {
         const init = call[1] as { headers: Headers }
         expect(init.headers.get('X-Alert-Token')).toBe(first.alertToken)
       }
+
+      // Monotonic loadSeqRef guard: slow guest response must NOT overwrite connected wallet rules
+      let resolveSlowGuest!: (val: unknown) => void
+      const slowGuestPromise = new Promise((resolve) => {
+        resolveSlowGuest = resolve
+      })
+      mocks.listAlerts
+        .mockReturnValueOnce(slowGuestPromise)
+        .mockResolvedValueOnce({
+          walletAddress: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
+          tier: 'FREE',
+          maxRules: 3,
+          rules: [
+            {
+              id: 'wallet-rule-1',
+              walletAddress: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
+              mint: SAMPLE_MINTS.JUP,
+              symbol: 'JUP',
+              metric: 'price_usd',
+              condition: 'above',
+              threshold: 2.0,
+              active: true,
+              createdAt: '2026-12-11T00:00:00.000Z',
+            },
+          ],
+        })
+
+      const raceScreen = await wrapSafe(<WatchScreen />)
+      await waitFor(() => expect(mocks.listAlerts).toHaveBeenCalledTimes(1))
+
+      mocks.walletState.connected = true
+      mocks.walletState.account = {
+        address: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
+        label: 'Seeker',
+      }
+      await raceScreen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <WatchScreen />
+        </SafeAreaProvider>,
+      )
+      expect(await raceScreen.findByTestId('watch-rule-wallet-rule-1')).toBeTruthy()
+
+      await act(async () => {
+        resolveSlowGuest({
+          walletAddress: first.ownerId,
+          tier: 'FREE',
+          maxRules: 3,
+          rules: [
+            {
+              id: 'stale-guest-rule',
+              walletAddress: first.ownerId,
+              mint: SAMPLE_MINTS.BONK,
+              symbol: 'BONK',
+              metric: 'price_usd',
+              condition: 'above',
+              threshold: 0.0001,
+              active: true,
+              createdAt: '2026-12-11T00:00:00.000Z',
+            },
+          ],
+        })
+        await Promise.resolve()
+      })
+
+      expect(raceScreen.getByTestId('watch-rule-wallet-rule-1')).toBeTruthy()
+      expect(raceScreen.queryByTestId('watch-rule-stale-guest-rule')).toBeNull()
     })
 
-    it('auto-opens create-alert-sheet when prefillMint is passed and reopens across JUP -> undefined -> JUP or new prefillNonce', async () => {
+    it('auto-opens watch-create-alert-sheet when prefillAlert is passed and reopens across JUP -> null -> JUP or new nonce', async () => {
       mocks.listAlerts.mockResolvedValue({
         walletAddress: SAMPLE_MINTS.SOL,
         tier: 'FREE',
@@ -1424,44 +1512,67 @@ describe('Gate 4 UI & Contract Tests', () => {
       })
 
       const screen = await wrapSafe(
-        <AlertsScreen prefillMint={SAMPLE_MINTS.JUP} prefillSymbol="JUP" prefillNonce={1} />,
+        <WatchScreen
+          prefillAlert={{
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            targetPriceUsd: 1.5,
+            condition: 'above',
+            nonce: 1,
+          }}
+        />,
       )
-      expect(screen.getByTestId('create-alert-sheet')).toBeTruthy()
-      expect(within(screen.getByTestId('create-alert-sheet')).queryByText(/^Close$/i)).toBeNull()
-      expect(screen.getByTestId('alert-mint-input').props.value).toBe(SAMPLE_MINTS.JUP)
-      expect(screen.getByTestId('alert-symbol-input').props.value).toBe('JUP')
+      expect(screen.getByTestId('watch-create-alert-sheet')).toBeTruthy()
+      expect(within(screen.getByTestId('watch-create-alert-sheet')).queryByText(/^Close$/i)).toBeNull()
+      expect(screen.getByTestId('watch-alert-symbol-input').props.value).toBe('JUP')
 
-      // Dismiss sheet via backdrop press, clear prefillMint -> undefined, then pass prefillMint=JUP again
-      await fireEvent.press(screen.getByTestId('create-alert-sheet-backdrop'))
-      await waitFor(() => expect(screen.queryByTestId('create-alert-sheet')).toBeNull())
+      // Dismiss sheet via backdrop press, clear prefillAlert -> null, then pass prefillAlert=JUP again
+      await fireEvent.press(screen.getByTestId('watch-create-alert-sheet-backdrop'))
+      await waitFor(() => expect(screen.queryByTestId('watch-create-alert-sheet')).toBeNull())
 
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
-          <AlertsScreen prefillMint={undefined} prefillSymbol={undefined} prefillNonce={1} />
+          <WatchScreen prefillAlert={null} />
         </SafeAreaProvider>,
       )
-      expect(screen.queryByTestId('create-alert-sheet')).toBeNull()
+      expect(screen.queryByTestId('watch-create-alert-sheet')).toBeNull()
 
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
-          <AlertsScreen prefillMint={SAMPLE_MINTS.JUP} prefillSymbol="JUP" prefillNonce={1} />
+          <WatchScreen
+            prefillAlert={{
+              mint: SAMPLE_MINTS.JUP,
+              symbol: 'JUP',
+              targetPriceUsd: 1.5,
+              condition: 'above',
+              nonce: 1,
+            }}
+          />
         </SafeAreaProvider>,
       )
-      expect(await screen.findByTestId('create-alert-sheet')).toBeTruthy()
+      expect(await screen.findByTestId('watch-create-alert-sheet')).toBeTruthy()
 
-      // Dismiss again via Modal onRequestClose and bump only prefillNonce with the exact same prefillMint -> must reopen
+      // Dismiss again via Modal onRequestClose and bump only nonce with the exact same mint -> must reopen
       const [alertModal] = findModalNodes(screen.toJSON())
       await act(async () => {
         ;(alertModal?.props?.onRequestClose as (() => void) | undefined)?.()
       })
-      await waitFor(() => expect(screen.queryByTestId('create-alert-sheet')).toBeNull())
+      await waitFor(() => expect(screen.queryByTestId('watch-create-alert-sheet')).toBeNull())
 
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
-          <AlertsScreen prefillMint={SAMPLE_MINTS.JUP} prefillSymbol="JUP" prefillNonce={2} />
+          <WatchScreen
+            prefillAlert={{
+              mint: SAMPLE_MINTS.JUP,
+              symbol: 'JUP',
+              targetPriceUsd: 1.5,
+              condition: 'above',
+              nonce: 2,
+            }}
+          />
         </SafeAreaProvider>,
       )
-      expect(await screen.findByTestId('create-alert-sheet')).toBeTruthy()
+      expect(await screen.findByTestId('watch-create-alert-sheet')).toBeTruthy()
     })
   })
 
@@ -1589,8 +1700,8 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(screen.queryByTestId('tab-devnet-memo')).toBeNull()
 
       await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
-      expect(await screen.findByTestId('trade-guard-result')).toBeTruthy()
-      expect(screen.getByText(/Blocked \(>3% spread\)/)).toBeTruthy()
+      const guardResult = await screen.findByTestId('trade-guard-result')
+      expect(within(guardResult).getByText(/Blocked — cost over 3%|Blocked \(>3% spread\)/)).toBeTruthy()
       expect(mocks.executeMainnetSafeSwap).not.toHaveBeenCalled()
     })
 
@@ -1783,7 +1894,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         await fireEvent.press(btn)
         const banner = await limitScreen.findByTestId('airdrop-notice-banner')
         expect(
-          within(banner).getByText(/Devnet RPC faucet is busy — your wallet address has been copied/i),
+          within(banner).getByText(/Devnet (?:RPC )?faucet is busy — your wallet address has been copied/i),
         ).toBeTruthy()
         expect(await limitScreen.findByTestId('wallet-open-faucet-btn')).toBeTruthy()
       }
@@ -1923,10 +2034,10 @@ describe('Gate 4 UI & Contract Tests', () => {
         maxRules: 3,
         rules: [],
       })
-      const alertsScreen = await wrapSafe(<AlertsScreen />)
+      const watchModalScreen = await wrapSafe(<WatchScreen />)
       await waitFor(() => expect(mocks.listAlerts).toHaveBeenCalledOnce())
-      await fireEvent.press(alertsScreen.getByTestId('open-create-alert-sheet'))
-      const [alertsModal] = findModalNodes(alertsScreen.toJSON())
+      await fireEvent.press(await watchModalScreen.findByTestId('watch-open-create-btn'))
+      const [alertsModal] = findModalNodes(watchModalScreen.toJSON())
       expect(alertsModal).toBeTruthy()
       expect(alertsModal.props?.statusBarTranslucent).toBe(true)
       expect(alertsModal.props?.navigationBarTranslucent).toBe(true)
@@ -2068,7 +2179,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       return out
     }
 
-    it('contains zero user-facing "TapCheck", "Risk X-Ray", or "Wallet Shield" copy across ErrorStateCard, RiskReceiptCard, CompareShareCard, AlertsScreen, WalletShieldScreen, and TrackRecordScreen', async () => {
+    it('contains zero user-facing "TapCheck", "Risk X-Ray", or "Wallet Shield" copy across ErrorStateCard, RiskReceiptCard, CompareShareCard, WatchScreen, WalletShieldScreen, and TrackRecordScreen', async () => {
       const sampleJup = buildSampleAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
       const sampleSol = buildSampleAudit(SAMPLE_MINTS.SOL, 'SOL', 'Wrapped SOL')
 
@@ -2124,11 +2235,11 @@ describe('Gate 4 UI & Contract Tests', () => {
           },
         ],
       })
-      const alertsScreen = await wrapSafe(<AlertsScreen />)
-      expect(await alertsScreen.findByTestId('alert-limit-banner')).toBeTruthy()
-      await fireEvent.press(alertsScreen.getByTestId('open-create-alert-sheet'))
+      const watchAlertsScreen = await wrapSafe(<WatchScreen />)
+      expect(await watchAlertsScreen.findByTestId('watch-limit-banner')).toBeTruthy()
+      await fireEvent.press(watchAlertsScreen.getByTestId('watch-open-create-btn'))
       expect(
-        alertsScreen.getByText('Price, liquidity, or safety score'),
+        watchAlertsScreen.getByText('Price target or 5%+ dip alert'),
       ).toBeTruthy()
 
       mocks.walletState.connected = true
@@ -2186,7 +2297,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         errorCard.toJSON(),
         receiptCard.toJSON(),
         compareCard.toJSON(),
-        alertsScreen.toJSON(),
+        watchAlertsScreen.toJSON(),
         walletScreen.toJSON(),
         trackScreen.toJSON(),
       ]) {
@@ -2197,7 +2308,11 @@ describe('Gate 4 UI & Contract Tests', () => {
       }
     })
 
-    it('TrackRecordScreen renders action badges, agreement chips, 4h/24h hit breakdown, and separate 4h/24h grade pills', async () => {
+    it('TrackRecordScreen renders action badges, moves Lock Memo & 3/3 Agree inside Verify receipt drawer, removes duplicate KPI/outcome rows, and attaches entryId on Lock Memo', async () => {
+      mocks.walletState.connected = true
+      mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker' }
+      mocks.walletState.cluster = 'devnet'
+
       const record: TrackRecordResponse = {
         totalLocked: 3,
         graded4hCount: 2,
@@ -2287,44 +2402,48 @@ describe('Gate 4 UI & Contract Tests', () => {
         ],
       }
       mocks.getTrackRecord.mockResolvedValueOnce(record)
+      mocks.recordPrediction.mockResolvedValueOnce({
+        entry: {
+          ...record.recentEntries[0],
+          memoTxSignature: 'MemoSigTr11111111111111111111111111111111111111',
+          memoCluster: 'devnet',
+        },
+        trackRecord: record,
+      })
 
       const screen = await wrapSafe(<TrackRecordScreen />)
       expect(await screen.findByTestId('track-record-row-tr-1')).toBeTruthy()
-      expect(screen.getByTestId('track-record-horizon-breakdown').props.children).toBe(
-        '4h 2/2 · 24h 1/1',
-      )
+      // Duplicate KPI / outcome rows removed
+      expect(screen.queryByTestId('track-record-horizon-breakdown')).toBeNull()
+      expect(screen.queryByTestId('track-grade-4h-tr-1')).toBeNull()
+      expect(screen.queryByTestId('track-grade-24h-tr-1')).toBeNull()
+      expect(screen.queryByTestId('track-grade-24h-pending-tr-2')).toBeNull()
 
       expect(within(screen.getByTestId('track-action-tr-1')).getByText('Take profit')).toBeTruthy()
-      expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
       expect(screen.getByTestId('track-grade-tr-1')).toBeTruthy()
-      expect(screen.getByTestId('track-lock-memo-tr-1')).toBeTruthy()
-
-      expect(
-        within(screen.getByTestId('track-grade-4h-tr-1')).getByText(
-          '4h · Warned of drop → fell 4.2% (Right)',
-        ),
-      ).toBeTruthy()
-      expect(
-        within(screen.getByTestId('track-grade-24h-tr-1')).getByText(
-          '24h · Warned of drop → fell 9.8% (Right)',
-        ),
-      ).toBeTruthy()
+      // 3/3 Agree and Lock Memo are hidden until Verify receipt drawer is expanded
+      expect(screen.queryByTestId('track-agree-tr-1')).toBeNull()
+      expect(screen.queryByTestId('track-lock-memo-tr-1')).toBeNull()
 
       expect(within(screen.getByTestId('track-action-tr-2')).getByText('Sell now')).toBeTruthy()
-      expect(within(screen.getByTestId('track-agree-tr-2')).getByText('2/3 Agree')).toBeTruthy()
-      expect(
-        within(screen.getByTestId('track-grade-4h-tr-2')).getByText(
-          '4h · Warned of drop → fell 5.0% (Right)',
-        ),
-      ).toBeTruthy()
-      expect(within(screen.getByTestId('track-grade-24h-pending-tr-2')).getByText('24h Pending')).toBeTruthy()
-
       expect(within(screen.getByTestId('track-action-tr-3')).getByText('Sell some')).toBeTruthy()
-      expect(within(screen.getByTestId('track-agree-tr-3')).getByText('1/3 Agree')).toBeTruthy()
 
       await fireEvent.press(screen.getByTestId('track-verify-toggle-tr-1'))
       expect(screen.getByTestId('track-receipt-panel-tr-1')).toBeTruthy()
+      expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
       expect(screen.getByTestId('track-sha-tr-1')).toBeTruthy()
+      expect(screen.getByTestId('track-lock-memo-tr-1')).toBeTruthy()
+
+      await fireEvent.press(screen.getByTestId('track-lock-memo-tr-1'))
+      await waitFor(() => {
+        expect(mocks.recordPrediction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            entryId: 'tr-1',
+            mint: SAMPLE_MINTS.JUP,
+            memoCluster: 'devnet',
+          }),
+        )
+      })
     })
 
     it('WatchScreen shows exact distance to Target/Stop and renders Sell CTA when close or hit', async () => {
@@ -2423,8 +2542,6 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(await trackScreen.findByTestId('track-record-header')).toBeTruthy()
       const watchScreen = await wrapSafe(<WatchScreen />)
       expect(await watchScreen.findByTestId('watch-empty-state')).toBeTruthy()
-      const alertsScreen = await wrapSafe(<AlertsScreen />)
-      await waitFor(() => expect(mocks.listAlerts).toHaveBeenCalled())
       const tabBar = await wrapSafe(<FloatingTabBar activeIndex={0} />)
       const receiptCard = await wrapSafe(<RiskReceiptCard audit={sampleJup} />)
       const widgetTree = TapCheckWidget({
@@ -2468,12 +2585,24 @@ describe('Gate 4 UI & Contract Tests', () => {
         /Exit Reality/i,
       ]
 
+      const walletSheetBlob = collectVisibleText(walletSheet.toJSON()).join('\n')
+      for (const jargon of [
+        /\.skr/i,
+        /Mobile Wallet Adapter/i,
+        /MWA\s*[•·]\s*Mainnet/i,
+        /Watch-Only Radar/i,
+        /Portfolio Exit Radar/i,
+        /\bRPC\b/,
+        /non-stable token positions/i,
+      ]) {
+        expect(walletSheetBlob).not.toMatch(jargon)
+      }
+
       const renderedBlobs = [
         collectVisibleText(preTrade.toJSON()).join('\n'),
-        collectVisibleText(walletSheet.toJSON()).join('\n'),
+        walletSheetBlob,
         collectVisibleText(trackScreen.toJSON()).join('\n'),
         collectVisibleText(watchScreen.toJSON()).join('\n'),
-        collectVisibleText(alertsScreen.toJSON()).join('\n'),
         collectVisibleText(tabBar.toJSON()).join('\n'),
         collectVisibleText(receiptCard.toJSON()).join('\n'),
         collectWidgetText(widgetTree).join('\n'),
@@ -2488,7 +2617,6 @@ describe('Gate 4 UI & Contract Tests', () => {
       const ownedSourcePaths = [
         '../src/screens/TrackRecordScreen.tsx',
         '../src/screens/WatchScreen.tsx',
-        '../src/screens/AlertsScreen.tsx',
         '../src/components/PreTradeGuardSheet.tsx',
         '../src/components/WalletSeekerSheet.tsx',
         '../src/components/FloatingTabBar.tsx',

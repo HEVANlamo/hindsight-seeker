@@ -124,7 +124,7 @@ const PIPELINE_STAGES: readonly PipelineStage[] = [
     step: '2. Risk & Price Model',
     title: 'Three independent checks combined',
     summary:
-      'A 1D-CNN reads recent chart shape, LightGBM + XGBoost decision trees check liquidity and momentum rules, and Historical Analogs compare the 50 closest past setups.',
+      'A 1D-CNN reads recent chart shape, LightGBM + XGBoost decision trees check liquidity and momentum rules, and Historical Analogs compare the Top-100 closest past setups.',
     detail: 'Calibrated into real drop & upside odds',
   },
   {
@@ -282,7 +282,7 @@ export function ArchitectureProofStrip() {
       {
         label: '4h Drop ROC-AUC',
         value: drop4h.toFixed(4),
-        note: `drop24h AUC ${drop24h.toFixed(4)} · ${datasetStats.purgeGapHours}h purge gap (${datasetStats.testCount.toLocaleString('en-US')} test states)`,
+        note: `drop24h AUC ${drop24h.toFixed(4)} · ${datasetStats.purgeGapHours}h purge gap (${datasetStats.testCount.toLocaleString('en-US')} test states · 12-day Nov 27 – Dec 9 test)`,
       },
       {
         label: '24h Upside ROC-AUC',
@@ -439,8 +439,8 @@ export function ArchitectureProofStrip() {
               >
                 Trained with {datasetStats.purgeGapHours}-hour purged walk-forward splits across{' '}
                 {datasetStats.poolsCount.toLocaleString('en-US')} real Solana pools and{' '}
-                {datasetStats.samplesTotal.toLocaleString('en-US')} hourly market states — zero
-                lookahead, zero client keys.
+                {datasetStats.samplesTotal.toLocaleString('en-US')} hourly market states (12-day
+                Nov 27 – Dec 9 out-of-sample test window) — zero lookahead, zero client keys.
                 {metricsSyncedLive && (
                   <span className="ml-2 inline-flex items-center rounded-full bg-[#DCFCE7] px-2 py-0.5 text-[11px] font-semibold text-[#15803D]">
                     Live Model Sync · v{modelMetrics.version}

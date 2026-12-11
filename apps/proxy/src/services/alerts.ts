@@ -15,7 +15,12 @@ import {
   type CoingeckoServiceOptions,
 } from './coingecko';
 import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
-import { getWalletEntitlementTier } from './seeker';
+import {
+  getWalletEntitlementTier,
+  hasKnownWalletProfile,
+  readWalletSiwsSession,
+  verifyWalletSiwsSession,
+} from './seeker';
 
 export type ProxyAlertMetric =
   | 'price_usd'
@@ -130,6 +135,22 @@ async function writeAlertAuthHash(
   await kv.put(alertAuthKey(walletAddress), normalized);
 }
 
+const KNOWN_SAMPLE_MINTS = new Set<string>(Object.values(SAMPLE_MINTS));
+
+async function isKnownConnectedWalletBucket(walletAddress: string, env: Env): Promise<boolean> {
+  if (KNOWN_SAMPLE_MINTS.has(walletAddress)) {
+    return true;
+  }
+  if (await hasKnownWalletProfile(walletAddress, env)) {
+    return true;
+  }
+  const [existingRules, existingPushToken] = await Promise.all([
+    readWalletAlerts(walletAddress, env.TAPCHECK_KV),
+    readPushToken(walletAddress, env.TAPCHECK_KV),
+  ]);
+  return existingRules.length > 0 || existingPushToken !== null;
+}
+
 async function verifyOrBindAlertBucketAuth(
   walletAddress: string,
   authToken: string | undefined,
@@ -137,8 +158,30 @@ async function verifyOrBindAlertBucketAuth(
   mode: 'read_or_delete' | 'write',
 ): Promise<void> {
   const trimmedToken = typeof authToken === 'string' ? authToken.trim() : '';
-  const storedHash = await readAlertAuthHash(walletAddress, env.TAPCHECK_KV);
 
+  // 1. SIWS-verified wallet buckets require a valid SIWS session token (never anonymous X-Alert-Token TOFU)
+  const siwsSession = await readWalletSiwsSession(walletAddress, env.TAPCHECK_KV);
+  if (siwsSession) {
+    if (!trimmedToken) {
+      throw new AppError(
+        401,
+        'UNAUTHORIZED',
+        'SIWS-verified session token required for wallet alert bucket',
+      );
+    }
+    const validSession = await verifyWalletSiwsSession(walletAddress, trimmedToken, env);
+    if (!validSession) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'Invalid or expired SIWS session token for wallet alert bucket',
+      );
+    }
+    return;
+  }
+
+  // 2. Existing guest alert buckets validate their bound X-Alert-Token hash
+  const storedHash = await readAlertAuthHash(walletAddress, env.TAPCHECK_KV);
   if (storedHash) {
     if (!trimmedToken) {
       throw new AppError(401, 'UNAUTHORIZED', 'Missing X-Alert-Token for protected alert bucket');
@@ -150,7 +193,15 @@ async function verifyOrBindAlertBucketAuth(
     return;
   }
 
+  // 3. First-writer-wins TOFU binding is strictly scoped to guest buckets
   if (mode === 'write' && trimmedToken.length > 0) {
+    if (await isKnownConnectedWalletBucket(walletAddress, env)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'Anonymous X-Alert-Token binding is restricted to guest buckets; verify wallet via SIWS for wallet alert auth',
+      );
+    }
     await writeAlertAuthHash(walletAddress, sha256Hex(trimmedToken), env.TAPCHECK_KV);
   }
 }

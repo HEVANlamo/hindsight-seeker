@@ -1376,24 +1376,25 @@ function buildPlainSummary(params: {
   const sl = formatUsdPrice(params.slUsd);
 
   if (params.safetyCapReason) {
-    return `Contract risk (${params.safetyCapReason}). Exit or set stop near ${sl}.`;
+    const actionCue = params.action === 'STOP_LOSS_RISK' ? 'Sell now' : 'Sell some';
+    return `Contract warning overrides price odds. ${actionCue} or watch safety floor ${sl}.`;
   }
 
   switch (params.action) {
     case 'STOP_LOSS_RISK':
-      return `${params.dropProb24hPct}% 24h drop risk. Cut size or protect below ${sl}.`;
+      return `${params.dropProb24hPct}% 24h 5%+ dip chance. Sell now or watch safety floor ${sl}.`;
     case 'TAKE_PROFIT':
-      return `${params.dropProb24hPct}% 24h drop risk. Take profit near ${tp1} · Stop ${sl}.`;
+      return `${params.dropProb24hPct}% 24h 5%+ dip chance. Take profit near ${tp1} · Safety floor ${sl}.`;
     case 'SCALE_OUT':
-      return `${params.dropProb24hPct}% 24h drop risk. Trim near ${tp1} · Stop ${sl}.`;
+      return `Higher chance of a 5%+ dip — consider selling some. Sell target ${tp1} · Safety floor ${sl}.`;
     case 'HOLD':
-      return `${params.upsideProb24hPct}% 24h upside vs ${params.dropProb24hPct}% risk. Target ${tp1} / ${tp2} · Stop ${sl}.`;
+      return `${params.upsideProb24hPct}% 24h 5%+ rise vs ${params.dropProb24hPct}% dip chance. Hold toward ${tp1} / ${tp2} · Safety floor ${sl}.`;
     case 'WAIT_NO_EDGE':
     default:
       if (params.dropProb24hPct < 52 && params.upsideProb24hPct < 50) {
-        return `Low-conviction range. Target ${tp1} · Stop ${sl}.`;
+        return `No clear edge yet. Sell target ${tp1} · Safety floor ${sl}.`;
       }
-      return `Mixed signal (${params.dropProb24hPct}% risk / ${params.upsideProb24hPct}% upside). Target ${tp1} · Stop ${sl}.`;
+      return `Mixed signal (${params.dropProb24hPct}% dip / ${params.upsideProb24hPct}% rise). Sell target ${tp1} · Safety floor ${sl}.`;
   }
 }
 
@@ -1593,7 +1594,7 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
       if (rc.criticalRiskFlag) {
         action = 'STOP_LOSS_RISK';
       } else if (action === 'HOLD' || action === 'WAIT_NO_EDGE') {
-        action = 'TAKE_PROFIT';
+        action = 'SCALE_OUT';
       }
       agreementCount = votes.filter((p) => p >= 50).length;
       agreementLabel = 'Safety override';

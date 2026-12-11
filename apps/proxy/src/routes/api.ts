@@ -294,7 +294,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const env = c.env ?? ({} as Env);
     const clientIp =
       c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
-    await enforceKvIpRateLimit('search', clientIp, env.TAPCHECK_KV, {
+    await enforceKvIpRateLimit('search', clientIp, undefined, {
       nowMs: deps.hindsightOpts?.nowFn?.(),
       maxRequests: deps.hindsightOpts?.rateLimitMax,
       windowSec: deps.hindsightOpts?.rateLimitWindowSec,
@@ -309,7 +309,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const env = c.env ?? ({} as Env);
     const clientIp =
       c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
-    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+    await enforceKvIpRateLimit('hindsight', clientIp, undefined, {
       nowMs: deps.hindsightOpts?.nowFn?.(),
       maxRequests: deps.hindsightOpts?.rateLimitMax,
       windowSec: deps.hindsightOpts?.rateLimitWindowSec,
@@ -326,7 +326,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const env = c.env ?? ({} as Env);
     const clientIp =
       c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
-    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+    await enforceKvIpRateLimit('hindsight', clientIp, undefined, {
       nowMs: deps.hindsightOpts?.nowFn?.(),
       maxRequests: deps.hindsightOpts?.rateLimitMax,
       windowSec: deps.hindsightOpts?.rateLimitWindowSec,
@@ -343,7 +343,7 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     const env = c.env ?? ({} as Env);
     const clientIp =
       c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
-    await enforceKvIpRateLimit('hindsight', clientIp, env.TAPCHECK_KV, {
+    await enforceKvIpRateLimit('hindsight', clientIp, undefined, {
       nowMs: deps.hindsightOpts?.nowFn?.(),
       maxRequests: deps.hindsightOpts?.rateLimitMax,
       windowSec: deps.hindsightOpts?.rateLimitWindowSec,
@@ -552,16 +552,12 @@ export function createApiRouter(deps: RouteDependencies = {}) {
 
   api.post('/api/predictions/record', async (c) => {
     const raw = await parseJsonBody(c.req.raw);
-    const parsed = RecordPredictionRequestSchema.safeParse(raw);
-    if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid prediction record payload', {
-        issues: parsed.error.issues,
-      });
-    }
-    const rawCluster =
+    const rawObj =
       raw && typeof raw === 'object' && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>).memoCluster
-        : undefined;
+        ? (raw as Record<string, unknown>)
+        : null;
+
+    const rawCluster = rawObj?.memoCluster;
     let memoCluster: 'devnet' | 'mainnet-beta' | null | undefined;
     if (rawCluster !== undefined) {
       if (rawCluster === null || rawCluster === 'devnet' || rawCluster === 'mainnet-beta') {
@@ -576,6 +572,74 @@ export function createApiRouter(deps: RouteDependencies = {}) {
           ],
         });
       }
+    }
+
+    const rawEntryId = rawObj?.entryId;
+    if (rawEntryId !== undefined) {
+      const issues: ValidationIssue[] = [];
+      const entryId = typeof rawEntryId === 'string' ? rawEntryId.trim() : '';
+      if (!entryId || entryId.length > 128) {
+        issues.push({
+          path: ['entryId'],
+          message: 'entryId must be a non-empty string up to 128 chars',
+        });
+      }
+      const mint = typeof rawObj?.mint === 'string' ? rawObj.mint.trim() : '';
+      if (!isValidSolanaAddress(mint)) {
+        issues.push({
+          path: ['mint'],
+          message: 'Invalid Solana Base58 public key (expected 32 bytes)',
+        });
+      }
+      const memoTxSignature =
+        typeof rawObj?.memoTxSignature === 'string' ? rawObj.memoTxSignature.trim() : '';
+      if (memoTxSignature.length < 32 || memoTxSignature.length > 128) {
+        issues.push({
+          path: ['memoTxSignature'],
+          message: 'memoTxSignature must be between 32 and 128 characters',
+        });
+      }
+      let walletAddress: string | undefined;
+      if (rawObj?.walletAddress !== undefined && rawObj.walletAddress !== null) {
+        const w = typeof rawObj.walletAddress === 'string' ? rawObj.walletAddress.trim() : '';
+        if (!isValidSolanaAddress(w)) {
+          issues.push({
+            path: ['walletAddress'],
+            message: 'Invalid Solana Base58 public key (expected 32 bytes)',
+          });
+        } else {
+          walletAddress = w;
+        }
+      }
+
+      if (issues.length > 0) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid prediction record payload', {
+          issues,
+        });
+      }
+
+      const result = await recordUserPrediction(
+        {
+          entryId,
+          mint,
+          memoTxSignature,
+          ...(walletAddress !== undefined ? { walletAddress } : {}),
+          ...(memoCluster !== undefined ? { memoCluster } : {}),
+        },
+        c.env ?? ({} as Env),
+        {
+          ...deps.coingeckoOpts,
+          ...deps.trackRecordOpts,
+        },
+      );
+      return c.json(result, 200);
+    }
+
+    const parsed = RecordPredictionRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid prediction record payload', {
+        issues: parsed.error.issues,
+      });
     }
     const result = await recordUserPrediction(
       {

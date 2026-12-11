@@ -1,10 +1,11 @@
 import { getSeekerGenesisTokens } from '@solana-mobile/skr-genesis-token';
 import { address as toSolanaAddress, createSolanaRpc, getBase58Encoder } from '@solana/kit';
 import { verifySignIn } from '@solana/wallet-standard-util';
-import type {
-  SeekerNonceResponse,
-  SeekerVerifyRequest,
-  SeekerVerifyResponse,
+import {
+  sha256Hex,
+  type SeekerNonceResponse,
+  type SeekerVerifyRequest,
+  type SeekerVerifyResponse,
 } from '@tapcheck/shared';
 import { AppError, RpcUnavailableError, resolveMainnetRpcUrl, type Env } from '../types';
 import { getSkrBalance } from './rpc';
@@ -21,15 +22,39 @@ interface WalletTierRecord {
   updatedAt: string;
 }
 
-// In-memory fallback stores used when env.TAPCHECK_KV is unbound (e.g. Vitest).
+export interface SiwsSessionRecord {
+  tokenHash: string;
+  walletAddress: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export type SeekerVerifyWithSessionResponse = SeekerVerifyResponse & {
+  alertSessionToken?: string;
+};
+
+const SIWS_SESSION_TTL_SEC = 30 * 24 * 3600;
+
+// In-memory fallback stores used when env.TAPCHECK_KV is unbound (e.g. Vitest) or on KV write errors.
 const memNonceStore = new Map<string, SeekerNonceResponse>();
 const memSgtClaimStore = new Map<string, SgtClaimRecord>();
 const memWalletTierStore = new Map<string, WalletTierRecord>();
+const memSiwsSessionStore = new Map<string, SiwsSessionRecord>();
 
 export function clearSeekerMemoryStores(): void {
   memNonceStore.clear();
   memSgtClaimStore.clear();
   memWalletTierStore.clear();
+  memSiwsSessionStore.clear();
+}
+
+function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -101,7 +126,11 @@ async function writeSgtClaim(
   const key = `sgt_claim:${sgtMint}`;
   memSgtClaimStore.set(key, record);
   if (!kv) return;
-  await kv.put(key, JSON.stringify(record));
+  try {
+    await kv.put(key, JSON.stringify(record));
+  } catch (err) {
+    console.warn('KV put failed in writeSgtClaim:', err instanceof Error ? err.message : String(err));
+  }
 }
 
 export async function getWalletEntitlementTier(
@@ -136,7 +165,104 @@ async function persistWalletTier(
   };
   memWalletTierStore.set(key, record);
   if (!kv) return;
-  await kv.put(key, JSON.stringify(record));
+  try {
+    await kv.put(key, JSON.stringify(record));
+  } catch (err) {
+    console.warn('KV put failed in persistWalletTier:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function persistSiwsSession(
+  walletAddress: string,
+  record: SiwsSessionRecord,
+  kv?: KVNamespace,
+): Promise<void> {
+  const key = `siws_session:${walletAddress}`;
+  memSiwsSessionStore.set(key, record);
+  if (!kv) return;
+  try {
+    await kv.put(key, JSON.stringify(record), { expirationTtl: SIWS_SESSION_TTL_SEC });
+  } catch (err) {
+    console.warn('KV put failed in persistSiwsSession:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+export async function readWalletSiwsSession(
+  walletAddress: string,
+  kv?: KVNamespace,
+): Promise<SiwsSessionRecord | null> {
+  const key = `siws_session:${walletAddress}`;
+  const nowMs = Date.now();
+  const isValidRecord = (val: unknown): val is SiwsSessionRecord => {
+    if (!val || typeof val !== 'object') return false;
+    const rec = val as Partial<SiwsSessionRecord>;
+    if (
+      typeof rec.tokenHash !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(rec.tokenHash) ||
+      typeof rec.walletAddress !== 'string' ||
+      rec.walletAddress !== walletAddress ||
+      typeof rec.expiresAt !== 'string'
+    ) {
+      return false;
+    }
+    const expMs = Date.parse(rec.expiresAt);
+    return Number.isFinite(expMs) && expMs > nowMs;
+  };
+
+  if (kv) {
+    const kvVal = await kv.get<SiwsSessionRecord>(key, 'json').catch(() => null);
+    if (isValidRecord(kvVal)) {
+      const normalized = { ...kvVal, tokenHash: kvVal.tokenHash.toLowerCase() };
+      memSiwsSessionStore.set(key, normalized);
+      return normalized;
+    }
+    if (kvVal !== null) {
+      return null;
+    }
+  }
+
+  const memVal = memSiwsSessionStore.get(key);
+  if (isValidRecord(memVal)) {
+    return { ...memVal, tokenHash: memVal.tokenHash.toLowerCase() };
+  }
+  if (memVal) {
+    memSiwsSessionStore.delete(key);
+  }
+  return null;
+}
+
+export async function verifyWalletSiwsSession(
+  walletAddress: string,
+  token: string,
+  env: Env,
+): Promise<boolean> {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  const session = await readWalletSiwsSession(walletAddress, env.TAPCHECK_KV);
+  if (!session) return false;
+  const providedHash = sha256Hex(trimmed).toLowerCase();
+  return constantTimeEqualHex(providedHash, session.tokenHash.toLowerCase());
+}
+
+export async function hasKnownWalletProfile(walletAddress: string, env: Env): Promise<boolean> {
+  if (parseAllowedDevWallets(env).has(walletAddress)) {
+    return true;
+  }
+  if (await readWalletSiwsSession(walletAddress, env.TAPCHECK_KV)) {
+    return true;
+  }
+  const tierKey = `wallet_tier:${walletAddress}`;
+  if (memWalletTierStore.has(tierKey)) {
+    return true;
+  }
+  if (env.TAPCHECK_KV) {
+    const kvTier = await env.TAPCHECK_KV.get<WalletTierRecord>(tierKey, 'json').catch(() => null);
+    if (kvTier) {
+      memWalletTierStore.set(tierKey, kvTier);
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface SeekerVerifyOptions {
@@ -156,9 +282,9 @@ export async function issueSiwsNonce(env: Env): Promise<SeekerNonceResponse> {
 
   const payload: SeekerNonceResponse = {
     nonce,
-    domain: env.SIWS_DOMAIN?.trim() || 'tapcheck.app',
-    uri: env.SIWS_URI?.trim() || 'https://tapcheck.app',
-    statement: 'Sign in with Solana to verify your Seeker device ownership on TapCheck.',
+    domain: env.SIWS_DOMAIN?.trim() || 'hindsight.tapcheck-proxy.workers.dev',
+    uri: env.SIWS_URI?.trim() || 'https://hindsight.tapcheck-proxy.workers.dev',
+    statement: 'Sign in with Solana to verify your Seeker device ownership on Hindsight.',
     version: '1',
     chainId: 'solana:mainnet',
     issuedAt: issuedAt.toISOString(),
@@ -168,7 +294,11 @@ export async function issueSiwsNonce(env: Env): Promise<SeekerNonceResponse> {
   const key = `siws_nonce:${nonce}`;
   memNonceStore.set(key, payload);
   if (env.TAPCHECK_KV) {
-    await env.TAPCHECK_KV.put(key, JSON.stringify(payload), { expirationTtl: 300 });
+    try {
+      await env.TAPCHECK_KV.put(key, JSON.stringify(payload), { expirationTtl: 300 });
+    } catch (err) {
+      console.warn('KV put failed in issueSiwsNonce:', err instanceof Error ? err.message : String(err));
+    }
   }
 
   return payload;
@@ -196,7 +326,7 @@ export async function verifySeekerWallet(
   req: SeekerVerifyRequest,
   env: Env,
   opts: SeekerVerifyOptions = {},
-): Promise<SeekerVerifyResponse> {
+): Promise<SeekerVerifyWithSessionResponse> {
   // 1. Shape checks before touching Ed25519 verify
   if (!Array.isArray(req.signature) || req.signature.length !== 64) {
     throw new AppError(400, 'MALFORMED_SIGNATURE', 'Signature must be a 64-byte array');
@@ -315,6 +445,24 @@ export async function verifySeekerWallet(
 
   await persistWalletTier(req.address, tier, env.TAPCHECK_KV);
 
+  const sessionBytes = new Uint8Array(32);
+  crypto.getRandomValues(sessionBytes);
+  const alertSessionToken = `siws_${bytesToHex(sessionBytes)}`;
+  const sessionExpiresAt = new Date(Date.now() + SIWS_SESSION_TTL_SEC * 1000).toISOString();
+  await persistSiwsSession(
+    req.address,
+    {
+      tokenHash: sha256Hex(alertSessionToken).toLowerCase(),
+      walletAddress: req.address,
+      issuedAt: nowIso,
+      expiresAt: sessionExpiresAt,
+    },
+    env.TAPCHECK_KV,
+  );
+  if (env.TAPCHECK_KV) {
+    await env.TAPCHECK_KV.delete(`alert_auth:${req.address}`).catch(() => undefined);
+  }
+
   return {
     verified: true,
     address: req.address,
@@ -327,5 +475,6 @@ export async function verifySeekerWallet(
     tier,
     devAllowlisted,
     verifiedAt: nowIso,
+    alertSessionToken,
   };
 }

@@ -6,6 +6,7 @@ import {
   clearSeekerMemoryStores,
   issueSiwsNonce,
   verifySeekerWallet,
+  verifyWalletSiwsSession,
 } from '../src/services/seeker';
 import { RpcUnavailableError, type Env } from '../src/types';
 import { createMockKv } from './helpers';
@@ -43,8 +44,8 @@ describe('seeker SIWS + SGT + anti-sybil service', () => {
     const kv = createMockKv();
     const env: Env = {
       TAPCHECK_KV: kv,
-      SIWS_DOMAIN: 'tapcheck.app',
-      SIWS_URI: 'https://tapcheck.app',
+      SIWS_DOMAIN: 'hindsight.tapcheck-proxy.workers.dev',
+      SIWS_URI: 'https://hindsight.tapcheck-proxy.workers.dev',
     };
     const wallet = await generateEd25519Wallet();
     const issued = await issueSiwsNonce(env);
@@ -72,7 +73,11 @@ describe('seeker SIWS + SGT + anti-sybil service', () => {
 
   it('rejects signature signed by a different keypair for victim address (publicKey derived solely from address)', async () => {
     const kv = createMockKv();
-    const env: Env = { TAPCHECK_KV: kv, SIWS_DOMAIN: 'tapcheck.app', SIWS_URI: 'https://tapcheck.app' };
+    const env: Env = {
+      TAPCHECK_KV: kv,
+      SIWS_DOMAIN: 'hindsight.tapcheck-proxy.workers.dev',
+      SIWS_URI: 'https://hindsight.tapcheck-proxy.workers.dev',
+    };
 
     const victim = await generateEd25519Wallet();
     const attacker = await generateEd25519Wallet();
@@ -180,5 +185,41 @@ describe('seeker SIWS + SGT + anti-sybil service', () => {
     expect(res.hasSgt).toBe(false);
     expect(res.devAllowlisted).toBe(true);
     expect(res.tier).toBe('SEEKER_PRO');
+  });
+
+  it('defaults SIWS nonce to Hindsight branding, issues verifiable alertSessionToken, and survives KV put failure', async () => {
+    const baseKv = createMockKv();
+    const failingPutKv: KVNamespace = {
+      ...baseKv,
+      put: async () => {
+        throw new Error('KV put quota exceeded');
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = { TAPCHECK_KV: failingPutKv };
+    const wallet = await generateEd25519Wallet();
+    const issued = await issueSiwsNonce(env);
+
+    expect(issued.domain).toBe('hindsight.tapcheck-proxy.workers.dev');
+    expect(issued.uri).toBe('https://hindsight.tapcheck-proxy.workers.dev');
+    expect(issued.statement).toContain('Hindsight');
+    expect(issued.statement).not.toMatch(/TapCheck|tapcheck\.app/i);
+
+    // Nonce remains verifiable from isolate memory even though KV put failed
+    const verified = await verifySeekerWallet(
+      await signSiwsPayload(issued, wallet.address, wallet.privateKey),
+      env,
+      { getSgtMintsFn: async () => [], getSkrBalanceFn: async () => 0 },
+    );
+
+    expect(verified.verified).toBe(true);
+    expect(typeof verified.alertSessionToken).toBe('string');
+    expect(verified.alertSessionToken?.startsWith('siws_')).toBe(true);
+    expect(
+      await verifyWalletSiwsSession(wallet.address, verified.alertSessionToken!, env),
+    ).toBe(true);
+    expect(
+      await verifyWalletSiwsSession(wallet.address, 'siws_wrong_token', env),
+    ).toBe(false);
   });
 });

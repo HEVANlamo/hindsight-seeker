@@ -9,8 +9,8 @@ id = "afeb5676241a45d4acfefa6e22b3f4cf"
 
 [vars]
 SOLANA_CLUSTER = "mainnet-beta"
-SIWS_DOMAIN = "tapcheck.app"
-SIWS_URI = "https://tapcheck.app"
+SIWS_DOMAIN = "hindsight.tapcheck-proxy.workers.dev"
+SIWS_URI = "https://hindsight.tapcheck-proxy.workers.dev"
 SKR_MINT = "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3"
 COINGECKO_API_TIER = "pro"
 PROXY_VERSION = "1.0.0"

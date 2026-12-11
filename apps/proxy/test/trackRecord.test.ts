@@ -50,6 +50,7 @@ function buildMockAuditForRecord(
     convictionTier?: 'HIGH' | 'MEDIUM' | 'LOW_NO_EDGE';
     tp1Usd?: number | null;
     slUsd?: number | null;
+    safetyCapApplied?: boolean;
   } = {},
 ): TokenAuditResponse {
   const priceUsd = opts.priceUsd === undefined ? 0.62 : opts.priceUsd;
@@ -140,7 +141,7 @@ function buildMockAuditForRecord(
       takeProfitZone: { tp1Usd: opts.tp1Usd ?? 0.67, tp2Usd: 0.72, tp1Pct: 8, tp2Pct: 16 },
       stopLossZone: { slUsd: opts.slUsd ?? 0.58, slPct: 6.45 },
       plainSummary: 'Authoritative audit forecast.',
-      safetyCapApplied: false,
+      safetyCapApplied: opts.safetyCapApplied ?? false,
       receiptSha256: 'b'.repeat(64),
     },
     dataSource: 'geckoterminal_public',
@@ -1055,5 +1056,428 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
 
     const combined = JSON.stringify([tpHit, stopHit, liqAlert]);
     expect(combined).not.toMatch(/TapCheck|Pocket Risk|Risk X-Ray|Neural|AI-powered|Causal Proof|1-Tap/i);
+  });
+});
+
+describe('Cycle #3 Track Record Hardening (Batched Cron, Canonical Receipts, entryId Memo RPC & Safety Cap KPI)', () => {
+  beforeEach(() => {
+    clearMemoryCache();
+    clearAlertsMemoryStore();
+    clearTrackRecordMemoryStore();
+  });
+
+  it('lockScheduledPredictions computes canonical SHA-256 receipts and uses a single batched writeLedger KV put', async () => {
+    const baseKv = createMockKv();
+    let ledgerPuts = 0;
+    const countedKv: KVNamespace = {
+      ...baseKv,
+      async put(key: string, value: any, opts?: any) {
+        if (key === 'predictions:ledger:v1') {
+          ledgerPuts += 1;
+        }
+        return baseKv.put(key, value, opts);
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = { TAPCHECK_KV: countedKv };
+    const nowMs = Date.parse('2026-12-08T00:00:00.000Z');
+
+    const res = await lockScheduledPredictions(env, {
+      nowFn: () => nowMs,
+      radarFn: async () => ({
+        updatedAt: new Date(nowMs).toISOString(),
+        source: 'coingecko_pro',
+        items: [],
+      }),
+      auditFn: async (mint) =>
+        buildMockAuditForRecord(mint, {
+          symbol: mint === SAMPLE_MINTS.SOL ? 'SOL' : 'TKN',
+          poolPriceUsd: 1.5,
+          action: 'HOLD',
+          dropProb4hPct: 22,
+          dropProb24hPct: 28,
+          upsideProb24hPct: 68,
+        }),
+    });
+
+    expect(res.lockedCount).toBe(4);
+    expect(ledgerPuts).toBe(1);
+
+    for (const entry of res.lockedEntries) {
+      const expected = buildPredictionReceiptHash({
+        mint: entry.mint,
+        lockedAt: entry.lockedAt,
+        entryPriceUsd: entry.entryPriceUsd,
+        action: entry.action,
+        dropProb4hPct: entry.dropProb4hPct,
+        dropProb24hPct: entry.dropProb24hPct,
+        upsideProb24hPct: entry.upsideProb24hPct,
+      });
+      expect(entry.receiptSha256).toBe(expected);
+      expect(entry.receiptSha256).not.toBe('b'.repeat(64));
+    }
+  });
+
+  it('runScheduledMaintenance sequences gradePendingPredictions BEFORE lockScheduledPredictions with zero lost updates', async () => {
+    const baseKv = createMockKv();
+    const operations: string[] = [];
+    const trackedKv: KVNamespace = {
+      ...baseKv,
+      async get(key: string, type?: any) {
+        if (key === 'predictions:ledger:v1') operations.push('read');
+        return baseKv.get(key, type);
+      },
+      async put(key: string, value: any, opts?: any) {
+        if (key === 'predictions:ledger:v1') operations.push('write');
+        return baseKv.put(key, value, opts);
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = { TAPCHECK_KV: trackedKv };
+    const t0 = Date.parse('2026-12-01T00:00:00.000Z');
+
+    const pendingEntry = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        entryPriceUsd: 1.0,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 68,
+        dropProb24hPct: 74,
+        upsideProb24hPct: 22,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    operations.length = 0;
+    const t25h = t0 + 25 * 3600_000;
+
+    const maint = await runScheduledMaintenance(env, {
+      nowFn: () => t25h,
+      sleepFn: async () => undefined,
+      radarFn: async () => ({
+        updatedAt: new Date(t25h).toISOString(),
+        source: 'coingecko_pro',
+        items: [],
+      }),
+      fetchFn: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/simple/token_price/solana')) {
+          return jsonResponse({ [SAMPLE_MINTS.JUP]: { usd: 0.90 } });
+        }
+        return jsonResponse({}, 404);
+      },
+      auditFn: async (mint) =>
+        buildMockAuditForRecord(mint, {
+          symbol: 'CORE',
+          poolPriceUsd: 10,
+          action: 'HOLD',
+          dropProb4hPct: 20,
+          dropProb24hPct: 25,
+          upsideProb24hPct: 70,
+        }),
+    });
+
+    expect(maint.graded.status).toBe('fulfilled');
+    expect(maint.locked.status).toBe('fulfilled');
+    // Strict sequential RMW order: read -> write (grade) -> read -> write (batch lock)
+    expect(operations).toEqual(['read', 'write', 'read', 'write']);
+
+    const summary = await getTrackRecord(env, { nowFn: () => t25h, autoSeedIfEmpty: false });
+    const gradedEntry = summary.recentEntries.find((e) => e.id === pendingEntry.id);
+    expect(gradedEntry?.status).toBe('GRADED');
+    expect(gradedEntry?.grade4h?.grade).toBe('HIT');
+    expect(gradedEntry?.grade24h?.grade).toBe('HIT');
+    expect(summary.totalLocked).toBe(5);
+  });
+
+  it('writeLedger handles KV put errors gracefully without crashing and falls back to isolate memory', async () => {
+    const baseKv = createMockKv();
+    const failingKv: KVNamespace = {
+      ...baseKv,
+      put: async () => {
+        throw new Error('KV write quota exhausted');
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = { TAPCHECK_KV: failingKv };
+    const t0 = Date.parse('2026-12-09T00:00:00.000Z');
+
+    const locked = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        entryPriceUsd: 150,
+        action: 'HOLD',
+        dropProb4hPct: 20,
+        dropProb24hPct: 25,
+        upsideProb24hPct: 70,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+    expect(locked.mint).toBe(SAMPLE_MINTS.SOL);
+
+    const record = await getTrackRecord(env, { nowFn: () => t0, autoSeedIfEmpty: false });
+    expect(record.totalLocked).toBe(1);
+    expect(record.recentEntries[0].id).toBe(locked.id);
+  });
+
+  it('attaches verified memoTxSignature to existing entryId via confirmed RPC getTransaction with bounded retries and zero duplicates', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-09T12:00:00.000Z');
+
+    const existing = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        entryPriceUsd: 0.8,
+        action: 'TAKE_PROFIT',
+        dropProb4hPct: 64,
+        dropProb24hPct: 71,
+        upsideProb24hPct: 22,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    const expectedPrefix = existing.receiptSha256.slice(0, 16);
+    const validSig = '4xJ7Z8vYk8K3V5pN4qT2R8wM6nL1xB9cD4fG7hJ2kL5mN8pQ3rS6tU9vW2xY5zA8b';
+
+    // 1. Unknown entryId -> 404
+    await expect(
+      recordUserPrediction(
+        {
+          entryId: 'non-existent-id',
+          mint: SAMPLE_MINTS.JUP,
+          memoTxSignature: validSig,
+          memoCluster: 'devnet',
+        },
+        env,
+        { nowFn: () => t0 },
+      ),
+    ).rejects.toMatchObject({ status: 404, code: 'PREDICTION_NOT_FOUND' });
+
+    // 2. Mint mismatch -> 400
+    await expect(
+      recordUserPrediction(
+        {
+          entryId: existing.id,
+          mint: SAMPLE_MINTS.SOL,
+          memoTxSignature: validSig,
+          memoCluster: 'devnet',
+        },
+        env,
+        { nowFn: () => t0 },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'MINT_MISMATCH' });
+
+    // 3. Failed on-chain tx (meta.err !== null) -> 422 MEMO_TX_FAILED
+    await expect(
+      recordUserPrediction(
+        {
+          entryId: existing.id,
+          mint: SAMPLE_MINTS.JUP,
+          memoTxSignature: validSig,
+          memoCluster: 'devnet',
+        },
+        env,
+        {
+          nowFn: () => t0,
+          sleepFn: async () => undefined,
+          fetchFn: async () =>
+            jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                meta: {
+                  err: { InstructionError: [0, 'Custom'] },
+                  logMessages: [`Program log: Memo: Hindsight|sha:${expectedPrefix}`],
+                },
+              },
+            }),
+        },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'MEMO_TX_FAILED' });
+
+    // 4. Memo missing receipt prefix -> 422 MEMO_RECEIPT_MISMATCH
+    await expect(
+      recordUserPrediction(
+        {
+          entryId: existing.id,
+          mint: SAMPLE_MINTS.JUP,
+          memoTxSignature: validSig,
+          memoCluster: 'devnet',
+        },
+        env,
+        {
+          nowFn: () => t0,
+          sleepFn: async () => undefined,
+          fetchFn: async () =>
+            jsonResponse({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                meta: {
+                  err: null,
+                  logMessages: ['Program log: Memo (len 12): wrong-receipt-hash'],
+                },
+                transaction: { message: { instructions: [] } },
+              },
+            }),
+        },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'MEMO_RECEIPT_MISMATCH' });
+
+    // 5. Retry-then-pass via HTTP POST /api/predictions/record (first RPC call returns null, second confirms)
+    let rpcCalls = 0;
+    let seenRpcParams: unknown[] = [];
+    const app = createApp({
+      trackRecordOpts: {
+        nowFn: () => t0,
+        sleepFn: async () => undefined,
+        fetchFn: async (_input, init) => {
+          rpcCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { params?: unknown[] };
+          seenRpcParams = body.params ?? [];
+          if (rpcCalls === 1) {
+            return jsonResponse({ jsonrpc: '2.0', id: 1, result: null });
+          }
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              meta: {
+                err: null,
+                logMessages: [
+                  'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]',
+                  `Program log: Memo (len 74): "Hindsight|v5|mint:${SAMPLE_MINTS.JUP}|act:TAKE_PROFIT|drop24:71|sha:${expectedPrefix}|ts:1700000000"`,
+                ],
+              },
+              transaction: { message: { instructions: [] } },
+            },
+          });
+        },
+      },
+    });
+
+    const httpRes = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entryId: existing.id,
+          mint: SAMPLE_MINTS.JUP,
+          walletAddress: WALLET_A,
+          memoTxSignature: validSig,
+          memoCluster: 'devnet',
+        }),
+      },
+      env,
+    );
+    expect(httpRes.status).toBe(200);
+    const httpJson = (await httpRes.json()) as {
+      ok: boolean;
+      entry: {
+        id: string;
+        memoTxSignature: string;
+        memoCluster: string;
+        walletAddress: string;
+      };
+      trackRecord: { totalLocked: number };
+    };
+    expect(httpJson.ok).toBe(true);
+    expect(httpJson.entry.id).toBe(existing.id);
+    expect(httpJson.entry.memoTxSignature).toBe(validSig);
+    expect(httpJson.entry.memoCluster).toBe('devnet');
+    expect(httpJson.entry.walletAddress).toBe(WALLET_A);
+    expect(httpJson.trackRecord.totalLocked).toBe(1); // zero duplicate rows
+    expect(rpcCalls).toBe(2);
+    expect(seenRpcParams).toEqual([
+      validSig,
+      {
+        encoding: 'jsonParsed',
+        commitment: 'confirmed',
+        maxSupportedTransactionVersion: 0,
+      },
+    ]);
+  });
+
+  it('excludes safetyCapApplied rows from directional live KPIs while keeping them in recentEntries and totalLocked', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-03T00:00:00.000Z');
+
+    // 1. Directional HIT (normal price-model signal)
+    await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        entryPriceUsd: 100,
+        action: 'HOLD',
+        dropProb4hPct: 20,
+        dropProb24hPct: 25,
+        upsideProb24hPct: 72,
+        agreementCount: 3,
+        convictionTier: 'HIGH',
+        safetyCapApplied: false,
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    // 2. Safety-cap override row that would grade MISS against price if not excluded
+    await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        entryPriceUsd: 1.0,
+        action: 'SCALE_OUT',
+        dropProb4hPct: 30,
+        dropProb24hPct: 35,
+        upsideProb24hPct: 55,
+        agreementCount: 1,
+        convictionTier: 'LOW_NO_EDGE',
+        safetyCapApplied: true,
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    const t25h = t0 + 25 * 3600_000;
+    await gradePendingPredictions(env, {
+      nowFn: () => t25h,
+      sleepFn: async () => undefined,
+      fetchFn: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/simple/token_price/solana')) {
+          return jsonResponse({
+            [SAMPLE_MINTS.SOL]: { usd: 110 }, // +10% -> HIT
+            [SAMPLE_MINTS.JUP]: { usd: 1.1 }, // +10% -> would be MISS for SCALE_OUT
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const summary = await getTrackRecord(env, { nowFn: () => t25h, autoSeedIfEmpty: false });
+    expect(summary.totalLocked).toBe(2);
+    expect(summary.recentEntries).toHaveLength(2);
+    expect(summary.graded4hCount).toBe(1);
+    expect(summary.graded24hCount).toBe(1);
+    expect(summary.hits4h).toBe(1);
+    expect(summary.hits24h).toBe(1);
+    expect(summary.winRate4hPct).toBe(100);
+    expect(summary.winRate24hPct).toBe(100);
+    expect(summary.overallWinRatePct).toBe(100);
   });
 });

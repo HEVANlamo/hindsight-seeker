@@ -51,6 +51,8 @@ export interface WalletTriageResponse {
   totalValueUsd: number;
   atRiskValueUsd: number;
   estimatedTotalNetExitUsd: number;
+  unquotedCount: number;
+  unquotedValueUsd: number;
   urgentCount: number;
   headline: string;
   holdings: PortfolioTriageHolding[];
@@ -201,9 +203,10 @@ function classifyHolding(
   const criticalRug = audit.rugCheck?.criticalRiskFlag ?? false;
 
   const exitSlippagePct = selectExitSlippagePct(audit, valueUsd);
-  const clampedSlippage = exitSlippagePct !== null ? Math.min(99, Math.max(0, exitSlippagePct)) : 0;
   const estimatedNetExitUsd =
-    valueUsd !== null ? roundUsd(valueUsd * (1 - clampedSlippage / 100)) : null;
+    exitSlippagePct !== null && valueUsd !== null
+      ? Math.min(valueUsd, roundUsd(Math.max(0, valueUsd * (1 - Math.min(99, Math.max(0, exitSlippagePct)) / 100))))
+      : 0;
 
   let urgency: TriageUrgency = 'HOLD';
   let suggestedSellPct = 0;
@@ -311,7 +314,7 @@ function buildDegradedHolding(candidate: CandidateHolding): PortfolioTriageHoldi
     amount: candidate.amount,
     priceUsd: candidate.priceUsd,
     valueUsd,
-    estimatedNetExitUsd: valueUsd,
+    estimatedNetExitUsd: 0,
     exitSlippagePct: null,
     urgency: 'WATCH_RISK',
     urgencyScore: 15,
@@ -585,8 +588,14 @@ export async function getWalletTriage(
   const totalValueUsd = roundUsd(
     holdings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0),
   );
+  const quotedHoldings = holdings.filter((h) => h.exitSlippagePct !== null);
+  const unquotedHoldings = holdings.filter((h) => h.exitSlippagePct === null);
+  const unquotedCount = unquotedHoldings.length;
+  const unquotedValueUsd = roundUsd(
+    unquotedHoldings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0),
+  );
   const estimatedTotalNetExitUsd = roundUsd(
-    holdings.reduce((sum, h) => sum + (h.estimatedNetExitUsd ?? h.valueUsd ?? 0), 0),
+    quotedHoldings.reduce((sum, h) => sum + (h.estimatedNetExitUsd ?? 0), 0),
   );
   const urgentHoldings = holdings.filter(
     (h) => h.urgency === 'EXIT_NOW' || h.urgency === 'TRIM_PROFIT',
@@ -602,6 +611,8 @@ export async function getWalletTriage(
     totalValueUsd,
     atRiskValueUsd,
     estimatedTotalNetExitUsd,
+    unquotedCount,
+    unquotedValueUsd,
     urgentCount,
     headline: formatHeadline(holdings, atRiskValueUsd),
     holdings,

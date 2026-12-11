@@ -129,7 +129,32 @@ describe('TapCheckWidget', () => {
 
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
     expect(textNodes.length).toBeGreaterThan(0)
-    expect(textNodes.some((n) => n.props.text === '$1k Exit -1.4%')).toBe(true)
+    // Negative slippage (price improvement) clamps to 0.0% rather than showing Math.abs(-1.4) as a loss
+    expect(textNodes.some((n) => n.props.text === '$1k sell 0.0%')).toBe(true)
+    expect(textNodes.some((n) => String(n.props.text).includes('-1.4%'))).toBe(false)
+
+    const positiveSlipTree = expandElementTree(
+      React.createElement(TapCheckWidget, {
+        snapshot: {
+          mint: SAMPLE_MINTS.JUP,
+          symbol: 'JUP',
+          name: 'Jupiter',
+          priceUsd: 1.23,
+          priceChange24hPct: 4.5,
+          riskScore: 88,
+          overallStatus: 'SAFE',
+          exitSlippagePct: 1.4,
+          exit1kUsd: 986,
+          sparklinePrices: [1.1, 1.15, 1.2, 1.23],
+          updatedAt: '2026-12-06T09:00:00.000Z',
+        },
+      }),
+    )
+    expect(
+      positiveSlipTree
+        .filter((n) => typeof n.props.text === 'string')
+        .some((n) => n.props.text === '$1k sell -1.4%'),
+    ).toBe(true)
     const symbolNode = textNodes.find((n) => n.props.text === '$JUP')
     expect(symbolNode).toBeTruthy()
     expect((symbolNode?.props.style as { color?: string })?.color).toBe('#0B1220')
@@ -599,10 +624,10 @@ describe('TapCheckWidget', () => {
     expect(texts).toContain('$JUP')
     expect(texts).toContain('$1.50')
     expect(texts).toContain('24h +6.20%')
-    expect(texts).toContain('Take Profit')
-    expect(texts).toContain('Target $1.62 · 24h Risk 68%')
-    // Single header action pill and single summary risk readout (no duplicate chips or 3/3 clutter)
-    expect(texts.filter((t) => t.includes('24h Risk'))).toHaveLength(1)
+    expect(texts).toContain('Take profit')
+    expect(texts).toContain('Target $1.62 · 24h 5%+ Dip 68%')
+    // Single header action pill and single summary dip readout (no duplicate chips or 3/3 clutter)
+    expect(texts.filter((t) => t.includes('24h 5%+ Dip'))).toHaveLength(1)
     expect(texts.some((t) => t.includes('3/3 ·'))).toBe(false)
 
     const svgStr = String(tree.find((n) => typeof n.props.svg === 'string')?.props.svg ?? '')
@@ -643,9 +668,9 @@ describe('TapCheckWidget', () => {
     )
     const textNodes = tree.filter((n) => typeof n.props.text === 'string')
     const texts = textNodes.map((n) => String(n.props.text))
-    expect(texts).toContain('Exit Risk')
-    expect(texts).toContain('24h Risk 74%')
-    expect(texts.filter((t) => t.includes('24h Risk'))).toHaveLength(1)
+    expect(texts).toContain('Sell now')
+    expect(texts).toContain('24h 5%+ Dip 74%')
+    expect(texts.filter((t) => t.includes('24h 5%+ Dip'))).toHaveLength(1)
 
     for (const node of textNodes) {
       expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
@@ -656,12 +681,12 @@ describe('TapCheckWidget', () => {
     expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
   })
 
-  it('renders crisp native verdict labels (Take Profit, Trim, Hold, Exit Risk, Wait) with fontSize >= 10', () => {
+  it('renders crisp native verdict labels (Take profit, Sell some, Hold, Sell now, Wait) with fontSize >= 10', () => {
     const cases = [
-      { action: 'TAKE_PROFIT' as const, expected: 'Take Profit' },
-      { action: 'SCALE_OUT' as const, expected: 'Trim' },
+      { action: 'TAKE_PROFIT' as const, expected: 'Take profit' },
+      { action: 'SCALE_OUT' as const, expected: 'Sell some' },
       { action: 'HOLD' as const, expected: 'Hold' },
-      { action: 'STOP_LOSS_RISK' as const, expected: 'Exit Risk' },
+      { action: 'STOP_LOSS_RISK' as const, expected: 'Sell now' },
       { action: 'WAIT_NO_EDGE' as const, expected: 'Wait' },
     ]
     for (const item of cases) {

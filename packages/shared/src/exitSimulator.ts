@@ -63,12 +63,12 @@ export function estimateExitForAmountUsd(input: EstimateExitInput): ExitEstimate
   }
 
   if (amountUsd === 1000) {
-    const estimatedReceiveUsd = Number(exit1k.exit1kUsd.toFixed(2));
+    const estimatedReceiveUsd = Math.min(amountUsd, Number(exit1k.exit1kUsd.toFixed(2)));
     if (exit1k.exit1kUsd >= 1000) {
       return {
         available: true,
         amountUsd,
-        estimatedReceiveUsd,
+        estimatedReceiveUsd: amountUsd,
         estimatedImpactPct: 0,
         estimatedLossUsd: 0,
         isExactQuote: true,
@@ -127,7 +127,13 @@ export function estimateExitForAmountUsd(input: EstimateExitInput): ExitEstimate
   let impactFrac: number;
   if (baseImpactFrac > 0) {
     const scaleRatio = ammImpact(amountUsd, effectiveDepth) / ammImpact(1000, effectiveDepth);
-    impactFrac = Math.max(0, Math.min(1, baseImpactFrac * scaleRatio));
+    if (amountUsd < 1000) {
+      const feeFloorFrac = Math.min(baseImpactFrac, 0.0025);
+      const variableImpactFrac = Math.max(0, baseImpactFrac - feeFloorFrac);
+      impactFrac = Math.max(0, Math.min(1, feeFloorFrac + variableImpactFrac * scaleRatio));
+    } else {
+      impactFrac = Math.max(0, Math.min(1, baseImpactFrac * scaleRatio));
+    }
   } else {
     impactFrac = 0;
   }

@@ -74,12 +74,48 @@ export interface WalletSeekerSheetProps {
   onSelectMint?: (mint: string) => void
 }
 
+function formatHeroHoldingVerdict(item: TriageHolding): string {
+  switch (item.action) {
+    case 'STOP_LOSS_RISK':
+      return 'Sell now'
+    case 'TAKE_PROFIT':
+      return 'Take profit'
+    case 'SCALE_OUT':
+      return 'Sell some'
+    case 'HOLD':
+      return 'Hold'
+    case 'WAIT_NO_EDGE':
+      return 'Wait'
+    default:
+      break
+  }
+
+  const normalized = item.actionLabel.trim().toLowerCase()
+  if (normalized.includes('exit risk') || normalized === 'sell now') return 'Sell now'
+  if (normalized.includes('take profit')) return 'Take profit'
+  if (normalized.includes('trim') || normalized === 'sell some') return 'Sell some'
+  if (normalized === 'hold') return 'Hold'
+  if (normalized === 'wait') return 'Wait'
+
+  switch (item.urgency) {
+    case 'EXIT_NOW':
+      return 'Sell now'
+    case 'TRIM_PROFIT':
+      return 'Sell some'
+    case 'WATCH_RISK':
+      return 'Sell some'
+    case 'HOLD':
+    default:
+      return 'Hold'
+  }
+}
+
 function getActionBadgeColors(
   urgency: TriageUrgency,
   actionLabel: string,
 ): { bg: string; border: string; fg: string } {
   const normalized = actionLabel.toLowerCase()
-  if (urgency === 'EXIT_NOW' || normalized.includes('exit risk')) {
+  if (urgency === 'EXIT_NOW' || normalized.includes('exit risk') || normalized.includes('sell now')) {
     return {
       bg: SUNLIT_COLORS.dangerBg,
       border: 'rgba(220, 38, 38, 0.30)',
@@ -93,7 +129,11 @@ function getActionBadgeColors(
       fg: SUNLIT_COLORS.safeFg,
     }
   }
-  if (urgency === 'TRIM_PROFIT' || normalized.includes('trim')) {
+  if (
+    urgency === 'TRIM_PROFIT' ||
+    normalized.includes('trim') ||
+    normalized.includes('sell some')
+  ) {
     return {
       bg: SUNLIT_COLORS.warnBg,
       border: 'rgba(217, 119, 6, 0.30)',
@@ -234,7 +274,9 @@ export function WalletSeekerSheet({
       if (controller.signal.aborted || reqId !== reqIdRef.current) return
       setTriage(null)
       setShield(null)
-      setTriageError(formatTriageErrorMessage(triageErr, targetAddressOrSkr))
+      setTriageError(
+        formatTriageErrorMessage(triageErr, targetAddressOrSkr).replace(/\s+or\s+\.skr\s+domain/i, ''),
+      )
     } finally {
       if (reqId === reqIdRef.current) {
         if (activeAbortRef.current === controller) {
@@ -273,13 +315,8 @@ export function WalletSeekerSheet({
   const skrDomain = rawLabel.toLowerCase().endsWith('.skr') ? rawLabel : null
   const displayName = skrDomain || rawLabel || (addressStr ? shortenAddress(addressStr) : 'Wallet')
 
-  const transportLabel =
-    wallet.activeTransport === 'seeker'
-      ? 'Seeker'
-      : wallet.activeTransport === 'mwa'
-        ? 'MWA'
-        : 'Wallet'
   const clusterLabel = wallet.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet'
+  const connectionStatusLabel = wallet.cluster === 'devnet' ? 'Connected · Test network' : 'Connected'
 
   const refreshDevnetBalance = useCallback(async (addr: Address): Promise<bigint | null> => {
     setBalanceChecking(true)
@@ -362,7 +399,7 @@ export function WalletSeekerSheet({
         setFaucetCopiedAddress(walletAddr)
         setAirdropNotice({
           tone: 'warn',
-          text: 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+          text: 'Devnet faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
         })
       } else {
         setAirdropNotice({
@@ -370,7 +407,7 @@ export function WalletSeekerSheet({
           text:
             err instanceof Error && err.message
               ? err.message
-              : 'Devnet RPC faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
+              : 'Devnet faucet is busy — your wallet address has been copied. Paste it into the Solana Faucet below.',
         })
       }
     } finally {
@@ -483,7 +520,7 @@ export function WalletSeekerSheet({
   const handleScanWatchTarget = () => {
     const trimmed = watchInput.trim()
     if (!looksLikeWalletOrSkrInput(trimmed)) {
-      setTriageError('Enter a valid Solana wallet address or .skr domain.')
+      setTriageError('Enter a valid Solana wallet address.')
       return
     }
     setTriageError(null)
@@ -540,7 +577,7 @@ export function WalletSeekerSheet({
       visible={visible}
       onClose={onClose}
       title="Wallet"
-      subtitle="Wallet & Portfolio Exit Radar"
+      subtitle="Wallet & Holdings"
       testID="wallet-seeker-sheet"
       maxHeightRatio={0.88}
       contentStyle={styles.sheetBody}
@@ -565,7 +602,7 @@ export function WalletSeekerSheet({
           <GlassCard style={styles.card}>
             <Text style={styles.cardTitle}>Connect Wallet</Text>
             <Text style={styles.cardSubtitle}>
-              Connect your Solana wallet (Seeker or Mobile Wallet Adapter).
+              Connect your Solana wallet to check holdings and sell.
             </Text>
 
             <GlassPill
@@ -591,7 +628,7 @@ export function WalletSeekerSheet({
                   </Text>
                   {effectiveVerification?.hasSgt ? (
                     <View testID="wallet-sheet-sgt-badge" style={styles.sgtBadge}>
-                      <Text style={styles.sgtBadgeText}>Seeker SGT</Text>
+                      <Text style={styles.sgtBadgeText}>Verified</Text>
                     </View>
                   ) : null}
                 </View>
@@ -607,9 +644,7 @@ export function WalletSeekerSheet({
                       {copiedNotice ? 'Copied' : shortenAddress(addressStr ?? '')}
                     </Text>
                   </GlassPill>
-                  <Text style={styles.metaText}>
-                    {transportLabel} • {clusterLabel}
-                  </Text>
+                  <Text style={styles.metaText}>{connectionStatusLabel}</Text>
                 </View>
               </View>
 
@@ -626,7 +661,7 @@ export function WalletSeekerSheet({
         )}
 
         <GlassCard testID="wallet-watch-only-card" style={styles.card}>
-          <Text style={styles.sectionTitle}>Watch-Only Radar</Text>
+          <Text style={styles.sectionTitle}>Check Any Wallet</Text>
 
           <View style={styles.watchInputRow}>
             <TextInput
@@ -637,7 +672,7 @@ export function WalletSeekerSheet({
                 if (triageError) setTriageError(null)
               }}
               onSubmitEditing={handleScanWatchTarget}
-              placeholder="name.skr or Solana address"
+              placeholder="Paste a Solana wallet address"
               placeholderTextColor={SUNLIT_COLORS.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -671,7 +706,7 @@ export function WalletSeekerSheet({
         {showRadarCard ? (
           <GlassCard testID="wallet-sheet-holdings" style={styles.card}>
             <View style={styles.holdingsHeader}>
-              <Text style={styles.sectionTitle}>Portfolio Exit Radar</Text>
+              <Text style={styles.sectionTitle}>Holdings</Text>
               {radarTargetBadge ? (
                 <Text style={[styles.solBalanceText, TABULAR_NUMS_STYLE]}>
                   {radarTargetBadge}
@@ -682,7 +717,7 @@ export function WalletSeekerSheet({
             {holdingsLoading ? (
               <View style={styles.loadingRow}>
                 <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                <Text style={styles.loadingText}>Scanning exit risk...</Text>
+                <Text style={styles.loadingText}>Checking holdings...</Text>
               </View>
             ) : triageError ? (
               <Text testID="wallet-triage-error" style={styles.errorText}>
@@ -740,16 +775,25 @@ export function WalletSeekerSheet({
 
                 {triageHoldings.length > 0 ? (
                   triageHoldings.slice(0, 8).map((item) => {
-                    const actionColors = getActionBadgeColors(item.urgency, item.actionLabel)
+                    const heroActionLabel = formatHeroHoldingVerdict(item)
+                    const actionColors = getActionBadgeColors(item.urgency, heroActionLabel)
                     const riskColor = getRiskTextColor(item.dropProb24hPct)
                     const riskLabel =
                       item.dropProb24hPct !== null && Number.isFinite(item.dropProb24hPct)
                         ? `${Math.round(item.dropProb24hPct)}% 24h`
                         : '-- 24h'
-                    const valueLine =
-                      item.valueUsd !== null &&
-                      item.estimatedNetExitUsd !== null &&
-                      Math.abs(item.valueUsd - item.estimatedNetExitUsd) >= 1
+                    const isUnroutable =
+                      item.exitSlippagePct === null &&
+                      (item.estimatedNetExitUsd === null ||
+                        item.estimatedNetExitUsd === 0 ||
+                        (item.valueUsd !== null && item.estimatedNetExitUsd === item.valueUsd))
+                    const valueLine = isUnroutable
+                      ? item.valueUsd !== null
+                        ? `${formatUsd(item.valueUsd)} · No live exit route`
+                        : 'No live exit route'
+                      : item.valueUsd !== null &&
+                          item.estimatedNetExitUsd !== null &&
+                          Math.abs(item.valueUsd - item.estimatedNetExitUsd) >= 1
                         ? `${formatUsd(item.valueUsd)} -> ${formatUsd(item.estimatedNetExitUsd)} net`
                         : formatUsd(item.valueUsd ?? item.estimatedNetExitUsd)
 
@@ -777,7 +821,7 @@ export function WalletSeekerSheet({
                               ]}
                             >
                               <Text style={[styles.actionBadgeText, { color: actionColors.fg }]}>
-                                {item.actionLabel}
+                                {heroActionLabel}
                               </Text>
                             </View>
                           </View>
@@ -810,14 +854,14 @@ export function WalletSeekerSheet({
                   })
                 ) : (
                   <Text style={styles.emptyHoldingsText}>
-                    No non-stable token positions above $5 found.
+                    No coins above $5 found.
                   </Text>
                 )}
               </>
             ) : fallbackHoldings.length > 0 ? (
               <>
                 <Text testID="wallet-holdings-fallback-note" style={styles.fallbackNote}>
-                  Live exit radar unavailable — showing wallet balances.
+                  Live check unavailable — showing wallet balances.
                 </Text>
                 {fallbackHoldings.slice(0, 8).map((item) => (
                   <SpringPressable
@@ -993,11 +1037,11 @@ export function WalletSeekerSheet({
               </View>
 
               <View style={styles.sgtSection}>
-                <Text style={styles.devSubTitle}>Seeker SGT / SKR / SIWS</Text>
+                <Text style={styles.devSubTitle}>Seeker Verification</Text>
                 {wallet.connected ? (
                   <>
                     <View style={styles.sgtInfoRow}>
-                      <Text style={styles.sgtLabel}>Seeker SGT</Text>
+                      <Text style={styles.sgtLabel}>Seeker Status</Text>
                       <Text style={styles.sgtValue}>
                         {effectiveVerification
                           ? effectiveVerification.hasSgt
@@ -1034,14 +1078,14 @@ export function WalletSeekerSheet({
                         {verifyBusy
                           ? 'Verifying...'
                           : effectiveVerification?.verified
-                            ? 'Re-verify SGT'
-                            : 'Verify Seeker SGT'}
+                            ? 'Re-verify Seeker'
+                            : 'Verify Seeker'}
                       </Text>
                     </GlassPill>
                   </>
                 ) : (
                   <Text style={styles.cardSubtitle}>
-                    Connect a wallet above to verify Seeker SGT or test Devnet.
+                    Connect a wallet above to verify Seeker or test Devnet.
                   </Text>
                 )}
               </View>

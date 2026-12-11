@@ -80,10 +80,10 @@ function formatExitChip(
     exitSlippagePct !== undefined &&
     Number.isFinite(exitSlippagePct)
   ) {
-    const absSlip = Math.abs(exitSlippagePct)
-    const color: HexColor = absSlip >= 15 ? '#DC2626' : absSlip >= 4 ? '#B45309' : '#15803D'
+    const lossPct = Math.max(0, exitSlippagePct)
+    const color: HexColor = lossPct >= 15 ? '#DC2626' : lossPct >= 4 ? '#B45309' : '#15803D'
     return {
-      text: `$1k Exit -${absSlip.toFixed(1)}%`,
+      text: lossPct > 0 ? `$1k sell -${lossPct.toFixed(1)}%` : '$1k sell 0.0%',
       color,
     }
   }
@@ -146,7 +146,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'Take Profit',
+        label: 'Take profit',
         bg: '#DCFCE7',
         border: '#86EFAC',
         text: '#15803D',
@@ -154,7 +154,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
       }
     case 'SCALE_OUT':
       return {
-        label: 'Trim',
+        label: 'Sell some',
         bg: '#FEF3C7',
         border: '#FCD34D',
         text: '#B45309',
@@ -162,7 +162,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
       }
     case 'STOP_LOSS_RISK':
       return {
-        label: 'Exit Risk',
+        label: 'Sell now',
         bg: '#FFE4E6',
         border: '#FDA4AF',
         text: '#B91C1C',
@@ -199,10 +199,10 @@ function getActionLabelPalette(label: string): {
   if (normalized === 'take profit') {
     return getNeuralActionPalette('TAKE_PROFIT')
   }
-  if (normalized === 'trim') {
+  if (normalized === 'trim' || normalized === 'sell some') {
     return getNeuralActionPalette('SCALE_OUT')
   }
-  if (normalized === 'exit risk') {
+  if (normalized === 'exit risk' || normalized === 'sell now') {
     return getNeuralActionPalette('STOP_LOSS_RISK')
   }
   if (normalized === 'hold') {
@@ -248,7 +248,7 @@ function getStatusColors(status: OverallRiskStatus | null): {
         border: '#86EFAC',
         text: '#15803D',
         spark: '#16A34A',
-        label: 'SAFE',
+        label: 'Safe',
       }
     case 'WARN':
       return {
@@ -256,7 +256,7 @@ function getStatusColors(status: OverallRiskStatus | null): {
         border: '#FCD34D',
         text: '#B45309',
         spark: '#D97706',
-        label: 'WARN',
+        label: 'Caution',
       }
     case 'DANGER':
       return {
@@ -264,7 +264,7 @@ function getStatusColors(status: OverallRiskStatus | null): {
         border: '#FDA4AF',
         text: '#B91C1C',
         spark: '#DC2626',
-        label: 'DANGER',
+        label: 'High risk',
       }
     default:
       return {
@@ -272,7 +272,7 @@ function getStatusColors(status: OverallRiskStatus | null): {
         border: '#DCE5F2',
         text: '#5B6475',
         spark: '#16A34A',
-        label: 'READY',
+        label: 'Ready',
       }
   }
 }
@@ -373,7 +373,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
   const change = formatChange24h(snapshot?.priceChange24hPct ?? null)
   const exitChip = formatExitChip(snapshot?.exitSlippagePct, snapshot?.exit1kUsd)
   const symbolLabel = snapshot?.symbol ? formatTicker(snapshot.symbol) : 'HINDSIGHT'
-  const priceLabel = snapshot ? formatPriceUsd(snapshot.priceUsd) : 'Pin a token'
+  const priceLabel = snapshot ? formatPriceUsd(snapshot.priceUsd) : 'Pin a coin'
   const scoreLabel =
     snapshot && snapshot.riskScore !== null ? `${snapshot.riskScore}/100` : '--/100'
 
@@ -387,7 +387,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
       : null
   const resolvedActionPalette =
     neuralPalette ?? (explicitActionLabel ? getActionLabelPalette(explicitActionLabel) : null)
-  const resolvedActionLabel = explicitActionLabel ?? resolvedActionPalette?.label ?? null
+  const resolvedActionLabel = resolvedActionPalette?.label ?? explicitActionLabel ?? null
 
   const dropProb24hRounded =
     typeof snapshot?.dropProb24hPct === 'number' && Number.isFinite(snapshot.dropProb24hPct)
@@ -424,7 +424,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
 
   let targetBadgeText: string | null = null
   if (activeTargetPriceUsd !== null) {
-    const prefix = activeTargetCondition === 'below' ? 'Stop' : 'Target'
+    const prefix = activeTargetCondition === 'below' ? 'Floor' : 'Target'
     if (
       snapshot?.priceUsd !== null &&
       snapshot?.priceUsd !== undefined &&
@@ -492,16 +492,16 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
 
   const levelPart =
     activeTargetPriceUsd !== null
-      ? `${activeTargetCondition === 'below' ? 'Stop' : 'Target'} ${formatPriceUsd(activeTargetPriceUsd)}`
+      ? `${activeTargetCondition === 'below' ? 'Floor' : 'Target'} ${formatPriceUsd(activeTargetPriceUsd)}`
       : tpRailUsd !== null && slRailUsd !== null && dropProb24hRounded === null
-        ? `Target ${formatPriceUsd(tpRailUsd)} · Stop ${formatPriceUsd(slRailUsd)}`
+        ? `Target ${formatPriceUsd(tpRailUsd)} · Floor ${formatPriceUsd(slRailUsd)}`
         : tpRailUsd !== null
           ? `Target ${formatPriceUsd(tpRailUsd)}`
           : slRailUsd !== null
-            ? `Stop ${formatPriceUsd(slRailUsd)}`
+            ? `Floor ${formatPriceUsd(slRailUsd)}`
             : null
 
-  const riskPart = dropProb24hRounded !== null ? `24h Risk ${dropProb24hRounded}%` : null
+  const riskPart = dropProb24hRounded !== null ? `24h 5%+ Dip ${dropProb24hRounded}%` : null
 
   const summaryText =
     levelPart && riskPart
@@ -514,7 +514,7 @@ export function TapCheckWidget({ snapshot }: TapCheckWidgetProps) {
             ? exitChip.text
             : snapshot?.name
               ? snapshot.name
-              : 'Pin a token to track'
+              : 'Pin a coin to track'
 
   const summaryColor: HexColor = riskPalette
     ? riskPalette.text

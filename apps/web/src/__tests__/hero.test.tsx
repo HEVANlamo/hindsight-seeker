@@ -4,6 +4,7 @@ import { LiveSellCheckHero } from '../components/LiveSellCheckHero';
 import {
   buildExitBlinkUrl,
   buildJupiterSwapUrl,
+  buildShareMintUrl,
   computeExitLadderPlan,
   computeExitTimingSignal,
   computePositionPlan,
@@ -173,6 +174,9 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
       evaluatedSignals: 24,
       correctSignals: 15,
       hitRatePct: 62.5,
+      frictionBpsAssumed: 50,
+      frictionAdjustedCorrectSignals: 13,
+      frictionAdjustedHitRatePct: 54.2,
       recentSignals: [],
     },
     dataSource: 'coingecko_pro',
@@ -245,28 +249,34 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(screen.queryByTestId('exit-verdict-badge')).not.toBeInTheDocument();
     expect(screen.queryByTestId('safety-cap-banner')).not.toBeInTheDocument();
 
-    // Upfront dollar amount selector ($100 / $500 / $1,000)
+    // Upfront dollar amount selector ($100 / $500 / $1,000 + inline custom $ input)
     const amountSelector = screen.getByTestId('hero-amount-selector');
     expect(within(amountSelector).getByRole('button', { name: '$100' })).toBeInTheDocument();
     expect(within(amountSelector).getByRole('button', { name: '$500' })).toBeInTheDocument();
     expect(within(amountSelector).getByRole('button', { name: '$1,000' })).toBeInTheDocument();
+    const customAmountInput = within(amountSelector).getByTestId('hero-custom-amount-input');
+    expect(customAmountInput).toBeInTheDocument();
 
-    // Clean 3-slot money readout with zero slip/bps/Jupiter jargon
+    // Clean 3-slot money readout with zero slip/bps/Jupiter jargon, explicit 5%+, and conditional net deltas
     const metricsBar = screen.getByTestId('key-metrics-bar');
-    expect(metricsBar).toHaveTextContent('Chance of 5% dip (24h)');
+    expect(metricsBar).toHaveTextContent('Chance of 5%+ dip (24h)');
     expect(metricsBar).toHaveTextContent('68.4%');
-    expect(metricsBar).toHaveTextContent('24.2% chance of 5% rise');
+    expect(metricsBar).toHaveTextContent('24.2% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
     expect(metricsBar).toHaveTextContent('$127.87');
     expect(metricsBar).toHaveTextContent('$111.30');
+    expect(screen.getByTestId('target-level-net-delta')).toHaveTextContent(/\(\+\$/);
+    expect(screen.getByTestId('stop-level-net-delta')).toHaveTextContent(/\(-\$/);
     expect(metricsBar).toHaveTextContent('Cash out $1,000');
     expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$994');
-    expect(metricsBar.textContent ?? '').not.toMatch(/\bslip\b|\bbps\b|Jupiter/i);
+    expect(metricsBar.textContent ?? '').not.toMatch(/\bslip\b|\bbps\b|Jupiter|expected upside|expected downside/i);
 
-    // Selecting $100 updates Cash out readout
+    // Selecting $100 and typing custom $2,500 updates Cash out readout
     fireEvent.click(within(amountSelector).getByRole('button', { name: '$100' }));
     expect(metricsBar).toHaveTextContent('Cash out $100');
     expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$99.94');
+    fireEvent.change(customAmountInput, { target: { value: '2500' } });
+    expect(metricsBar).toHaveTextContent('Cash out $2,500');
     fireEvent.click(within(amountSelector).getByRole('button', { name: '$1,000' }));
 
     // Chart uses Now / Sell target / Safety floor (never Spot / Stop Price)
@@ -276,25 +286,27 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(chartSvg).toHaveTextContent('Safety floor');
     expect(chartSvg.textContent ?? '').not.toMatch(/\bSpot\b|\bStop\b/);
 
-    // Primary Cash Out ↗ CTA + off-button jup.ag cue
+    // Primary Cash Out ↗ CTA without "Opens swap on jup.ag" clutter
     const cashOutCta = screen.getByTestId('cash-out-cta');
     expect(cashOutCta).toHaveTextContent('Cash Out ↗');
     expect(cashOutCta).toHaveAttribute(
       'href',
       `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`,
     );
-    expect(screen.getByText('Opens swap on jup.ag')).toBeInTheDocument();
+    expect(screen.queryByText('Opens swap on jup.ag')).not.toBeInTheDocument();
 
-    // Quiet secondary Share link copies same-origin URL (never legacy workers.dev)
+    // Consumer Share link copies human-readable ?mint= URL
     const shareBtn = screen.getByTestId('copy-exit-blink-btn');
     expect(shareBtn).toHaveTextContent('Share link');
     fireEvent.click(shareBtn);
     await waitFor(() => {
       expect(shareBtn).toHaveTextContent('Copied link');
     });
-    const expectedOrigin = window.location.origin;
     expect(writeText).toHaveBeenCalledWith(
-      `${expectedOrigin}/api/actions/sell/${SOL_MINT}`,
+      `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SOL_MINT}`,
+    );
+    expect(buildShareMintUrl(SOL_MINT)).toBe(
+      `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SOL_MINT}`,
     );
     expect(writeText.mock.calls[0][0]).not.toContain('tapcheck-proxy.tapcheck-proxy.workers.dev');
 
@@ -349,7 +361,13 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(screen.getByTestId('hero-depth-warning')).toHaveTextContent(/Low market depth \(-\$122 cost\)/);
   });
 
-  it('expands single More Details drawer for exit plan, starting-cash recovery, large-order impact notice, market grid, and 3-model breakdown', async () => {
+  it('expands single More Details drawer for exit plan, starting-cash recovery, large-order impact notice, market grid, plain model breakdown, and Copy Solana Blink', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
     const thinAudit = buildMockAudit({
       exitReality: {
         available: true,
@@ -388,6 +406,9 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTestId('position-plan-card')).toBeInTheDocument();
 
+    // Duplicate Size picker is removed from More Details
+    expect(screen.queryByRole('group', { name: 'Position size' })).not.toBeInTheDocument();
+
     // Entry preset 2x -> triggers plain-English "Get your starting cash back"
     fireEvent.click(screen.getByRole('button', { name: '2x' }));
     expect(screen.getByTestId('position-plan-pnl')).toHaveTextContent('+100.00% (2x)');
@@ -404,28 +425,40 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(within(tranches).getByTestId('ladder-tranche-target_1')).toHaveTextContent('Target 1');
     expect(within(tranches).getByTestId('ladder-tranche-target_2')).toHaveTextContent('Target 2');
 
-    // Size $5k shows honest Large Order Price Impact (never Clip-Split Savings)
+    // Typing $5,000 in inline custom amount shows honest Large Order Price Impact
     expect(screen.queryByTestId('clip-split-callout')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '$5k' }));
+    fireEvent.change(screen.getByTestId('hero-custom-amount-input'), { target: { value: '5000' } });
     const impactNotice = screen.getByTestId('clip-split-callout');
     expect(impactNotice).toHaveTextContent('Large Order Price Impact');
     expect(impactNotice).toHaveTextContent(/Large sale moves price ~5\.5% — expect ~\$4,725 cash\./);
     expect(impactNotice.textContent ?? '').not.toMatch(/Clip-Split Savings|Save ~/i);
 
-    // Market grid & 3-model breakdown live inside the same More Details drawer
+    // Market grid uses 50-bps frictionAdjustedHitRatePct (54%) and 5%+ analog label
     expect(screen.getByTestId('market-tile-receive')).toHaveTextContent('$988.00 / $1k');
     expect(screen.getByTestId('market-tile-safety')).toHaveTextContent('Top 10: 18.4%');
-    expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('63% hit rate');
-    expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('33/50 dropped · 15/24 coin checks');
+    expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('54% hit rate');
+    expect(screen.getByTestId('market-tile-analogs')).not.toHaveTextContent('63% hit rate');
+    expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('33/50 dropped 5%+ · 13/24 coin checks');
 
+    // Model jargon (1D-CNN, LightGBM, Analogs) quarantined out of Hero
     const breakdown = screen.getByTestId('model-breakdown');
-    expect(breakdown).toHaveTextContent('4h Dip Risk: 42.5%');
-    expect(breakdown).toHaveTextContent('12h Dip Risk: 58.1%');
-    expect(breakdown).toHaveTextContent('24h Rise: 24.2%');
-    expect(breakdown).toHaveTextContent('1D-CNN 64.2%');
-    expect(breakdown).toHaveTextContent('LightGBM 71.0%');
-    expect(breakdown).toHaveTextContent('Analogs 66.0%');
+    expect(breakdown).toHaveTextContent('4h 5%+ Dip: 42.5%');
+    expect(breakdown).toHaveTextContent('12h 5%+ Dip: 58.1%');
+    expect(breakdown).toHaveTextContent('24h 5%+ Rise: 24.2%');
+    expect(breakdown).toHaveTextContent('Chart shape 64.2%');
+    expect(breakdown).toHaveTextContent('Market rules 71.0%');
+    expect(breakdown).toHaveTextContent('Past setups 66.0%');
     expect(breakdown).toHaveTextContent('3/3 agree');
+    expect(document.body.textContent ?? '').not.toMatch(/1D-CNN|LightGBM|\bAnalogs\b/);
+
+    // Copy Solana Blink lives inside More Details
+    const blinkBtn = screen.getByTestId('copy-solana-blink-btn');
+    expect(blinkBtn).toHaveTextContent('Copy Solana Blink');
+    fireEvent.click(blinkBtn);
+    await waitFor(() => {
+      expect(blinkBtn).toHaveTextContent('Copied Solana Blink');
+    });
+    expect(writeText).toHaveBeenCalledWith(buildExitBlinkUrl(SOL_MINT));
 
     expect(document.body.textContent ?? '').not.toMatch(BANNED_COPY_RE);
   });
@@ -481,7 +514,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
 
     // Pure calibrated probabilities stay intact
     expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('31.4%');
-    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('48.2% chance of 5% rise');
+    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('48.2% chance of 5%+ rise');
   });
 
   it('prevents USDC -> USDC swap links via buildJupiterSwapUrl and on rendered Hero CTA', async () => {
