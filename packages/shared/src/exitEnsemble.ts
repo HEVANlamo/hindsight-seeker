@@ -1362,6 +1362,28 @@ export function formatTraderActionLabel(action: EnsembleAction): string {
   }
 }
 
+export type SafetyCapVerdict = 'Sell now' | 'Sell some';
+
+/** True when a hard safety cap is driven by a critical contract risk (vs. insider/unlocked-LP caps). */
+export function isCriticalSafetyCap(input: {
+  rugCritical?: boolean | null;
+  safetyCapReason?: string | null;
+}): boolean {
+  return Boolean(input.rugCritical) || /critical contract risk/i.test(input.safetyCapReason ?? '');
+}
+
+/**
+ * Single verdict contract for hard safety caps: critical => Sell now, non-critical cap => Sell some.
+ * Returns null when no cap applies (the verdict then comes from the model action).
+ */
+export function safetyCapVerdict(input: {
+  safetyCapApplied: boolean;
+  critical: boolean;
+}): SafetyCapVerdict | null {
+  if (!input.safetyCapApplied) return null;
+  return input.critical ? 'Sell now' : 'Sell some';
+}
+
 function buildPlainSummary(params: {
   action: EnsembleAction;
   dropProb24hPct: number;
@@ -1796,21 +1818,20 @@ export function positionPlan(
   const tp1Str = formatUsdPrice(tp1Usd);
   const tp2Str = formatUsdPrice(tp2Usd);
   const slStr = formatUsdPrice(slUsd);
-  const rrTag = riskRewardRatio !== null ? ` (${riskRewardRatio.toFixed(1)}:1 R:R)` : '';
 
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
     plainSummary = `Safety cap: sell ${suggestedSellPct}% or stop at ${slStr}`;
   } else if (recommendation === 'TAKE_PROFIT') {
-    plainSummary = `${pnlTag} · Take ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}${rrTag}`;
+    plainSummary = `${pnlTag} · Take ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}`;
   } else if (recommendation === 'SCALE_OUT') {
-    plainSummary = `${pnlTag} · Trim ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}${rrTag}`;
+    plainSummary = `${pnlTag} · Trim ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}`;
   } else if (recommendation === 'STOP_LOSS_RISK') {
-    plainSummary = `${pnlTag} · Cut ${suggestedSellPct}% or stop at ${slStr}${rrTag}`;
+    plainSummary = `${pnlTag} · Cut ${suggestedSellPct}% or stop at ${slStr}`;
   } else if (recommendation === 'HOLD') {
-    plainSummary = `${pnlTag} · Hold · Target ${tp1Str} / ${tp2Str} · Stop ${slStr}${rrTag}`;
+    plainSummary = `${pnlTag} · Hold · Target ${tp1Str} / ${tp2Str} · Stop ${slStr}`;
   } else {
-    plainSummary = `${pnlTag} · Wait · Target ${tp1Str} · Stop ${slStr}${rrTag}`;
+    plainSummary = `${pnlTag} · Wait · Target ${tp1Str} · Stop ${slStr}`;
   }
 
   return {

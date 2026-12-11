@@ -216,21 +216,18 @@ export function WatchScreen({
   const [remoteSearchItems, setRemoteSearchItems] = useState<TokenSearchItem[]>([])
   const [remoteSearchBusy, setRemoteSearchBusy] = useState(false)
   const [qrScannerOpen, setQrScannerOpen] = useState(false)
-  const [formMint, setFormMint] = useState<string>(SAMPLE_MINTS.JUP)
-  const [formSymbol, setFormSymbol] = useState<string>('JUP')
+  const [formMint, setFormMint] = useState<string>(SAMPLE_MINTS.SOL)
+  const [formSymbol, setFormSymbol] = useState<string>('SOL')
   const [formMetric, setFormMetric] = useState<WatchAlertMetric>('price_usd')
   const [formCondition, setFormCondition] = useState<AlertCondition>('above')
   const [formThreshold, setFormThreshold] = useState<string>('')
   const [createBusy, setCreateBusy] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
 
-  const [starterBusy, setStarterBusy] = useState<'tp' | 'dip' | null>(null)
-  const [starterNotice, setStarterNotice] = useState<string | null>(null)
-
   const [guardSheetOpen, setGuardSheetOpen] = useState(false)
   const [guardTarget, setGuardTarget] = useState<{ mint: string; symbol: string }>({
-    mint: SAMPLE_MINTS.JUP,
-    symbol: 'JUP',
+    mint: SAMPLE_MINTS.SOL,
+    symbol: 'SOL',
   })
 
   const prefillKey = prefillAlert
@@ -350,7 +347,7 @@ export function WatchScreen({
 
   useEffect(() => {
     let cancelled = false
-    const mintsToHydrate = new Set<string>([SAMPLE_MINTS.JUP])
+    const mintsToHydrate = new Set<string>([SAMPLE_MINTS.SOL])
     for (const rule of rules) {
       mintsToHydrate.add(rule.mint)
     }
@@ -521,61 +518,6 @@ export function WatchScreen({
     }
   }, [coinSearchQuery, createSheetOpen])
 
-  const createStarterAlarm = async (kind: 'tp' | 'dip') => {
-    if (starterBusy) return
-    setStarterBusy(kind)
-    setStarterNotice(null)
-    try {
-      let jupPrice: number | null = priceByMint[SAMPLE_MINTS.JUP] ?? null
-      if (!jupPrice) {
-        jupPrice = await hydrateMintPrice(SAMPLE_MINTS.JUP)
-      }
-      if (!jupPrice || jupPrice <= 0) {
-        setStarterNotice('Live $JUP price unavailable — use New Alert below.')
-        return
-      }
-      const multiplier = kind === 'tp' ? 1.1 : 0.92
-      const condition: AlertCondition = kind === 'tp' ? 'above' : 'below'
-      const threshold = Number((jupPrice * multiplier).toPrecision(5))
-
-      const identity = await resolveAlertIdentity()
-      const expoPushToken = identity.alertToken
-        ? await getAndRegisterExpoPushToken(identity.ownerId, {
-            alertToken: identity.alertToken,
-          }).catch(() => null)
-        : await getAndRegisterExpoPushToken(identity.ownerId).catch(() => null)
-      const payload = {
-        walletAddress: identity.ownerId,
-        mint: SAMPLE_MINTS.JUP,
-        symbol: 'JUP',
-        metric: 'price_usd' as const,
-        condition,
-        threshold,
-        ...(expoPushToken ? { expoPushToken } : {}),
-      }
-      const created = identity.alertToken
-        ? await apiClient.createAlert(payload, { alertToken: identity.alertToken })
-        : await apiClient.createAlert(payload)
-      loadSeqRef.current += 1
-      setAlertsList(created.list)
-      onAlertsCountChange?.(created.list.rules.length)
-      const nextPriceMap = { ...priceByMintRef.current, [SAMPLE_MINTS.JUP]: jupPrice }
-      await syncAlarmsToWidget(created.list.rules, nextPriceMap)
-      setStarterNotice(
-        `${kind === 'tp' ? 'Target' : 'Floor'} alert set for $JUP at ${formatUsd(threshold)}.`,
-      )
-      void triggerSuccessHaptic()
-    } catch (err) {
-      if (isApiError(err) && err.kind === 'ALERT_LIMIT_REACHED') {
-        setStarterNotice('Free limit reached (3 alerts)')
-      } else {
-        setStarterNotice(err instanceof Error ? err.message : 'Unable to create alert.')
-      }
-    } finally {
-      setStarterBusy(null)
-    }
-  }
-
   const handleCreateAlert = async () => {
     const extracted = extractSolanaMintFromInput(formMint) ?? formMint.trim()
     const threshold = Number(formThreshold.trim())
@@ -658,16 +600,16 @@ export function WatchScreen({
   }
 
   const handleOpenCustomSheet = () => {
-    const jupPrice = priceByMint[SAMPLE_MINTS.JUP]
+    const solPrice = priceByMint[SAMPLE_MINTS.SOL]
     setCoinSearchQuery('')
     setRemoteSearchItems([])
     setRemoteSearchBusy(false)
     setShowMintInput(false)
-    setFormMint(SAMPLE_MINTS.JUP)
-    setFormSymbol('JUP')
+    setFormMint(SAMPLE_MINTS.SOL)
+    setFormSymbol('SOL')
     setFormMetric('price_usd')
     setFormCondition('above')
-    setFormThreshold(jupPrice ? String(Number((jupPrice * 1.1).toFixed(4))) : '')
+    setFormThreshold(solPrice ? String(Number((solPrice * 1.1).toFixed(4))) : '')
     setFormError(null)
     setCreateSheetOpen(true)
   }
@@ -790,7 +732,6 @@ export function WatchScreen({
     return Array.from(byMint.values()).slice(0, 16)
   }, [coinSearchQuery, priceByMint, remoteSearchItems])
 
-  const jupLivePrice = priceByMint[SAMPLE_MINTS.JUP] ?? null
   const atFreeLimit =
     alertsList?.maxRules !== null &&
     alertsList?.maxRules !== undefined &&
@@ -884,12 +825,6 @@ export function WatchScreen({
               </View>
             ) : null}
 
-            {starterNotice ? (
-              <Text selectable testID="watch-starter-notice" style={styles.noticeText}>
-                {starterNotice}
-              </Text>
-            ) : null}
-
             {alertsLoading ? (
               <View style={styles.loadingBox}>
                 <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
@@ -905,50 +840,6 @@ export function WatchScreen({
                 <Text style={styles.emptyTitle}>No Active Alerts</Text>
 
                 <View style={styles.starterStack}>
-                  <SpringPressable
-                    testID="watch-starter-tp-btn"
-                    haptic
-                    disabled={starterBusy !== null}
-                    onPress={() => void createStarterAlarm('tp')}
-                    style={[
-                      styles.starterTpBtn,
-                      starterBusy !== null ? styles.disabled : undefined,
-                    ]}
-                  >
-                    {starterBusy === 'tp' ? (
-                      <ActivityIndicator size="small" color="#FFFFFF" />
-                    ) : (
-                      <Ionicons name="trending-up" size={16} color="#FFFFFF" />
-                    )}
-                    <Text style={styles.starterPrimaryText}>
-                      {jupLivePrice
-                        ? `Target +10% · $JUP (${formatUsd(jupLivePrice * 1.1)})`
-                        : 'Target +10% · $JUP'}
-                    </Text>
-                  </SpringPressable>
-
-                  <SpringPressable
-                    testID="watch-starter-dip-btn"
-                    haptic
-                    disabled={starterBusy !== null}
-                    onPress={() => void createStarterAlarm('dip')}
-                    style={[
-                      styles.starterDipBtn,
-                      starterBusy !== null ? styles.disabled : undefined,
-                    ]}
-                  >
-                    {starterBusy === 'dip' ? (
-                      <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                    ) : (
-                      <Ionicons name="trending-down" size={16} color={SUNLIT_COLORS.accent} />
-                    )}
-                    <Text style={styles.starterDipText}>
-                      {jupLivePrice
-                        ? `Stop -8% · $JUP (${formatUsd(jupLivePrice * 0.92)})`
-                        : 'Stop -8% · $JUP'}
-                    </Text>
-                  </SpringPressable>
-
                   <GlassPill
                     testID="watch-open-create-btn"
                     frosted
@@ -1299,7 +1190,7 @@ export function WatchScreen({
                   testID="watch-alert-symbol-input"
                   value={formSymbol}
                   onChangeText={setFormSymbol}
-                  placeholder="JUP"
+                  placeholder="SOL"
                   placeholderTextColor={SUNLIT_COLORS.textMuted}
                   style={styles.textInput}
                 />
@@ -1591,40 +1482,6 @@ const styles = StyleSheet.create({
     width: '100%',
     gap: 8,
     paddingTop: 6,
-  },
-  starterTpBtn: {
-    minHeight: 46,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.safe,
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  starterPrimaryText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    ...TABULAR_NUMS_STYLE,
-  },
-  starterDipBtn: {
-    minHeight: 46,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    borderWidth: 1,
-    borderColor: 'rgba(0, 122, 255, 0.34)',
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  starterDipText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: SUNLIT_COLORS.accent,
-    ...TABULAR_NUMS_STYLE,
   },
   customTargetBtn: {
     alignSelf: 'center',

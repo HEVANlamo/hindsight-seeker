@@ -605,8 +605,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
       rule: {
         id: 'rule-1',
         walletAddress: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
-        mint: SAMPLE_MINTS.JUP,
-        symbol: 'JUP',
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
         metric: 'price_usd',
         condition: 'above',
         threshold: 1.375,
@@ -621,8 +621,8 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
           {
             id: 'rule-1',
             walletAddress: '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
-            mint: SAMPLE_MINTS.JUP,
-            symbol: 'JUP',
+            mint: SAMPLE_MINTS.SOL,
+            symbol: 'SOL',
             metric: 'price_usd',
             condition: 'above',
             threshold: 1.375,
@@ -639,25 +639,28 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(screen.getByTestId('watch-empty-bell-svg')).toBeTruthy()
     expect(screen.queryByTestId('watch-compass-sculpture')).toBeNull()
     expect(screen.getByText('Alerts')).toBeTruthy()
-    expect(screen.getByTestId('watch-starter-tp-btn')).toBeTruthy()
-    expect(screen.getByTestId('watch-starter-dip-btn')).toBeTruthy()
+    // $JUP starter buttons deleted
+    expect(screen.queryByTestId('watch-starter-tp-btn')).toBeNull()
+    expect(screen.queryByTestId('watch-starter-dip-btn')).toBeNull()
     expect(screen.getByTestId('watch-open-create-btn')).toBeTruthy()
     expect(screen.queryByTestId('watch-verify-sgt-btn')).toBeNull()
     expect(screen.queryByTestId('watch-cluster-control')).toBeNull()
 
-    // 1-tap + Take Profit (+10% on $JUP) registers push token, creates an 'above' alarm and renders AlarmProgressRail
+    // Create Alert defaults to SOL, registers push token, creates an 'above' alarm and renders AlarmProgressRail
     await waitFor(() => {
-      expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
+      expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
     })
-    await fireEvent.press(screen.getByTestId('watch-starter-tp-btn'))
+    await fireEvent.press(screen.getByTestId('watch-open-create-btn'))
+    expect(await screen.findByTestId('watch-create-alert-sheet')).toBeTruthy()
+    await fireEvent.press(screen.getByTestId('watch-submit-alert-btn'))
     await waitFor(() => {
       expect(mocks.getAndRegisterExpoPushToken).toHaveBeenCalledWith(
         '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou',
       )
       expect(mocks.createAlert).toHaveBeenCalledWith(
         expect.objectContaining({
-          mint: SAMPLE_MINTS.JUP,
-          symbol: 'JUP',
+          mint: SAMPLE_MINTS.SOL,
+          symbol: 'SOL',
           metric: 'price_usd',
           condition: 'above',
           threshold: 1.375,

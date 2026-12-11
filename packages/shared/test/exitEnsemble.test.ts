@@ -336,7 +336,7 @@ describe('exitEnsemble pure TS engine', () => {
     );
     expect(p2x.plainSummary).toContain('+100%');
     expect(p2x.plainSummary).toContain('Take 50%');
-    expect(p2x.plainSummary).toContain('R:R)');
+    expect(p2x.plainSummary).not.toContain('R:R');
     expect(p2x.plainSummary).not.toMatch(
       /\b(1-Tap|Neural Ensemble|Causal Proof|drawdown|Brier|AUC|isotonic|CNN|LightGBM|logit)\b/i,
     );
@@ -642,7 +642,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(bear3.modelBreakdown?.agreementLabel).toBe('3/3 bearish');
     expect(bear3.plainSummary).toMatch(/^\d+(\.\d+)?% 24h 5%\+ dip chance\. Sell now or watch safety floor \$/);
     expect(positionPlan(bear3, 2.0, 2.5).plainSummary).toMatch(
-      /^-20% · Cut 100% or stop at \$.*\(\d+\.\d+:1 R:R\)$/,
+      /^-20% · Cut 100% or stop at \$.*$/,
     );
 
     const bear2TakeProfit = runEnsembleExitForecast({
@@ -663,7 +663,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(bear2TakeProfit.modelBreakdown?.agreementLabel).toBe('2/3 bearish');
     expect(bear2TakeProfit.plainSummary).toMatch(/^\d+(\.\d+)?% 24h 5%\+ dip chance\. Take profit near \$/);
     expect(positionPlan(bear2TakeProfit, 2.0, 2.0).plainSummary).toMatch(
-      /^Even · Take 40% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+      /^Even · Take 40% near \$.* · Stop \$.*$/,
     );
 
     const bear1ScaleOut = runEnsembleExitForecast({
@@ -686,7 +686,7 @@ describe('exitEnsemble pure TS engine', () => {
       /^Higher chance of a 5%\+ dip — consider selling some\. Sell target \$.* · Safety floor \$/,
     );
     expect(positionPlan(bear1ScaleOut, 2.0, 2.0).plainSummary).toMatch(
-      /^Even · Trim 30% near \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+      /^Even · Trim 30% near \$.* · Stop \$.*$/,
     );
 
     const bull3 = runEnsembleExitForecast({
@@ -707,7 +707,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(bull3.modelBreakdown?.agreementLabel).toBe('3/3 bullish');
     expect(bull3.plainSummary).toMatch(/^65% 24h 5%\+ rise vs 25% dip chance\. Hold toward \$/);
     expect(positionPlan(bull3, 2.0, 2.0).plainSummary).toMatch(
-      /^Even · Hold · Target \$.* \/ \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+      /^Even · Hold · Target \$.* \/ \$.* · Stop \$.*$/,
     );
 
     const bull2 = runEnsembleExitForecast({
@@ -760,7 +760,7 @@ describe('exitEnsemble pure TS engine', () => {
     expect(lowConv.modelBreakdown?.agreementLabel).toBe('Low conviction');
     expect(lowConv.plainSummary).toMatch(/^No clear edge yet\. Sell target \$/);
     expect(positionPlan(lowConv, 2.0, 2.0).plainSummary).toMatch(
-      /^Even · Wait · Target \$.* · Stop \$.*\(\d+\.\d+:1 R:R\)$/,
+      /^Even · Wait · Target \$.* · Stop \$.*$/,
     );
 
     const splitSignal = runEnsembleExitForecast({

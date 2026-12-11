@@ -17,7 +17,7 @@ import {
   type PredictionLedgerEntry,
   type TrackRecordResponse,
 } from '../lib/exitSignal';
-import { COINGECKO_API_URL, formatUpdatedTime, formatUsd } from '../lib/tokens';
+import { formatUpdatedTime, formatUsd } from '../lib/tokens';
 
 export interface LiveTrackRecordSectionProps {
   onSelectMint?: (mint: string) => void;
@@ -163,15 +163,14 @@ function AccuracyStatBlock({
           ? '--'
           : showHeadlinePct
             ? `${resolvedRate.toFixed(1)}%`
-            : `Building sample (${count} graded)`}
+            : 'Not enough calls yet'}
       </div>
       {hasCount && (
-        <div className="tabular-nums text-[11px] font-medium text-[#64748B]">
-          {showHeadlinePct
-            ? `${safeHits}/${count} right (N=${count})`
-            : count > 0
-              ? `${safeHits}/${count} right · % unlocks at ${MIN_SAMPLE_FOR_HEADLINE_PCT}`
-              : `% unlocks at ${MIN_SAMPLE_FOR_HEADLINE_PCT} graded`}
+        <div
+          data-testid={`${testId}-n`}
+          className="tabular-nums text-[11px] font-medium text-[#64748B]"
+        >
+          {`${safeHits}/${count} right`}
         </div>
       )}
     </div>
@@ -357,7 +356,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
           </div>
         </div>
 
-        {/* Filter Pills + CoinGecko Attribution */}
+        {/* Filter Pills */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
           <div
             className="flex flex-wrap items-center gap-2"
@@ -388,15 +387,6 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
               );
             })}
           </div>
-
-          <a
-            href={COINGECKO_API_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-semibold text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 hover:text-[#007AFF]"
-          >
-            Data powered by CoinGecko
-          </a>
         </div>
 
         {loading && !data && (

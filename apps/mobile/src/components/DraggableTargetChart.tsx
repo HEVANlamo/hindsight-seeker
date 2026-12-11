@@ -46,7 +46,6 @@ export interface DraggableTargetChartProps {
   candles: readonly OhlcvCandle[]
   currentPriceUsd: number | null
   targetPriceUsd: number | null
-  exit1kSlippagePct: number | null
   onTargetPriceChange: (priceUsd: number) => void
   tp1Usd?: number | null
   tp2Usd?: number | null
@@ -121,7 +120,6 @@ export function DraggableTargetChart({
   candles,
   currentPriceUsd,
   targetPriceUsd,
-  exit1kSlippagePct,
   onTargetPriceChange,
   tp1Usd = null,
   tp2Usd = null,
@@ -516,19 +514,10 @@ export function DraggableTargetChart({
   }
 
   const isAboveOrEqual = effectiveTarget >= spotPrice
-  const deltaPct = ((effectiveTarget - spotPrice) / spotPrice) * 100
-  const hasSlip = exit1kSlippagePct !== null && Number.isFinite(exit1kSlippagePct)
-  const clampedSlip = hasSlip ? Math.max(0, exit1kSlippagePct) : null
-  const keepEst =
-    clampedSlip !== null ? (effectiveTarget / spotPrice) * 1000 * (1 - clampedSlip / 100) : null
 
   const readoutText = isAboveOrEqual
-    ? keepEst !== null
-      ? `Sell target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
-      : `Sell target ${formatUsd(effectiveTarget)} (+${deltaPct.toFixed(1)}%)`
-    : keepEst !== null
-      ? `Safety floor ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%) · Est. ${formatUsd(keepEst)} / $1k`
-      : `Safety floor ${formatUsd(effectiveTarget)} (${deltaPct.toFixed(1)}%)`
+    ? `Sell target ${formatUsd(effectiveTarget)}`
+    : `Safety floor ${formatUsd(effectiveTarget)}`
 
   const tpZoneLabelText =
     validTp1 !== null &&
@@ -773,18 +762,6 @@ export function DraggableTargetChart({
             pointerEvents="none"
             style={[styles.railOverlay, railAnimatedStyle]}
           >
-            <View
-              testID="draggable-target-rail-badge"
-              style={[
-                styles.railBadge,
-                { borderColor: isAboveOrEqual ? 'rgba(22, 163, 74, 0.36)' : 'rgba(14, 165, 233, 0.36)' },
-              ]}
-            >
-              <Text style={[styles.railBadgeText, { color: railTextColor }]} numberOfLines={1}>
-                {isAboveOrEqual ? `Sell target +${deltaPct.toFixed(1)}%` : `Safety floor ${deltaPct.toFixed(1)}%`}
-              </Text>
-            </View>
-
             <View style={[styles.railLine, { backgroundColor: railColor }]} />
 
             <View

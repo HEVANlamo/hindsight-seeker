@@ -507,9 +507,16 @@ function round2(n: number): number {
 export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 export const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
+export const NATIVE_SOL_SYSTEM_MINT = '11111111111111111111111111111111';
+
+/** Native SOL is reported under the system-program address; every route/link uses the SOL mint. */
+function toSolMint(mint: string): string {
+  return mint === NATIVE_SOL_SYSTEM_MINT ? SOL_MINT : mint;
+}
+
 export function buildJupiterSwapUrl(inputMint: string): string {
   const raw = typeof inputMint === 'string' ? inputMint.trim() : '';
-  const resolved = extractSolanaMintFromInput(raw) ?? raw;
+  const resolved = toSolMint(extractSolanaMintFromInput(raw) ?? raw);
   const outputMint = resolved === USDC_MINT ? SOL_MINT : USDC_MINT;
   return `https://jup.ag/swap/${encodeURIComponent(resolved)}-${outputMint}`;
 }
@@ -535,14 +542,12 @@ export function formatPlainVerdictLabel(action: EnsembleAction): string {
     case 'STOP_LOSS_RISK':
       return 'Sell now';
     case 'TAKE_PROFIT':
-      return 'Take profit';
     case 'SCALE_OUT':
       return 'Sell some';
     case 'HOLD':
-      return 'Hold';
     case 'WAIT_NO_EDGE':
     default:
-      return 'Wait';
+      return 'Hold';
   }
 }
 
@@ -857,7 +862,7 @@ const SKR_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.skr$/i;
 
 export function buildShareMintUrl(mint: string, origin?: string): string {
   const raw = typeof mint === 'string' ? mint.trim() : '';
-  const resolved = extractSolanaMintFromInput(raw) ?? raw;
+  const resolved = toSolMint(extractSolanaMintFromInput(raw) ?? raw);
   const resolvedOrigin = origin?.trim().replace(/\/+$/, '') || resolveShareOrigin();
   return `${resolvedOrigin}/?mint=${encodeURIComponent(resolved)}`;
 }
@@ -887,6 +892,8 @@ export interface PortfolioTriageHolding {
   valueUsd: number | null;
   estimatedNetExitUsd: number | null;
   exitSlippagePct: number | null;
+  /** Display-only exit cost: max(measured gap, Jupiter impact); null => "Can't check right now". */
+  exitCostPct?: number | null;
   estimatedSlippagePct?: number | null;
   urgency: TriageUrgency;
   urgencyScore: number;
@@ -923,15 +930,14 @@ export interface WalletTriageResponse {
 
 export function formatTriageUrgencyLabel(
   urgency: TriageUrgency,
-  action?: EnsembleAction | null,
+  _action?: EnsembleAction | null,
 ): string {
   switch (urgency) {
     case 'EXIT_NOW':
       return 'Sell now';
     case 'TRIM_PROFIT':
-      return action === 'TAKE_PROFIT' ? 'Take profit' : 'Sell some';
+      return 'Sell some';
     case 'WATCH_RISK':
-      return 'Wait';
     case 'HOLD':
     default:
       return 'Hold';
@@ -1491,14 +1497,14 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
       nowPct = 100;
       t1Pct = 0;
       t2Pct = 0;
-      nowRationale = `Contract warning (${forecast.safetyCapReason ?? 'critical risk'}): exit full position now.`;
-      t1Rationale = 'No upside hold recommended while contract warning is active.';
-      t2Rationale = 'No remaining position recommended under critical contract or liquidity risk.';
+      nowRationale = `Safety warning (${forecast.safetyCapReason ?? 'critical risk'}): exit full position now.`;
+      t1Rationale = 'No upside hold recommended while safety warning is active.';
+      t2Rationale = 'No remaining position recommended under critical safety or liquidity risk.';
     } else {
       nowPct = 75;
       t1Pct = 15;
       t2Pct = 0;
-      nowRationale = `Contract warning (${forecast.safetyCapReason ?? 'elevated risk'}): cash out 75% immediately.`;
+      nowRationale = `Safety warning (${forecast.safetyCapReason ?? 'elevated risk'}): cash out 75% immediately.`;
       t1Rationale = 'Sell remaining 15% on any bounce into Target 1.';
       t2Rationale = 'Keep exposure capped; avoid holding a large remaining position.';
     }
@@ -1603,7 +1609,7 @@ export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
   const tp1Str = formatUsd(tp1Usd);
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `Contract warning: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, safety floor ${stopStr}.`;
+    plainSummary = `Safety warning: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, safety floor ${stopStr}.`;
   } else if (initialsRecoverySellPct !== null) {
     plainSummary = `Get your starting cash back: sell ${nowPct}% now (${initialsRecoverySellPct.toFixed(0)}% net of exit cost), ${t1Pct}% at ${tp1Str}, keep ${moonbagPct.toFixed(0)}% remaining position · Safety floor ${stopStr}.`;
   } else if (nowPct > 0) {

@@ -588,7 +588,7 @@ describe('walletAdapter', () => {
     await waitFor(() => {
       expect(seekerMocks.configure).toHaveBeenCalledWith({
         chain: 'solana:devnet',
-        identity: { name: 'Hindsight', uri: 'https://tapcheck.app' },
+        identity: { name: 'Hindsight', uri: 'https://hindsight.tapcheck-proxy.workers.dev' },
       })
     })
     expect(result.current.cluster.chainId).toBe('solana:devnet')
@@ -611,7 +611,7 @@ describe('walletAdapter', () => {
       expect(result.current.wallet.chainId).toBe('solana:mainnet')
       expect(seekerMocks.configure).toHaveBeenCalledWith({
         chain: 'solana:mainnet',
-        identity: { name: 'Hindsight', uri: 'https://tapcheck.app' },
+        identity: { name: 'Hindsight', uri: 'https://hindsight.tapcheck-proxy.workers.dev' },
       })
     })
 

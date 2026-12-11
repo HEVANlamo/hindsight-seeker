@@ -3,6 +3,7 @@ import { Ionicons } from '@expo/vector-icons'
 import Clipboard from '@react-native-clipboard/clipboard'
 import { type Address, createSolanaRpc } from '@solana/kit'
 import {
+  formatDisplayProbability,
   formatTicker,
   isValidSolanaAddress,
   SAMPLE_MINTS,
@@ -79,23 +80,20 @@ function formatHeroHoldingVerdict(item: TriageHolding): string {
     case 'STOP_LOSS_RISK':
       return 'Sell now'
     case 'TAKE_PROFIT':
-      return 'Take profit'
     case 'SCALE_OUT':
       return 'Sell some'
     case 'HOLD':
-      return 'Hold'
     case 'WAIT_NO_EDGE':
-      return 'Wait'
+      return 'Hold'
     default:
       break
   }
 
   const normalized = item.actionLabel.trim().toLowerCase()
   if (normalized.includes('exit risk') || normalized === 'sell now') return 'Sell now'
-  if (normalized.includes('take profit')) return 'Take profit'
+  if (normalized.includes('take profit')) return 'Sell some'
   if (normalized.includes('trim') || normalized === 'sell some') return 'Sell some'
-  if (normalized === 'hold') return 'Hold'
-  if (normalized === 'wait') return 'Wait'
+  if (normalized === 'hold' || normalized === 'wait') return 'Hold'
 
   switch (item.urgency) {
     case 'EXIT_NOW':
@@ -103,7 +101,6 @@ function formatHeroHoldingVerdict(item: TriageHolding): string {
     case 'TRIM_PROFIT':
       return 'Sell some'
     case 'WATCH_RISK':
-      return 'Sell some'
     case 'HOLD':
     default:
       return 'Hold'
@@ -780,8 +777,8 @@ export function WalletSeekerSheet({
                     const riskColor = getRiskTextColor(item.dropProb24hPct)
                     const riskLabel =
                       item.dropProb24hPct !== null && Number.isFinite(item.dropProb24hPct)
-                        ? `${Math.round(item.dropProb24hPct)}% 24h`
-                        : '-- 24h'
+                        ? `${formatDisplayProbability(item.dropProb24hPct)} dip chance (24h)`
+                        : '-- dip chance (24h)'
                     const isUnroutable =
                       item.exitSlippagePct === null &&
                       (item.estimatedNetExitUsd === null ||

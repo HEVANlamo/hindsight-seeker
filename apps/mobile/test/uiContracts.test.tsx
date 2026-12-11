@@ -1754,7 +1754,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         priceImpactPct: 1.5,
         coingeckoPriceUsd: 1.2,
         jupiterImpliedPriceUsd: 1.222,
-        quote: {},
+        quote: { outAmount: '1222000', otherAmountThreshold: '1190000' },
         reasons: ['Deviation 185 bps is moderate'],
         checkedAt: '2026-12-06T09:00:00.000Z',
       }
@@ -2184,7 +2184,8 @@ describe('Gate 4 UI & Contract Tests', () => {
       const sampleSol = buildSampleAudit(SAMPLE_MINTS.SOL, 'SOL', 'Wrapped SOL')
 
       const errorCard = await wrapSafe(<ErrorStateCard kind="offline" />)
-      expect(errorCard.getByText(/Unable to reach Hindsight live data services/)).toBeTruthy()
+      expect(errorCard.getByText('Network temporarily unavailable')).toBeTruthy()
+      expect(JSON.stringify(errorCard.toJSON())).not.toMatch(/TapCheck|Risk X-Ray|Wallet Shield/i)
 
       const receiptCard = await wrapSafe(<RiskReceiptCard audit={sampleJup} />)
       expect(receiptCard.getByText('HINDSIGHT SAFETY RECEIPT')).toBeTruthy()
@@ -2419,9 +2420,9 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(screen.queryByTestId('track-grade-24h-tr-1')).toBeNull()
       expect(screen.queryByTestId('track-grade-24h-pending-tr-2')).toBeNull()
 
-      expect(within(screen.getByTestId('track-action-tr-1')).getByText('Take profit')).toBeTruthy()
+      expect(within(screen.getByTestId('track-action-tr-1')).getByText('Sell some')).toBeTruthy()
       expect(screen.getByTestId('track-grade-tr-1')).toBeTruthy()
-      // 3/3 Agree and Lock Memo are hidden until Verify receipt drawer is expanded
+      // 3/3 Agree and Sign this call are hidden until Verify receipt drawer is expanded
       expect(screen.queryByTestId('track-agree-tr-1')).toBeNull()
       expect(screen.queryByTestId('track-lock-memo-tr-1')).toBeNull()
 
@@ -2433,6 +2434,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
       expect(screen.getByTestId('track-sha-tr-1')).toBeTruthy()
       expect(screen.getByTestId('track-lock-memo-tr-1')).toBeTruthy()
+      expect(within(screen.getByTestId('track-lock-memo-tr-1')).getByText('Sign this call')).toBeTruthy()
 
       await fireEvent.press(screen.getByTestId('track-lock-memo-tr-1'))
       await waitFor(() => {

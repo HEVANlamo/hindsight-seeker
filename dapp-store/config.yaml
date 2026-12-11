@@ -1,16 +1,16 @@
 publisher:
   name: Hindsight Contributors
   website: https://hindsight.tapcheck-proxy.workers.dev
-  email: support@tapcheck.app
-  support_email: support@tapcheck.app
+  email: "" # OPERATOR: set a monitored support address
+  support_email: "" # OPERATOR: set a monitored support address
 
 app:
   name: Hindsight
   address: "" # Populate with App NFT mint address from https://publish.solanamobile.com
   android_package: com.tapcheck.app
   urls:
-    license_url: https://github.com/HEVANlamo/hindsight-seeker/blob/main/apps/mobile/LICENSE
-    copyright_url: https://github.com/HEVANlamo/hindsight-seeker/blob/main/apps/mobile/LICENSE
+    license_url: https://www.apache.org/licenses/LICENSE-2.0
+    copyright_url: https://hindsight.tapcheck-proxy.workers.dev
     privacy_policy_url: ./PRIVACY.md
     website: https://hindsight.tapcheck-proxy.workers.dev
   media:

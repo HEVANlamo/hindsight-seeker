@@ -1357,3 +1357,257 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
     });
   });
 });
+
+describe('Step 1 money truth (display layer)', () => {
+  const NATIVE_SOL = '11111111111111111111111111111111';
+  const SOL_PRICE = 150;
+  const MONEY_WALLET = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+
+  beforeEach(() => {
+    clearMemoryCache();
+  });
+
+  async function runTriage(params: {
+    items: WalletShieldResponse['balances']['items'];
+    solBalance: number | null;
+    balancesAvailable?: boolean;
+    audits?: Map<string, TokenAuditResponse>;
+    auditedMints?: string[];
+    splHoldings?: Array<{ mint: string; amount: number; decimals: number }>;
+  }) {
+    const { getWalletTriage } = await import('../src/services/triage');
+    const audits =
+      params.audits ??
+      new Map<string, TokenAuditResponse>([
+        [SAMPLE_MINTS.SOL, buildStubAudit(SAMPLE_MINTS.SOL, 'SOL', { priceUsd: SOL_PRICE, action: 'HOLD' })],
+      ]);
+    return getWalletTriage(
+      MONEY_WALLET,
+      { TAPCHECK_KV: createMockKv() },
+      {
+        nowFn: () => 1_765_383_600_000,
+        getWalletShieldFn: async (addr) =>
+          buildShieldResponse(addr, params.items, params.balancesAvailable ?? true, params.solBalance),
+        getWalletSplHoldingsFn: async () => params.splHoldings ?? [],
+        getSolBalanceFn: async () => params.solBalance ?? 0,
+        fetchBatchSpotPricesFn: async () => new Map([[SAMPLE_MINTS.SOL, SOL_PRICE]]),
+        getTokenAuditFn: async (mint) => {
+          params.auditedMints?.push(mint);
+          const found = audits.get(mint);
+          if (!found) throw new Error(`Missing stub for ${mint}`);
+          return found;
+        },
+      },
+    );
+  }
+
+  it('(a) counts the same native SOL balance reported twice only once and routes it as SOL', async () => {
+    const auditedMints: string[] = [];
+    const body = await runTriage({
+      items: [
+        { mint: NATIVE_SOL, symbol: 'SOL', name: 'Solana', amount: 2, priceUsd: SOL_PRICE, valueUsd: 300 },
+      ],
+      solBalance: 2,
+      auditedMints,
+    });
+    expect(body.holdings).toHaveLength(1);
+    expect(body.holdings[0].mint).toBe(SAMPLE_MINTS.SOL);
+    expect(body.holdings[0].amount).toBe(2);
+    expect(body.holdings[0].valueUsd).toBe(300);
+    expect(body.holdings[0].exitSlippagePct).not.toBeNull();
+    expect(body.holdings[0].blinkUrl).toBe(`/api/actions/sell/${SAMPLE_MINTS.SOL}`);
+    expect(body.totalValueUsd).toBe(300);
+    expect(auditedMints).toEqual([SAMPLE_MINTS.SOL]);
+  });
+
+  it('(a) counts one balance once when the indexer labels it wrapped SOL and RPC reports it native', async () => {
+    const body = await runTriage({
+      items: [
+        { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana', amount: 2, priceUsd: SOL_PRICE, valueUsd: 300 },
+      ],
+      solBalance: 2,
+    });
+    expect(body.holdings).toHaveLength(1);
+    expect(body.holdings[0].amount).toBe(2);
+    expect(body.holdings[0].valueUsd).toBe(300);
+    expect(body.totalValueUsd).toBe(300);
+  });
+
+  it('(a) sums a distinct native SOL balance with a separate wrapped-SOL token balance', async () => {
+    const body = await runTriage({
+      items: [
+        { mint: NATIVE_SOL, symbol: 'SOL', name: 'Solana', amount: 1.5, priceUsd: SOL_PRICE, valueUsd: 225 },
+        { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Wrapped SOL', amount: 0.5, priceUsd: SOL_PRICE, valueUsd: 75 },
+      ],
+      solBalance: 1.5,
+    });
+    expect(body.holdings).toHaveLength(1);
+    expect(body.holdings[0].mint).toBe(SAMPLE_MINTS.SOL);
+    expect(body.holdings[0].amount).toBe(2);
+    expect(body.holdings[0].valueUsd).toBe(300);
+    expect(body.totalValueUsd).toBe(300);
+  });
+
+  it('(a) adds RPC native SOL on top of a wrapped-SOL token row instead of dropping it', async () => {
+    const body = await runTriage({
+      items: [
+        { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Wrapped SOL', amount: 0.5, priceUsd: SOL_PRICE, valueUsd: 75 },
+      ],
+      solBalance: 1.5,
+    });
+    expect(body.holdings).toHaveLength(1);
+    expect(body.holdings[0].amount).toBe(2);
+    expect(body.holdings[0].valueUsd).toBe(300);
+  });
+
+  it('(a) RPC fallback path also merges native SOL with a wrapped-SOL token account', async () => {
+    const body = await runTriage({
+      items: null,
+      balancesAvailable: false,
+      solBalance: 1.5,
+      splHoldings: [{ mint: SAMPLE_MINTS.SOL, amount: 0.5, decimals: 9 }],
+    });
+    expect(body.holdings).toHaveLength(1);
+    expect(body.holdings[0].mint).toBe(SAMPLE_MINTS.SOL);
+    expect(body.holdings[0].amount).toBe(2);
+    expect(body.holdings[0].valueUsd).toBe(300);
+  });
+
+  it('(b) exposes a display cost that is the max of measured gap and Jupiter impact, never negative', async () => {
+    const mkAudit = (gap: number, impact: number | null, available = true) => {
+      const audit = buildStubAudit(SAMPLE_MINTS.SOL, 'SOL', { priceUsd: SOL_PRICE, action: 'HOLD' });
+      audit.exitReality = {
+        ...audit.exitReality,
+        available,
+        exitSlippagePct: gap,
+        exit1kSlippagePct: gap,
+        priceImpactPct: impact,
+      };
+      return audit;
+    };
+    const items = [
+      { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana', amount: 2, priceUsd: SOL_PRICE, valueUsd: 300 },
+    ];
+    const run = (audit: TokenAuditResponse) =>
+      runTriage({ items, solBalance: 0, audits: new Map([[SAMPLE_MINTS.SOL, audit]]) });
+
+    clearMemoryCache();
+    expect((await run(mkAudit(0.4, 1.2))).holdings[0].exitCostPct).toBe(1.2);
+    clearMemoryCache();
+    expect((await run(mkAudit(3.1, 0.2))).holdings[0].exitCostPct).toBe(3.1);
+    clearMemoryCache();
+    expect((await run(mkAudit(-0.3, null))).holdings[0].exitCostPct).toBeNull();
+    clearMemoryCache();
+    expect((await run(mkAudit(-0.3, 0))).holdings[0].exitCostPct).toBe(0);
+    clearMemoryCache();
+    const noRoute = (await run(mkAudit(0, null, false))).holdings[0];
+    expect(noRoute.exitCostPct).toBeNull();
+    expect(noRoute.exitSlippagePct).toBeNull();
+  });
+
+  it('(b) display cost is display-only: urgency, liquidity cliff input and verdict are identical with or without it', async () => {
+    const audit = buildStubAudit(SAMPLE_MINTS.SOL, 'SOL', {
+      priceUsd: SOL_PRICE,
+      action: 'WAIT_NO_EDGE',
+      dropProb4hPct: 42,
+      dropProb24hPct: 48,
+      exit1kSlippagePct: 1.2,
+    });
+    audit.exitReality = { ...audit.exitReality, liquidityCliffRatio: 3.3, priceImpactPct: 9 };
+    const frozenBefore = JSON.stringify(audit.exitReality);
+    const body = await runTriage({
+      items: [
+        { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana', amount: 2, priceUsd: SOL_PRICE, valueUsd: 300 },
+      ],
+      solBalance: 0,
+      audits: new Map([[SAMPLE_MINTS.SOL, audit]]),
+    });
+    // Jupiter impact 9% is displayed, but the verdict is still driven by the unchanged 1.2% measured gap.
+    expect(body.holdings[0].exitCostPct).toBe(9);
+    expect(body.holdings[0].exitSlippagePct).toBe(1.2);
+    expect(body.holdings[0].urgency).toBe('WATCH_RISK');
+    expect(JSON.stringify(audit.exitReality)).toBe(frozenBefore);
+    expect(audit.exitReality.liquidityCliffRatio).toBe(3.3);
+  });
+
+  it('(d) critical cap => Sell now, non-critical cap => Sell some across exitEnsemble, triage.ts and portfolioTriage.ts', async () => {
+    const { runEnsembleExitForecast, rankPortfolioExitTriage, safetyCapVerdict, isCriticalSafetyCap } =
+      await import('@tapcheck/shared');
+    const candles = Array.from({ length: 100 }, (_, i) => {
+      const close = 2 * (1 + 0.003 * i);
+      return {
+        timestamp: 1733500800 + i * 3600,
+        open: close * 0.998,
+        high: close * 1.01,
+        low: close * 0.99,
+        close,
+        volume: 20_000,
+      };
+    });
+    const rug = (critical: boolean) => ({
+      available: true as const,
+      mint: SAMPLE_MINTS.JUP,
+      rugScore: critical ? 3000 : 900,
+      rugScoreNormalized: critical ? 0.9 : 0.2,
+      lpLockedPct: critical ? 50 : 0,
+      lpBurned: false,
+      mintAuthorityActive: critical,
+      freezeAuthorityActive: false,
+      insiderRiskFlag: !critical,
+      criticalRiskFlag: critical,
+      topRiskFlags: [critical ? 'Mint authority active' : 'Insider supply risk'],
+    });
+    const forecastFor = (critical: boolean) =>
+      runEnsembleExitForecast({
+        mint: SAMPLE_MINTS.JUP,
+        currentPriceUsd: candles[candles.length - 1].close,
+        candlesHourly: candles,
+        liquidityUsd: 40_000,
+        rugCheck: rug(critical),
+        evaluatedAt: '2026-12-10T16:00:00.000Z',
+      });
+
+    const ensembleVerdict = (f: ReturnType<typeof forecastFor>) =>
+      f.action === 'STOP_LOSS_RISK' ? 'Sell now' : 'Sell some';
+    const triageVerdict = (urgency: string) =>
+      urgency === 'EXIT_NOW' ? 'Sell now' : urgency === 'TRIM_PROFIT' ? 'Sell some' : urgency;
+
+    for (const critical of [true, false]) {
+      const forecast = forecastFor(critical);
+      expect(forecast.safetyCapApplied).toBe(true);
+      const expected = critical ? 'Sell now' : 'Sell some';
+      expect(safetyCapVerdict({ safetyCapApplied: true, critical: isCriticalSafetyCap({ rugCritical: critical, safetyCapReason: forecast.safetyCapReason }) })).toBe(expected);
+      // exitEnsemble.ts
+      if (!critical) expect(forecast.action).not.toBe('STOP_LOSS_RISK');
+      expect(ensembleVerdict(forecast)).toBe(expected);
+
+      // triage.ts
+      const audit = buildStubAudit(SAMPLE_MINTS.JUP, 'JUP', { priceUsd: 2, criticalRiskFlag: critical });
+      audit.ensembleForecast = forecast;
+      const triaged = await runTriage({
+        items: [{ mint: SAMPLE_MINTS.JUP, symbol: 'JUP', name: 'Jupiter', amount: 500, priceUsd: 2, valueUsd: 1000 }],
+        solBalance: 0,
+        audits: new Map([[SAMPLE_MINTS.JUP, audit]]),
+      });
+      expect(triageVerdict(triaged.holdings[0].urgency)).toBe(expected);
+      clearMemoryCache();
+
+      // portfolioTriage.ts
+      const ranked = rankPortfolioExitTriage(
+        [
+          {
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            balanceUi: 500,
+            valueUsd: 1000,
+            priceUsd: 2,
+            forecast,
+            rugCritical: critical,
+          },
+        ],
+        '2026-12-10T16:00:00.000Z',
+      );
+      expect(triageVerdict(ranked.items[0].triageBucket)).toBe(expected);
+    }
+  });
+});

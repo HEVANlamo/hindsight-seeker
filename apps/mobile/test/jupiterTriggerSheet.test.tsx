@@ -803,15 +803,14 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     expect(within(screen.getByTestId('trade-guard-severity-pill')).getByText('High price cost')).toBeTruthy()
 
     // Exact Minimum you receive from otherAmountThreshold (141250000 / 10^6 = $141.25 USDC)
-    expect(within(screen.getByTestId('confirm-row-you-sell')).getByText('You sell')).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-you-sell')).getByText(/100 JUP/)).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-min-receive')).getByText('Minimum you receive')).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-min-receive')).getByText('$141.25 USDC')).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-network-fee')).getByText('Network fee')).toBeTruthy()
-    expect(
-      within(screen.getByTestId('confirm-row-network-fee')).getByText('~$0.001 (~0.002 SOL if new account)'),
-    ).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-real-funds')).getByText('Real funds')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-give')).getByText('You give')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-give')).getByText('$150.00')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-get')).getByText('You get about')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-get')).getByText('$148.00')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-fee')).getByText('Fee')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-fee')).getByText('$0.001')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-worst')).getByText('Worst case')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-worst')).getByText('$141.25')).toBeTruthy()
 
     // Sanitized reason renders percentage with zero bps / MWA / Spread / Impact jargon
     expect(screen.getByText(/Deviation 1\.85% is moderate/)).toBeTruthy()
@@ -891,8 +890,8 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     expect(screen.getByTestId('trade-guard-net-proceeds').props.children).toBe(
       'You get: ~$999.00 (SOL)',
     )
-    expect(within(screen.getByTestId('confirm-row-you-sell')).getByText('1000 USDC (~$1,000)')).toBeTruthy()
-    expect(within(screen.getByTestId('confirm-row-min-receive')).getByText('6.5934 SOL (~$989.01)')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-give')).getByText('$1,000')).toBeTruthy()
+    expect(within(screen.getByTestId('sign-card-worst')).getByText('$989.01')).toBeTruthy()
     expect(within(screen.getByTestId('trade-guard-severity-pill')).getByText('Good price')).toBeTruthy()
   })
 
@@ -1078,7 +1077,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
       })
       expect(mocks.checkTradeGuard).toHaveBeenCalledTimes(2)
       expect(
-        within(offlineScreen.getByTestId('confirm-row-min-receive')).getByText('$295.00 USDC'),
+        within(offlineScreen.getByTestId('sign-card-worst')).getByText('$295.00'),
       ).toBeTruthy()
       // Fresh quote hides Get Quote / Refresh button
       expect(offlineScreen.queryByTestId('run-trade-guard-button')).toBeNull()
@@ -1089,7 +1088,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         await Promise.resolve()
       })
       expect(
-        within(offlineScreen.getByTestId('confirm-row-min-receive')).getByText('$295.00 USDC'),
+        within(offlineScreen.getByTestId('sign-card-worst')).getByText('$295.00'),
       ).toBeTruthy()
 
       // 3. >15s stale quote surfaces compact Refresh button and aborts before signing if refreshed quote worsens

@@ -11,9 +11,9 @@
 | --- | ---: | ---: | --- | ---: |
 | Train | 118,784 | 68.0% | 2026-09-02 07:00 UTC .. 2026-11-13 22:00 UTC | 24h |
 | Validation | 25,844 | 14.8% | 2026-11-14 22:00 UTC .. 2026-11-26 14:00 UTC | 24h |
-| Test (Untouched) | 25,783 | 14.8% | 2026-11-27 14:00 UTC .. 2026-12-09 06:00 UTC | — |
+| Test (used for model selection) | 25,783 | 14.8% | 2026-11-27 14:00 UTC .. 2026-12-09 06:00 UTC | — |
 
-## 2. Out-of-Sample ROC-AUC (Untouched Test Split)
+## 2. Out-of-Sample ROC-AUC (Test Split)
 
 | Target Horizon | Model A (1D-CNN + ResMLP) | Model B (LightGBM + XGBoost GBDT; XGB active on `drop4h`, `drop12h`, `drop24h`, `optSl24h`) | Model C (Analog k-NN) | Stacked Ensemble |
 | --- | ---: | ---: | ---: | ---: |
@@ -33,7 +33,7 @@
 - **Base `drop24h` prevalence on Test:** 31.34%
 - **High-Conviction 3/3 Agreement (`>= 0.50` across CNN, LightGBM+XGBoost, Analog):** 2,039 signals, **Precision = 65.96%**
 
-## 4. After-Slippage 24h Simulated PnL (Untouched Test Split)
+## 4. After-Slippage 24h Simulated PnL (Test Split)
 
 Slippage-aware ensemble risk-asymmetry exit rule `rsi14 + 0.50 * (p_drop24h - p_upside24h) - 2.0 * slip1kPct >= 0.71` (accelerates profit-taking when 3-model downside risk dominates and edge clears DEX exit friction; holds breakouts when upside dominates), selected strictly by drift-neutral cross-sectional alpha across 6 causal forward OOF+Val sub-blocks; exited states incur simulated 1k exit slippage (`slip1kPct`).
 
@@ -43,7 +43,7 @@ Slippage-aware ensemble risk-asymmetry exit rule `rsi14 + 0.50 * (p_drop24h - p_
 | RSI(14) >= 70 Exit | +0.1826% | 9.1718% | +0.0199 | -7.5334% | 15.57% | 3.27% |
 | **3-Model Exit Timing Ensemble** | **+0.2056%** | 9.1536% | **+0.0225** | **-7.5078%** | **15.41%** | 5.24% |
 
-## 5. Model Architecture & Multi-Head Folding Benchmark (Untouched Test Split)
+## 5. Model Architecture & Multi-Head Folding Benchmark (Test Split)
 
 Evaluated on the exact same 24h-purged split (`Train=118,784 / Val=25,844 / Test=25,783`), measuring discrimination (ROC-AUC across all 4 horizons), calibration (`drop24h` 10-bin ECE & Brier), after-slippage 24h PnL, compact serialized size (KB), and single-sample Python inference latency (ms; runtime pure-TypeScript inference executes in `< 15ms` verified by unit tests).
 

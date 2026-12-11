@@ -22,6 +22,12 @@
 }
 
 @layer base {
+  body {
+    padding-right: env(safe-area-inset-right);
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-left: env(safe-area-inset-left);
+  }
+
   html {
     scroll-behavior: smooth;
     font-family: var(--font-sans);
@@ -80,6 +86,7 @@
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border-bottom: 1px solid #E2E8F0;
+  padding-top: env(safe-area-inset-top);
 }
 
 .tabular-nums {

@@ -245,7 +245,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(tabs.map((tab) => tab.textContent)).toEqual(['SOL', 'JUP', 'BONK', 'WIF']);
 
     // ONE plain verdict pill
-    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Sell some');
     expect(screen.queryByTestId('exit-verdict-badge')).not.toBeInTheDocument();
     expect(screen.queryByTestId('safety-cap-banner')).not.toBeInTheDocument();
 
@@ -257,16 +257,16 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     const customAmountInput = within(amountSelector).getByTestId('hero-custom-amount-input');
     expect(customAmountInput).toBeInTheDocument();
 
-    // Clean 3-slot money readout with zero slip/bps/Jupiter jargon, explicit 5%+, and conditional net deltas
+    // Clean 3-slot money readout with zero slip/bps/Jupiter jargon, 5%-floored probabilities, and one dollar figure per target/floor line
     const metricsBar = screen.getByTestId('key-metrics-bar');
     expect(metricsBar).toHaveTextContent('Chance of 5%+ dip (24h)');
-    expect(metricsBar).toHaveTextContent('68.4%');
-    expect(metricsBar).toHaveTextContent('24.2% chance of 5%+ rise');
+    expect(metricsBar).toHaveTextContent('65%');
+    expect(metricsBar).toHaveTextContent('20% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
     expect(metricsBar).toHaveTextContent('$127.87');
     expect(metricsBar).toHaveTextContent('$111.30');
-    expect(screen.getByTestId('target-level-net-delta')).toHaveTextContent(/\(\+\$/);
-    expect(screen.getByTestId('stop-level-net-delta')).toHaveTextContent(/\(-\$/);
+    expect(screen.queryByTestId('target-level-net-delta')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('stop-level-net-delta')).not.toBeInTheDocument();
     expect(metricsBar).toHaveTextContent('Cash out $1,000');
     expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$994');
     expect(metricsBar.textContent ?? '').not.toMatch(/\bslip\b|\bbps\b|Jupiter|expected upside|expected downside/i);
@@ -286,9 +286,9 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(chartSvg).toHaveTextContent('Safety floor');
     expect(chartSvg.textContent ?? '').not.toMatch(/\bSpot\b|\bStop\b/);
 
-    // Primary Cash Out ↗ CTA without "Opens swap on jup.ag" clutter
+    // Primary Sell ↗ CTA without "Opens swap on jup.ag" clutter
     const cashOutCta = screen.getByTestId('cash-out-cta');
-    expect(cashOutCta).toHaveTextContent('Cash Out ↗');
+    expect(cashOutCta).toHaveTextContent('Sell ↗');
     expect(cashOutCta).toHaveAttribute(
       'href',
       `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`,
@@ -297,7 +297,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
 
     // Consumer Share link copies human-readable ?mint= URL
     const shareBtn = screen.getByTestId('copy-exit-blink-btn');
-    expect(shareBtn).toHaveTextContent('Share link');
+    expect(shareBtn).toHaveTextContent('Copy share link');
     fireEvent.click(shareBtn);
     await waitFor(() => {
       expect(shareBtn).toHaveTextContent('Copied link');
@@ -425,22 +425,32 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(within(tranches).getByTestId('ladder-tranche-target_1')).toHaveTextContent('Target 1');
     expect(within(tranches).getByTestId('ladder-tranche-target_2')).toHaveTextContent('Target 2');
 
-    // Typing $5,000 in inline custom amount shows honest Large Order Price Impact
+    // Typing $5,000 in inline custom amount shows honest Cost to sell a lot
     expect(screen.queryByTestId('clip-split-callout')).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId('hero-custom-amount-input'), { target: { value: '5000' } });
     const impactNotice = screen.getByTestId('clip-split-callout');
-    expect(impactNotice).toHaveTextContent('Large Order Price Impact');
+    expect(impactNotice).toHaveTextContent('Cost to sell a lot');
     expect(impactNotice).toHaveTextContent(/Large sale moves price ~5\.5% — expect ~\$4,725 cash\./);
     expect(impactNotice.textContent ?? '').not.toMatch(/Clip-Split Savings|Save ~/i);
 
-    // Market grid uses 50-bps frictionAdjustedHitRatePct (54%) and 5%+ analog label
-    expect(screen.getByTestId('market-tile-receive')).toHaveTextContent('$988.00 / $1k');
-    expect(screen.getByTestId('market-tile-safety')).toHaveTextContent('Top 10: 18.4%');
+    // Market grid uses selected $5,000 stake, Pass/Fail Safety check (no LP:), and 50-bps frictionAdjustedHitRatePct (54%)
+    expect(screen.getByTestId('market-tile-receive')).toHaveTextContent('$4,725 / $5,000');
+    const safetyTile = screen.getByTestId('market-tile-safety');
+    expect(safetyTile).toHaveTextContent('Top 10: 18.4%');
+    expect(safetyTile).toHaveTextContent('Pass');
+    expect(safetyTile.textContent ?? '').not.toMatch(/\bLP:/);
     expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('54% hit rate');
     expect(screen.getByTestId('market-tile-analogs')).not.toHaveTextContent('63% hit rate');
     expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('33/50 dropped 5%+ · 13/24 coin checks');
 
-    // Model jargon (1D-CNN, LightGBM, Analogs) quarantined out of Hero
+    // Model breakdown & Copy Solana Blink stay hidden until the Judge drawer is expanded
+    expect(screen.queryByTestId('model-breakdown')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('copy-solana-blink-btn')).not.toBeInTheDocument();
+
+    const judgeToggle = screen.getByTestId('judge-drawer-toggle');
+    fireEvent.click(judgeToggle);
+    expect(judgeToggle).toHaveAttribute('aria-expanded', 'true');
+
     const breakdown = screen.getByTestId('model-breakdown');
     expect(breakdown).toHaveTextContent('4h 5%+ Dip: 42.5%');
     expect(breakdown).toHaveTextContent('12h 5%+ Dip: 58.1%');
@@ -451,7 +461,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(breakdown).toHaveTextContent('3/3 agree');
     expect(document.body.textContent ?? '').not.toMatch(/1D-CNN|LightGBM|\bAnalogs\b/);
 
-    // Copy Solana Blink lives inside More Details
+    // Copy Solana Blink lives inside Judge drawer
     const blinkBtn = screen.getByTestId('copy-solana-blink-btn');
     expect(blinkBtn).toHaveTextContent('Copy Solana Blink');
     fireEvent.click(blinkBtn);
@@ -506,15 +516,18 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
 
     expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Sell now');
     const banner = screen.getByTestId('safety-cap-banner');
-    expect(banner).toHaveTextContent('Contract Warning:');
+    expect(banner).toHaveTextContent('Safety warning:');
     expect(banner).toHaveTextContent('Creator can block selling');
     expect(banner).toHaveTextContent('Creator can print more');
     expect(banner).toHaveTextContent("Liquidity isn't locked");
     expect(banner).toHaveTextContent('Top holders control most supply');
 
-    // Pure calibrated probabilities stay intact
-    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('31.4%');
-    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('48.2% chance of 5%+ rise');
+    // Consumer screen shows 5%-floored probabilities; Judge drawer preserves exact values
+    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('30%');
+    expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('45% chance of 5%+ rise');
+    fireEvent.click(screen.getByTestId('judge-drawer-toggle'));
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('31.4%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('48.2%');
   });
 
   it('prevents USDC -> USDC swap links via buildJupiterSwapUrl and on rendered Hero CTA', async () => {
@@ -659,7 +672,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
         await vi.advanceTimersByTimeAsync(12_050);
       });
 
-      expect(screen.getByRole('alert')).toHaveTextContent(/timed out after 12 seconds/i);
+      expect(screen.getByRole('alert')).toHaveTextContent('Network temporarily unavailable');
       const retryBtn = screen.getByRole('button', { name: /Retry live quote/i });
 
       await act(async () => {
@@ -767,15 +780,15 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
 
-    // Target presets & pointer/keyboard drag
-    fireEvent.click(screen.getByRole('button', { name: '+30%' }));
-    expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$153.92');
-    fireEvent.click(screen.getByRole('button', { name: '-8%' }));
-    expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$108.93');
-
+    // Target presets & pointer/keyboard drag (slider aria-valuetext + chart aria-label)
     const slider = screen.getByRole('slider', { name: /Sell target price for SOL/i });
+    fireEvent.click(screen.getByRole('button', { name: '+30%' }));
+    expect(slider).toHaveAttribute('aria-valuetext', '$153.92');
+    fireEvent.click(screen.getByRole('button', { name: '-8%' }));
+    expect(slider).toHaveAttribute('aria-valuetext', '$108.93');
+
     fireEvent.keyDown(slider, { key: 'ArrowUp' });
-    expect(screen.getByTestId('target-readout-price')).not.toHaveTextContent('$108.93');
+    expect(slider).not.toHaveAttribute('aria-valuetext', '$108.93');
 
     const chartSvg = screen.getByLabelText(/SOL 24-hour price curve with draggable sell target/i);
     vi.spyOn(chartSvg, 'getBoundingClientRect').mockReturnValue({
@@ -792,7 +805,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     fireEvent.pointerDown(chartSvg, { pointerId: 1, clientY: 40 });
     fireEvent.pointerMove(chartSvg, { pointerId: 1, clientY: 36 });
     fireEvent.pointerUp(chartSvg, { pointerId: 1, clientY: 36 });
-    expect(screen.getByTestId('target-readout-delta')).toHaveTextContent(/\+.*% vs now/);
+    expect(slider.getAttribute('aria-valuetext')).toMatch(/^\$\d+/);
 
     // Search ticker & select custom coin
     const searchInput = screen.getByTestId('mint-search-input');

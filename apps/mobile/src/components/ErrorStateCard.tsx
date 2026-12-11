@@ -29,32 +29,32 @@ const DEFAULT_COPY: Record<
 > = {
   offline: {
     badge: 'OFFLINE',
-    title: 'No Connection',
-    message: 'Unable to reach Hindsight live data services. Check your connection and retry.',
+    title: 'Network temporarily unavailable',
+    message: 'Check your connection and try again.',
     tone: 'warn',
   },
   rate_limited: {
     badge: 'RATE LIMIT',
-    title: 'Too Many Requests',
-    message: 'Market data is temporarily rate limited. Wait for the timer to retry.',
+    title: 'Network temporarily unavailable',
+    message: 'Wait for the timer to retry.',
     tone: 'warn',
   },
   unknown_mint: {
     badge: 'NOT FOUND',
-    title: 'Token Not Found',
-    message: 'Mint address not found on Solana or CoinGecko.',
+    title: 'Coin not found',
+    message: 'Check the address and try again.',
     tone: 'danger',
   },
   unpooled_mint: {
     badge: 'NO POOL',
-    title: 'No Active DEX Pool',
-    message: 'Token exists on-chain with no active DEX liquidity pool.',
+    title: 'Not tradable right now',
+    message: 'No active market found for this coin.',
     tone: 'warn',
   },
   empty_wallet: {
     badge: 'NO HOLDINGS',
-    title: 'No Token Balances',
-    message: 'No SPL token holdings or recent DEX trades found for this wallet.',
+    title: 'No Coin Balances',
+    message: 'No coin holdings or recent trades found for this wallet.',
     tone: 'neutral',
   },
   camera_denied: {
@@ -64,15 +64,15 @@ const DEFAULT_COPY: Record<
     tone: 'warn',
   },
   rpc_unavailable: {
-    badge: 'RPC OFFLINE',
-    title: 'Solana RPC Unavailable',
-    message: 'Could not reach Solana RPC. Try again shortly.',
+    badge: 'NETWORK',
+    title: 'Network temporarily unavailable',
+    message: 'Try again shortly.',
     tone: 'warn',
   },
   generic: {
     badge: 'ERROR',
-    title: 'Request Failed',
-    message: 'Could not complete this request. Try again.',
+    title: 'Network temporarily unavailable',
+    message: 'Try again shortly.',
     tone: 'danger',
   },
 }

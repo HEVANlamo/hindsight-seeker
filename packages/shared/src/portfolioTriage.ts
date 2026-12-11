@@ -1,4 +1,5 @@
 import { interpolateExitSlippagePct } from './exitLadder';
+import { isCriticalSafetyCap, safetyCapVerdict } from './exitEnsemble';
 import type {
   EnsembleAction,
   EnsembleExitForecast,
@@ -72,6 +73,14 @@ function classifyHolding(
       ? clamp(forecast.upsideProb24hPct, 0, 100)
       : null;
   const safetyCapApplied = Boolean(hasForecast && forecast?.safetyCapApplied);
+  // Shared contract: critical cap => Sell now (EXIT_NOW); non-critical cap => Sell some (TRIM_PROFIT).
+  const capVerdict = safetyCapVerdict({
+    safetyCapApplied,
+    critical: isCriticalSafetyCap({
+      rugCritical,
+      safetyCapReason: hasForecast ? forecast?.safetyCapReason : null,
+    }),
+  });
 
   const isThinSlip = estimatedSlippagePct !== null && estimatedSlippagePct >= 5;
   const isModerateSlip = estimatedSlippagePct !== null && estimatedSlippagePct >= 2;
@@ -79,7 +88,7 @@ function classifyHolding(
 
   const isExitNow =
     rugCritical ||
-    safetyCapApplied ||
+    capVerdict === 'Sell now' ||
     action === 'STOP_LOSS_RISK' ||
     (drop24 !== null && drop24 >= 68) ||
     (drop4 !== null && drop4 >= 60) ||
@@ -88,7 +97,7 @@ function classifyHolding(
   if (isExitNow) {
     let score = 78;
     if (rugCritical) score = 98;
-    else if (safetyCapApplied) score = 93;
+    else if (capVerdict === 'Sell now') score = 93;
     else if (action === 'STOP_LOSS_RISK') score = 86;
 
     if (drop24 !== null) {
@@ -108,7 +117,7 @@ function classifyHolding(
     let reason: string;
     if (rugCritical) {
       reason = 'Critical contract or rug risk flagged. Exit position immediately.';
-    } else if (safetyCapApplied) {
+    } else if (capVerdict === 'Sell now') {
       reason = `Safety cap active (${forecast?.safetyCapReason ?? 'risk override'}). Exit before liquidity thins.`;
     } else if (isThinSlip && estimatedSlippagePct !== null) {
       reason =
@@ -137,6 +146,7 @@ function classifyHolding(
 
   const downsideEdge = drop24 !== null && upside24 !== null ? drop24 - upside24 : 0;
   const isTrimProfit =
+    capVerdict === 'Sell some' ||
     action === 'TAKE_PROFIT' ||
     action === 'SCALE_OUT' ||
     (drop24 !== null && drop24 >= 52 && downsideEdge >= 6);

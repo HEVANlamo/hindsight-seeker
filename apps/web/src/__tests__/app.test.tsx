@@ -281,14 +281,14 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(
       screen.getByRole('heading', { name: 'Should you sell now or wait?' }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Sell some');
     expect(screen.queryByTestId('exit-verdict-badge')).not.toBeInTheDocument();
 
-    // Clean 3-slot money readout
+    // Clean 3-slot money readout (5%-floored probabilities on consumer screen)
     const metricsBar = screen.getByTestId('key-metrics-bar');
     expect(metricsBar).toHaveTextContent('Chance of 5%+ dip (24h)');
-    expect(metricsBar).toHaveTextContent('68.4%');
-    expect(metricsBar).toHaveTextContent('24.2% chance of 5%+ rise');
+    expect(metricsBar).toHaveTextContent('65%');
+    expect(metricsBar).toHaveTextContent('20% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
     expect(metricsBar).toHaveTextContent('$127.87');
     expect(metricsBar).toHaveTextContent('$111.30');
@@ -334,17 +334,26 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(screen.getByTestId('market-tile-safety')).toBeInTheDocument();
     expect(screen.getByTestId('market-tile-flow')).toBeInTheDocument();
     expect(screen.getByTestId('market-tile-analogs')).toBeInTheDocument();
+    expect(screen.queryByTestId('model-breakdown')).not.toBeInTheDocument();
+
+    // Expand Judge drawer for exact probabilities and model breakdown
+    const judgeToggle = screen.getByTestId('judge-drawer-toggle');
+    expect(judgeToggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(judgeToggle);
+    expect(judgeToggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('3/3 agree');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('68.4%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('24.2%');
 
-    // Target presets & keyboard/pointer drag
-    fireEvent.click(screen.getByRole('button', { name: '+30%' }));
-    expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$153.92');
-    fireEvent.click(screen.getByRole('button', { name: '-8%' }));
-    expect(screen.getByTestId('target-readout-price')).toHaveTextContent('$108.93');
-
+    // Target presets & keyboard/pointer drag (slider aria-valuetext + chart aria-label)
     const slider = screen.getByRole('slider', { name: /Sell target price for SOL/i });
+    fireEvent.click(screen.getByRole('button', { name: '+30%' }));
+    expect(slider).toHaveAttribute('aria-valuetext', '$153.92');
+    fireEvent.click(screen.getByRole('button', { name: '-8%' }));
+    expect(slider).toHaveAttribute('aria-valuetext', '$108.93');
+
     fireEvent.keyDown(slider, { key: 'ArrowUp' });
-    expect(screen.getByTestId('target-readout-price')).not.toHaveTextContent('$108.93');
+    expect(slider).not.toHaveAttribute('aria-valuetext', '$108.93');
 
     const chartSvg = screen.getByLabelText(/SOL 24-hour price curve with draggable sell target/i);
     vi.spyOn(chartSvg, 'getBoundingClientRect').mockReturnValue({
@@ -361,7 +370,7 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     fireEvent.pointerDown(chartSvg, { pointerId: 1, clientY: 40 });
     fireEvent.pointerMove(chartSvg, { pointerId: 1, clientY: 36 });
     fireEvent.pointerUp(chartSvg, { pointerId: 1, clientY: 36 });
-    expect(screen.getByTestId('target-readout-delta')).toHaveTextContent(/\+.*% vs now/);
+    expect(slider.getAttribute('aria-valuetext')).toMatch(/^\$\d+/);
 
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
   });
@@ -382,7 +391,7 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(
-        /Live SOL feed could not be reached/i,
+        'Network temporarily unavailable',
       );
     });
     expect(screen.queryByTestId('live-spot-price')).not.toBeInTheDocument();
@@ -415,7 +424,7 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     render(<LiveSellCheckHero />);
 
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/Live spot price is temporarily unavailable/i);
+      expect(screen.getByRole('alert')).toHaveTextContent('Not tradable right now');
     });
     expect(screen.getByRole('button', { name: /Retry live quote/i })).toBeInTheDocument();
   });
@@ -728,7 +737,7 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(screen.queryByTestId('clip-split-callout')).not.toBeInTheDocument();
     const customAmountInput = screen.getByTestId('hero-custom-amount-input');
     fireEvent.change(customAmountInput, { target: { value: '5000' } });
-    expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Large Order Price Impact/i);
+    expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Cost to sell a lot/i);
     expect(screen.getByTestId('clip-split-callout')).toHaveTextContent(/Large sale moves price/i);
 
     fireEvent.change(customAmountInput, { target: { value: '25000' } });
@@ -741,6 +750,8 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
         buildShareMintUrl('So11111111111111111111111111111111111111112'),
       );
     });
+    expect(screen.queryByTestId('copy-solana-blink-btn')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('judge-drawer-toggle'));
     const solanaBlinkBtn = screen.getByTestId('copy-solana-blink-btn');
     fireEvent.click(solanaBlinkBtn);
     await waitFor(() => {
@@ -929,7 +940,7 @@ describe('PortfolioTriageSection (Wallet & .skr Portfolio Radar)', () => {
       'triage-holding-BONK',
     ]);
     expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Sell now');
-    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Sell some');
     expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Sell some');
     expect(screen.getByTestId('triage-urgency-BONK')).toHaveTextContent('Hold');
 
@@ -942,7 +953,7 @@ describe('PortfolioTriageSection (Wallet & .skr Portfolio Radar)', () => {
       );
     });
     expect(writeText).toHaveBeenCalledWith(
-      buildExitBlinkUrl('7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr'),
+      buildShareMintUrl('7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr'),
     );
 
     // Click POPCAT to jump into Hero Forecast Chart (with holding USD value)
@@ -1066,20 +1077,22 @@ describe('LiveTrackRecordSection', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('track-record-accuracy-24h')).toHaveTextContent(
-        'Building sample (1 graded)',
+        'Not enough calls yet',
       );
     });
+    expect(screen.getByTestId('track-record-accuracy-24h-n')).toHaveTextContent(/\/1 right$/);
 
     expect(screen.getByTestId('track-record-accuracy-4h')).toHaveTextContent(
-      'Building sample (2 graded)',
+      'Not enough calls yet',
     );
+    expect(screen.getByTestId('track-record-accuracy-4h-n')).toHaveTextContent(/\/2 right$/);
     expect(screen.getByTestId('track-record-graded-count')).toHaveTextContent('1');
     expect(screen.getByTestId('track-record-active-count')).toHaveTextContent('1');
     expect(screen.getByTestId('track-record-total-count')).toHaveTextContent('3');
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('100.0%');
 
     const jupCard = screen.getByTestId('track-entry-JUP');
-    expect(jupCard).toHaveTextContent('Take profit');
+    expect(jupCard).toHaveTextContent('Sell some');
     expect(jupCard).toHaveTextContent('Warned of drop → fell 4.7% (Right)');
     expect(screen.queryByTestId('verify-receipt-panel-entry-jup-1')).not.toBeInTheDocument();
 
@@ -1261,7 +1274,7 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
       expect(screen.getByTestId('triage-holding-POPCAT')).toBeInTheDocument();
     });
     expect(
-      within(screen.getByTestId('triage-holding-POPCAT')).getByRole('link', { name: 'Cash Out ↗' }),
+      within(screen.getByTestId('triage-holding-POPCAT')).getByRole('link', { name: 'Sell ↗' }),
     ).toHaveAttribute(
       'href',
       'https://jup.ag/swap/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
@@ -1287,9 +1300,9 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     });
     expect(screen.queryByTestId('hero-amount-holding')).not.toBeInTheDocument();
 
-    // CoinGecko attribution links across Hero, Track Record, and Footer
+    // CoinGecko attribution links across Hero and Footer (duplicate Track Record link removed)
     const cgLinks = screen.getAllByRole('link', { name: 'Data powered by CoinGecko' });
-    expect(cgLinks.length).toBeGreaterThanOrEqual(3);
+    expect(cgLinks).toHaveLength(2);
     for (const link of cgLinks) {
       expect(link).toHaveAttribute('href', COINGECKO_API_URL);
     }

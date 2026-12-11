@@ -27,7 +27,7 @@
 3. **House-Money Exit Ladder & Clip-Splitter (`packages/shared/src/exitLadder.ts`):** Exact initials-out sizing to recover cost basis and split exits across Jupiter depth curves (`$5k/$1k` `liquidityCliffRatio`, with a conservative AMM LP fee floor `min(s1k, 0.25%)` below `$1,000`).
 4. **Auto-Sell & Guarded Mainnet Sell (`/api/trade/trigger/*`, `/api/trade/swap`):** Place or cancel non-custodial **Jupiter Trigger** **`Auto-Sell`** limit orders signed directly with Seed Vault / MWA (with a plain-English holding notice: holds coins in the order until filled or cancelled anytime), execute guarded immediate sells (`Token -> Dollars (USDC)` or `Token -> SOL` at `25% / 50% / 100%`) with user-reviewed `minOutAmountAtomic` quote pinning and top-level Solana transaction program verification, or share `https://hindsight.tapcheck-proxy.workers.dev/?mint=<mint>` links (with Solana Actions v2.2 Blinks tucked under `More Details`).
 5. **Tab 3 Alerts (`WatchScreen.tsx`) & Seeker Home Widget:** Background **`Price`**, **`24h 5%+ Dip`**, and **`4h 5%+ Dip`** push alerts evaluated every 5 minutes via Cloudflare Cron & Expo Push (guest bucket token isolation via `X-Alert-Token` + SIWS-authenticated wallet buckets, free limit of 3 alerts), synced 2-way with the Seeker launcher widget.
-6. **Public 5-Minute SHA-256 Track Record:** Every benchmark call is hashed with canonical SHA-256, graded every 5 minutes against real CoinGecko prices (sequential cron: grade pending rows first, then lock new calls with canonical SHA-256 receipts verifying `"Verified match"`), and supports non-duplicating `entryId` Solana Memo locking verified on-chain via Solana RPC (`confirmed`).
+6. **Public 5-Minute SHA-256 Track Record:** Every benchmark call is hashed with canonical SHA-256, graded every 5 minutes against real CoinGecko prices (sequential cron: grade pending rows first, then lock new calls with canonical SHA-256 receipts verifying `"Verified match"`); the 50 most recent rows on the live endpoint each carry a SHA-256 receipt and 0 of 50 carry an on-chain memo (regenerated 2026-12-11 22:17 UTC).
 
 ---
 
@@ -35,14 +35,13 @@
 
 Three complementary model families (`1D-CNN + ResMLP`, `LightGBM + XGBoost` with multi-head `XGBoost` folded across `drop4h`, `drop12h`, `drop24h`, and `optSl24h`, and `Top-100 Historical Analogs` over `1,600` quantized Train states) run in `< 15ms` pure TypeScript (`packages/shared/src/model/ensembleArtifacts.json`, `1,019,470` bytes / `0.972 MB`), backed by a deterministic RugCheck safety override (`upside <= 25%`, `drop24h >= 65%`; critical contract flags force `Sell now`, while non-critical `safetyCapApplied` warnings map to `Sell some` and are excluded from directional price-model live KPIs).
 
-Evaluated on `94` Solana pools (`174,582` hourly states: `118,784` Train / `25,844` Val / `25,783` untouched Test) across a **12-day untouched out-of-sample test window (`Nov 27 – Dec 9, 2026`, UTC)** with strict `24h` purge gaps before both Validation and Test (`eval/BACKTEST_REPORT.md`):
+Evaluated on `94` Solana pools (`174,582` hourly states: `118,784` Train / `25,844` Val / `25,783` Test) across a **12-day test window (`Nov 27 – Dec 9, 2026`, UTC; used for model selection)** with strict `24h` purge gaps before both Validation and Test (`eval/BACKTEST_REPORT.md`):
 
-| Metric | Untouched Test Result (`Nov 27 – Dec 9, 2026`) |
+| Metric | Test Result (`Nov 27 – Dec 9, 2026`, used for model selection) |
 | :--- | :--- |
 | **ROC-AUC (`drop4h` / `drop12h` / `drop24h` / `upside24h`)** | **`0.7781`** / **`0.7217`** / **`0.6932`** / **`0.7855`** |
 | **Calibration (`drop24h` 10-Bin ECE / Brier)** | **`0.0309`** / **`0.1921`** (`+10.73%` skill vs. base rate) |
 | **3/3 Agreement Precision (`drop24h`)** | **`65.96%`** across `2,039` signals (vs. `31.34%` base rate) |
-| **After-Slippage 24h PnL** | **`+0.2056%`** mean (`+0.0225` risk-adj) vs. **`+0.1361%`** Buy & Hold and **`+0.1826%`** `RSI(14) >= 70` |
 
 ---
 

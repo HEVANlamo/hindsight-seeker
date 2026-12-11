@@ -10,14 +10,13 @@ import { SiteFooter } from '../components/SiteFooter';
 import { TopNav } from '../components/TopNav';
 import { mediaManifest } from '../config/mediaManifest';
 import {
-  buildExitBlinkUrl,
+  buildShareMintUrl,
   SOL_MINT,
   type EnsembleAction,
   type PortfolioTriageHolding,
   type PredictionLedgerEntry,
   type TrackRecordResponse,
   type WalletTriageResponse,
-  USDC_MINT,
 } from '../lib/exitSignal';
 import { COINGECKO_API_URL } from '../lib/tokens';
 
@@ -483,20 +482,20 @@ describe('PortfolioTriageSection (Check a Wallet)', () => {
       'triage-holding-BONK',
     ]);
     expect(screen.getByTestId('triage-urgency-POPCAT')).toHaveTextContent('Sell now');
-    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Take profit');
+    expect(screen.getByTestId('triage-urgency-WIF')).toHaveTextContent('Sell some');
     expect(screen.getByTestId('triage-urgency-JUP')).toHaveTextContent('Sell some');
-    expect(screen.getByTestId('triage-urgency-SOL')).toHaveTextContent('Wait');
+    expect(screen.getByTestId('triage-urgency-SOL')).toHaveTextContent('Hold');
     expect(screen.getByTestId('triage-urgency-BONK')).toHaveTextContent('Hold');
 
-    // Unroutable token (exitSlippagePct === null) shows honest "No live exit route" and summary note
-    expect(screen.getByTestId('triage-exit-status-SOL')).toHaveTextContent('No live exit route');
+    // Unroutable token (exitSlippagePct === null): disabled "Can't sell right now", no dollar figure, no sell action
+    expect(screen.getByTestId('triage-no-route-SOL')).toHaveTextContent("Can't sell right now");
+    expect(screen.getByTestId('triage-no-route-SOL')).toBeDisabled();
+    expect(screen.getByTestId('triage-holding-SOL').textContent ?? '').not.toContain('$');
     expect(screen.getByTestId('triage-unquoted-note')).toHaveTextContent('1 unquoted ($600.00)');
 
     // Redundant Inspect button is replaced by 1-click Cash Out ↗ link
     expect(screen.queryByRole('button', { name: 'Inspect' })).not.toBeInTheDocument();
-    const solCashOut = screen.getByTestId('triage-cash-out-SOL');
-    expect(solCashOut).toHaveTextContent('Cash Out ↗');
-    expect(solCashOut).toHaveAttribute('href', `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`);
+    expect(screen.queryByTestId('triage-cash-out-SOL')).not.toBeInTheDocument();
 
     // Clicking coin title SOL passes normalized wSOL mint AND holding USD value (600) without calling scrollIntoView
     const solRow = screen.getByTestId('triage-holding-SOL');
@@ -511,9 +510,7 @@ describe('PortfolioTriageSection (Check a Wallet)', () => {
         'Copied share link',
       );
     });
-    expect(writeText).toHaveBeenCalledWith(
-      buildExitBlinkUrl(SOL_MINT),
-    );
+    expect(writeText).toHaveBeenCalledWith(buildShareMintUrl(SOL_MINT));
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
     expect(document.body.textContent ?? '').not.toMatch(
       /\.skr|Watch-Only Radar|Portfolio Exit Radar|\bRPC\b|non-stable token positions/i,
@@ -596,12 +593,14 @@ describe('Honest LiveTrackRecordSection', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('track-record-accuracy-24h')).toHaveTextContent(
-        'Building sample (4 graded)',
+        'Not enough calls yet',
       );
     });
+    expect(screen.getByTestId('track-record-accuracy-24h-n')).toHaveTextContent(/\/4 right$/);
     expect(screen.getByTestId('track-record-accuracy-4h')).toHaveTextContent(
-      'Building sample (4 graded)',
+      'Not enough calls yet',
     );
+    expect(screen.getByTestId('track-record-accuracy-4h-n')).toHaveTextContent(/\/4 right$/);
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('99.9%');
 
     expect(
@@ -625,9 +624,8 @@ describe('Honest LiveTrackRecordSection', () => {
     expect(within(list).getAllByRole('article')).toHaveLength(4);
     expect(screen.queryByTestId('track-record-toggle-all')).not.toBeInTheDocument();
 
-    // CoinGecko attribution link present and clickable
-    const cgLink = screen.getByRole('link', { name: 'Data powered by CoinGecko' });
-    expect(cgLink).toHaveAttribute('href', COINGECKO_API_URL);
+    // Duplicate CoinGecko attribution link removed from Track Record section
+    expect(screen.queryByRole('link', { name: 'Data powered by CoinGecko' })).not.toBeInTheDocument();
 
     // Clicking first entry selects mint
     fireEvent.click(within(within(list).getAllByRole('article')[0]).getByRole('button', { name: 'JUP' }));
@@ -661,8 +659,8 @@ describe('Honest LiveTrackRecordSection', () => {
       expect(screen.getByTestId('track-record-accuracy-24h')).toHaveTextContent('75.0%');
     });
     expect(screen.getByTestId('track-record-accuracy-4h')).toHaveTextContent('66.7%');
-    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('9/12 right (N=12)');
-    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('10/15 right (N=15)');
+    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('9/12 right');
+    expect(screen.getByTestId('track-record-kpi-strip')).toHaveTextContent('10/15 right');
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('70.4%');
   });
 
@@ -936,7 +934,7 @@ describe('Honest LiveTrackRecordSection', () => {
         await Promise.resolve();
       });
 
-      expect(screen.getByTestId('track-entry-JUP')).toHaveTextContent('Take profit');
+      expect(screen.getByTestId('track-entry-JUP')).toHaveTextContent('Sell some');
     } finally {
       vi.useRealTimers();
     }

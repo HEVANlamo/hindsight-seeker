@@ -48,13 +48,13 @@ Every prediction starts from the exact same 48-hour sequence (`48 × 6`) and `36
 
 ## 3. Why Three Different Model Families?
 
-We benchmarked **10 architectures** (including Logistic Regression, LightGBM, XGBoost, Baseline 1D-CNN, Multi-Scale Dilated 1D-CNN, and Conv1d+GRU) on **174,582 real hourly Solana states** across **94 pools** with strict **24-hour purge gaps** before both Validation and the **12-day untouched out-of-sample test window (`Nov 27 – Dec 9, 2026`, UTC)** so future candles can never leak backward:
+We benchmarked **10 architectures** (including Logistic Regression, LightGBM, XGBoost, Baseline 1D-CNN, Multi-Scale Dilated 1D-CNN, and Conv1d+GRU) on **174,582 real hourly Solana states** across **94 pools** with strict **24-hour purge gaps** before both Validation and the **12-day test window (`Nov 27 – Dec 9, 2026`, UTC; used for model selection)** so future candles can never leak backward:
 
 1. **1D-CNN + ResMLP (Chart Pattern Reader):** Convolves directly across the 48 hourly candles (`kernel=5` then `kernel=3`) so it reacts to multi-hour chart shapes (exhaustion wicks, steady staircases, volume climax) rather than isolated numbers.
 2. **LightGBM + XGBoost (Structured Rule Trees):** Gradient-boosted decision trees excel at sharp real-world thresholds (like RSI + liquidity cliff + SOL drawdown combinations). Benchmarking **XGBoost (`hist`)** alongside LightGBM revealed complementary split advantages, so Round 3 applies causal OOF linear tree folding across `drop4h`, `drop12h`, `drop24h`, and `optSl24h` inside `lgbm.heads.*` alongside 1D-CNN and Historical Analogs.
 3. **Historical Analog k-NN (`Top-100` Empirical Memory):** Stores 1,600 real historical market states from Train and retrieves the `100` closest matches right now. It gives traders concrete historical context (*"In the 100 closest past setups, median 24h return was `-2.1%` and `58%` dropped at least `-5%`"*) and acts as an independent vote for high-conviction `3/3` alerts (**65.96% real precision** across `2,039` signals vs **31.34%** base rate).
 
-*(We also tested a **Multi-Scale Dilated 1D-CNN** and a **Conv1d + GRU Hybrid**. Both improved standalone sequence scores, and Conv1d+GRU won Validation mean AUC, but on the untouched Test split it degraded 24h drop calibration — `0.0452` vs `0.0309` ECE — and lowered after-slippage PnL. Following our strict non-regression rule, we kept the cleaner `1D-CNN + LightGBM + XGBoost (multi-head folded) + Analog` bundle.)*
+*(We also tested a **Multi-Scale Dilated 1D-CNN** and a **Conv1d + GRU Hybrid**. Both improved standalone sequence scores, and Conv1d+GRU won Validation mean AUC, but on the Test split it degraded 24h drop calibration — `0.0452` vs `0.0309` ECE — and lowered after-slippage PnL. Following our strict non-regression rule, we kept the cleaner `1D-CNN + LightGBM + XGBoost (multi-head folded) + Analog` bundle.)*
 
 ---
 
@@ -92,13 +92,13 @@ Suppose you hold a Solana token trading at **`$1.20`**, entered at **`$0.80`** (
    - Blended excursion model outputs `TP1 = +11.0%` (`$1.332`) and `SL = -7.5%` (`$1.110`)
 4. **Actionable Output:**
    - Verdict: **`Take profit`** (`TAKE_PROFIT`) with **`Sell target $1.332`** and **`Safety floor $1.110`** (and with your `+50%` entry selected, Hindsight protects your cost basis + locked profit floor and recommends trimming/exiting into Jupiter liquidity).
-   - Every benchmark forecast is stamped with a canonical **SHA-256** receipt and graded automatically every 5 minutes against real CoinGecko prices in **Track Record** (with optional non-duplicating `entryId` Solana Memo sealing).
+   - Every benchmark forecast is stamped with a canonical **SHA-256** receipt and graded automatically every 5 minutes against real CoinGecko prices in **Track Record** (on-chain memo sealing is optional; 0 of the 50 most recent live rows carry a memo as of 2026-12-11).
 
 ---
 
-## 6. Proof on Untouched Out-of-Sample Data (`Nov 27 – Dec 9, 2026`)
+## 6. Test-Window Results (`Nov 27 – Dec 9, 2026`, used for model selection)
 
-Full ablation numbers are in [`eval/BACKTEST_REPORT.md`](./BACKTEST_REPORT.md) (generated from `ml/benchmark_models.py` on `25,783` untouched future test states across the **12-day `Nov 27 – Dec 9, 2026` UTC test window** after a 24h purge gap; consumer UI historical proof displays the conservative **50-bps friction-adjusted hit rate** `frictionAdjustedHitRatePct`):
+Full ablation numbers are in [`eval/BACKTEST_REPORT.md`](./BACKTEST_REPORT.md) (generated from `ml/benchmark_models.py` on `25,783` future test states across the **12-day `Nov 27 – Dec 9, 2026` UTC test window (used for model selection)** after a 24h purge gap; consumer UI historical proof displays the conservative **50-bps friction-adjusted hit rate** `frictionAdjustedHitRatePct`):
 
 | Model / Strategy | `drop4h` AUC | `drop24h` AUC | `upside24h` AUC | `drop24h` ECE (Calibration) | After-Slippage 24h PnL | Risk-Adj Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -3,6 +3,7 @@ import { getAddMemoInstruction } from '@solana-program/memo'
 import {
   buildPredictionReceiptHash,
   type EnsembleAction,
+  formatDisplayProbability,
   formatTicker,
   type PredictionHorizonGrade,
   type PredictionLedgerEntry,
@@ -102,7 +103,7 @@ function getActionBadgeMeta(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'Take profit',
+        label: 'Sell some',
         bg: SUNLIT_COLORS.safeBg,
         border: 'rgba(22, 163, 74, 0.34)',
         fg: SUNLIT_COLORS.safeFg,
@@ -131,7 +132,7 @@ function getActionBadgeMeta(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'Wait',
+        label: 'Hold',
         bg: SUNLIT_COLORS.recessedTrack,
         border: SUNLIT_COLORS.border,
         fg: SUNLIT_COLORS.textSecondary,
@@ -295,14 +296,12 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
             ? '--'
             : showHeadlinePct
               ? `${Math.round(resolvedRate)}%`
-              : `${count} / ${MIN_SAMPLE_FOR_HEADLINE_PCT} graded`}
+              : 'Not enough calls yet'}
         </Text>
         <Text style={styles.accuracySubText}>
           {trackRecord == null
             ? 'Loading'
-            : showHeadlinePct
-              ? `${safeHits}/${count} right (N=${count})`
-              : `${safeHits}/${count} right · N=${count}`}
+            : `${safeHits}/${count} right`}
         </Text>
       </View>
     )
@@ -521,7 +520,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
 
                       <View style={styles.metaLine}>
                         <Text style={styles.metaText} numberOfLines={1}>
-                          {`Entry ${formatUsd(entry.entryPriceUsd)} · 24h Dip ${Math.round(entry.dropProb24hPct)}% · ${formatEntryDate(entry.lockedAt)}`}
+                          {`Entry ${formatUsd(entry.entryPriceUsd)} · 24h Dip ${formatDisplayProbability(entry.dropProb24hPct)} · ${formatEntryDate(entry.lockedAt)}`}
                         </Text>
                       </View>
                     </SpringPressable>
@@ -610,7 +609,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                             ) : (
                               <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
                             )}
-                            <Text style={styles.lockMemoText}>Lock Memo</Text>
+                            <Text style={styles.lockMemoText}>Sign this call</Text>
                           </SpringPressable>
                         ) : null}
                       </View>

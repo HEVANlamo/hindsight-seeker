@@ -68,5 +68,4 @@ Hindsight does not sell personal data, does not embed third-party ad networks, a
 ## 5. Contact & Deletion Requests
 
 - **Website:** [`https://hindsight.tapcheck-proxy.workers.dev`](https://hindsight.tapcheck-proxy.workers.dev)
-- **Support / Data Deletion:** `support@tapcheck.app`
-- To clear local cache, clear app data or uninstall Hindsight. To remove server-side alert rules, delete them directly in the **Alerts** tab or email support with your public wallet address.
+- **Data Deletion:** Clear local cache via Android app storage or uninstall Hindsight; remove server-side alert rules directly in the **Alerts** tab.

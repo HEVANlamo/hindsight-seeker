@@ -1,9 +1,14 @@
 import { Ionicons } from '@expo/vector-icons'
 import Clipboard from '@react-native-clipboard/clipboard'
 import {
+  CANT_CHECK_RIGHT_NOW,
+  CANT_SELL_RIGHT_NOW,
   CLASSIC_RADAR_TOKENS,
   computeExitLadderPlan,
   extractSolanaMintFromInput,
+  floorProbabilitiesInText,
+  formatDisplayProbability,
+  formatExactProbability,
   formatTicker,
   interpolateExitSlippagePct,
   isValidSolanaAddress,
@@ -186,7 +191,7 @@ function buildPlainContractWarnings(
     unlockedLp
 
   if (warnings.length === 0 && hasHazard) {
-    warnings.push('High contract or liquidity risk detected')
+    warnings.push('High risk detected')
   }
 
   return warnings
@@ -194,13 +199,6 @@ function buildPlainContractWarnings(
 
 function formatSignedPctShort(pct: number): string {
   return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`
-}
-
-function computeDeltaPct(levelUsd: number, spotUsd: number | null, fallbackPct: number): number {
-  if (spotUsd !== null && Number.isFinite(spotUsd) && spotUsd > 0) {
-    return ((levelUsd - spotUsd) / spotUsd) * 100
-  }
-  return fallbackPct
 }
 
 interface ResolvedLiveFlow {
@@ -271,7 +269,7 @@ function getActionMeta(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'Take profit',
+        label: 'Sell some',
         bg: SUNLIT_COLORS.safeBg,
         border: 'rgba(22, 163, 74, 0.30)',
         text: SUNLIT_COLORS.safeFg,
@@ -304,7 +302,7 @@ function getActionMeta(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'Wait',
+        label: 'Hold',
         bg: SUNLIT_COLORS.recessedTrack,
         border: SUNLIT_COLORS.border,
         text: SUNLIT_COLORS.textSecondary,
@@ -334,7 +332,7 @@ function formatPositionPlanLine(plan: PositionPlan): string {
       ? `Sell ${plan.suggestedSellPct}%`
       : plan.recommendation === 'HOLD'
         ? 'Hold'
-        : 'Wait'
+        : 'Hold'
   if (plan.tp1Usd !== null && plan.slUsd !== null) {
     return `P&L ${pnlLabel} · ${actionLabel} · Target ${formatUsd(plan.tp1Usd)} · Stop ${formatUsd(plan.slUsd)}`
   }
@@ -416,7 +414,7 @@ export function ForecastScreen({
       ? externalSelectedMint
       : sharedMint && isValidSolanaAddress(sharedMint)
         ? sharedMint
-        : SAMPLE_MINTS.JUP
+        : SAMPLE_MINTS.SOL
 
   const [selectedMint, setSelectedMint] = useState<string>(initialMint)
   const [customCoins, setCustomCoins] = useState<SavedCustomCoin[]>([])
@@ -427,10 +425,11 @@ export function ForecastScreen({
   const [cachedOfflineNote, setCachedOfflineNote] = useState<boolean>(false)
 
   const [manualTarget, setManualTarget] = useState<{ mint: string; priceUsd: number } | null>(null)
-  const [selectedPositionUsd, setSelectedPositionUsd] = useState<100 | 500 | 1000 | 5000>(1000)
+  const [selectedPositionUsd, setSelectedPositionUsd] = useState<100 | 500 | 1000>(1000)
   const [positionPreset, setPositionPreset] = useState<PositionPresetId>('even')
   const [customEntryText, setCustomEntryText] = useState<string>('')
   const [detailsExpanded, setDetailsExpanded] = useState<boolean>(false)
+  const [judgeExpanded, setJudgeExpanded] = useState<boolean>(false)
 
   const [walletSheetOpen, setWalletSheetOpen] = useState<boolean>(false)
   const [anyCoinSheetOpen, setAnyCoinSheetOpen] = useState<boolean>(false)
@@ -503,7 +502,7 @@ export function ForecastScreen({
         const updated = await removeCustomCoin(mint)
         setCustomCoins(updated.filter((c) => !DEFAULT_QUICK_MINTS.has(c.mint)))
         if (selectedMint === mint) {
-          setSelectedMint(SAMPLE_MINTS.JUP)
+          setSelectedMint(SAMPLE_MINTS.SOL)
           setManualTarget(null)
         }
         void triggerSelectionHaptic()
@@ -752,7 +751,7 @@ export function ForecastScreen({
     const actionLabel = getActionMeta(forecast?.action ?? 'WAIT_NO_EDGE').label
     const dropText =
       forecast?.dropProb24hPct !== null && forecast?.dropProb24hPct !== undefined
-        ? ` (${Math.round(forecast.dropProb24hPct)}% chance of 5%+ dip)`
+        ? ` (${formatDisplayProbability(forecast.dropProb24hPct)} chance of 5%+ dip)`
         : ''
     const levelsLine =
       tp1Usd !== null && slUsd !== null
@@ -897,15 +896,30 @@ export function ForecastScreen({
     if (selectedPositionUsd === 1000 && exit1k !== null) {
       return Math.min(1000, Math.max(0, exit1k))
     }
-    if (selectedPositionUsd === 5000 && exit5k !== null) {
-      return Math.min(5000, Math.max(0, exit5k))
-    }
     return null
-  }, [exit1k, exit5k, selectedCostPct, selectedPositionUsd])
+  }, [exit1k, selectedCostPct, selectedPositionUsd])
   const estimatedCostUsd = useMemo(() => {
     if (estimatedCashOutUsd === null) return null
     return Math.max(0, selectedPositionUsd - estimatedCashOutUsd)
   }, [estimatedCashOutUsd, selectedPositionUsd])
+
+  const isOldData =
+    cachedOfflineNote ||
+    Boolean(activeAudit?.warnings?.some((w) => /stale|fallback/i.test(w))) ||
+    activeAudit?.dataSource === 'geckoterminal_public'
+  const isUnroutable = Boolean(
+    activeAudit &&
+      (!activeAudit.pooled ||
+        activeAudit.exitReality?.unavailableReason === 'no_route' ||
+        activeAudit.exitReality?.unavailableReason === 'NO_ROUTE' ||
+        activeAudit.exitReality?.unavailableReason === 'UNPOOLED_MINT'),
+  )
+  const isQuoteMissing = Boolean(
+    activeAudit &&
+      !isUnroutable &&
+      !isOldData &&
+      (!activeAudit.exitReality?.available || estimatedCashOutUsd === null),
+  )
 
   const rugCheck = activeAudit?.rugCheck
   const dexFlow = activeAudit?.dexFlow
@@ -919,14 +933,6 @@ export function ForecastScreen({
   const tp1Usd = forecast?.takeProfitZone?.tp1Usd ?? null
   const tp2Usd = forecast?.takeProfitZone?.tp2Usd ?? null
   const slUsd = forecast?.stopLossZone?.slUsd ?? null
-  const tp1DeltaPct =
-    tp1Usd !== null
-      ? computeDeltaPct(tp1Usd, spotPrice, forecast?.takeProfitZone?.tp1Pct ?? 0)
-      : null
-  const slDeltaPct =
-    slUsd !== null
-      ? computeDeltaPct(slUsd, spotPrice, -(forecast?.stopLossZone?.slPct ?? 0))
-      : null
 
   const detailsHealthTone: 'danger' | 'warn' | 'safe' =
     rugCheck?.criticalRiskFlag ||
@@ -948,7 +954,6 @@ export function ForecastScreen({
   const detailsSummaryText = [
     detailsHealthLabel,
     'Exit plan',
-    exit1k !== null ? `~$${Math.round(exit1k).toLocaleString('en-US')}/$1k` : null,
     liveFlow.buyShare1hPct !== null ? `${liveFlow.buyShare1hPct}% Buys` : null,
   ]
     .filter((part): part is string => Boolean(part))
@@ -1101,22 +1106,6 @@ export function ForecastScreen({
             })}
 
             <GlassPill
-              testID="forecast-any-coin-btn"
-              frosted
-              onPress={() => {
-                setAnyCoinQuery('')
-                setAnyCoinError(null)
-                setRemoteSearchItems([])
-                setRemoteSearchBusy(false)
-                setAnyCoinSheetOpen(true)
-              }}
-              style={styles.tokenChip}
-            >
-              <Ionicons name="add" size={14} color={SUNLIT_COLORS.accent} />
-              <Text style={[styles.tokenChipText, { color: SUNLIT_COLORS.accent }]}>Add</Text>
-            </GlassPill>
-
-            <GlassPill
               testID="forecast-radar-btn"
               frosted
               onPress={() => void handleOpenRadar()}
@@ -1127,10 +1116,10 @@ export function ForecastScreen({
             </GlassPill>
           </ScrollView>
 
-          {cachedOfflineNote ? (
-            <Text testID="forecast-cached-offline-note" style={styles.offlineNote}>
-              Cached price — offline
-            </Text>
+          {isOldData ? (
+            <View testID="old-data-chip" style={styles.oldDataChip}>
+              <Text style={styles.oldDataChipText}>Old data</Text>
+            </View>
           ) : null}
 
           {pinNotice ? (
@@ -1165,26 +1154,28 @@ export function ForecastScreen({
                     <Text style={styles.heroSymbol} numberOfLines={1}>
                       {`${formatTicker(symbol)} · ${tokenName}`}
                     </Text>
-                    <View style={styles.heroPriceRow}>
-                      <Text testID="forecast-spot-price" style={styles.heroPrice}>
-                        {formatUsd(spotPrice)}
-                      </Text>
-                      {priceChange24h !== null ? (
-                        <Text
-                          style={[
-                            styles.changeInlineText,
-                            {
-                              color:
-                                priceChange24h >= 0
-                                  ? SUNLIT_COLORS.safeFg
-                                  : SUNLIT_COLORS.dangerFg,
-                            },
-                          ]}
-                        >
-                          {formatPct(priceChange24h)}
+                    {!isOldData ? (
+                      <View style={styles.heroPriceRow}>
+                        <Text testID="forecast-spot-price" style={styles.heroPrice}>
+                          {formatUsd(spotPrice)}
                         </Text>
-                      ) : null}
-                    </View>
+                        {priceChange24h !== null ? (
+                          <Text
+                            style={[
+                              styles.changeInlineText,
+                              {
+                                color:
+                                  priceChange24h >= 0
+                                    ? SUNLIT_COLORS.safeFg
+                                    : SUNLIT_COLORS.dangerFg,
+                              },
+                            ]}
+                          >
+                            {formatPct(priceChange24h)}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
                   </View>
 
                   <View style={styles.heroRightCol}>
@@ -1208,7 +1199,7 @@ export function ForecastScreen({
                       <View testID="forecast-safety-cap-banner" style={styles.safetyCapBanner}>
                         <View testID="forecast-safety-cap-badge" style={styles.safetyCapBadge}>
                           <Ionicons name="warning" size={12} color={SUNLIT_COLORS.dangerFg} />
-                          <Text style={styles.safetyCapBadgeTitle}>Contract Warning</Text>
+                          <Text style={styles.safetyCapBadgeTitle}>Safety warning</Text>
                         </View>
                         <Text testID="forecast-safety-cap-reason" style={styles.safetyCapReasonText}>
                           {contractWarnings.join(' · ')}
@@ -1257,13 +1248,11 @@ export function ForecastScreen({
                       <View style={styles.keyStatCell}>
                         <Text style={styles.keyStatLabel}>Chance of 5%+ dip (24h)</Text>
                         <Text style={styles.keyStatValue}>
-                          {forecast.dropProb24hPct !== null
-                            ? `${Math.round(forecast.dropProb24hPct)}%`
-                            : '--'}
+                          {formatDisplayProbability(forecast.dropProb24hPct)}
                         </Text>
                         <Text style={styles.keyStatSub}>
                           {forecast.upsideProb24hPct !== null
-                            ? `${Math.round(forecast.upsideProb24hPct)}% chance of 5%+ rise`
+                            ? `${formatDisplayProbability(forecast.upsideProb24hPct)} chance of 5%+ rise (24h)`
                             : '48h history needed'}
                         </Text>
                       </View>
@@ -1276,7 +1265,7 @@ export function ForecastScreen({
                           testID="forecast-level-tp1"
                           haptic={false}
                           accessibilityRole="button"
-                          disabled={tp1Usd === null}
+                          disabled={isOldData || tp1Usd === null}
                           onPress={() => {
                             if (tp1Usd !== null) {
                               setManualTarget({ mint: selectedMint, priceUsd: tp1Usd })
@@ -1288,11 +1277,11 @@ export function ForecastScreen({
                           <Text
                             style={[
                               styles.keyStatValue,
-                              tp1Usd !== null ? { color: SUNLIT_COLORS.safeFg } : undefined,
+                              !isOldData && tp1Usd !== null ? { color: SUNLIT_COLORS.safeFg } : undefined,
                             ]}
                           >
-                            {tp1Usd !== null
-                              ? `${formatUsd(tp1Usd)}${tp1DeltaPct !== null ? ` · ${formatSignedPctShort(tp1DeltaPct)}` : ''}`
+                            {!isOldData && tp1Usd !== null
+                              ? formatUsd(tp1Usd)
                               : '--'}
                           </Text>
                         </SpringPressable>
@@ -1300,7 +1289,7 @@ export function ForecastScreen({
                           testID="forecast-level-sl"
                           haptic={false}
                           accessibilityRole="button"
-                          disabled={slUsd === null}
+                          disabled={isOldData || slUsd === null}
                           onPress={() => {
                             if (slUsd !== null) {
                               setManualTarget({ mint: selectedMint, priceUsd: slUsd })
@@ -1312,11 +1301,11 @@ export function ForecastScreen({
                           <Text
                             style={[
                               styles.keyStatSub,
-                              slUsd !== null ? { color: SUNLIT_COLORS.dangerFg } : undefined,
+                              !isOldData && slUsd !== null ? { color: SUNLIT_COLORS.dangerFg } : undefined,
                             ]}
                           >
-                            {slUsd !== null
-                              ? `${formatUsd(slUsd)}${slDeltaPct !== null ? ` · ${formatSignedPctShort(slDeltaPct)}` : ''}`
+                            {!isOldData && slUsd !== null
+                              ? formatUsd(slUsd)
                               : '--'}
                           </Text>
                         </SpringPressable>
@@ -1326,16 +1315,30 @@ export function ForecastScreen({
 
                       <View style={styles.keyStatCell}>
                         <Text style={styles.keyStatLabel}>
-                          {`Cash out $${selectedPositionUsd.toLocaleString('en-US')}`}
+                          {isOldData || isQuoteMissing || isUnroutable
+                            ? 'Cash out'
+                            : `Cash out $${selectedPositionUsd.toLocaleString('en-US')}`}
                         </Text>
                         <Text testID="forecast-cash-out-value" style={styles.keyStatValue}>
-                          {estimatedCashOutUsd !== null
-                            ? `~$${Math.round(estimatedCashOutUsd).toLocaleString('en-US')}`
-                            : 'Pending'}
+                          {isUnroutable
+                            ? '--'
+                            : isOldData || isQuoteMissing
+                              ? CANT_CHECK_RIGHT_NOW
+                              : `~$${Math.round(estimatedCashOutUsd!).toLocaleString('en-US')}`}
                         </Text>
-                        {selectedCostPct !== null &&
-                        selectedCostPct >= 2 &&
-                        estimatedCostUsd !== null ? (
+                        {isQuoteMissing ? (
+                          <SpringPressable
+                            testID="forecast-quote-retry-btn"
+                            haptic={false}
+                            accessibilityRole="button"
+                            onPress={triggerReload}
+                            style={styles.quoteRetryBtn}
+                          >
+                            <Text style={styles.quoteRetryBtnText}>Retry</Text>
+                          </SpringPressable>
+                        ) : isOldData || isUnroutable ? null : selectedCostPct !== null &&
+                          selectedCostPct >= 2 &&
+                          estimatedCostUsd !== null ? (
                           <Text
                             testID="forecast-depth-warning"
                             style={[styles.keyStatSub, { color: SUNLIT_COLORS.warnFg }]}
@@ -1343,20 +1346,20 @@ export function ForecastScreen({
                             {`Low market depth (-$${Math.round(estimatedCostUsd).toLocaleString('en-US')} cost)`}
                           </Text>
                         ) : (
-                          <Text style={styles.keyStatSub}>
-                            {estimatedCashOutUsd !== null ? 'Estimated cash' : 'Quote pending'}
-                          </Text>
+                          <Text style={styles.keyStatSub}>Estimated cash</Text>
                         )}
                       </View>
                     </View>
 
-                    <Text
-                      testID="forecast-plain-summary"
-                      style={styles.plainSummary}
-                      numberOfLines={2}
-                    >
-                      {sanitizePlainCopy(forecast.plainSummary)}
-                    </Text>
+                    {!isOldData ? (
+                      <Text
+                        testID="forecast-plain-summary"
+                        style={styles.plainSummary}
+                        numberOfLines={2}
+                      >
+                        {floorProbabilitiesInText(sanitizePlainCopy(forecast.plainSummary))}
+                      </Text>
+                    ) : null}
                   </>
                 ) : null}
 
@@ -1365,7 +1368,6 @@ export function ForecastScreen({
                   candles={activeAudit.ohlcvHourly.candles}
                   currentPriceUsd={spotPrice}
                   targetPriceUsd={effectiveTargetPrice}
-                  exit1kSlippagePct={exit1kSlip}
                   tp1Usd={forecast?.takeProfitZone?.tp1Usd ?? null}
                   tp2Usd={forecast?.takeProfitZone?.tp2Usd ?? null}
                   slUsd={forecast?.stopLossZone?.slUsd ?? null}
@@ -1383,32 +1385,13 @@ export function ForecastScreen({
                 <SpringPressable
                   testID="forecast-sell-now-btn"
                   haptic
+                  disabled={isUnroutable}
                   onPress={() => setGuardSheetOpen(true)}
-                  style={styles.sellNowBtn}
+                  style={[styles.sellNowBtn, isUnroutable ? styles.sellNowBtnDisabled : undefined]}
                 >
-                  <Text style={styles.sellNowBtnText}>Sell</Text>
-                  {estimatedCashOutUsd !== null ? (
-                    <View
-                      testID="forecast-sell-net-keep"
-                      style={[
-                        styles.sellNetKeepPill,
-                        selectedCostPct !== null && selectedCostPct >= 2
-                          ? styles.sellNetKeepPillWarn
-                          : undefined,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.sellNetKeepText,
-                          selectedCostPct !== null && selectedCostPct >= 2
-                            ? styles.sellNetKeepTextWarn
-                            : undefined,
-                        ]}
-                      >
-                        {`~$${Math.round(estimatedCashOutUsd).toLocaleString('en-US')}`}
-                      </Text>
-                    </View>
-                  ) : null}
+                  <Text style={styles.sellNowBtnText}>
+                    {isUnroutable ? CANT_SELL_RIGHT_NOW : 'Sell'}
+                  </Text>
                 </SpringPressable>
 
                 <SpringPressable
@@ -1534,58 +1517,6 @@ export function ForecastScreen({
                                 style={styles.customEntryInput}
                               />
                             ) : null}
-
-                            <View style={styles.sizeSelectorRow}>
-                              <Text style={styles.positionTitle}>Size</Text>
-                              <View style={styles.ladderSizeGroup}>
-                                <SpringPressable
-                                  testID="ladder-size-1k"
-                                  haptic={false}
-                                  accessibilityRole="button"
-                                  accessibilityState={{ selected: selectedPositionUsd === 1000 }}
-                                  onPress={() => {
-                                    setSelectedPositionUsd(1000)
-                                    void triggerSelectionHaptic()
-                                  }}
-                                  style={[
-                                    styles.ladderSizeChip,
-                                    selectedPositionUsd === 1000 ? styles.ladderSizeChipActive : undefined,
-                                  ]}
-                                >
-                                  <Text
-                                    style={[
-                                      styles.ladderSizeText,
-                                      selectedPositionUsd === 1000 ? styles.ladderSizeTextActive : undefined,
-                                    ]}
-                                  >
-                                    $1k
-                                  </Text>
-                                </SpringPressable>
-                                <SpringPressable
-                                  testID="ladder-size-5k"
-                                  haptic={false}
-                                  accessibilityRole="button"
-                                  accessibilityState={{ selected: selectedPositionUsd === 5000 }}
-                                  onPress={() => {
-                                    setSelectedPositionUsd(5000)
-                                    void triggerSelectionHaptic()
-                                  }}
-                                  style={[
-                                    styles.ladderSizeChip,
-                                    selectedPositionUsd === 5000 ? styles.ladderSizeChipActive : undefined,
-                                  ]}
-                                >
-                                  <Text
-                                    style={[
-                                      styles.ladderSizeText,
-                                      selectedPositionUsd === 5000 ? styles.ladderSizeTextActive : undefined,
-                                    ]}
-                                  >
-                                    $5k
-                                  </Text>
-                                </SpringPressable>
-                              </View>
-                            </View>
 
                             {resolvedPositionPlan ? (
                               <Text testID="forecast-position-summary" style={styles.positionSummary}>
@@ -1766,7 +1697,7 @@ export function ForecastScreen({
                     {/* 2. Contract & Liquidity Safety */}
                     <View testID="proof-tile-safety" style={styles.marketSection}>
                       <View style={styles.marketSectionHeader}>
-                        <Text style={styles.marketSectionTitle}>Contract &amp; Liquidity</Text>
+                        <Text style={styles.marketSectionTitle}>Safety check</Text>
                         <View
                           style={[
                             styles.safetyBadge,
@@ -1792,23 +1723,17 @@ export function ForecastScreen({
                             ]}
                           >
                             {rugCheck?.available
-                              ? rugCheck.criticalRiskFlag
-                                ? 'High Risk'
-                                : rugCheck.insiderRiskFlag
-                                  ? 'Caution'
-                                  : 'Safe'
-                              : 'On-Chain'}
+                              ? rugCheck.criticalRiskFlag ||
+                                rugCheck.insiderRiskFlag ||
+                                contractWarnings.length > 0
+                                ? 'Fail'
+                                : 'Pass'
+                              : "Can't check right now"}
                           </Text>
                         </View>
                       </View>
                       <Text style={styles.marketPrimaryLine}>
-                        {`Top 10 holders: ${activeAudit.topHolders.available && activeAudit.topHolders.top10Pct !== null ? `${activeAudit.topHolders.top10Pct.toFixed(1)}%` : '--'} · LP: ${
-                          rugCheck?.lpBurned
-                            ? 'Burned'
-                            : rugCheck?.lpLockedPct !== null && rugCheck?.lpLockedPct !== undefined
-                              ? `${rugCheck.lpLockedPct.toFixed(1)}% Locked`
-                              : '--'
-                        }`}
+                        {`Top 10 holders: ${activeAudit.topHolders.available && activeAudit.topHolders.top10Pct !== null ? `${activeAudit.topHolders.top10Pct.toFixed(1)}%` : '--'}`}
                       </Text>
                       <Text style={styles.marketSubLine}>
                         {`${activeAudit.security.mintAuthorityActive ? 'Creator can print more' : 'Fixed supply'} · ${activeAudit.security.freezeAuthorityActive ? 'Creator can block selling' : 'Selling cannot be blocked'}`}
@@ -1854,19 +1779,14 @@ export function ForecastScreen({
                               </Text>
                             </View>
                           ) : null}
-                          {dexFlow?.paidPromotionFlag ? (
-                            <View testID="proof-paid-boost-badge" style={styles.paidBoostBadge}>
-                              <Text style={styles.paidBoostText}>Paid Boost</Text>
-                            </View>
-                          ) : null}
                         </View>
                       </View>
 
                       <Text testID="proof-flow-primary" style={styles.marketPrimaryLine}>
                         {liveFlow.buys5m !== null && liveFlow.buys1h !== null
-                          ? `5m: ${liveFlow.buys5m}B / ${liveFlow.sells5m ?? 0}S · 1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
+                          ? `5m: ${liveFlow.buys5m} buys · ${liveFlow.sells5m ?? 0} sells | 1h: ${liveFlow.buys1h} buys · ${liveFlow.sells1h ?? 0} sells`
                           : liveFlow.buys1h !== null
-                            ? `1h: ${liveFlow.buys1h}B / ${liveFlow.sells1h ?? 0}S`
+                            ? `1h: ${liveFlow.buys1h} buys · ${liveFlow.sells1h ?? 0} sells`
                             : 'No recent trades'}
                       </Text>
                       <Text testID="proof-flow-subline" style={styles.marketSubLine}>
@@ -1905,49 +1825,8 @@ export function ForecastScreen({
                       </Text>
 
                       <View testID="proof-analogs-expanded" style={styles.expandedBlock}>
-                        {forecast ? (
-                          <>
-                            <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
-                              <Text style={styles.horizonInlineItem}>
-                                {`4h 5%+ Dip: ${forecast.dropProb4hPct !== null ? `${Math.round(forecast.dropProb4hPct)}%` : '--'}`}
-                              </Text>
-                              <Text style={styles.horizonInlineItem}>
-                                {`12h 5%+ Dip: ${forecast.dropProb12hPct !== null ? `${Math.round(forecast.dropProb12hPct)}%` : '--'}`}
-                              </Text>
-                              <Text style={styles.horizonInlineItem}>
-                                {`24h 5%+ Dip: ${forecast.dropProb24hPct !== null ? `${Math.round(forecast.dropProb24hPct)}%` : '--'}`}
-                              </Text>
-                            </View>
-
-                            <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
-                              <Text style={styles.horizonInlineItem}>
-                                {`24h 5%+ Rise: ${forecast.upsideProb24hPct !== null ? `${Math.round(forecast.upsideProb24hPct)}%` : '--'}`}
-                              </Text>
-                              {tp2Usd !== null ? (
-                                <Text style={styles.horizonInlineItem}>
-                                  {`Target 2: ${formatUsd(tp2Usd)}`}
-                                </Text>
-                              ) : null}
-                            </View>
-                          </>
-                        ) : null}
-
                         {forecast?.safetyCapApplied ? (
-                          <Text style={styles.safetyOverrideNote}>Action overridden by Contract Warning</Text>
-                        ) : null}
-
-                        {forecast?.modelBreakdown ? (
-                          <View style={styles.modelBreakdownRow}>
-                            <Text style={styles.modelItem}>
-                              {`1D-CNN: ${Math.round(forecast.modelBreakdown.cnnDrop24hPct)}%`}
-                            </Text>
-                            <Text style={styles.modelItem}>
-                              {`LightGBM: ${Math.round(forecast.modelBreakdown.lgbmDrop24hPct)}%`}
-                            </Text>
-                            <Text style={styles.modelItem}>
-                              {`Analogs: ${Math.round(forecast.modelBreakdown.analogDrop24hPct)}%`}
-                            </Text>
-                          </View>
+                          <Text style={styles.safetyOverrideNote}>Action overridden by safety warning</Text>
                         ) : null}
 
                         {recentSignals.length > 0 ? (
@@ -1993,19 +1872,81 @@ export function ForecastScreen({
                         )}
                       </View>
 
-                      <View style={styles.sectionDivider} />
-                      <View style={styles.marketSection}>
-                        <SpringPressable
-                          testID="forecast-copy-blink-btn"
-                          accessibilityRole="button"
-                          onPress={handleCopySolanaBlink}
-                          style={styles.copyBlinkBtn}
-                        >
-                          <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
-                          <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
-                        </SpringPressable>
-                      </View>
                     </View>
+                  </View>
+                ) : null}
+              </GlassCard>
+
+              {/* Collapsed judge drawer: exact model values + share tooling */}
+              <GlassCard testID="forecast-judge-drawer" style={styles.marketDataCard}>
+                <SpringPressable
+                  testID="forecast-judge-toggle"
+                  haptic={false}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: judgeExpanded }}
+                  onPress={() => setJudgeExpanded((prev) => !prev)}
+                  style={styles.detailsSummaryBar}
+                >
+                  <Text style={styles.detailsToggleLabel}>Judge drawer</Text>
+                  <Ionicons
+                    name={judgeExpanded ? 'chevron-up' : 'chevron-down'}
+                    size={15}
+                    color={SUNLIT_COLORS.textSecondary}
+                  />
+                </SpringPressable>
+
+                {judgeExpanded ? (
+                  <View testID="forecast-judge-body" style={styles.detailsBody}>
+                    {forecast ? (
+                      <>
+                        <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
+                          <Text style={styles.horizonInlineItem}>
+                            {`4h 5%+ Dip: ${formatExactProbability(forecast.dropProb4hPct)}`}
+                          </Text>
+                          <Text style={styles.horizonInlineItem}>
+                            {`12h 5%+ Dip: ${formatExactProbability(forecast.dropProb12hPct)}`}
+                          </Text>
+                          <Text style={styles.horizonInlineItem}>
+                            {`24h 5%+ Dip: ${formatExactProbability(forecast.dropProb24hPct)}`}
+                          </Text>
+                        </View>
+
+                        <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
+                          <Text style={styles.horizonInlineItem}>
+                            {`24h 5%+ Rise: ${formatExactProbability(forecast.upsideProb24hPct)}`}
+                          </Text>
+                          {tp2Usd !== null ? (
+                            <Text style={styles.horizonInlineItem}>
+                              {`Target 2: ${formatUsd(tp2Usd)}`}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </>
+                    ) : null}
+
+                    {forecast?.modelBreakdown ? (
+                      <View style={styles.modelBreakdownRow}>
+                        <Text style={styles.modelItem}>
+                          {`1D-CNN: ${formatExactProbability(forecast.modelBreakdown.cnnDrop24hPct)}`}
+                        </Text>
+                        <Text style={styles.modelItem}>
+                          {`LightGBM: ${formatExactProbability(forecast.modelBreakdown.lgbmDrop24hPct)}`}
+                        </Text>
+                        <Text style={styles.modelItem}>
+                          {`Analogs: ${formatExactProbability(forecast.modelBreakdown.analogDrop24hPct)}`}
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    <SpringPressable
+                      testID="forecast-copy-blink-btn"
+                      accessibilityRole="button"
+                      onPress={handleCopySolanaBlink}
+                      style={styles.copyBlinkBtn}
+                    >
+                      <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
+                      <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
+                    </SpringPressable>
                   </View>
                 ) : null}
               </GlassCard>
@@ -2370,6 +2311,34 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: SUNLIT_COLORS.warnFg,
   },
+  oldDataChip: {
+    alignSelf: 'flex-start',
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(217, 119, 6, 0.34)',
+    backgroundColor: SUNLIT_COLORS.warnBg,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  oldDataChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.warnFg,
+  },
+  quoteRetryBtn: {
+    marginTop: 2,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+  },
+  quoteRetryBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
   pinNotice: {
     fontSize: 12,
     fontWeight: '600',
@@ -2519,6 +2488,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     gap: 8,
     boxShadow: SUNLIT_SHADOWS.raised,
+  },
+  sellNowBtnDisabled: {
+    backgroundColor: SUNLIT_COLORS.border,
+    opacity: 0.7,
   },
   sellNowBtnText: {
     fontSize: 15,

@@ -10,8 +10,8 @@ import {
 } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buildExitBlinkUrl,
   buildJupiterSwapUrl,
+  buildShareMintUrl,
   formatTriageUrgencyLabel,
   isValidWalletOrSkrInput,
   sortTriageHoldings,
@@ -20,6 +20,12 @@ import {
   type TriageUrgency,
   type WalletTriageResponse,
 } from '../lib/exitSignal';
+import {
+  CANT_CHECK_RIGHT_NOW,
+  CANT_SELL_RIGHT_NOW,
+  displayedExitCostPct,
+} from '@tapcheck/shared/src/moneyTruth';
+import { formatDisplayProbability } from '@tapcheck/shared/src/probabilityDisplay';
 import { formatUpdatedTime, formatUsd } from '../lib/tokens';
 
 export interface PortfolioTriageSectionProps {
@@ -30,7 +36,6 @@ interface WatchPreset {
   readonly id: string;
   readonly label: string;
   readonly address: string;
-  readonly subtitle: string;
 }
 
 const NATIVE_SOL_SYSTEM_MINT = '11111111111111111111111111111111';
@@ -42,7 +47,6 @@ const WATCH_PRESETS: readonly WatchPreset[] = [
     id: 'toly-pub',
     label: 'Try Sample Wallet',
     address: '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY',
-    subtitle: '86xC…2MMY',
   },
 ] as const;
 
@@ -193,13 +197,13 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
     onSelectMint?.(resolveInspectableMint(rawMint), holdingUsd);
   };
 
-  const handleCopyBlink = async (rawMint: string) => {
+  const handleCopyShareLink = async (rawMint: string) => {
     const inspectableMint = resolveInspectableMint(rawMint);
-    const blinkUrl = buildExitBlinkUrl(inspectableMint);
+    const shareUrl = buildShareMintUrl(inspectableMint);
     let nextStatus: 'copied' | 'failed' = 'failed';
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
-        await navigator.clipboard.writeText(blinkUrl);
+        await navigator.clipboard.writeText(shareUrl);
         nextStatus = 'copied';
       } catch {
         nextStatus = 'failed';
@@ -333,7 +337,6 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                   }`}
                 >
                   <span>{preset.label}</span>
-                  <span className="opacity-70">· {preset.subtitle}</span>
                 </button>
               );
             })}
@@ -491,12 +494,20 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                   const swapUrl = buildJupiterSwapUrl(resolveInspectableMint(holding.mint));
                   const subParts: string[] = [];
                   if (holding.dropProb24hPct !== null) {
-                    subParts.push(`24h dip chance ${holding.dropProb24hPct.toFixed(1)}%`);
+                    subParts.push(`${formatDisplayProbability(holding.dropProb24hPct)} dip chance (24h)`);
                   }
-                  if (resolvedSlippagePct !== null) {
-                    subParts.push(`Est. cost ${Math.max(0, resolvedSlippagePct).toFixed(2)}%`);
+                  if (!isUnroutable) {
+                    const displayedCostPct =
+                      holding.exitCostPct !== undefined
+                        ? holding.exitCostPct
+                        : displayedExitCostPct({ measuredGapPct: resolvedSlippagePct });
+                    subParts.push(
+                      displayedCostPct === null
+                        ? CANT_CHECK_RIGHT_NOW
+                        : `Est. cost ${displayedCostPct.toFixed(2)}%`,
+                    );
                   }
-                  if (holding.slUsd !== null) {
+                  if (!isUnroutable && holding.slUsd !== null) {
                     subParts.push(`Safety floor ${formatUsd(holding.slUsd)}`);
                   }
 
@@ -532,31 +543,21 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
 
                           {holding.safetyCapApplied && (
                             <span className="rounded-full bg-[#FFE4E6] px-2 py-0.5 text-[10px] font-bold text-[#B91C1C]">
-                              Contract Warning
+                              Safety warning
                             </span>
                           )}
                         </div>
 
-                        <p className="mt-1 truncate text-xs text-[#64748B]">
-                          {subParts.length > 0 ? subParts.join(' · ') : holding.reason}
-                        </p>
+                        {subParts.length > 0 && (
+                          <p className="mt-1 truncate text-xs text-[#64748B]">
+                            {subParts.join(' · ')}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
                         <div className="tabular-nums text-left sm:text-right">
-                          {isUnroutable ? (
-                            <>
-                              <div className="text-sm font-extrabold text-[#0B1220]">
-                                {formatUsd(holding.valueUsd)}
-                              </div>
-                              <div
-                                data-testid={`triage-exit-status-${holding.symbol}`}
-                                className="text-[11px] font-semibold text-[#B45309]"
-                              >
-                                No live exit route
-                              </div>
-                            </>
-                          ) : (
+                          {!isUnroutable && (
                             <>
                               <div className="text-sm font-extrabold text-[#0B1220]">
                                 {formatUsd(holding.valueUsd)}{' '}
@@ -570,15 +571,26 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                         </div>
 
                         <div className="flex items-center gap-1.5">
-                          <a
-                            data-testid={`triage-cash-out-${holding.symbol}`}
-                            href={swapUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-full bg-[#007AFF] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC]"
-                          >
-                            <span>Cash Out ↗</span>
-                          </a>
+                          {isUnroutable ? (
+                            <button
+                              type="button"
+                              disabled
+                              data-testid={`triage-no-route-${holding.symbol}`}
+                              className="inline-flex cursor-not-allowed items-center gap-1 rounded-full bg-[#E2E8F0] px-3.5 py-1.5 text-xs font-semibold text-[#64748B]"
+                            >
+                              <span>{CANT_SELL_RIGHT_NOW}</span>
+                            </button>
+                          ) : (
+                            <a
+                              data-testid={`triage-cash-out-${holding.symbol}`}
+                              href={swapUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-full bg-[#007AFF] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC]"
+                            >
+                              <span>Sell ↗</span>
+                            </a>
+                          )}
 
                           <button
                             type="button"
@@ -597,7 +609,7 @@ export function PortfolioTriageSection({ onSelectMint }: PortfolioTriageSectionP
                                   ? 'Copied share link'
                                   : 'Copy share link'
                             }
-                            onClick={() => void handleCopyBlink(holding.mint)}
+                            onClick={() => void handleCopyShareLink(holding.mint)}
                             className={`inline-flex items-center justify-center rounded-full border transition-colors ${
                               isCopyFailed
                                 ? 'h-8 border-[#DC2626]/30 bg-[#FFE4E6] px-2.5 text-[11px] font-semibold text-[#B91C1C]'

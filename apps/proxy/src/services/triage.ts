@@ -1,6 +1,12 @@
 import {
+  NATIVE_SOL_SYSTEM_MINT,
   SAMPLE_MINTS,
+  consolidateSolAmount,
+  displayedExitCostPct,
+  isCriticalSafetyCap,
   isValidSolanaAddress,
+  safetyCapVerdict,
+  toSolMint,
   type EnsembleAction,
   type TokenAuditResponse,
 } from '@tapcheck/shared';
@@ -28,6 +34,8 @@ export interface PortfolioTriageHolding {
   valueUsd: number | null;
   estimatedNetExitUsd: number | null;
   exitSlippagePct: number | null;
+  /** Display-only exit cost: max(measured gap, Jupiter impact); null => "Can't check right now". */
+  exitCostPct: number | null;
   urgency: TriageUrgency;
   urgencyScore: number;
   suggestedSellPct: number;
@@ -96,6 +104,57 @@ interface CandidateHolding {
   amount: number;
   priceUsd: number | null;
   valueUsd: number | null;
+}
+
+interface SolPieces {
+  nativeAmounts: number[];
+  wrappedAmounts: number[];
+  priceUsd: number | null;
+  imageUrl: string | null;
+}
+
+function newSolPieces(): SolPieces {
+  return { nativeAmounts: [], wrappedAmounts: [], priceUsd: null, imageUrl: null };
+}
+
+function isSolMintLike(mint: string): boolean {
+  const trimmed = mint.trim();
+  return trimmed === NATIVE_SOL_SYSTEM_MINT || trimmed === SAMPLE_MINTS.SOL;
+}
+
+function addSolPiece(
+  pieces: SolPieces,
+  mint: string,
+  amount: number,
+  priceUsd: number | null,
+  imageUrl: string | null,
+): void {
+  if (mint.trim() === NATIVE_SOL_SYSTEM_MINT) {
+    pieces.nativeAmounts.push(amount);
+  } else {
+    pieces.wrappedAmounts.push(amount);
+  }
+  if (pieces.priceUsd === null && typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0) {
+    pieces.priceUsd = priceUsd;
+  }
+  if (pieces.imageUrl === null && imageUrl) {
+    pieces.imageUrl = imageUrl;
+  }
+}
+
+function buildSolCandidate(pieces: SolPieces, priceUsd: number | null): CandidateHolding | null {
+  const amount = consolidateSolAmount(pieces);
+  if (amount <= 0) return null;
+  const price = pieces.priceUsd ?? priceUsd;
+  return {
+    mint: SAMPLE_MINTS.SOL,
+    symbol: 'SOL',
+    name: 'Solana',
+    imageUrl: pieces.imageUrl,
+    amount,
+    priceUsd: price,
+    valueUsd: price !== null ? amount * price : null,
+  };
 }
 
 function roundUsd(value: number): number {
@@ -184,6 +243,18 @@ function selectExitSlippagePct(audit: TokenAuditResponse, valueUsd: number | nul
   return er.exitSlippagePct ?? null;
 }
 
+function selectExitCostPct(
+  audit: TokenAuditResponse,
+  exitSlippagePct: number | null,
+): number | null {
+  const er = audit.exitReality;
+  if (!er?.available || exitSlippagePct === null) return null;
+  return displayedExitCostPct({
+    measuredGapPct: exitSlippagePct,
+    jupiterImpactPct: er.priceImpactPct,
+  });
+}
+
 function classifyHolding(
   candidate: CandidateHolding,
   audit: TokenAuditResponse,
@@ -211,9 +282,16 @@ function classifyHolding(
   let urgency: TriageUrgency = 'HOLD';
   let suggestedSellPct = 0;
 
+  // Shared contract: critical cap => Sell now (EXIT_NOW); non-critical cap => Sell some (TRIM_PROFIT).
+  const capCritical = isCriticalSafetyCap({
+    rugCritical: criticalRug,
+    safetyCapReason: forecast?.safetyCapReason,
+  });
+  const capVerdict = safetyCapVerdict({ safetyCapApplied, critical: capCritical });
+
   if (
     action === 'STOP_LOSS_RISK' ||
-    safetyCapApplied ||
+    capVerdict === 'Sell now' ||
     criticalRug ||
     (dropProb4hPct !== null && dropProb4hPct >= 55) ||
     (exitSlippagePct !== null && exitSlippagePct >= 10)
@@ -221,12 +299,13 @@ function classifyHolding(
     urgency = 'EXIT_NOW';
     suggestedSellPct = 100;
   } else if (
+    capVerdict === 'Sell some' ||
     action === 'TAKE_PROFIT' ||
     action === 'SCALE_OUT' ||
     (dropProb24hPct !== null && dropProb24hPct >= 58)
   ) {
     urgency = 'TRIM_PROFIT';
-    suggestedSellPct = action === 'TAKE_PROFIT' ? 50 : 25;
+    suggestedSellPct = capVerdict === 'Sell some' ? 75 : action === 'TAKE_PROFIT' ? 50 : 25;
   } else if (
     (dropProb24hPct !== null && dropProb24hPct >= 45) ||
     (dropProb4hPct !== null && dropProb4hPct >= 40) ||
@@ -279,6 +358,7 @@ function classifyHolding(
     valueUsd,
     estimatedNetExitUsd,
     exitSlippagePct,
+    exitCostPct: selectExitCostPct(audit, exitSlippagePct),
     urgency,
     urgencyScore,
     suggestedSellPct,
@@ -316,6 +396,7 @@ function buildDegradedHolding(candidate: CandidateHolding): PortfolioTriageHoldi
     valueUsd,
     estimatedNetExitUsd: 0,
     exitSlippagePct: null,
+    exitCostPct: null,
     urgency: 'WATCH_RISK',
     urgencyScore: 15,
     suggestedSellPct: 0,
@@ -410,9 +491,14 @@ export async function getWalletTriage(
   const candidates: CandidateHolding[] = [];
 
   if (shield?.balances.available && Array.isArray(shield.balances.items) && shield.balances.items.length > 0) {
+    const solPieces = newSolPieces();
     for (const item of shield.balances.items) {
       if (!item.mint || item.amount <= 0) continue;
       if (isStableHolding(item.mint, item.symbol)) continue;
+      if (isSolMintLike(item.mint)) {
+        addSolPiece(solPieces, item.mint, item.amount, item.priceUsd, item.imageUrl ?? null);
+        continue;
+      }
       candidates.push({
         mint: item.mint,
         symbol: item.symbol,
@@ -424,24 +510,21 @@ export async function getWalletTriage(
       });
     }
 
-    const hasSol = candidates.some((c) => c.mint === SAMPLE_MINTS.SOL);
-    if (!hasSol && shield.solBalance !== null && shield.solBalance > 0) {
-      let solPrice: number | null = null;
-      try {
-        const prices = await getBatchPricesFn([SAMPLE_MINTS.SOL], env, opts);
-        solPrice = prices.get(SAMPLE_MINTS.SOL) ?? null;
-      } catch {
-        // Price will be resolved during token audit if available
+    if (shield.solBalance !== null && shield.solBalance > 0) {
+      solPieces.nativeAmounts.push(shield.solBalance);
+    }
+    if (consolidateSolAmount(solPieces) > 0) {
+      let solPrice: number | null = solPieces.priceUsd;
+      if (solPrice === null) {
+        try {
+          const prices = await getBatchPricesFn([SAMPLE_MINTS.SOL], env, opts);
+          solPrice = prices.get(SAMPLE_MINTS.SOL) ?? null;
+        } catch {
+          // Price will be resolved during token audit if available
+        }
       }
-      candidates.push({
-        mint: SAMPLE_MINTS.SOL,
-        symbol: 'SOL',
-        name: 'Solana',
-        imageUrl: null,
-        amount: shield.solBalance,
-        priceUsd: solPrice,
-        valueUsd: solPrice !== null ? shield.solBalance * solPrice : null,
-      });
+      const solCandidate = buildSolCandidate(solPieces, solPrice);
+      if (solCandidate) candidates.push(solCandidate);
     }
   } else {
     let splHoldings: Array<{ mint: string; amount: number; decimals: number }> = [];
@@ -468,11 +551,23 @@ export async function getWalletTriage(
       }
     }
 
-    const nonStableSpl = splHoldings.filter(
-      (h) => h.amount > 0 && !isStableHolding(h.mint, null),
-    );
+    const solPieces = newSolPieces();
+    const nonStableSpl: Array<{ mint: string; amount: number; decimals: number }> = [];
+    for (const h of splHoldings) {
+      if (!(h.amount > 0) || isStableHolding(h.mint, null)) continue;
+      if (isSolMintLike(h.mint)) {
+        addSolPiece(solPieces, h.mint, h.amount, null, null);
+      } else {
+        nonStableSpl.push(h);
+      }
+    }
+    if (solBalance !== null && solBalance > 0) {
+      solPieces.nativeAmounts.push(solBalance);
+    }
+    const hasSolAmount = consolidateSolAmount(solPieces) > 0;
+
     const mintsToPrice = nonStableSpl.map((h) => h.mint);
-    if (solBalance !== null && solBalance > 0 && !mintsToPrice.includes(SAMPLE_MINTS.SOL)) {
+    if (hasSolAmount) {
       mintsToPrice.push(SAMPLE_MINTS.SOL);
     }
 
@@ -494,21 +589,9 @@ export async function getWalletTriage(
       });
     }
 
-    if (
-      solBalance !== null &&
-      solBalance > 0 &&
-      !candidates.some((c) => c.mint === SAMPLE_MINTS.SOL)
-    ) {
-      const solPrice = priceMap.get(SAMPLE_MINTS.SOL) ?? null;
-      candidates.push({
-        mint: SAMPLE_MINTS.SOL,
-        symbol: 'SOL',
-        name: 'Solana',
-        imageUrl: null,
-        amount: solBalance,
-        priceUsd: solPrice,
-        valueUsd: solPrice !== null ? solBalance * solPrice : null,
-      });
+    if (hasSolAmount) {
+      const solCandidate = buildSolCandidate(solPieces, priceMap.get(SAMPLE_MINTS.SOL) ?? null);
+      if (solCandidate) candidates.push(solCandidate);
     }
   }
 

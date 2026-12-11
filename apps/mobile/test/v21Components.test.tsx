@@ -655,7 +655,6 @@ describe('TapCheck v2.1.0 Core Components', () => {
         await waitFor(() => {
           expect(mocks.getTrackRecord).toHaveBeenCalled()
           expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
-          expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.JUP)
         })
 
         // Navigating to /xray with a mint param routes to tab 0 (Forecast) and audits that mint

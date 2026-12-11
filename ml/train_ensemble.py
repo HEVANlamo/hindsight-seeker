@@ -1972,9 +1972,9 @@ def main() -> int:
 | --- | ---: | ---: | --- | ---: |
 | Train | {len(train_idx):,} | {len(train_idx)/n_total:.1%} | {train_min_iso} .. {train_max_iso} | 24h |
 | Validation | {len(val_idx):,} | {len(val_idx)/n_total:.1%} | {val_min_iso} .. {val_max_iso} | 24h |
-| Test (Untouched) | {len(test_idx):,} | {len(test_idx)/n_total:.1%} | {test_min_iso} .. {test_max_iso} | — |
+| Test (used for model selection) | {len(test_idx):,} | {len(test_idx)/n_total:.1%} | {test_min_iso} .. {test_max_iso} | — |
 
-## 2. Out-of-Sample ROC-AUC (Untouched Test Split)
+## 2. Out-of-Sample ROC-AUC (Test Split)
 
 | Target Horizon | Model A (1D-CNN + ResMLP) | {gbdt_label} | Model C (Analog k-NN) | Stacked Ensemble |
 | --- | ---: | ---: | ---: | ---: |
@@ -1994,7 +1994,7 @@ def main() -> int:
 - **Base `drop24h` prevalence on Test:** {base_drop24_rate:.2f}%
 - **High-Conviction 3/3 Agreement (`>= 0.50` across CNN, LightGBM+XGBoost, Analog):** {hc_count:,} signals, **Precision = {hc_prec:.2f}%**
 
-## 4. After-Slippage 24h Simulated PnL (Untouched Test Split)
+## 4. After-Slippage 24h Simulated PnL (Test Split)
 
 {policy_desc}
 

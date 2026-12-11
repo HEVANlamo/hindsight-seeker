@@ -11,7 +11,7 @@ import {
 const DEFAULT_PROXY_URL = 'https://tapcheck-proxy.tapcheck-proxy.workers.dev'
 
 export class AppConfig {
-  static identity: DappIdentity = { name: 'Hindsight', uri: 'https://tapcheck.app' }
+  static identity: DappIdentity = { name: 'Hindsight', uri: 'https://hindsight.tapcheck-proxy.workers.dev' }
 
   static proxyUrl: string = (
     process.env.EXPO_PUBLIC_PROXY_URL?.trim() || DEFAULT_PROXY_URL

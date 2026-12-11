@@ -5,7 +5,6 @@ import {
   ChevronDown,
   Copy,
   Download,
-  GripHorizontal,
   Layers,
   RefreshCw,
   Search,
@@ -22,6 +21,15 @@ import {
   useRef,
   useState,
 } from 'react';
+import {
+  CANT_CHECK_RIGHT_NOW,
+  CANT_SELL_RIGHT_NOW,
+} from '@tapcheck/shared/src/moneyTruth';
+import {
+  floorProbabilitiesInText,
+  formatDisplayProbability,
+  formatExactProbability,
+} from '@tapcheck/shared/src/probabilityDisplay';
 import { mediaManifest } from '../config/mediaManifest';
 import {
   buildExitBlinkUrl,
@@ -142,14 +150,12 @@ function verdictStyle(verdict: ExitTimingVerdict): {
 function fallbackVerdictLabel(verdict: ExitTimingVerdict): string {
   switch (verdict) {
     case 'TAKE_PROFIT_ZONE':
-      return 'Take profit';
-    case 'HOLD_NEAR_DIP':
-      return 'Hold';
     case 'THIN_LIQUIDITY_EXIT':
       return 'Sell some';
+    case 'HOLD_NEAR_DIP':
     case 'BALANCED_HOLD':
     default:
-      return 'Wait';
+      return 'Hold';
   }
 }
 
@@ -222,14 +228,24 @@ function formatWholeUsd(value: number): string {
   return formatUsd(value);
 }
 
-function formatSignedUsdDelta(delta: number): string {
-  if (!Number.isFinite(delta) || Math.abs(delta) < 0.005) return '$0';
-  const sign = delta > 0 ? '+' : '-';
-  const abs = Math.abs(delta);
-  if (abs >= 10) {
-    return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+function isOldAuditData(audit: TokenAuditResponse | null): boolean {
+  if (!audit) return false;
+  if (audit.warnings?.some((w) => /stale|fallback/i.test(w))) return true;
+  if (audit.dataSource === 'geckoterminal_public') return true;
+  if (audit.cached) {
+    const fetchedMs = Date.parse(audit.fetchedAt);
+    if (Number.isFinite(fetchedMs) && Date.now() - fetchedMs > 5 * 60_000) {
+      return true;
+    }
   }
-  return `${sign}$${abs.toFixed(2)}`;
+  return false;
+}
+
+function isUnroutableAudit(audit: TokenAuditResponse | null): boolean {
+  if (!audit) return false;
+  if (audit.pooled === false) return true;
+  const reason = audit.exitReality?.unavailableReason;
+  return reason === 'no_route' || reason === 'NO_ROUTE' || reason === 'UNPOOLED_MINT';
 }
 
 function buildPlainContractWarnings(
@@ -287,7 +303,7 @@ function buildPlainContractWarnings(
     unlockedLp;
 
   if (warnings.length === 0 && hasHazard) {
-    warnings.push('High contract or liquidity risk detected');
+    warnings.push('High risk detected');
   }
 
   return warnings;
@@ -326,6 +342,7 @@ export function LiveSellCheckHero({
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   const [moreDetailsOpen, setMoreDetailsOpen] = useState<boolean>(false);
+  const [judgeDrawerOpen, setJudgeDrawerOpen] = useState<boolean>(false);
 
   const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
   const [positionSizeUsd, setPositionSizeUsd] = useState<number>(() =>
@@ -535,7 +552,9 @@ export function LiveSellCheckHero({
           headers: { accept: 'application/json' },
         });
         if (!response.ok) {
-          throw new Error(`Live price feed returned HTTP ${response.status}`);
+          throw new Error(
+            response.status === 404 ? 'Coin not found' : 'Network temporarily unavailable',
+          );
         }
         const payload = (await response.json()) as TokenAuditResponse;
         if (!active) return;
@@ -559,22 +578,22 @@ export function LiveSellCheckHero({
           setAudit(null);
           setTargetPriceUsd(null);
           setActivePresetId(null);
-          setError('Live spot price is temporarily unavailable for this coin');
+          setError('Not tradable right now');
         }
       } catch (err) {
         if (!active) return;
         if (err instanceof DOMException && err.name === 'AbortError') {
           if (timedOut) {
             setAudit(null);
-            setError('Request timed out after 12 seconds. Check your connection and try again.');
+            setError('Network temporarily unavailable');
           }
           return;
         }
         setAudit(null);
         setError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to reach live market feed.',
+          err instanceof Error && err.message === 'Coin not found'
+            ? 'Coin not found'
+            : 'Network temporarily unavailable',
         );
       } finally {
         window.clearTimeout(timeoutId);
@@ -880,7 +899,14 @@ export function LiveSellCheckHero({
     return { top, height };
   }, [slZone, spotPrice, minBound, maxBound]);
 
-  const targetPillLabel = `${isDipTarget ? 'Dip ' : 'Sell target '}${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`;
+  const isOldData = isOldAuditData(audit);
+  const isUnroutable = isUnroutableAudit(audit);
+
+  const targetPillLabel = isOldData
+    ? isDipTarget
+      ? 'Dip target'
+      : 'Sell target'
+    : `${isDipTarget ? 'Dip ' : 'Sell target '}${formatUsd(effectiveTarget)}`;
   const targetPillWidth = Math.min(
     PLOT_RIGHT - PLOT_LEFT - 68,
     Math.max(176, Math.ceil(targetPillLabel.length * 7.2 + 28)),
@@ -914,12 +940,6 @@ export function LiveSellCheckHero({
   const slip5k = typeof rawSlip5k === 'number' && Number.isFinite(rawSlip5k) ? Math.max(0, rawSlip5k) : null;
   const rawSlip25k = audit?.exitReality?.exit25kSlippagePct ?? null;
   const slip25k = typeof rawSlip25k === 'number' && Number.isFinite(rawSlip25k) ? Math.max(0, rawSlip25k) : null;
-  const keep1kUsd =
-    slip1k !== null
-      ? Number(Math.max(0, 1000 * (1 - slip1k / 100)).toFixed(2))
-      : audit?.exitReality?.available && audit.exitReality.exit1kUsd !== null
-        ? Math.min(1000, Math.max(0, audit.exitReality.exit1kUsd))
-        : signal.estimatedKeep1kUsd;
 
   const selectedExitCostPct = useMemo(
     () => interpolateExitSlippagePct(positionSizeUsd, audit?.exitReality),
@@ -934,6 +954,13 @@ export function LiveSellCheckHero({
     return Math.max(0, positionSizeUsd - estimatedCashOutUsd);
   }, [positionSizeUsd, estimatedCashOutUsd]);
 
+  const isQuoteMissing = Boolean(
+    audit &&
+      !isUnroutable &&
+      !isOldData &&
+      (!audit.exitReality?.available || estimatedCashOutUsd === null),
+  );
+
   const rugCheck = audit?.rugCheck;
   const top10Pct = audit?.topHolders?.available ? audit.topHolders.top10Pct : null;
   const dexFlow = audit?.dexFlow;
@@ -944,24 +971,6 @@ export function LiveSellCheckHero({
 
   const targetDisplayUsd = tpZone ? tpZone.tp1Usd : signal.suggestedTakeProfitUsd;
   const stopDisplayUsd = slZone ? slZone.slUsd : signal.suggestedStopAlertUsd;
-
-  const targetNetDeltaUsd = useMemo(() => {
-    if (!spotPrice || !targetDisplayUsd || positionSizeUsd <= 0) return null;
-    const gross = positionSizeUsd * (targetDisplayUsd / spotPrice);
-    const slip = interpolateExitSlippagePct(gross, audit?.exitReality);
-    if (slip === null) return null;
-    const net = gross * (1 - Math.max(0, slip) / 100);
-    return net - positionSizeUsd;
-  }, [spotPrice, targetDisplayUsd, positionSizeUsd, audit?.exitReality]);
-
-  const stopNetDeltaUsd = useMemo(() => {
-    if (!spotPrice || !stopDisplayUsd || positionSizeUsd <= 0) return null;
-    const gross = positionSizeUsd * (stopDisplayUsd / spotPrice);
-    const slip = interpolateExitSlippagePct(gross, audit?.exitReality);
-    if (slip === null) return null;
-    const net = gross * (1 - Math.max(0, slip) / 100);
-    return net - positionSizeUsd;
-  }, [spotPrice, stopDisplayUsd, positionSizeUsd, audit?.exitReality]);
 
   const contractWarnings = useMemo(
     () => buildPlainContractWarnings(forecast, rugCheck),
@@ -976,6 +985,12 @@ export function LiveSellCheckHero({
         : 'Safe'
     : 'Checking';
 
+  const safetyPassFail = rugCheck?.available
+    ? rugCheck.criticalRiskFlag || rugCheck.insiderRiskFlag || contractWarnings.length > 0
+      ? 'Fail'
+      : 'Pass'
+    : "Can't check right now";
+
   const safetyDotClass = rugCheck?.criticalRiskFlag
     ? 'bg-[#DC2626]'
     : rugCheck?.insiderRiskFlag
@@ -985,12 +1000,8 @@ export function LiveSellCheckHero({
         : 'bg-[#94A3B8]';
 
   const moreDetailsTeaser = useMemo(() => {
-    const parts = [safetyLabel, 'Exit plan', 'Market depth'];
-    if (forecast?.modelBreakdown) {
-      parts.push(`${forecast.modelBreakdown.agreementCount}/3 agree`);
-    }
-    return parts.join(' · ');
-  }, [safetyLabel, forecast?.modelBreakdown]);
+    return [safetyLabel, 'Exit plan', 'Market depth'].join(' · ');
+  }, [safetyLabel]);
 
   const hasCustomHoldingPill =
     typeof initialPositionUsd === 'number' &&
@@ -1101,20 +1112,30 @@ export function LiveSellCheckHero({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setReloadNonce((n) => n + 1)}
-                aria-label={`Refresh live ${selectedCoin.symbol} quote`}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-2.5 py-1 text-xs font-medium text-[#64748B] transition-colors hover:text-[#0B1220]"
-              >
-                <RefreshCw
-                  className={`h-3 w-3 ${loading ? 'animate-spin text-[#007AFF]' : ''}`}
-                  aria-hidden="true"
-                />
-                <span className="tabular-nums">
-                  {loading ? 'Syncing' : formatUpdatedTime(audit?.fetchedAt)}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isOldData && (
+                  <span
+                    data-testid="old-data-chip"
+                    className="rounded-full border border-[#D97706]/30 bg-[#FEF3C7] px-2.5 py-1 text-xs font-semibold text-[#B45309]"
+                  >
+                    Old data
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                  aria-label={`Refresh live ${selectedCoin.symbol} quote`}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-2.5 py-1 text-xs font-medium text-[#64748B] transition-colors hover:text-[#0B1220]"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${loading ? 'animate-spin text-[#007AFF]' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="tabular-nums">
+                    {loading ? 'Syncing' : isOldData ? 'Refresh' : formatUpdatedTime(audit?.fetchedAt)}
+                  </span>
+                </button>
+              </div>
             </div>
 
             {/* Search any coin or paste a link */}
@@ -1238,12 +1259,7 @@ export function LiveSellCheckHero({
                 <div className="flex items-start gap-3">
                   <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" />
                   <div>
-                    <h3 className="text-sm font-bold text-[#0B1220]">
-                      Live {selectedCoin.symbol} feed could not be reached
-                    </h3>
-                    <p className="mt-1 text-sm text-[#475569]">
-                      {error}
-                    </p>
+                    <h3 className="text-sm font-bold text-[#0B1220]">{error}</h3>
                     <button
                       type="button"
                       onClick={() => setReloadNonce((n) => n + 1)}
@@ -1263,7 +1279,7 @@ export function LiveSellCheckHero({
                 {/* Decision Header: Price left + ONE Plain Verdict Pill right */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div data-testid="first-screen-coin" className="flex items-center gap-2">
                       <span className="font-[family-name:var(--font-display)] text-base font-bold text-[#0B1220]">
                         {audit.token?.symbol ?? selectedCoin.symbol}
                       </span>
@@ -1271,23 +1287,25 @@ export function LiveSellCheckHero({
                         {audit.token?.name ?? selectedCoin.name}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-baseline gap-2.5">
-                      <span
-                        data-testid="live-spot-price"
-                        className="tabular-nums font-[family-name:var(--font-display)] text-[32px] font-extrabold leading-none tracking-[-0.03em] text-[#0B1220]"
-                      >
-                        {formatUsd(spotPrice)}
-                      </span>
-                      {change24h !== null && (
+                    {!isOldData && (
+                      <div className="mt-1 flex items-baseline gap-2.5">
                         <span
-                          className={`tabular-nums text-xs font-semibold ${
-                            change24h >= 0 ? 'text-[#15803D]' : 'text-[#B91C1C]'
-                          }`}
+                          data-testid="live-spot-price"
+                          className="tabular-nums font-[family-name:var(--font-display)] text-[32px] font-extrabold leading-none tracking-[-0.03em] text-[#0B1220]"
                         >
-                          {formatPct(change24h)} 24h
+                          {formatUsd(spotPrice)}
                         </span>
-                      )}
-                    </div>
+                        {change24h !== null && (
+                          <span
+                            className={`tabular-nums text-xs font-semibold ${
+                              change24h >= 0 ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                            }`}
+                          >
+                            {formatPct(change24h)} 24h
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {forecast ? (
@@ -1309,14 +1327,14 @@ export function LiveSellCheckHero({
                   )}
                 </div>
 
-                {/* Separate Red Contract Warning Banner (only when hazards fire) */}
+                {/* Separate red safety warning banner (only when hazards fire) */}
                 {contractWarnings.length > 0 && (
                   <div
                     data-testid="safety-cap-banner"
                     className="mt-3 flex items-start gap-2 rounded-xl border border-[#DC2626]/30 bg-[#FFE4E6]/80 px-3 py-2 text-xs font-semibold text-[#B91C1C]"
                   >
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>Contract Warning: {contractWarnings.join(' · ')}</span>
+                    <span>Safety warning: {contractWarnings.join(' · ')}</span>
                   </div>
                 )}
 
@@ -1403,14 +1421,12 @@ export function LiveSellCheckHero({
                         Chance of 5%+ dip (24h)
                       </div>
                       <div className="tabular-nums mt-1 text-lg font-extrabold text-[#B91C1C]">
-                        {forecast?.dropProb24hPct != null && Number.isFinite(forecast.dropProb24hPct)
-                          ? `${forecast.dropProb24hPct.toFixed(1)}%`
-                          : '--'}
+                        {formatDisplayProbability(forecast?.dropProb24hPct)}
                       </div>
                       <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                         {forecast?.upsideProb24hPct != null &&
                         Number.isFinite(forecast.upsideProb24hPct)
-                          ? `${forecast.upsideProb24hPct.toFixed(1)}% chance of 5%+ rise`
+                          ? `${formatDisplayProbability(forecast.upsideProb24hPct)} chance of 5%+ rise (24h)`
                           : 'Waiting for 48h history'}
                       </div>
                     </div>
@@ -1421,57 +1437,43 @@ export function LiveSellCheckHero({
                         Sell target / Safety floor
                       </div>
                       <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
-                        <span>{formatUsd(targetDisplayUsd)}</span>
-                        {tpZone && (
-                          <span className="ml-1 text-xs font-semibold text-[#15803D]">
-                            · +{tpZone.tp1Pct.toFixed(1)}%
-                          </span>
-                        )}
-                        {targetNetDeltaUsd !== null && (
-                          <span
-                            data-testid="target-level-net-delta"
-                            title="If price reaches Sell target (net of est. fee)"
-                            className="ml-1 text-[11px] font-semibold text-[#15803D]"
-                          >
-                            ({formatSignedUsdDelta(targetNetDeltaUsd)})
-                          </span>
-                        )}
+                        <span>{isOldData ? '--' : formatUsd(targetDisplayUsd)}</span>
                       </div>
                       <div className="tabular-nums mt-0.5 text-xs font-semibold text-[#475569]">
-                        <span>{formatUsd(stopDisplayUsd)}</span>
-                        {slZone && (
-                          <span className="ml-1 text-[#B91C1C]">
-                            · -{Math.abs(slZone.slPct).toFixed(1)}%
-                          </span>
-                        )}
-                        {stopNetDeltaUsd !== null && (
-                          <span
-                            data-testid="stop-level-net-delta"
-                            title="If price hits Safety floor (net of est. fee)"
-                            className="ml-1 text-[11px] font-semibold text-[#B91C1C]"
-                          >
-                            ({formatSignedUsdDelta(stopNetDeltaUsd)})
-                          </span>
-                        )}
+                        <span>{isOldData ? '--' : formatUsd(stopDisplayUsd)}</span>
                       </div>
                     </div>
 
                     {/* Slot 3: Cash out [$X] -> ~$Y */}
                     <div className="rounded-xl border border-[#E6ECF5] bg-[#FAFBFD] p-3">
                       <div className="text-[11px] font-medium text-[#64748B]">
-                        Cash out {formatWholeUsd(positionSizeUsd)}
+                        {isOldData || isQuoteMissing || isUnroutable
+                          ? 'Cash out'
+                          : `Cash out ${formatWholeUsd(positionSizeUsd)}`}
                       </div>
                       <div
                         data-testid="hero-receive-1k"
                         className="tabular-nums mt-1 text-lg font-extrabold text-[#0B1220]"
                       >
-                        {estimatedCashOutUsd !== null
-                          ? `→ ~${formatWholeUsd(estimatedCashOutUsd)}`
-                          : 'Pending'}
+                        {isUnroutable
+                          ? '--'
+                          : isOldData || isQuoteMissing
+                            ? CANT_CHECK_RIGHT_NOW
+                            : `→ ~${formatWholeUsd(estimatedCashOutUsd!)}`}
                       </div>
-                      {selectedExitCostPct !== null &&
-                      selectedExitCostPct >= 2 &&
-                      estimatedCostUsd !== null ? (
+                      {isQuoteMissing ? (
+                        <button
+                          type="button"
+                          data-testid="quote-retry-btn"
+                          onClick={() => setReloadNonce((n) => n + 1)}
+                          className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#DCE5F2] bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#0B1220] hover:border-[#CBD5E1]"
+                        >
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          <span>Retry</span>
+                        </button>
+                      ) : isOldData || isUnroutable ? null : selectedExitCostPct !== null &&
+                        selectedExitCostPct >= 2 &&
+                        estimatedCostUsd !== null ? (
                         <div
                           data-testid="hero-depth-warning"
                           className="tabular-nums mt-0.5 text-[11px] font-semibold text-[#B45309]"
@@ -1480,29 +1482,31 @@ export function LiveSellCheckHero({
                         </div>
                       ) : (
                         <div className="mt-0.5 text-[11px] text-[#64748B]">
-                          {estimatedCashOutUsd !== null
-                            ? 'Estimated cash received'
-                            : 'Live exit quote pending'}
+                          Estimated cash received
                         </div>
                       )}
                     </div>
                   </div>
 
-                  <p
-                    data-testid="ensemble-plain-summary"
-                    className="mt-2.5 text-xs leading-[1.5] text-[#475569]"
-                  >
-                    {forecast?.plainSummary ?? signal.headline}
-                  </p>
+                  {!isOldData && (
+                    <p
+                      data-testid="ensemble-plain-summary"
+                      className="mt-2.5 text-xs leading-[1.5] text-[#475569]"
+                    >
+                      {floorProbabilitiesInText(forecast?.plainSummary ?? signal.headline)}
+                    </p>
+                  )}
                 </div>
 
                 {/* Clean Draggable 24h Price & Target Chart */}
                 <div className="mt-4 overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD] p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pb-1 text-[11px] font-medium text-[#64748B]">
                     <span>24h Price &amp; Sell Target</span>
-                    <span className="tabular-nums">
-                      Range {formatUsd(signal.low24hUsd)} – {formatUsd(signal.high24hUsd)}
-                    </span>
+                    {!isOldData && (
+                      <span className="tabular-nums">
+                        Range {formatUsd(signal.low24hUsd)} – {formatUsd(signal.high24hUsd)}
+                      </span>
+                    )}
                   </div>
 
                   <svg
@@ -1679,7 +1683,7 @@ export function LiveSellCheckHero({
                       aria-valuemin={roundTargetPrice(minBound)}
                       aria-valuemax={roundTargetPrice(maxBound)}
                       aria-valuenow={effectiveTarget ?? spotPrice}
-                      aria-valuetext={`${formatUsd(effectiveTarget)} (${formatPct(deltaPct)})`}
+                      aria-valuetext={isOldData ? 'Sell target' : formatUsd(effectiveTarget)}
                       onKeyDown={handleSliderKeyDown}
                     >
                       <line
@@ -1746,19 +1750,6 @@ export function LiveSellCheckHero({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="inline-flex items-center gap-1.5 text-xs text-[#64748B]">
-                      <GripHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span
-                        data-testid="target-readout-price"
-                        className="tabular-nums font-bold text-[#0B1220]"
-                      >
-                        {formatUsd(effectiveTarget)}
-                      </span>
-                      <span data-testid="target-readout-delta" className="tabular-nums">
-                        ({formatPct(deltaPct)} vs now)
-                      </span>
-                    </span>
-
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
@@ -1784,29 +1775,40 @@ export function LiveSellCheckHero({
                         ) : (
                           <>
                             <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Share link</span>
+                            <span>Copy share link</span>
                           </>
                         )}
                       </button>
 
-                      <a
-                        data-testid="cash-out-cta"
-                        href={swapUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-disabled={isSyncingNewCoin ? 'true' : undefined}
-                        tabIndex={isSyncingNewCoin ? -1 : undefined}
-                        onClick={(e) => {
-                          if (isSyncingNewCoin) {
-                            e.preventDefault();
-                          }
-                        }}
-                        className={`inline-flex items-center gap-1.5 rounded-full bg-[#007AFF] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC] ${
-                          isSyncingNewCoin ? 'pointer-events-none opacity-50' : ''
-                        }`}
-                      >
-                        <span>Cash Out ↗</span>
-                      </a>
+                      {isUnroutable ? (
+                        <button
+                          type="button"
+                          disabled
+                          data-testid="unroutable-cant-sell-btn"
+                          className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-full bg-[#E2E8F0] px-4 py-1.5 text-xs font-semibold text-[#64748B]"
+                        >
+                          <span>{CANT_SELL_RIGHT_NOW}</span>
+                        </button>
+                      ) : (
+                        <a
+                          data-testid="cash-out-cta"
+                          href={swapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-disabled={isSyncingNewCoin ? 'true' : undefined}
+                          tabIndex={isSyncingNewCoin ? -1 : undefined}
+                          onClick={(e) => {
+                            if (isSyncingNewCoin) {
+                              e.preventDefault();
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-full bg-[#007AFF] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0062CC] ${
+                            isSyncingNewCoin ? 'pointer-events-none opacity-50' : ''
+                          }`}
+                        >
+                          <span>Sell ↗</span>
+                        </a>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1985,7 +1987,7 @@ export function LiveSellCheckHero({
                                         ? `Est. cash ${formatUsd(tranche.netReceiveUsd)} · ${Math.max(0, tranche.estimatedSlippagePct).toFixed(2)}% cost`
                                         : tranche.grossUsd !== null
                                           ? `Est. ${formatUsd(tranche.grossUsd)}`
-                                          : 'Quote pending'}
+                                          : CANT_CHECK_RIGHT_NOW}
                                     </div>
                                   </div>
                                 ))}
@@ -1997,7 +1999,7 @@ export function LiveSellCheckHero({
                                   className="mt-2.5 rounded-lg border border-[#D97706]/30 bg-[#FEF3C7]/60 px-2.5 py-2 text-[11px] text-[#0B1220]"
                                 >
                                   <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#B45309]">
-                                    <span>Large Order Price Impact</span>
+                                    <span>Cost to sell a lot</span>
                                   </div>
                                   <p className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]">
                                     {exitLadder.clipSplit.clipAdvice}
@@ -2027,16 +2029,14 @@ export function LiveSellCheckHero({
                               data-testid="exit-reality-readout"
                               className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]"
                             >
-                              {keep1kUsd !== null
-                                ? `${formatUsd(keep1kUsd)} / $1k`
-                                : 'Quote pending'}
+                              {estimatedCashOutUsd !== null && !isOldData
+                                ? `${formatWholeUsd(estimatedCashOutUsd)} / ${formatWholeUsd(positionSizeUsd)}`
+                                : CANT_CHECK_RIGHT_NOW}
                             </div>
                             <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                               {audit.exitReality?.available
                                 ? `$1k ${slip1k !== null ? `${slip1k.toFixed(2)}%` : '--'} · $5k ${slip5k !== null ? `${slip5k.toFixed(2)}%` : '--'} · $25k ${slip25k !== null ? `${slip25k.toFixed(2)}%` : '--'} cost`
-                                : keep1kUsd !== null
-                                  ? `Est. keep ${formatUsd(keep1kUsd)} per $1k`
-                                  : 'Live exit quote unavailable'}
+                                : CANT_CHECK_RIGHT_NOW}
                             </div>
                           </div>
 
@@ -2045,7 +2045,7 @@ export function LiveSellCheckHero({
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3"
                           >
                             <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
-                              <span>Contract Safety &amp; Holders</span>
+                              <span>Safety check</span>
                               <span
                                 className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
                                   rugCheck?.criticalRiskFlag
@@ -2056,14 +2056,11 @@ export function LiveSellCheckHero({
                                 }`}
                               >
                                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                                {safetyLabel}
+                                {safetyPassFail}
                               </span>
                             </div>
                             <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
                               {top10Pct !== null ? `Top 10: ${top10Pct.toFixed(1)}%` : 'Top 10: --'}
-                              {rugCheck?.available && rugCheck.lpLockedPct !== null
-                                ? ` · Pool ${rugCheck.lpBurned ? 'Burned' : `${rugCheck.lpLockedPct.toFixed(0)}% Locked`}`
-                                : ''}
                             </div>
                             <div className="mt-0.5 text-[11px] text-[#64748B]">
                               {contractWarnings.length > 0
@@ -2080,37 +2077,28 @@ export function LiveSellCheckHero({
                           >
                             <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
                               <span>Order Flow</span>
-                              {dexFlow?.available && dexFlow.paidPromotionFlag ? (
-                                <span
-                                  data-testid="paid-boost-badge"
-                                  className="rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-bold text-[#B45309]"
-                                >
-                                  Paid Boost ({dexFlow.paidBoostCount})
-                                </span>
-                              ) : (
-                                <span className="text-[10px] font-medium text-[#64748B]">
-                                  5m / 1h buys vs sells
-                                </span>
-                              )}
+                              <span className="text-[10px] font-medium text-[#64748B]">
+                                5m / 1h buys vs sells
+                              </span>
                             </div>
                             <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
                               {dexFlow?.available && dexFlow.buys5m !== null && dexFlow.sells5m !== null
-                                ? `5m ${dexFlow.buys5m}B / ${dexFlow.sells5m}S`
+                                ? `5m ${dexFlow.buys5m} buys · ${dexFlow.sells5m} sells`
                                 : dexFlow?.available && dexFlow.buys1h !== null && dexFlow.sells1h !== null
-                                  ? `1h ${dexFlow.buys1h}B / ${dexFlow.sells1h}S`
+                                  ? `1h ${dexFlow.buys1h} buys · ${dexFlow.sells1h} sells`
                                   : recentTradeTotal > 0
-                                    ? `Recent ${recentTradeBuys}B / ${recentTradeSells}S`
+                                    ? `Recent ${recentTradeBuys} buys · ${recentTradeSells} sells`
                                     : `24h Vol ${formatCompactUsd(audit.token?.volume24hUsd ?? audit.primaryPool?.volume24hUsd ?? null)}`}
                             </div>
                             <div className="tabular-nums mt-0.5 text-[11px] text-[#64748B]">
                               {dexFlow?.available && dexFlow.buys1h !== null && dexFlow.sells1h !== null
-                                ? `1h ${dexFlow.buys1h}B / ${dexFlow.sells1h}S${
+                                ? `1h ${dexFlow.buys1h} buys · ${dexFlow.sells1h} sells${
                                     dexFlow.buySellRatio1h !== null
                                       ? ` · ${(dexFlow.buySellRatio1h * 100).toFixed(0)}% buys`
                                       : ''
                                   }`
                                 : dexFlow?.available && dexFlow.buys24h !== null && dexFlow.sells24h !== null
-                                  ? `24h ${dexFlow.buys24h}B / ${dexFlow.sells24h}S${
+                                  ? `24h ${dexFlow.buys24h} buys · ${dexFlow.sells24h} sells${
                                       dexFlow.buySellRatio24h !== null
                                         ? ` · ${(dexFlow.buySellRatio24h * 100).toFixed(0)}% buys`
                                         : ''
@@ -2152,8 +2140,35 @@ export function LiveSellCheckHero({
                           </div>
                         </div>
 
-                        {/* 3. Model Breakdown */}
-                        {forecast && (
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Collapsed judge drawer: exact model values + share tooling */}
+                <div className="mt-3 rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD]">
+                  <button
+                    type="button"
+                    data-testid="judge-drawer-toggle"
+                    aria-expanded={judgeDrawerOpen}
+                    onClick={() => setJudgeDrawerOpen((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-[11px] font-semibold text-[#64748B] transition-colors hover:bg-[#F1F5F9]/60"
+                  >
+                    <span>Judge drawer</span>
+                    <ChevronDown
+                      className={`h-4 w-4 shrink-0 text-[#64748B] transition-transform ${
+                        judgeDrawerOpen ? 'rotate-180' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {judgeDrawerOpen && (
+                    <div
+                      data-testid="judge-drawer-content"
+                      className="space-y-3.5 border-t border-[#E2E8F0] bg-white p-3.5"
+                    >
+                                                {forecast && (
                           <div
                             data-testid="model-breakdown"
                             className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] tabular-nums"
@@ -2162,32 +2177,32 @@ export function LiveSellCheckHero({
                               <span>
                                 4h 5%+ Dip:{' '}
                                 <strong className="text-[#0B1220]">
-                                  {forecast.dropProb4hPct !== null
-                                    ? `${forecast.dropProb4hPct.toFixed(1)}%`
-                                    : '--'}
+                                  {formatExactProbability(forecast.dropProb4hPct)}
                                 </strong>
                               </span>
                               <span>
                                 12h 5%+ Dip:{' '}
                                 <strong className="text-[#0B1220]">
-                                  {forecast.dropProb12hPct !== null
-                                    ? `${forecast.dropProb12hPct.toFixed(1)}%`
-                                    : '--'}
+                                  {formatExactProbability(forecast.dropProb12hPct)}
+                                </strong>
+                              </span>
+                              <span>
+                                24h 5%+ Dip:{' '}
+                                <strong className="text-[#0B1220]">
+                                  {formatExactProbability(forecast.dropProb24hPct)}
                                 </strong>
                               </span>
                               <span>
                                 24h 5%+ Rise:{' '}
                                 <strong className="text-[#15803D]">
-                                  {forecast.upsideProb24hPct !== null
-                                    ? `${forecast.upsideProb24hPct.toFixed(1)}%`
-                                    : '--'}
+                                  {formatExactProbability(forecast.upsideProb24hPct)}
                                 </strong>
                               </span>
                               {tpZone && (
                                 <span>
                                   Stretch Target:{' '}
                                   <strong className="text-[#15803D]">
-                                    {formatUsd(tpZone.tp2Usd)} (+{tpZone.tp2Pct.toFixed(1)}%)
+                                    {formatUsd(tpZone.tp2Usd)}
                                   </strong>
                                 </span>
                               )}
@@ -2242,9 +2257,8 @@ export function LiveSellCheckHero({
                             )}
                           </button>
                         </div>
-                      </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -473,7 +473,7 @@ export function MirrorScreen({
   const handleApplyPastedWallet = () => {
     const trimmed = walletInput.trim()
     if (!isValidSolanaAddress(trimmed) && !isValidSkrDomain(trimmed)) {
-      setWalletInputError('Enter a valid Solana wallet address or .skr domain.')
+      setWalletInputError('Enter a valid Solana wallet address or wallet name.')
       return
     }
     setWalletInputError(null)
@@ -922,7 +922,6 @@ export function MirrorScreen({
               candles={candles24h}
               currentPriceUsd={spotPrice}
               targetPriceUsd={effectiveTargetPriceUsd}
-              exit1kSlippagePct={exit1kSlippagePct}
               onTargetPriceChange={(nextPrice) =>
                 setManualTarget({ mint: selectedMint, priceUsd: nextPrice })
               }
@@ -1535,13 +1534,13 @@ export function MirrorScreen({
             )}
 
             <View style={styles.pasteBlock}>
-              <Text style={styles.pasteLabel}>Paste Address or .skr</Text>
+              <Text style={styles.pasteLabel}>Paste wallet</Text>
               <View style={styles.pasteRow}>
                 <TextInput
                   testID="mirror-wallet-input"
                   value={walletInput}
                   onChangeText={setWalletInput}
-                  placeholder="Paste Address or .skr"
+                  placeholder="Paste wallet"
                   placeholderTextColor={SUNLIT_COLORS.textMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
