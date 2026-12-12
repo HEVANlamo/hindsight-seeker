@@ -13,3 +13,4 @@ export * from './receiptHash';
 export * from './probabilityDisplay';
 export * from './moneyTruth';
 export * from './contractSafety';
+export * from './chartMath';

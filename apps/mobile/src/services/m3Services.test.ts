@@ -45,12 +45,8 @@ import {
   extractDeepLinkRouteFromNotificationResponse,
   getAndRegisterExpoPushToken,
 } from './notifications'
+import { captureAndShareViewPng } from '@/src/components/TradingShareCardModal'
 import { decodeQrFromImageBytes, decodeQrFromImageUri, QR_MAX_DIMENSION_PX } from './qrDecoder'
-import {
-  buildRiskShareSummaryText,
-  renderFallbackRiskReceiptPng,
-  shareRiskCardPng,
-} from './riskCardShare'
 import { extractMintFromShareIntent } from './shareIntent'
 import {
   buildPredictionLockMemoText,
@@ -2011,86 +2007,90 @@ function buildSampleAuditForShare(
   }
 }
 
-describe('riskCardShare', () => {
+describe('TradingShareCard capture & opportunities API', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('builds accessible summary text with $1k Exit and CoinGecko attribution', () => {
-    const audit = buildSampleAuditForShare()
-    const summary = buildRiskShareSummaryText(audit)
-    expect(summary).toContain('$JUP (88/100 SAFE)')
-    expect(summary).toContain('$1k Exit: $992 (-0.8%)')
-    expect(summary).toContain('Data powered by CoinGecko')
-
-    const noExit = buildRiskShareSummaryText(
-      buildSampleAuditForShare({
-        exitReality: {
-          available: false,
-          tradeSizeUsd: 1000,
-          exit1kUsd: null,
-          exitSlippagePct: null,
-          exitLossUsd: null,
-          priceImpactPct: null,
-        },
-      }),
-    )
-    expect(noExit).toContain('$1k Exit: N/A')
-  })
-
-  it('generates a valid 1080x1350 OLED PNG in pure JS via pngjs/browser', () => {
-    const bytes = renderFallbackRiskReceiptPng(buildSampleAuditForShare())
-    const decoded = PNG.sync.read(Buffer.from(bytes))
-    expect(decoded.width).toBe(1080)
-    expect(decoded.height).toBe(1350)
-  })
-
-  it('uses captureRef + expo-sharing on primary path', async () => {
-    vi.mocked(captureRef).mockResolvedValueOnce('file:///tmp/viewshot-risk.png')
+  it('uses captureRef + expo-sharing on primary PNG share path', async () => {
+    vi.mocked(captureRef).mockResolvedValueOnce('file:///tmp/viewshot-card.png')
     vi.mocked(Sharing.isAvailableAsync).mockResolvedValueOnce(true)
 
-    const result = await shareRiskCardPng({
+    const result = await captureAndShareViewPng({
       viewRef: { current: { mockView: true } },
-      audit: buildSampleAuditForShare(),
+      dialogTitle: 'Share $JUP Outlook',
+      fallbackText: '$JUP — Buy (74% confidence)',
+      fallbackTitle: '$JUP · Buy',
     })
 
     expect(captureRef).toHaveBeenCalledWith(
       { current: { mockView: true } },
       { format: 'png', quality: 1, result: 'tmpfile' },
     )
-    expect(Sharing.shareAsync).toHaveBeenCalledWith('file:///tmp/viewshot-risk.png', {
+    expect(Sharing.shareAsync).toHaveBeenCalledWith('file:///tmp/viewshot-card.png', {
       mimeType: 'image/png',
-      dialogTitle: 'Share JUP Risk Receipt',
+      dialogTitle: 'Share $JUP Outlook',
       UTI: 'public.png',
     })
     expect(result.method).toBe('expo-sharing')
-    expect(result.source).toBe('view-shot')
   })
 
-  it('falls back to pngjs + FileSystem when captureRef throws, and to RN Share when Sharing is unavailable', async () => {
+  it('falls back to RN Share when captureRef or Sharing is unavailable', async () => {
     vi.mocked(captureRef).mockRejectedValueOnce(new Error('View not mounted'))
-    vi.mocked(Sharing.isAvailableAsync).mockResolvedValueOnce(false)
     const rnShareSpy = vi.spyOn(Share, 'share').mockResolvedValueOnce({
       action: Share.sharedAction,
       activityType: undefined,
     })
 
-    const result = await shareRiskCardPng({
+    const result = await captureAndShareViewPng({
       viewRef: { current: { mockView: true } },
-      audit: buildSampleAuditForShare(),
+      dialogTitle: 'Share $JUP Outlook',
+      fallbackText: '$JUP — Buy (74% confidence)',
+      fallbackTitle: '$JUP · Buy',
     })
 
-    expect(fsCreateMock).toHaveBeenCalledOnce()
-    expect(fsWriteMock).toHaveBeenCalledOnce()
     expect(Sharing.shareAsync).not.toHaveBeenCalled()
     expect(rnShareSpy).toHaveBeenCalledWith({
-      message: expect.stringContaining('Hindsight Safety Receipt: $JUP'),
-      title: 'Hindsight JUP Safety Receipt',
+      message: '$JUP — Buy (74% confidence)',
+      title: '$JUP · Buy',
     })
     expect(result.method).toBe('rn-share')
-    expect(result.source).toBe('pngjs-fallback')
-    expect(result.uri).toMatch(/^file:\/\/\/mock-cache\/tapcheck-risk-/)
     rnShareSpy.mockRestore()
+  })
+
+  it('calls GET /api/opportunities via apiClient.getOpportunities()', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          updatedAt: '2026-12-10T06:00:00.000Z',
+          items: [
+            {
+              mint: SAMPLE_MINTS.SOL,
+              symbol: 'SOL',
+              name: 'Solana',
+              priceUsd: 120,
+              priceChange24hPct: 4.5,
+              verdict: 'BUY',
+              verdictLabel: 'Buy',
+              confidencePct: 76,
+              rewardRiskRatio: 1.8,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    const client = createApiClient({
+      baseUrl: 'https://example.workers.dev',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    })
+
+    const res = await client.getOpportunities()
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://example.workers.dev/api/opportunities',
+      expect.objectContaining({ method: 'GET' }),
+    )
+    expect(res.items[0]?.verdict).toBe('BUY')
   })
 })
 

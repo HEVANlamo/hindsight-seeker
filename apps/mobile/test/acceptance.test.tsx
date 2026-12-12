@@ -157,9 +157,13 @@ vi.mock('@/src/services/qrDecoder', () => ({
   pickAndDecodeQrFromGallery: mocks.pickAndDecodeQrFromGallery,
 }))
 
-vi.mock('@/src/services/riskCardShare', () => ({
-  shareRiskCardPng: mocks.shareRiskCardPng,
-}))
+vi.mock('@/src/components/TradingShareCardModal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/src/components/TradingShareCardModal')>()
+  return {
+    ...actual,
+    captureAndShareViewPng: mocks.shareRiskCardPng,
+  }
+})
 
 function buildAuditResponse(
   mint: string,

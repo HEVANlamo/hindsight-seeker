@@ -22,6 +22,7 @@ import Animated, {
 import Svg, {
   Circle,
   Defs,
+  G,
   Line,
   LinearGradient,
   Path,
@@ -30,9 +31,16 @@ import Svg, {
 } from 'react-native-svg'
 import { scheduleOnRN } from 'react-native-worklets'
 import { buildSmoothChartPaths } from '@/src/components/InteractivePriceChart'
+import { useOuterSwipeRef } from '@/src/components/MainPagerContainer'
 import { SpringPressable } from '@/src/components/SpringPressable'
-import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
 import { triggerSelectionHaptic } from '@/src/services/haptics'
+import {
+  type ChartHistoricalMarker,
+  type ChartTimeframe,
+  computeMobileChartSeries,
+  type KeyPriceLevels,
+  type TradingVerdict,
+} from '@/src/services/tradingIntelligenceAdapter'
 import {
   formatUsd,
   GLASS_RADII,
@@ -44,6 +52,7 @@ import {
 export interface DraggableTargetChartProps {
   symbol: string
   candles: readonly OhlcvCandle[]
+  candlesDaily?: readonly OhlcvCandle[]
   currentPriceUsd: number | null
   targetPriceUsd: number | null
   onTargetPriceChange: (priceUsd: number) => void
@@ -51,6 +60,9 @@ export interface DraggableTargetChartProps {
   tp2Usd?: number | null
   slUsd?: number | null
   entryPriceUsd?: number | null
+  keyLevels?: KeyPriceLevels | null
+  historicalSignals?: readonly ChartHistoricalMarker[]
+  verdict?: TradingVerdict
   /** @deprecated Ignored; kept for backward compatibility. */
   exit1kSlippagePct?: number | null
   loading?: boolean
@@ -59,15 +71,20 @@ export interface DraggableTargetChartProps {
   testID?: string
 }
 
-const CHART_HEIGHT = 200
-const PLOT_TOP = 16
-const PLOT_BOTTOM = 16
+const CHART_HEIGHT = 216
+const PLOT_TOP = 14
+const VOLUME_HEIGHT = 32
+const VOLUME_GAP = 8
+const PLOT_BOTTOM = VOLUME_HEIGHT + VOLUME_GAP + 8
 const PLOT_HEIGHT = CHART_HEIGHT - PLOT_TOP - PLOT_BOTTOM
+const VOLUME_TOP = PLOT_TOP + PLOT_HEIGHT + VOLUME_GAP
 const PAD_HORIZONTAL = 6
 const RAIL_HEIGHT = 28
 
 const SKY_BLUE = '#0EA5E9'
 const SKY_BLUE_DARK = '#0369A1'
+
+const TIMEFRAME_OPTIONS: readonly ChartTimeframe[] = ['24H', '7D', '30D']
 
 const TARGET_SPRING_CONFIG = {
   damping: 28,
@@ -117,9 +134,16 @@ function roundTargetPrice(price: number): number {
   return Number(price.toPrecision(4))
 }
 
+function buildPolylinePath(coords: readonly { x: number; y: number }[]): string {
+  if (coords.length < 2) return ''
+  return coords
+    .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(2)} ${pt.y.toFixed(2)}`)
+    .join(' ')
+}
+
 export function DraggableTargetChart({
-  symbol,
   candles,
+  candlesDaily = [],
   currentPriceUsd,
   targetPriceUsd,
   onTargetPriceChange,
@@ -127,6 +151,9 @@ export function DraggableTargetChart({
   tp2Usd = null,
   slUsd = null,
   entryPriceUsd = null,
+  keyLevels = null,
+  historicalSignals = [],
+  verdict,
   loading = false,
   errorMessage = null,
   onRetry,
@@ -135,20 +162,39 @@ export function DraggableTargetChart({
   const outerPanRef = useOuterSwipeRef()
   const reducedMotion = useReducedMotion()
   const [chartWidth, setChartWidth] = useState(320)
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>('24H')
+  const [chartMode, setChartMode] = useState<'candles' | 'line'>('candles')
+  const [overlaysEnabled, setOverlaysEnabled] = useState(false)
+  const [scrubState, setScrubState] = useState<{
+    timeframe: ChartTimeframe
+    index: number
+  } | null>(null)
   const [dragOverride, setDragOverride] = useState<{
     baseProp: number | null
     value: number
   } | null>(null)
 
-  const validCandles = useMemo(
+  const chartSeries = useMemo(
     () =>
-      candles
-        .filter((c) => Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.timestamp))
-        .slice(-24),
-    [candles],
+      computeMobileChartSeries({
+        timeframe,
+        candlesHourly: candles,
+        candlesDaily,
+        keyLevels,
+        historicalSignals,
+        tp1Usd,
+        slUsd,
+      }),
+    [candles, candlesDaily, historicalSignals, keyLevels, slUsd, timeframe, tp1Usd],
   )
 
+  const validCandles = chartSeries.candles
   const hasCandles = validCandles.length > 0
+  const scrubIndex =
+    scrubState && scrubState.timeframe === timeframe && scrubState.index < validCandles.length
+      ? scrubState.index
+      : null
+
   const spotPrice = useMemo(() => {
     if (currentPriceUsd !== null && Number.isFinite(currentPriceUsd) && currentPriceUsd > 0) {
       return currentPriceUsd
@@ -178,40 +224,73 @@ export function DraggableTargetChart({
     linePath,
     areaPath,
     lastPoint,
+    candleBars,
+    volumeBars,
     tpZoneRect,
     slZoneRect,
-    validTp1,
-    validTp2,
-    validSl,
+    buyZoneRect,
+    fastLinePath,
+    slowLinePath,
+    supportYs,
+    resistanceYs,
+    signalDots,
     validEntry,
     usableWidth,
+    candleXs,
   } = useMemo(() => {
+    const emptyWidth = Math.max(40, chartWidth - PAD_HORIZONTAL * 2)
     if (!hasCandles || spotPrice <= 0) {
       return {
         minBound: 0,
         maxBound: 1,
-        spotY: CHART_HEIGHT / 2,
-        propTargetY: CHART_HEIGHT / 2,
+        spotY: PLOT_TOP + PLOT_HEIGHT / 2,
+        propTargetY: PLOT_TOP + PLOT_HEIGHT / 2,
         entryY: null as number | null,
         linePath: '',
         areaPath: '',
         lastPoint: null as { x: number; y: number } | null,
+        candleBars: [] as {
+          x: number
+          width: number
+          wickTop: number
+          wickBottom: number
+          bodyTop: number
+          bodyHeight: number
+          isUp: boolean
+        }[],
+        volumeBars: [] as { x: number; y: number; width: number; height: number; isUp: boolean }[],
         tpZoneRect: null as { y: number; height: number } | null,
         slZoneRect: null as { y: number; height: number } | null,
-        validTp1: null as number | null,
-        validTp2: null as number | null,
-        validSl: null as number | null,
+        buyZoneRect: null as { y: number; height: number } | null,
+        fastLinePath: '',
+        slowLinePath: '',
+        supportYs: [] as number[],
+        resistanceYs: [] as number[],
+        signalDots: [] as { x: number; y: number; kind: 'buy' | 'sell' }[],
         validEntry: null as number | null,
-        usableWidth: Math.max(40, chartWidth - PAD_HORIZONTAL * 2),
+        usableWidth: emptyWidth,
+        candleXs: [] as number[],
       }
     }
 
     const nextValidTp1 =
-      typeof tp1Usd === 'number' && Number.isFinite(tp1Usd) && tp1Usd > 0 ? tp1Usd : null
+      typeof chartSeries.priceTargetUsd === 'number' &&
+      Number.isFinite(chartSeries.priceTargetUsd) &&
+      chartSeries.priceTargetUsd > 0
+        ? chartSeries.priceTargetUsd
+        : typeof tp1Usd === 'number' && Number.isFinite(tp1Usd) && tp1Usd > 0
+          ? tp1Usd
+          : null
     const nextValidTp2 =
       typeof tp2Usd === 'number' && Number.isFinite(tp2Usd) && tp2Usd > 0 ? tp2Usd : null
     const nextValidSl =
-      typeof slUsd === 'number' && Number.isFinite(slUsd) && slUsd > 0 ? slUsd : null
+      typeof chartSeries.riskFloorUsd === 'number' &&
+      Number.isFinite(chartSeries.riskFloorUsd) &&
+      chartSeries.riskFloorUsd > 0
+        ? chartSeries.riskFloorUsd
+        : typeof slUsd === 'number' && Number.isFinite(slUsd) && slUsd > 0
+          ? slUsd
+          : null
     const nextValidEntry =
       typeof entryPriceUsd === 'number' &&
       Number.isFinite(entryPriceUsd) &&
@@ -222,22 +301,24 @@ export function DraggableTargetChart({
 
     const clampZone = (p: number) => Math.max(spotPrice * 0.55, Math.min(spotPrice * 1.75, p))
     const clampEntry = (p: number) => Math.max(spotPrice * 0.45, Math.min(spotPrice * 1.75, p))
-    const closes = validCandles.map((c) => c.close)
+    const lows = validCandles.map((c) => Math.min(c.low, c.close))
+    const highs = validCandles.map((c) => Math.max(c.high, c.close))
     const rawMin = Math.min(
-      ...closes,
+      ...lows,
       spotPrice,
       ...(nextValidSl !== null ? [clampZone(nextValidSl)] : []),
+      ...(chartSeries.buyZone ? [clampZone(chartSeries.buyZone.low)] : []),
       ...(nextValidEntry !== null ? [clampEntry(nextValidEntry)] : []),
     )
     const rawMax = Math.max(
-      ...closes,
+      ...highs,
       spotPrice,
       ...(nextValidTp1 !== null ? [clampZone(nextValidTp1)] : []),
       ...(nextValidTp2 !== null ? [clampZone(nextValidTp2)] : []),
       ...(nextValidEntry !== null ? [clampEntry(nextValidEntry)] : []),
     )
-    const computedMin = rawMin * 0.85
-    const computedMax = rawMax * 1.15
+    const computedMin = rawMin * 0.94
+    const computedMax = rawMax * 1.06
     const widthAvail = Math.max(40, chartWidth - PAD_HORIZONTAL * 2)
 
     const points = validCandles.map((candle, idx) => {
@@ -249,7 +330,7 @@ export function DraggableTargetChart({
       return { x, y, candle }
     })
 
-    const { linePath: lp, areaPath: ap } = buildSmoothChartPaths(points, CHART_HEIGHT)
+    const { linePath: lp, areaPath: ap } = buildSmoothChartPaths(points, PLOT_TOP + PLOT_HEIGHT)
     const computedSpotY = priceToPlotY(spotPrice, computedMin, computedMax)
     const computedTargetY = priceToPlotY(
       effectiveTarget > 0 ? effectiveTarget : spotPrice * 1.08,
@@ -260,13 +341,49 @@ export function DraggableTargetChart({
       nextValidEntry !== null ? priceToPlotY(nextValidEntry, computedMin, computedMax) : null
     const last = points[points.length - 1]
 
+    const stepWidth =
+      validCandles.length > 1 ? widthAvail / Math.max(1, validCandles.length - 1) : 16
+    const barWidth = Math.max(2, Math.min(10, stepWidth * 0.62))
+
+    const computedCandleBars = validCandles.map((c, idx) => {
+      const x = points[idx].x
+      const wickTop = priceToPlotY(c.high, computedMin, computedMax)
+      const wickBottom = priceToPlotY(c.low, computedMin, computedMax)
+      const openY = priceToPlotY(c.open, computedMin, computedMax)
+      const closeY = priceToPlotY(c.close, computedMin, computedMax)
+      const bodyTop = Math.min(openY, closeY)
+      const bodyHeight = Math.max(1.5, Math.abs(closeY - openY))
+      return {
+        x,
+        width: barWidth,
+        wickTop,
+        wickBottom,
+        bodyTop,
+        bodyHeight,
+        isUp: c.close >= c.open,
+      }
+    })
+
+    const computedVolumeBars = validCandles.map((c, idx) => {
+      const vol = chartSeries.volumes[idx] ?? 0
+      const ratio = chartSeries.maxVolume > 0 ? Math.max(0, Math.min(1, vol / chartSeries.maxVolume)) : 0
+      const height = Math.max(2, ratio * VOLUME_HEIGHT)
+      return {
+        x: points[idx].x - barWidth / 2,
+        y: VOLUME_TOP + VOLUME_HEIGHT - height,
+        width: barWidth,
+        height,
+        isUp: c.close >= c.open,
+      }
+    })
+
     let nextTpZoneRect: { y: number; height: number } | null = null
     if (nextValidTp1 !== null) {
-      const tpHighPrice = Math.max(nextValidTp1, nextValidTp2 ?? nextValidTp1 * 1.04)
+      const tpHighPrice = Math.max(nextValidTp1, nextValidTp2 ?? nextValidTp1 * 1.03)
       const tp1Y = priceToPlotY(nextValidTp1, computedMin, computedMax)
       const tp2Y = priceToPlotY(tpHighPrice, computedMin, computedMax)
       const topY = Math.min(tp1Y, tp2Y)
-      const height = Math.max(16, Math.abs(tp1Y - tp2Y))
+      const height = Math.max(12, Math.abs(tp1Y - tp2Y))
       nextTpZoneRect = { y: topY, height }
     }
 
@@ -274,10 +391,60 @@ export function DraggableTargetChart({
     if (nextValidSl !== null) {
       const slY = priceToPlotY(nextValidSl, computedMin, computedMax)
       const bottomY = PLOT_TOP + PLOT_HEIGHT
-      const rectY = Math.min(slY, bottomY - 16)
-      const height = Math.max(16, bottomY - rectY)
+      const rectY = Math.min(slY, bottomY - 12)
+      const height = Math.max(12, bottomY - rectY)
       nextSlZoneRect = { y: rectY, height }
     }
+
+    let nextBuyZoneRect: { y: number; height: number } | null = null
+    if (
+      chartSeries.buyZone &&
+      (verdict === 'STRONG_BUY' || verdict === 'BUY' || verdict === undefined)
+    ) {
+      const topY = priceToPlotY(chartSeries.buyZone.high, computedMin, computedMax)
+      const botY = priceToPlotY(chartSeries.buyZone.low, computedMin, computedMax)
+      nextBuyZoneRect = {
+        y: Math.min(topY, botY),
+        height: Math.max(10, Math.abs(botY - topY)),
+      }
+    }
+
+    const fastCoords: { x: number; y: number }[] = []
+    const slowCoords: { x: number; y: number }[] = []
+    chartSeries.fastTrendLine.forEach((v, idx) => {
+      if (v !== null && Number.isFinite(v) && points[idx]) {
+        fastCoords.push({ x: points[idx].x, y: priceToPlotY(v, computedMin, computedMax) })
+      }
+    })
+    chartSeries.slowTrendLine.forEach((v, idx) => {
+      if (v !== null && Number.isFinite(v) && points[idx]) {
+        slowCoords.push({ x: points[idx].x, y: priceToPlotY(v, computedMin, computedMax) })
+      }
+    })
+
+    const computedSupportYs = chartSeries.supportLevels.map((lvl) =>
+      priceToPlotY(lvl, computedMin, computedMax),
+    )
+    const computedResistanceYs = chartSeries.resistanceLevels.map((lvl) =>
+      priceToPlotY(lvl, computedMin, computedMax),
+    )
+
+    const computedSignalDots = chartSeries.historicalSignals.map((sig) => {
+      let bestIdx = 0
+      let bestDiff = Infinity
+      for (let i = 0; i < validCandles.length; i += 1) {
+        const diff = Math.abs(validCandles[i].timestamp - sig.timestamp)
+        if (diff < bestDiff) {
+          bestDiff = diff
+          bestIdx = i
+        }
+      }
+      return {
+        x: points[bestIdx]?.x ?? PAD_HORIZONTAL + widthAvail / 2,
+        y: priceToPlotY(sig.priceUsd, computedMin, computedMax),
+        kind: sig.kind,
+      }
+    })
 
     return {
       minBound: computedMin,
@@ -288,15 +455,22 @@ export function DraggableTargetChart({
       linePath: lp,
       areaPath: ap,
       lastPoint: last ? { x: last.x, y: last.y } : null,
+      candleBars: computedCandleBars,
+      volumeBars: computedVolumeBars,
       tpZoneRect: nextTpZoneRect,
       slZoneRect: nextSlZoneRect,
-      validTp1: nextValidTp1,
-      validTp2: nextValidTp2,
-      validSl: nextValidSl,
+      buyZoneRect: nextBuyZoneRect,
+      fastLinePath: buildPolylinePath(fastCoords),
+      slowLinePath: buildPolylinePath(slowCoords),
+      supportYs: computedSupportYs,
+      resistanceYs: computedResistanceYs,
+      signalDots: computedSignalDots,
       validEntry: nextValidEntry,
       usableWidth: widthAvail,
+      candleXs: points.map((p) => p.x),
     }
   }, [
+    chartSeries,
     chartWidth,
     effectiveTarget,
     entryPriceUsd,
@@ -306,6 +480,7 @@ export function DraggableTargetChart({
     tp1Usd,
     tp2Usd,
     validCandles,
+    verdict,
   ])
 
   const targetY = useSharedValue(propTargetY)
@@ -316,6 +491,12 @@ export function DraggableTargetChart({
   const maxBoundSv = useSharedValue(maxBound)
   const lastCommittedPriceSv = useSharedValue(effectiveTarget)
   const livePulseSv = useSharedValue(0)
+  const scrubXSv = useSharedValue(0)
+  const isScrubbingSv = useSharedValue(0)
+  const activeScrubIdxSv = useSharedValue(-1)
+  const countSv = useSharedValue(validCandles.length)
+  const chartWidthSv = useSharedValue(chartWidth)
+  const candleXsSv = useSharedValue<number[]>(candleXs)
 
   useEffect(() => {
     if (reducedMotion) {
@@ -341,10 +522,18 @@ export function DraggableTargetChart({
     minBoundSv.set(minBound)
     maxBoundSv.set(maxBound)
     lastCommittedPriceSv.set(effectiveTarget)
+    countSv.set(validCandles.length)
+    chartWidthSv.set(chartWidth)
+    candleXsSv.set(candleXs)
     if (isDragging.get() === 0) {
       targetY.set(withSpring(propTargetY, TARGET_SPRING_CONFIG))
     }
   }, [
+    candleXs,
+    candleXsSv,
+    chartWidth,
+    chartWidthSv,
+    countSv,
     effectiveTarget,
     isDragging,
     lastCommittedPriceSv,
@@ -356,6 +545,7 @@ export function DraggableTargetChart({
     spotY,
     spotYSv,
     targetY,
+    validCandles.length,
   ])
 
   const handleCommitTargetY = useCallback(
@@ -374,8 +564,73 @@ export function DraggableTargetChart({
     void triggerSelectionHaptic()
   }, [])
 
-  const panGesture = useMemo(() => {
-    let gesture = Gesture.Pan()
+  const handleScrubChange = useCallback(
+    (idx: number) => {
+      if (idx < 0 || idx >= validCandles.length) {
+        return
+      }
+      setScrubState({ timeframe, index: idx })
+    },
+    [timeframe, validCandles.length],
+  )
+
+  const handleClearScrub = useCallback(() => {
+    setScrubState(null)
+  }, [])
+
+  const combinedGesture = useMemo(() => {
+    // Create horizontal scrub Pan FIRST so targetPanGesture remains the last Pan instance
+    let scrubPan = Gesture.Pan()
+      .activeOffsetX([-6, 6])
+      .failOffsetY([-24, 24])
+      .onBegin((event) => {
+        'worklet'
+        const count = countSv.get()
+        if (count <= 0) return
+        const w = Math.max(1, chartWidthSv.get())
+        const clampedX = Math.max(0, Math.min(w, event.x))
+        const rawIdx = count === 1 ? 0 : Math.round((clampedX / w) * (count - 1))
+        const nextIdx = Math.max(0, Math.min(count - 1, rawIdx))
+        const xs = candleXsSv.get()
+        scrubXSv.set(nextIdx < xs.length ? xs[nextIdx] : clampedX)
+        isScrubbingSv.set(1)
+        if (nextIdx !== activeScrubIdxSv.get()) {
+          activeScrubIdxSv.set(nextIdx)
+          scheduleOnRN(handleScrubChange, nextIdx)
+        }
+      })
+      .onUpdate((event) => {
+        'worklet'
+        const count = countSv.get()
+        if (count <= 0) return
+        const w = Math.max(1, chartWidthSv.get())
+        const clampedX = Math.max(0, Math.min(w, event.x))
+        const rawIdx = count === 1 ? 0 : Math.round((clampedX / w) * (count - 1))
+        const nextIdx = Math.max(0, Math.min(count - 1, rawIdx))
+        const xs = candleXsSv.get()
+        scrubXSv.set(nextIdx < xs.length ? xs[nextIdx] : clampedX)
+        isScrubbingSv.set(1)
+        if (nextIdx !== activeScrubIdxSv.get()) {
+          activeScrubIdxSv.set(nextIdx)
+          scheduleOnRN(handleScrubChange, nextIdx)
+        }
+      })
+      .onEnd(() => {
+        'worklet'
+        isScrubbingSv.set(0)
+        activeScrubIdxSv.set(-1)
+        scheduleOnRN(handleClearScrub)
+      })
+      .onFinalize(() => {
+        'worklet'
+        if (isScrubbingSv.get() !== 0 || activeScrubIdxSv.get() !== -1) {
+          isScrubbingSv.set(0)
+          activeScrubIdxSv.set(-1)
+          scheduleOnRN(handleClearScrub)
+        }
+      })
+
+    let targetPan = Gesture.Pan()
       .activeOffsetY([-4, 4])
       .failOffsetX([-28, 28])
       .onBegin(() => {
@@ -416,19 +671,28 @@ export function DraggableTargetChart({
       })
 
     if (outerPanRef) {
-      gesture = gesture.blocksExternalGesture(outerPanRef)
+      scrubPan = scrubPan.blocksExternalGesture(outerPanRef)
+      targetPan = targetPan.blocksExternalGesture(outerPanRef)
     }
 
-    return gesture
+    return Gesture.Race(targetPan, scrubPan)
   }, [
+    activeScrubIdxSv,
+    candleXsSv,
+    chartWidthSv,
+    countSv,
     dragStartY,
+    handleClearScrub,
     handleCommitTargetY,
     handleDragCommitHaptic,
+    handleScrubChange,
     isDragging,
+    isScrubbingSv,
     lastCommittedPriceSv,
     maxBoundSv,
     minBoundSv,
     outerPanRef,
+    scrubXSv,
     targetY,
   ])
 
@@ -442,13 +706,18 @@ export function DraggableTargetChart({
       transform: [{ translateY: topY }],
       height: bandHeight,
       backgroundColor: isTakeProfit
-        ? 'rgba(22, 163, 74, 0.14)'
-        : 'rgba(14, 165, 233, 0.14)',
+        ? 'rgba(22, 163, 74, 0.12)'
+        : 'rgba(14, 165, 233, 0.12)',
     }
   })
 
   const railAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: targetY.get() - RAIL_HEIGHT / 2 }],
+  }))
+
+  const crosshairAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: isScrubbingSv.get(),
+    transform: [{ translateX: scrubXSv.get() }],
   }))
 
   const livePulseAnimatedStyle = useAnimatedStyle(() => {
@@ -462,6 +731,7 @@ export function DraggableTargetChart({
   const handleLayout = (event: LayoutChangeEvent) => {
     const nextWidth = event.nativeEvent.layout.width
     if (nextWidth > 0 && Math.abs(nextWidth - chartWidth) > 1) {
+      chartWidthSv.set(nextWidth)
       setChartWidth(nextWidth)
     }
   }
@@ -516,46 +786,31 @@ export function DraggableTargetChart({
   }
 
   const isAboveOrEqual = effectiveTarget >= spotPrice
-
   const readoutText = isAboveOrEqual
-    ? `Sell target ${formatUsd(effectiveTarget)}`
+    ? `Alert target ${formatUsd(effectiveTarget)}`
     : `Safety floor ${formatUsd(effectiveTarget)}`
 
-  const tpZoneLabelText =
-    validTp1 !== null &&
-    validTp2 !== null &&
-    Math.abs(validTp2 - validTp1) > Math.max(1e-18, validTp1 * 1e-6)
-      ? `Sell target ${formatUsd(validTp1)}–${formatUsd(validTp2)}`
-      : validTp1 !== null
-        ? `Sell target ${formatUsd(validTp1)}`
-        : 'Sell target'
-  const slZoneLabelText = validSl !== null ? `Safety floor ${formatUsd(validSl)}` : 'Safety floor'
+  const scrubbedCandle =
+    scrubIndex !== null && validCandles[scrubIndex] ? validCandles[scrubIndex] : null
 
   const badgeMaxWidth = Math.max(110, Math.round(usableWidth * 0.56))
-  const tpLabelTop = tpZoneRect
-    ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, tpZoneRect.y + 3))
-    : PLOT_TOP
-  let slLabelTop = slZoneRect
-    ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, slZoneRect.y + 3))
-    : CHART_HEIGHT - 22
-  if (tpZoneRect && slZoneRect && Math.abs(slLabelTop - tpLabelTop) < 20) {
-    slLabelTop = Math.min(CHART_HEIGHT - 22, tpLabelTop + 20)
-  }
-
   let entryLabelTop =
-    entryY !== null ? Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, entryY - 9)) : PLOT_TOP
+    entryY !== null ? Math.max(PLOT_TOP, Math.min(PLOT_TOP + PLOT_HEIGHT - 20, entryY - 9)) : PLOT_TOP
   if (entryY !== null) {
-    const targetRailTop = Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, propTargetY - 9))
+    const targetRailTop = Math.max(
+      PLOT_TOP,
+      Math.min(PLOT_TOP + PLOT_HEIGHT - 20, propTargetY - 9),
+    )
     if (Math.abs(entryLabelTop - targetRailTop) < 22) {
       const preferDown = entryLabelTop >= targetRailTop
       const downCandidate = targetRailTop + 22
       const upCandidate = targetRailTop - 22
-      if (preferDown && downCandidate <= CHART_HEIGHT - 22) {
+      if (preferDown && downCandidate <= PLOT_TOP + PLOT_HEIGHT - 20) {
         entryLabelTop = downCandidate
       } else if (upCandidate >= PLOT_TOP) {
         entryLabelTop = upCandidate
       } else {
-        entryLabelTop = Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, downCandidate))
+        entryLabelTop = Math.max(PLOT_TOP, Math.min(PLOT_TOP + PLOT_HEIGHT - 20, downCandidate))
       }
     }
   }
@@ -569,25 +824,109 @@ export function DraggableTargetChart({
 
   return (
     <View testID={testID} style={styles.root}>
-      <View
-        testID="draggable-target-readout"
-        style={[
-          styles.readoutPill,
-          isAboveOrEqual ? styles.readoutPillProfit : styles.readoutPillDip,
-        ]}
-      >
-        <Text
-          selectable
-          adjustsFontSizeToFit
-          minimumFontScale={0.85}
-          style={[styles.readoutText, { color: railTextColor }]}
-          numberOfLines={1}
-        >
-          {readoutText}
-        </Text>
+      {/* Chart Controls: 24H / 7D / 30D + Candles/Line + Overlays */}
+      <View style={styles.toolbarRow}>
+        <View style={styles.segmentGroup}>
+          {TIMEFRAME_OPTIONS.map((tf) => {
+            const active = timeframe === tf
+            return (
+              <SpringPressable
+                key={tf}
+                testID={`chart-tf-${tf}`}
+                haptic={false}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  setTimeframe(tf)
+                  setScrubState(null)
+                }}
+                style={[styles.tfPill, active ? styles.tfPillActive : undefined]}
+              >
+                <Text style={[styles.tfPillText, active ? styles.tfPillTextActive : undefined]}>
+                  {tf}
+                </Text>
+              </SpringPressable>
+            )
+          })}
+        </View>
+
+        <View style={styles.segmentGroup}>
+          <SpringPressable
+            testID="chart-mode-candles"
+            haptic={false}
+            accessibilityRole="button"
+            accessibilityState={{ selected: chartMode === 'candles' }}
+            onPress={() => setChartMode('candles')}
+            style={[styles.tfPill, chartMode === 'candles' ? styles.tfPillActive : undefined]}
+          >
+            <Text
+              style={[
+                styles.tfPillText,
+                chartMode === 'candles' ? styles.tfPillTextActive : undefined,
+              ]}
+            >
+              Candles
+            </Text>
+          </SpringPressable>
+          <SpringPressable
+            testID="chart-mode-line"
+            haptic={false}
+            accessibilityRole="button"
+            accessibilityState={{ selected: chartMode === 'line' }}
+            onPress={() => setChartMode('line')}
+            style={[styles.tfPill, chartMode === 'line' ? styles.tfPillActive : undefined]}
+          >
+            <Text
+              style={[
+                styles.tfPillText,
+                chartMode === 'line' ? styles.tfPillTextActive : undefined,
+              ]}
+            >
+              Line
+            </Text>
+          </SpringPressable>
+          <SpringPressable
+            testID="chart-overlays-toggle"
+            haptic={false}
+            accessibilityRole="button"
+            accessibilityState={{ selected: overlaysEnabled }}
+            onPress={() => setOverlaysEnabled((prev) => !prev)}
+            style={[styles.tfPill, overlaysEnabled ? styles.tfPillActive : undefined]}
+          >
+            <Text style={[styles.tfPillText, overlaysEnabled ? styles.tfPillTextActive : undefined]}>
+              Overlays
+            </Text>
+          </SpringPressable>
+        </View>
       </View>
 
-      <GestureDetector gesture={panGesture}>
+      {scrubbedCandle ? (
+        <View testID="chart-ohlcv-readout" style={[styles.readoutPill, styles.readoutPillScrub]}>
+          <Text style={styles.scrubReadoutText} numberOfLines={1}>
+            {`O ${formatUsd(scrubbedCandle.open)} · H ${formatUsd(scrubbedCandle.high)} · L ${formatUsd(scrubbedCandle.low)} · C ${formatUsd(scrubbedCandle.close)}`}
+          </Text>
+        </View>
+      ) : (
+        <View
+          testID="draggable-target-readout"
+          style={[
+            styles.readoutPill,
+            isAboveOrEqual ? styles.readoutPillProfit : styles.readoutPillDip,
+          ]}
+        >
+          <Text
+            selectable
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[styles.readoutText, { color: railTextColor }]}
+            numberOfLines={1}
+          >
+            {readoutText}
+          </Text>
+        </View>
+      )}
+
+      <GestureDetector gesture={combinedGesture}>
         <View
           testID="draggable-target-canvas"
           onLayout={handleLayout}
@@ -603,16 +942,31 @@ export function DraggableTargetChart({
               </LinearGradient>
             </Defs>
 
+            {/* Primary verdict visual bands (clean-by-default: zero colliding floating text) */}
+            {buyZoneRect ? (
+              <Rect
+                testID="chart-buy-zone"
+                x={PAD_HORIZONTAL}
+                y={buyZoneRect.y}
+                width={usableWidth}
+                height={buyZoneRect.height}
+                rx={4}
+                fill="rgba(0, 122, 255, 0.08)"
+                stroke="rgba(0, 122, 255, 0.25)"
+                strokeWidth={1}
+              />
+            ) : null}
+
             {tpZoneRect ? (
               <Rect
-                testID="chart-tp-zone"
+                testID="chart-target-zone"
                 x={PAD_HORIZONTAL}
                 y={tpZoneRect.y}
                 width={usableWidth}
                 height={tpZoneRect.height}
                 rx={4}
-                fill="rgba(22, 163, 74, 0.09)"
-                stroke="rgba(22, 163, 74, 0.30)"
+                fill="rgba(22, 163, 74, 0.08)"
+                stroke="rgba(22, 163, 74, 0.28)"
                 strokeWidth={1}
                 strokeDasharray="3,3"
               />
@@ -620,14 +974,14 @@ export function DraggableTargetChart({
 
             {slZoneRect ? (
               <Rect
-                testID="chart-sl-zone"
+                testID="chart-risk-floor-zone"
                 x={PAD_HORIZONTAL}
                 y={slZoneRect.y}
                 width={usableWidth}
                 height={slZoneRect.height}
                 rx={4}
-                fill="rgba(220, 38, 38, 0.08)"
-                stroke="rgba(220, 38, 38, 0.28)"
+                fill="rgba(220, 38, 38, 0.07)"
+                stroke="rgba(220, 38, 38, 0.26)"
                 strokeWidth={1}
                 strokeDasharray="3,3"
               />
@@ -638,7 +992,7 @@ export function DraggableTargetChart({
               y1={spotY}
               x2={Math.max(PAD_HORIZONTAL + 1, chartWidth - PAD_HORIZONTAL)}
               y2={spotY}
-              stroke="rgba(11, 18, 32, 0.22)"
+              stroke="rgba(11, 18, 32, 0.20)"
               strokeWidth={1}
               strokeDasharray="4,4"
             />
@@ -656,62 +1010,136 @@ export function DraggableTargetChart({
               />
             ) : null}
 
-            {areaPath ? <Path d={areaPath} fill="url(#draggableTargetAreaGrad)" /> : null}
-            {linePath ? (
-              <Path
-                d={linePath}
-                fill="none"
-                stroke={curveColor}
-                strokeWidth={2.4}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+            {/* Optional Overlays (OFF by default behind "Overlays" toggle) */}
+            {overlaysEnabled ? (
+              <G testID="chart-overlays-group">
+                {supportYs.map((sy, idx) => (
+                  <Line
+                    key={`sup-${idx}`}
+                    testID={idx === 0 ? 'chart-overlay-sr' : undefined}
+                    x1={PAD_HORIZONTAL}
+                    y1={sy}
+                    x2={Math.max(PAD_HORIZONTAL + 1, chartWidth - PAD_HORIZONTAL)}
+                    y2={sy}
+                    stroke="rgba(22, 163, 74, 0.45)"
+                    strokeWidth={1}
+                    strokeDasharray="2,3"
+                  />
+                ))}
+                {resistanceYs.map((ry, idx) => (
+                  <Line
+                    key={`res-${idx}`}
+                    x1={PAD_HORIZONTAL}
+                    y1={ry}
+                    x2={Math.max(PAD_HORIZONTAL + 1, chartWidth - PAD_HORIZONTAL)}
+                    y2={ry}
+                    stroke="rgba(220, 38, 38, 0.45)"
+                    strokeWidth={1}
+                    strokeDasharray="2,3"
+                  />
+                ))}
+                {fastLinePath ? (
+                  <Path
+                    testID="chart-overlay-trend-lines"
+                    d={fastLinePath}
+                    fill="none"
+                    stroke="#0EA5E9"
+                    strokeWidth={1.4}
+                  />
+                ) : null}
+                {slowLinePath ? (
+                  <Path
+                    d={slowLinePath}
+                    fill="none"
+                    stroke="#D97706"
+                    strokeWidth={1.4}
+                  />
+                ) : null}
+                {signalDots.map((sig, idx) => (
+                  <Circle
+                    key={`sig-${idx}`}
+                    testID={idx === 0 ? 'chart-overlay-signals' : undefined}
+                    cx={sig.x}
+                    cy={sig.y}
+                    r={4}
+                    fill={sig.kind === 'buy' ? SUNLIT_COLORS.safe : SUNLIT_COLORS.danger}
+                    stroke="#FFFFFF"
+                    strokeWidth={1.2}
+                  />
+                ))}
+              </G>
             ) : null}
+
+            {/* Price Series: Candlestick (default) or Line */}
+            {chartMode === 'candles' ? (
+              <G testID="chart-candlesticks">
+                {candleBars.map((bar, idx) => {
+                  const fill = bar.isUp ? SUNLIT_COLORS.safe : SUNLIT_COLORS.danger
+                  return (
+                    <G key={`candle-${idx}`}>
+                      <Line
+                        x1={bar.x}
+                        y1={bar.wickTop}
+                        x2={bar.x}
+                        y2={bar.wickBottom}
+                        stroke={fill}
+                        strokeWidth={1.2}
+                      />
+                      <Rect
+                        x={bar.x - bar.width / 2}
+                        y={bar.bodyTop}
+                        width={bar.width}
+                        height={bar.bodyHeight}
+                        rx={1}
+                        fill={fill}
+                      />
+                    </G>
+                  )
+                })}
+              </G>
+            ) : (
+              <G testID="chart-line-series">
+                {areaPath ? <Path d={areaPath} fill="url(#draggableTargetAreaGrad)" /> : null}
+                {linePath ? (
+                  <Path
+                    d={linePath}
+                    fill="none"
+                    stroke={curveColor}
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ) : null}
+              </G>
+            )}
+
+            {/* Compact Volume Bars */}
+            <G testID="chart-volume-bars">
+              {volumeBars.map((vbar, idx) => (
+                <Rect
+                  key={`vol-${idx}`}
+                  x={vbar.x}
+                  y={vbar.y}
+                  width={vbar.width}
+                  height={vbar.height}
+                  rx={1}
+                  fill={vbar.isUp ? 'rgba(22, 163, 74, 0.28)' : 'rgba(220, 38, 38, 0.28)'}
+                />
+              ))}
+            </G>
 
             {lastPoint ? (
               <Circle
                 testID="chart-live-price-dot"
                 cx={lastPoint.x}
                 cy={lastPoint.y}
-                r={4.5}
+                r={4}
                 fill={curveColor}
                 stroke="#FFFFFF"
-                strokeWidth={1.8}
+                strokeWidth={1.6}
               />
             ) : null}
           </Svg>
-
-          {tpZoneRect ? (
-            <View
-              pointerEvents="none"
-              testID="chart-tp-label"
-              style={[
-                styles.zoneBadge,
-                styles.zoneBadgeTp,
-                { top: tpLabelTop, maxWidth: badgeMaxWidth },
-              ]}
-            >
-              <Text style={styles.zoneTextTp} numberOfLines={1}>
-                {tpZoneLabelText}
-              </Text>
-            </View>
-          ) : null}
-
-          {slZoneRect ? (
-            <View
-              pointerEvents="none"
-              testID="chart-sl-label"
-              style={[
-                styles.zoneBadge,
-                styles.zoneBadgeSl,
-                { top: slLabelTop, maxWidth: badgeMaxWidth },
-              ]}
-            >
-              <Text style={styles.zoneTextSl} numberOfLines={1}>
-                {slZoneLabelText}
-              </Text>
-            </View>
-          ) : null}
 
           {entryY !== null && validEntry !== null ? (
             <View
@@ -750,7 +1178,7 @@ export function DraggableTargetChart({
             style={[
               styles.nowBadge,
               {
-                top: Math.max(PLOT_TOP, Math.min(CHART_HEIGHT - 22, spotY - 9)),
+                top: Math.max(PLOT_TOP, Math.min(PLOT_TOP + PLOT_HEIGHT - 20, spotY - 9)),
               },
             ]}
           >
@@ -758,6 +1186,11 @@ export function DraggableTargetChart({
               Now
             </Text>
           </View>
+
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.crosshairHairline, crosshairAnimatedStyle]}
+          />
 
           <Animated.View
             testID="draggable-target-rail"
@@ -779,7 +1212,9 @@ export function DraggableTargetChart({
 
       <View testID="draggable-target-legend" style={styles.legendRow}>
         <Text style={styles.legendText}>
-          {validEntry !== null ? '● Now · ○ Sell target · ┈ Entry' : '● Now · ○ Sell target'}
+          {validEntry !== null
+            ? '● Now · ○ Alert target · ┈ Entry · Scrub to inspect'
+            : '● Now · ○ Alert target · Scrub to inspect'}
         </Text>
       </View>
 
@@ -825,14 +1260,50 @@ export function DraggableTargetChart({
 
 const styles = StyleSheet.create({
   root: {
-    gap: 10,
+    gap: 8,
+  },
+  toolbarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  segmentGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  tfPill: {
+    minHeight: 26,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tfPillActive: {
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    borderColor: 'rgba(0, 122, 255, 0.34)',
+  },
+  tfPillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
+  },
+  tfPillTextActive: {
+    color: SUNLIT_COLORS.accent,
   },
   readoutPill: {
     borderRadius: GLASS_RADII.inner,
     borderCurve: 'continuous',
     borderWidth: 1,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 7,
   },
   readoutPillProfit: {
     backgroundColor: 'rgba(220, 252, 231, 0.48)',
@@ -842,10 +1313,20 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(224, 242, 254, 0.56)',
     borderColor: 'rgba(14, 165, 233, 0.24)',
   },
+  readoutPillScrub: {
+    backgroundColor: SUNLIT_COLORS.elevated,
+    borderColor: SUNLIT_COLORS.border,
+  },
   readoutText: {
     fontSize: 12,
     fontWeight: '600',
     lineHeight: 17,
+    ...TABULAR_NUMS_STYLE,
+  },
+  scrubReadoutText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
   },
   chartCanvas: {
@@ -866,31 +1347,13 @@ const styles = StyleSheet.create({
     right: PAD_HORIZONTAL,
     borderRadius: 4,
   },
-  zoneBadge: {
+  crosshairHairline: {
     position: 'absolute',
-    right: PAD_HORIZONTAL + RAIL_HEIGHT + 8,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  zoneBadgeTp: {
-    backgroundColor: 'rgba(220, 252, 231, 0.82)',
-    borderColor: 'rgba(22, 163, 74, 0.28)',
-  },
-  zoneBadgeSl: {
-    backgroundColor: 'rgba(255, 228, 230, 0.82)',
-    borderColor: 'rgba(220, 38, 38, 0.28)',
-  },
-  zoneTextTp: {
-    fontSize: 9.5,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.safeFg,
-  },
-  zoneTextSl: {
-    fontSize: 9.5,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.dangerFg,
+    top: PLOT_TOP,
+    bottom: 8,
+    left: 0,
+    width: 1,
+    backgroundColor: 'rgba(11, 18, 32, 0.28)',
   },
   entryBadge: {
     position: 'absolute',
@@ -936,7 +1399,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   legendText: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '600',
     color: SUNLIT_COLORS.textMuted,
   },
@@ -948,18 +1411,6 @@ const styles = StyleSheet.create({
     height: RAIL_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
-  },
-  railBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.94)',
-    boxShadow: SUNLIT_SHADOWS.pill,
-  },
-  railBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
   railLine: {
     flex: 1,

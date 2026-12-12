@@ -14,7 +14,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated'
 import { scheduleOnRN } from 'react-native-worklets'
-import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
+import { useOuterSwipeRef } from '@/src/components/MainPagerContainer'
 import { triggerSelectionHaptic } from '@/src/services/haptics'
 import { formatUsd, SUNLIT_COLORS, SUNLIT_SHADOWS, TABULAR_NUMS_STYLE } from '@/src/theme/tokens'
 

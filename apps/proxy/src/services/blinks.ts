@@ -10,6 +10,7 @@ import {
   computeExitReality1k,
   computeTokenSpreadVsCoingecko,
 } from './jupiter';
+import { extractVerdictFromForecast, type OpportunityVerdict } from './opportunities';
 import { getSolBalance, getWalletSplHoldingsRpc } from './rpc';
 
 export const SOLANA_ACTION_VERSION = '2.2';
@@ -114,6 +115,22 @@ function mapActionLabel(action: EnsembleAction | null | undefined): string {
   }
 }
 
+function mapVerdictLabel(verdict: OpportunityVerdict): string {
+  switch (verdict) {
+    case 'STRONG_BUY':
+      return 'Strong Buy';
+    case 'BUY':
+      return 'Buy';
+    case 'SELL':
+      return 'Sell';
+    case 'AVOID':
+      return 'Avoid';
+    case 'WAIT':
+    default:
+      return 'Wait';
+  }
+}
+
 function formatCompactPrice(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     return 'N/A';
@@ -180,7 +197,8 @@ export async function getSellActionMetadata(
 
   const symbol = audit.token?.symbol?.trim() || mint.slice(0, 6);
   const forecast = audit.ensembleForecast?.available ? audit.ensembleForecast : null;
-  const actionLabel = mapActionLabel(forecast?.action);
+  const verdict = extractVerdictFromForecast(forecast);
+  const actionLabel = verdict ? mapVerdictLabel(verdict) : mapActionLabel(forecast?.action);
 
   const risk24hStr =
     typeof forecast?.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)

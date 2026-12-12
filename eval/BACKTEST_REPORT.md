@@ -66,3 +66,32 @@ Evaluated on the exact same 24h-purged split (`Train=118,784 / Val=25,844 / Test
 2. **Causal Inner-Val OOF & LogLoss Regime-Consistency Stacking:** Earlier OOF folds trained fixed 140-tree boosters without early stopping and undertrained CNNs (`4` epochs), then rescaled stacker weights by OOF logit standard deviation — overweighting CNN (`58.6%` on `upside24h`, `36.1%` on `drop24h`) and pulling ensemble AUCs below standalone GBDTs. Adding a `>= 24h` purged causal inner-validation split inside each OOF fold, searching a fine raw-logit simplex (`steps=40`) optimizing `AUC - 0.35 * LogLoss`, and gating Val participation by OOF-vs-Val LogLoss leader agreement lifted all 4 ensemble AUCs (`0.7781 / 0.7217 / 0.6932 / 0.7855`) and cut `drop24h` calibration error to `0.0309` ECE / `0.1921` Brier (beating both standalone LightGBM `0.0334 / 0.1924` and XGBoost `0.0336 / 0.1927`).
 3. **Slippage-Aware 24h Exit Policy & Pruned 4h/12h Triggers:** We tested adding `p_drop4h` and `p_drop12h` to the 24h exit filter on OOF+Val; `p_drop4h` degraded 24h PnL (`+0.0749%` because 4h `-3%` dips frequently mean-revert within 24h) and causal OOF+Val selection pruned `p_drop12h` (`w12 = 0.0`). Penalizing 1k DEX exit slippage (`slipK = 2.0`, `rsi14 + 0.50*(p_drop24h - p_upside24h) - 2.0*slip1kPct >= 0.71`) won 5/6 OOF+Val sub-blocks and lifted Test 24h PnL from `+0.1968%` to **`+0.2056%`** (`+0.0225` risk-adj, `-7.5078%` P10 tail, `15.41%` severe drop exposure).
 4. **Why Keep 1D-CNN + Analog k-NN Alongside Folded GBDTs:** Combining all three model families preserves candlestick pattern sensitivity (`1D-CNN`), non-parametric empirical return quantiles (`p25 / median / p75` from `1,600` quantized Analog states), and `3/3` high-conviction consensus filtering (**`65.96%` precision** on `2,039` Test signals vs `31.34%` base rate) inside `< 15ms` pure-TypeScript runtime inference.
+
+## 6. 5-State Runtime Signal Policy & Purged Walk-Forward OOS Validation (`packages/shared/src/exitEnsemble.ts`)
+
+To eliminate sell-only absolute barrier gating (`>= 50-52%` against empirical 24h `+/-5%` base rates of `22.9%` upside / `27.0%` train & `31.34%` test drop / `55.2%` `<5%` move), the TypeScript runtime signal engine (`runEnsembleExitForecast`) classifies every token into one of **5 mutually exclusive verdicts** backed by an orthogonal **3-pillar breakdown** (`Trend 35%`, `Momentum & Patterns 40%`, `Risk & Safety 25% + Safety Gate`) and `>= 50 bps` realistic transaction friction:
+
+| Verdict | Exact Runtime Gate | Legacy Action Mapping |
+| --- | --- | --- |
+| `AVOID` | Critical safety hazard, `< $15k` illiquid pool, `> 3%` `$1k` exit cost, or `High Risk` with severe negative skew (`netEv < -0.5%` and `drop24 >= 44%` / `drop4 >= 34%`, or `drop4 >= 55%` & `drop24 >= 58%`) | `STOP_LOSS_RISK` |
+| `SELL` | Negative friction-adjusted net expected return (`netEv < 0`) with downside lift/weakening trend or flow, `drop24 >= 52%` (`+8%` spread), `drop4 >= 60% & drop24 >= 48%`, or non-critical safety cap | `TAKE_PROFIT` / `SCALE_OUT` / `STOP_LOSS_RISK` |
+| `STRONG BUY` | Clean safety, `Low/Medium Risk`, `drop24 <= 35%`, `netEv > +0.40%`, `Reward vs. Risk >= 1.6x`, `Bullish` Trend + `Positive` Momentum | `HOLD` |
+| `BUY` | Clean safety, `Low/Medium Risk`, `netEv > 0%`, `Reward vs. Risk >= 1.2x`, constructive multi-pillar edge (`Positive` Momentum w/o `Bearish` Trend or `Low Risk`; or `Bullish` Trend w/ `upLift >= +10%`) | `HOLD` |
+| `WAIT` | Genuine low-edge chop or balanced two-way split (`netEv == 0` after `>= 50 bps` friction, or insufficient directional edge) | `WAIT_NO_EDGE` |
+
+### Purged Walk-Forward Analog-Bank OOS Validation (50 bps Transaction Friction)
+
+Validated directly via `runAnalogBankCausalOosEvaluation({ frictionBps: 50 })` across `1,120` out-of-sample chronological states from the `1,600`-state Train bank (`10` chronological blocks, `minTrainBlocks = 2`, `1` full chronological block purge gap, strict zero lookahead, proportional neighborhood `topK`):
+
+| Verdict | OOS States | Class Share (%) | Mean Actual 24h Return (%) |
+| --- | ---: | ---: | ---: |
+| `STRONG BUY` | 44 | 3.9% | -0.88% |
+| `BUY` | 359 | 32.1% | -0.17% |
+| `WAIT` | 373 | 33.3% | -1.04% |
+| `SELL` | 330 | 29.5% | -1.26% |
+| `AVOID` | 14 | 1.3% | -7.99% |
+
+- **Evaluated OOS States:** `1,120` (`50 bps` realistic transaction friction, `1` purge block)
+- **Honest `WAIT` Band:** `33.3%` (`373 / 1,120`)
+- **OOS Policy Mean 24h Return (after 50 bps friction) vs. Market Buy & Hold:** **`-0.43%`** vs. `-0.91%` (`+0.48%` loss reduction)
+- **BUY-minus-SELL/AVOID 24h Return Spread:** **`+1.28%`** (`52.9%` raw directional hit rate across `747` directional calls; `44.3%` after `>= 50 bps` hurdle)

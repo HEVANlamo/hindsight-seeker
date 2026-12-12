@@ -1,5 +1,9 @@
 import { interpolateExitSlippagePct } from './exitLadder';
-import { isCriticalSafetyCap, safetyCapVerdict } from './exitEnsemble';
+import {
+  isCriticalSafetyCap,
+  mapLegacyActionToVerdict,
+  safetyCapVerdict,
+} from './exitEnsemble';
 import type {
   EnsembleAction,
   EnsembleExitForecast,
@@ -7,6 +11,7 @@ import type {
   PortfolioTriageBucket,
   PortfolioTriageItem,
   PortfolioTriageResponse,
+  TradingVerdict,
 } from './schemas';
 
 export const PORTFOLIO_TRIAGE_DUST_USD = 5;
@@ -53,6 +58,7 @@ function classifyHolding(
   triageBucket: PortfolioTriageBucket;
   urgencyScore: number;
   action: EnsembleAction | null;
+  verdict: TradingVerdict | null;
   dropProb24hPct: number | null;
   dropProb4hPct: number | null;
   reason: string;
@@ -60,6 +66,22 @@ function classifyHolding(
   const forecast = holding.forecast ?? null;
   const hasForecast = Boolean(forecast && forecast.available);
   const action: EnsembleAction | null = hasForecast && forecast ? forecast.action : null;
+  const safetyCapApplied = Boolean(hasForecast && forecast?.safetyCapApplied);
+  const criticalSafetyCap = isCriticalSafetyCap({
+    rugCritical,
+    safetyCapReason: hasForecast ? forecast?.safetyCapReason : null,
+  });
+  const verdict: TradingVerdict | null =
+    hasForecast && forecast
+      ? (forecast.verdict ??
+        mapLegacyActionToVerdict(forecast.action, {
+          safetyCapApplied,
+          critical: criticalSafetyCap,
+          estTradingCostPct: estimatedSlippagePct,
+          rewardRiskRatio: forecast.rewardRiskRatio ?? null,
+          convictionTier: forecast.modelBreakdown?.convictionTier,
+        }))
+      : null;
   const drop24 =
     hasForecast && forecast && typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
       ? clamp(forecast.dropProb24hPct, 0, 100)
@@ -72,14 +94,10 @@ function classifyHolding(
     hasForecast && forecast && typeof forecast.upsideProb24hPct === 'number' && Number.isFinite(forecast.upsideProb24hPct)
       ? clamp(forecast.upsideProb24hPct, 0, 100)
       : null;
-  const safetyCapApplied = Boolean(hasForecast && forecast?.safetyCapApplied);
   // Shared contract: critical cap => Sell now (EXIT_NOW); non-critical cap => Sell some (TRIM_PROFIT).
   const capVerdict = safetyCapVerdict({
     safetyCapApplied,
-    critical: isCriticalSafetyCap({
-      rugCritical,
-      safetyCapReason: hasForecast ? forecast?.safetyCapReason : null,
-    }),
+    critical: criticalSafetyCap,
   });
 
   const isThinSlip = estimatedSlippagePct !== null && estimatedSlippagePct >= 5;
@@ -90,6 +108,7 @@ function classifyHolding(
     rugCritical ||
     capVerdict === 'Sell now' ||
     action === 'STOP_LOSS_RISK' ||
+    verdict === 'AVOID' ||
     (drop24 !== null && drop24 >= 68) ||
     (drop4 !== null && drop4 >= 60) ||
     (isThinSlip && drop24 !== null && drop24 >= 55);
@@ -98,7 +117,7 @@ function classifyHolding(
     let score = 78;
     if (rugCritical) score = 98;
     else if (capVerdict === 'Sell now') score = 93;
-    else if (action === 'STOP_LOSS_RISK') score = 86;
+    else if (action === 'STOP_LOSS_RISK' || verdict === 'AVOID') score = 86;
 
     if (drop24 !== null) {
       score += Math.round(clamp((drop24 - 55) * 0.25, 0, 8));
@@ -138,6 +157,7 @@ function classifyHolding(
       triageBucket: 'EXIT_NOW',
       urgencyScore,
       action,
+      verdict,
       dropProb24hPct: drop24,
       dropProb4hPct: drop4,
       reason,
@@ -149,6 +169,7 @@ function classifyHolding(
     capVerdict === 'Sell some' ||
     action === 'TAKE_PROFIT' ||
     action === 'SCALE_OUT' ||
+    verdict === 'SELL' ||
     (drop24 !== null && drop24 >= 52 && downsideEdge >= 6);
 
   if (isTrimProfit) {
@@ -175,6 +196,7 @@ function classifyHolding(
       triageBucket: 'TRIM_PROFIT',
       urgencyScore,
       action,
+      verdict,
       dropProb24hPct: drop24,
       dropProb4hPct: drop4,
       reason,
@@ -183,7 +205,7 @@ function classifyHolding(
 
   const isWatchRisk =
     !hasForecast ||
-    action === 'WAIT_NO_EDGE' ||
+    (verdict !== null ? verdict === 'WAIT' : action === 'WAIT_NO_EDGE') ||
     isModerateSlip ||
     isThinLiq ||
     (drop24 !== null && drop24 >= 42);
@@ -192,7 +214,7 @@ function classifyHolding(
     let score = 28;
     if (!hasForecast) {
       score = 32;
-    } else if (action === 'WAIT_NO_EDGE') {
+    } else if (action === 'WAIT_NO_EDGE' || verdict === 'WAIT') {
       score = 34;
     }
     if (isThinLiq) score += 7;
@@ -221,6 +243,7 @@ function classifyHolding(
       triageBucket: 'WATCH_RISK',
       urgencyScore,
       action,
+      verdict,
       dropProb24hPct: drop24,
       dropProb4hPct: drop4,
       reason,
@@ -242,6 +265,7 @@ function classifyHolding(
     triageBucket: 'HOLD',
     urgencyScore: Math.round(clamp(holdScore, 0, 24)),
     action,
+    verdict,
     dropProb24hPct: drop24,
     dropProb4hPct: drop4,
     reason,
@@ -327,6 +351,7 @@ export function rankPortfolioExitTriage(
       triageBucket: classified.triageBucket,
       urgencyScore: classified.urgencyScore,
       action: classified.action,
+      verdict: classified.verdict,
       dropProb24hPct: classified.dropProb24hPct,
       dropProb4hPct: classified.dropProb4hPct,
       estimatedSlippagePct,

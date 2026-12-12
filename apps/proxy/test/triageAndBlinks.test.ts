@@ -1749,4 +1749,88 @@ describe('Step 1 money truth (display layer)', () => {
     expect(pop?.reason).toContain('24h drop risk 65%');
     expect(pop?.reason).toContain('12.0% exit slippage');
   });
+
+  it('handles 5-state verdict fields cleanly in wallet triage, Blinks metadata, and push alerts', async () => {
+    const avoidAudit = buildStubAudit(MINT_WIF, 'WIF', {
+      priceUsd: 2.0,
+      action: 'HOLD',
+      dropProb4hPct: 20,
+      dropProb24hPct: 30,
+    });
+    (avoidAudit.ensembleForecast as Record<string, unknown>).verdict = 'AVOID';
+
+    const buyAudit = buildStubAudit(MINT_RAY, 'RAY', {
+      priceUsd: 4.0,
+      action: 'HOLD',
+      dropProb4hPct: 15,
+      dropProb24hPct: 22,
+    });
+    (buyAudit.ensembleForecast as Record<string, unknown>).verdict = 'STRONG_BUY';
+
+    const sellAudit = buildStubAudit(MINT_ORCA, 'ORCA', {
+      priceUsd: 3.0,
+      action: 'WAIT_NO_EDGE',
+      dropProb4hPct: 20,
+      dropProb24hPct: 35,
+    });
+    (sellAudit.ensembleForecast as Record<string, unknown>).verdict = 'SELL';
+
+    const triage = await runTriage({
+      items: [
+        { mint: MINT_WIF, symbol: 'WIF', name: 'dogwifhat', amount: 100, priceUsd: 2.0, valueUsd: 200 },
+        { mint: MINT_RAY, symbol: 'RAY', name: 'Raydium', amount: 50, priceUsd: 4.0, valueUsd: 200 },
+        { mint: MINT_ORCA, symbol: 'ORCA', name: 'Orca', amount: 50, priceUsd: 3.0, valueUsd: 150 },
+      ],
+      solBalance: 0,
+      audits: new Map([
+        [MINT_WIF, avoidAudit],
+        [MINT_RAY, buyAudit],
+        [MINT_ORCA, sellAudit],
+      ]),
+    });
+
+    const wifHolding = triage.holdings.find((h) => h.mint === MINT_WIF);
+    const rayHolding = triage.holdings.find((h) => h.mint === MINT_RAY);
+    const orcaHolding = triage.holdings.find((h) => h.mint === MINT_ORCA);
+
+    expect(wifHolding?.urgency).toBe('EXIT_NOW');
+    expect(wifHolding?.actionLabel).toBe('Avoid');
+    expect(orcaHolding?.urgency).toBe('TRIM_PROFIT');
+    expect(orcaHolding?.actionLabel).toBe('Sell');
+    expect(rayHolding?.urgency).toBe('HOLD');
+    expect(rayHolding?.actionLabel).toBe('Strong Buy');
+
+    // Blinks metadata picks up 5-state verdict label cleanly
+    const app = createApp({
+      blinksOpts: {
+        getTokenAuditFn: async () => sellAudit,
+      },
+    });
+    const blinkRes = await app.request(`http://localhost/api/actions/sell/${MINT_ORCA}`, {}, {});
+    expect(blinkRes.status).toBe(200);
+    const blinkJson = (await blinkRes.json()) as { title: string };
+    expect(blinkJson.title).toContain('ORCA — Sell');
+
+    // Alerts evaluation continues working cleanly with 5-state ensembleForecast
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    await createWalletAlert(
+      {
+        walletAddress: WALLET_A,
+        mint: MINT_WIF,
+        symbol: 'WIF',
+        metric: 'drop_prob_24h',
+        condition: 'above',
+        threshold: 25,
+        expoPushToken: 'ExponentPushToken[test-5-state]',
+      },
+      env,
+    );
+    const alertSummary = await evaluateActiveAlertsAndPush(env, {
+      getTokenAuditFn: async () => avoidAudit,
+      fetchFn: async () => jsonResponse({ data: { status: 'ok' } }),
+    });
+    expect(alertSummary.triggeredCount).toBe(1);
+    expect(alertSummary.sentPushCount).toBe(1);
+  });
 });

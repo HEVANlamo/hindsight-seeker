@@ -8,11 +8,11 @@ import { FEATURED_SOLANA_COINS } from '../lib/tokens';
 import { buildMockAudit } from './auditFixture';
 
 const VERDICT_LABELS = [
-  'High drop risk — consider selling now',
-  'Good time to take some profit',
-  'Drop risk rising — consider selling some',
-  'Keep holding — upside stronger than drop risk',
-  'No clear edge right now — wait & watch',
+  'Strong Buy',
+  'Buy',
+  'Wait',
+  'Sell',
+  'Avoid',
 ] as const;
 
 const CANONICAL_ERRORS = [
@@ -28,13 +28,23 @@ const OVERFLOW_ONLY_WIDTHS = [320, 390] as const;
 const BANNED_MAIN_SCREEN_WORDS: ReadonlyArray<readonly [string, RegExp]> = [
   ['Brier', /\bBrier\b/i],
   ['ECE', /\bECE\b/],
-  ['AUC', /\bAUC\b/],
+  ['ROC-AUC / AUC', /\b(?:ROC-)?AUC\b/],
   ['bps', /\bbps\b/i],
   ['1D-CNN', /1D-CNN/i],
+  ['LightGBM', /LightGBM/i],
+  ['XGBoost', /XGBoost/i],
+  ['ML Ensemble', /ML Ensemble/i],
   ['P25/P75', /\bP25\b|\bP75\b/i],
   ['slippage', /slippage/i],
   ['mint', /\bmints?\b/i],
-  ['Blink', /\bblink\b/i],
+  ['Solana Blink / Blink', /\bblink\b/i],
+  ['.skr', /\.skr\b/i],
+  ['ATR / RSI / MACD / EMA 9/21', /\b(?:ATR|RSI|MACD)\b|EMA\s*9\/21/i],
+  ['multi-TF', /\bmulti-TF\b/i],
+  ['R:R / TP1 / TP2 / SL / EV_net', /\b(?:R:R|TP1|TP2|SL|EV_net)\b/i],
+  ['RugCheck / Jupiter / DEX / MWA', /\b(?:RugCheck|Jupiter|DEX|MWA)\b/i],
+  ['analog tail drawdown', /analog tail drawdown/i],
+  ['SHA-256', /SHA-256/i],
   ['45% Buys', /\b\d+%\s*Buys\b/i],
   ['exit plan', /\bexit plan\b/i],
   ["Liquidity isn't locked", /Liquidity isn't locked/i],
@@ -42,7 +52,6 @@ const BANNED_MAIN_SCREEN_WORDS: ReadonlyArray<readonly [string, RegExp]> = [
   ['Amount to cash out', /Amount to cash out/i],
   ['More Details', /More Details/i],
   ['Contract', /\bcontracts?\b/i],
-  ['LightGBM', /LightGBM/i],
   ['Analogs', /\banalogs?\b/i],
   ['raw wallet hash', /\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/],
 ];
@@ -287,6 +296,7 @@ describe('First-screen proof contract', () => {
 
         expect(root.querySelector('[data-testid="hero-amount-selector"]')).toBeNull();
         expect(root.querySelector('[data-testid="more-details-drawer-toggle"]')).toBeNull();
+        expect(text).not.toMatch(/Should you sell now or wait\?/i);
 
         if (state === 'default' || state === 'old-data') {
           const coinEl = root.querySelector('[data-testid="first-screen-coin"]') as HTMLElement;
@@ -348,7 +358,10 @@ describe('First-screen proof contract', () => {
     const modal = screen.getByTestId('web-sell-modal');
     expect(modal).toBeInTheDocument();
     const modalText = renderedText(modal);
-    const bannedInModal = BANNED_MAIN_SCREEN_WORDS.filter(([, re]) => re.test(modalText)).map(([n]) => n);
+    const bannedInModal = BANNED_MAIN_SCREEN_WORDS
+      .filter(([name]) => name !== 'RugCheck / Jupiter / DEX / MWA')
+      .filter(([, re]) => re.test(modalText))
+      .map(([n]) => n);
     expect(bannedInModal).toEqual([]);
   });
 

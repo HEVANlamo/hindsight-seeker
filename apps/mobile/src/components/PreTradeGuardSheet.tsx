@@ -56,12 +56,25 @@ import {
 } from '@/src/theme/tokens'
 
 export type PreTradeMode = 'mainnet_swap' | 'auto_tp'
+export type PreTradeSide = 'buy' | 'sell'
 export type SellOutputChoice = 'USDC' | 'SOL'
 
 const PRETRADE_MODE_OPTIONS: readonly LiquidSegmentOption<PreTradeMode>[] = [
   { value: 'mainnet_swap', label: 'Sell Now', testID: 'tab-mainnet-swap' },
   { value: 'auto_tp', label: 'Auto-Sell at Target', testID: 'tab-auto-tp' },
 ]
+
+const BUY_USDC_PRESETS = [
+  { amount: '25', label: '$25', testID: 'buy-size-25' },
+  { amount: '100', label: '$100', testID: 'buy-size-100' },
+  { amount: '250', label: '$250', testID: 'buy-size-250' },
+] as const
+
+const BUY_SOL_PRESETS = [
+  { amount: '0.25', label: '0.25 SOL', testID: 'buy-size-25' },
+  { amount: '1', label: '1 SOL', testID: 'buy-size-100' },
+  { amount: '2', label: '2 SOL', testID: 'buy-size-250' },
+] as const
 
 const AUTO_QUOTE_DEBOUNCE_MS = 300
 const QUOTE_STALENESS_MS = 30_000
@@ -136,6 +149,7 @@ export interface PreTradeGuardSheetProps {
   priceUsd?: number | null
   suggestedTargetUsd?: number | null
   initialPositionUsd?: number | null
+  initialSide?: PreTradeSide
   isOffline?: boolean
   onClose: () => void
 }
@@ -558,6 +572,7 @@ function formatSignError(
   error: unknown,
   targetMode: PreTradeMode,
   symbol: string,
+  side: PreTradeSide = 'sell',
 ): { message: string; isInsufficientFunds: boolean } {
   if (isApiError(error)) {
     const cleanedApiMsg = stripOrderRentCopy(stripSolanaDecoderHint(error.message))
@@ -571,7 +586,9 @@ function formatSignError(
         message:
           targetMode === 'auto_tp'
             ? `Not enough ${symbol} or SOL for network fees.`
-            : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
+            : side === 'buy'
+              ? 'Insufficient balance to cover this buy and network fees.'
+              : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
       }
     }
     return {
@@ -587,7 +604,9 @@ function formatSignError(
       message:
         targetMode === 'auto_tp'
           ? `Not enough ${symbol} or SOL for network fees.`
-          : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
+          : side === 'buy'
+            ? 'Insufficient balance to cover this buy and network fees.'
+            : `Insufficient ${symbol} or SOL balance to cover this sell and network fees.`,
     }
   }
   const cleaned = stripOrderRentCopy(stripSolanaDecoderHint(rawMessage))
@@ -606,6 +625,7 @@ export function PreTradeGuardSheet({
   priceUsd,
   suggestedTargetUsd,
   initialPositionUsd,
+  initialSide = 'sell',
   isOffline,
   onClose,
 }: PreTradeGuardSheetProps) {
@@ -620,12 +640,15 @@ export function PreTradeGuardSheet({
     })
   }
 
+  const [tradeSide, setTradeSide] = useState<PreTradeSide>(initialSide)
   const [mode, setMode] = useState<PreTradeMode>('mainnet_swap')
   const [sellOutputChoice, setSellOutputChoice] = useState<SellOutputChoice>(
     mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC',
   )
   const [amountInput, setAmountInput] = useState(() =>
-    computeDefaultSellAmountInput(mint, sellDecimals, priceUsd, initialPositionUsd),
+    initialSide === 'buy'
+      ? ''
+      : computeDefaultSellAmountInput(mint, sellDecimals, priceUsd, initialPositionUsd),
   )
   const [targetPriceInput, setTargetPriceInput] = useState(() =>
     computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd),
@@ -639,6 +662,10 @@ export function PreTradeGuardSheet({
   const [priceBufferExpanded, setPriceBufferExpanded] = useState(false)
   const [showWiderBufferRetry, setShowWiderBufferRetry] = useState(false)
   const [tokenBalance, setTokenBalance] = useState<number | null>(null)
+  const [payBalances, setPayBalances] = useState<{ USDC: number | null; SOL: number | null }>({
+    USDC: null,
+    SOL: null,
+  })
   const [tokenBalanceLoading, setTokenBalanceLoading] = useState(false)
   const [quoteSizeNote, setQuoteSizeNote] = useState<string | null>(null)
 
@@ -678,6 +705,7 @@ export function PreTradeGuardSheet({
   if (walletAddressKey !== prevAddressKey) {
     setPrevAddressKey(walletAddressKey)
     setTokenBalance(null)
+    setPayBalances({ USDC: null, SOL: null })
     setActiveOrders([])
     setActiveOrdersNote(null)
     setTriggerResult(null)
@@ -707,8 +735,16 @@ export function PreTradeGuardSheet({
     setPrevSuggestedTargetUsd(suggestedTargetUsd)
     setPrevInitialPositionUsd(initialPositionUsd)
     setPrevSellDecimals(sellDecimals)
+    setTradeSide(initialSide)
+    if (initialSide === 'buy') {
+      setMode('mainnet_swap')
+    }
     setSellOutputChoice(mint === SAMPLE_MINTS.USDC ? 'SOL' : 'USDC')
-    setAmountInput(computeDefaultSellAmountInput(mint, sellDecimals, priceUsd, initialPositionUsd))
+    setAmountInput(
+      initialSide === 'buy'
+        ? ''
+        : computeDefaultSellAmountInput(mint, sellDecimals, priceUsd, initialPositionUsd),
+    )
     setTargetPriceInput(computeDefaultTargetPriceInput(priceUsd, suggestedTargetUsd))
     setAmountDirty(false)
     setTargetDirty(false)
@@ -717,6 +753,7 @@ export function PreTradeGuardSheet({
     setShowWiderBufferRetry(false)
     if (mintChanged) {
       setTokenBalance(null)
+      setPayBalances({ USDC: null, SOL: null })
     }
     setQuoteSizeNote(null)
     setGuardResult(null)
@@ -782,8 +819,16 @@ export function PreTradeGuardSheet({
     : isInputUsdc
       ? 'SOL'
       : sellOutputChoice
-  const outputMint =
+  const quoteMint =
     outputLabel === 'SOL' && !isInputSol ? SAMPLE_MINTS.SOL : SAMPLE_MINTS.USDC
+  const swapInputMint = tradeSide === 'buy' ? quoteMint : mint
+  const swapOutputMint = tradeSide === 'buy' ? mint : quoteMint
+  const swapInputDecimals =
+    tradeSide === 'buy' ? resolveTriggerTokenDecimals(quoteMint) : sellDecimals
+  const swapOutputDecimals =
+    tradeSide === 'buy' ? sellDecimals : resolveTriggerTokenDecimals(quoteMint)
+  const swapInputLabel = tradeSide === 'buy' ? outputLabel : symbol
+  const outputMint = swapOutputMint
 
   useEffect(() => {
     amountDirtyRef.current = amountDirty
@@ -803,14 +848,26 @@ export function PreTradeGuardSheet({
         const shield = await apiClient.getWalletShield(walletAddressKey)
         if (cancelled || reqId !== balanceReqIdRef.current) return
 
+        const solBal =
+          typeof shield.solBalance === 'number' && Number.isFinite(shield.solBalance)
+            ? shield.solBalance
+            : null
+        const items =
+          shield.balances?.available && Array.isArray(shield.balances.items)
+            ? shield.balances.items
+            : []
+        const usdcItem = items.find((entry) => entry.mint === SAMPLE_MINTS.USDC)
+        const usdcBal =
+          usdcItem && typeof usdcItem.amount === 'number' && Number.isFinite(usdcItem.amount)
+            ? usdcItem.amount
+            : null
+        setPayBalances({ USDC: usdcBal, SOL: solBal })
+
         let matchedBalance: number | null = null
         if (mint === SAMPLE_MINTS.SOL) {
-          matchedBalance =
-            typeof shield.solBalance === 'number' && Number.isFinite(shield.solBalance)
-              ? shield.solBalance
-              : null
-        } else if (shield.balances?.available && Array.isArray(shield.balances.items)) {
-          const item = shield.balances.items.find((entry) => entry.mint === mint)
+          matchedBalance = solBal
+        } else {
+          const item = items.find((entry) => entry.mint === mint)
           if (item && typeof item.amount === 'number' && Number.isFinite(item.amount)) {
             matchedBalance = item.amount
           }
@@ -822,6 +879,7 @@ export function PreTradeGuardSheet({
           initialPositionUsd > 0
         const initKey = `${openSession}:${mint}:${walletAddressKey}`
         if (
+          tradeSide === 'sell' &&
           matchedBalance !== null &&
           matchedBalance > 0 &&
           !amountDirtyRef.current &&
@@ -842,6 +900,7 @@ export function PreTradeGuardSheet({
       } catch {
         if (!cancelled && reqId === balanceReqIdRef.current) {
           setTokenBalance(null)
+          setPayBalances({ USDC: null, SOL: null })
         }
       } finally {
         if (!cancelled && reqId === balanceReqIdRef.current) {
@@ -854,7 +913,7 @@ export function PreTradeGuardSheet({
       cancelled = true
       balanceReqIdRef.current += 1
     }
-  }, [initialPositionUsd, mint, openSession, sellDecimals, visible, wallet.connected, walletAddressKey])
+  }, [initialPositionUsd, mint, openSession, sellDecimals, tradeSide, visible, wallet.connected, walletAddressKey])
 
   const refreshActiveTriggerOrders = useCallback(async (addr: string) => {
     const reqId = ++ordersReqIdRef.current
@@ -915,6 +974,31 @@ export function PreTradeGuardSheet({
     }
   }, [mode, visible, wallet.connected, walletAddressKey])
 
+  const switchSide = (nextSide: PreTradeSide) => {
+    if (nextSide === tradeSide) return
+    setTradeSide(nextSide)
+    if (nextSide === 'buy') {
+      setMode('mainnet_swap')
+    }
+    amountDirtyRef.current = false
+    setAmountDirty(false)
+    setAmountInput(
+      nextSide === 'buy'
+        ? ''
+        : computeDefaultSellAmountInput(mint, sellDecimals, priceUsd, initialPositionUsd),
+    )
+    setQuoteSizeNote(null)
+    setGuardResult(null)
+    setQuoteFetchedAtMs(null)
+    setStaleQuoteAtMs(null)
+    setOverrideWarn(false)
+    setSwapResult(null)
+    setErrorMessage(null)
+    setSignFailed(false)
+    setCancelledNotice(null)
+    setShowWiderBufferRetry(false)
+  }
+
   const switchMode = (nextMode: PreTradeMode) => {
     setMode(nextMode)
     setErrorMessage(null)
@@ -932,6 +1016,19 @@ export function PreTradeGuardSheet({
     setOverrideWarn(false)
     setTriggerResult(null)
     setErrorMessage(null)
+  }
+
+  const handleApplyBuyPreset = (presetAmount: string) => {
+    amountDirtyRef.current = true
+    setAmountDirty(true)
+    setErrorMessage(null)
+    setShowWiderBufferRetry(false)
+    setGuardResult(null)
+    setQuoteFetchedAtMs(null)
+    setStaleQuoteAtMs(null)
+    setOverrideWarn(false)
+    setQuoteSizeNote(null)
+    setAmountInput(presetAmount)
   }
 
   const handleApplySellPreset = (pct: number) => {
@@ -1006,8 +1103,8 @@ export function PreTradeGuardSheet({
   }
 
   const amountAtomic = useMemo(
-    () => parseTokenAmountToAtomic(amountInput, sellDecimals),
-    [amountInput, sellDecimals],
+    () => parseTokenAmountToAtomic(amountInput, swapInputDecimals),
+    [amountInput, swapInputDecimals],
   )
 
   const deviceOffline =
@@ -1023,7 +1120,7 @@ export function PreTradeGuardSheet({
       }
       if (!amountAtomic) {
         if (!opts.silentError) {
-          setErrorMessage(`Enter a valid ${symbol} amount greater than 0.`)
+          setErrorMessage(`Enter a valid ${swapInputLabel} amount greater than 0.`)
         }
         return null
       }
@@ -1044,8 +1141,8 @@ export function PreTradeGuardSheet({
       try {
         const guard = await precheckTradeGuard(
           {
-            inputMint: mint,
-            outputMint,
+            inputMint: swapInputMint,
+            outputMint: swapOutputMint,
             amountAtomic,
             slippageBps: opts.overrideSlippageBps ?? priceBufferBps,
           },
@@ -1085,7 +1182,7 @@ export function PreTradeGuardSheet({
         }
       }
     },
-    [amountAtomic, mint, outputMint, priceBufferBps, symbol],
+    [amountAtomic, priceBufferBps, swapInputLabel, swapInputMint, swapOutputMint],
   )
 
   useEffect(() => {
@@ -1124,7 +1221,7 @@ export function PreTradeGuardSheet({
         quoteReqIdRef.current += 1
       }
     }
-  }, [amountAtomic, deviceOffline, mint, mode, outputMint, runTradeGuardQuote, visible])
+  }, [amountAtomic, deviceOffline, mode, runTradeGuardQuote, swapInputMint, swapOutputMint, visible])
 
   const enteredQuantity = useMemo(() => {
     const cleaned = amountInput.trim().replace(/,/g, '')
@@ -1133,11 +1230,17 @@ export function PreTradeGuardSheet({
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null
   }, [amountInput])
 
-  const isInputStable = mint === SAMPLE_MINTS.USDC || mint === SAMPLE_MINTS.USDT
+  const isInputStable =
+    tradeSide === 'buy'
+      ? outputLabel === 'USDC'
+      : mint === SAMPLE_MINTS.USDC || mint === SAMPLE_MINTS.USDT
 
   const effectiveUnitPriceUsd = useMemo(
-    () => computeEffectiveUnitPriceUsd(guardResult, isInputStable, priceUsd),
-    [guardResult, isInputStable, priceUsd],
+    () =>
+      tradeSide === 'buy'
+        ? computeEffectiveUnitPriceUsd(guardResult, isInputStable, outputLabel === 'USDC' ? 1 : null)
+        : computeEffectiveUnitPriceUsd(guardResult, isInputStable, priceUsd),
+    [guardResult, isInputStable, outputLabel, priceUsd, tradeSide],
   )
 
   const estimatedGrossUsd =
@@ -1145,27 +1248,46 @@ export function PreTradeGuardSheet({
       ? enteredQuantity * effectiveUnitPriceUsd
       : null
 
-  const estimatedNetProceedsUsd = useMemo(
-    () =>
-      computeEstimatedNetProceedsUsd({
-        guard: guardResult,
-        outputMint,
-        outputLabel,
-        isInputStable,
-        sellDecimals,
-        enteredQuantity,
-        estimatedGrossUsd,
-      }),
-    [
+  const estimatedBuyTokens = useMemo(() => {
+    if (tradeSide !== 'buy' || !guardResult?.quote || typeof guardResult.quote !== 'object') {
+      return null
+    }
+    const outAtomic = parsePositiveAtomicString(
+      (guardResult.quote as Record<string, unknown>).outAmount,
+    )
+    if (!outAtomic) return null
+    const outUi = Number(BigInt(outAtomic)) / 10 ** swapOutputDecimals
+    return Number.isFinite(outUi) && outUi > 0 ? outUi : null
+  }, [guardResult, swapOutputDecimals, tradeSide])
+
+  const estimatedNetProceedsUsd = useMemo(() => {
+    if (tradeSide === 'buy') {
+      if (estimatedBuyTokens !== null && typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0) {
+        return estimatedBuyTokens * priceUsd
+      }
+      return estimatedGrossUsd
+    }
+    return computeEstimatedNetProceedsUsd({
+      guard: guardResult,
+      outputMint: swapOutputMint,
+      outputLabel,
+      isInputStable,
+      sellDecimals,
       enteredQuantity,
       estimatedGrossUsd,
-      guardResult,
-      isInputStable,
-      outputLabel,
-      outputMint,
-      sellDecimals,
-    ],
-  )
+    })
+  }, [
+    enteredQuantity,
+    estimatedBuyTokens,
+    estimatedGrossUsd,
+    guardResult,
+    isInputStable,
+    outputLabel,
+    priceUsd,
+    sellDecimals,
+    swapOutputMint,
+    tradeSide,
+  ])
 
   const handleConnect = async () => {
     setBusy(true)
@@ -1177,7 +1299,7 @@ export function PreTradeGuardSheet({
       if (isWalletCancelledError(err)) {
         setCancelledNotice('Wallet connection cancelled.')
       } else {
-        setErrorMessage(formatSignError(err, mode, symbol).message)
+        setErrorMessage(formatSignError(err, mode, symbol, tradeSide).message)
       }
     } finally {
       setBusy(false)
@@ -1188,8 +1310,8 @@ export function PreTradeGuardSheet({
     buildSwapSignCard({
       guard: guardResult,
       fresh,
-      outputMint,
-      outputLabel,
+      outputMint: swapOutputMint,
+      outputLabel: tradeSide === 'buy' ? 'USDC' : outputLabel,
       giveUsd: estimatedGrossUsd,
       netUsd: estimatedNetProceedsUsd,
     })
@@ -1284,25 +1406,31 @@ export function PreTradeGuardSheet({
         activeMinOutAtomic = freshMinOutAtomic ?? reviewedMinOutAtomic
       }
 
-      const activeUnitPrice = computeEffectiveUnitPriceUsd(activeGuard, isInputStable, priceUsd)
+      const activeUnitPrice =
+        tradeSide === 'buy'
+          ? computeEffectiveUnitPriceUsd(activeGuard, isInputStable, outputLabel === 'USDC' ? 1 : null)
+          : computeEffectiveUnitPriceUsd(activeGuard, isInputStable, priceUsd)
       const activeGrossUsd =
         enteredQuantity !== null && activeUnitPrice !== null
           ? enteredQuantity * activeUnitPrice
           : null
-      const activeNetUsd = computeEstimatedNetProceedsUsd({
-        guard: activeGuard,
-        outputMint,
-        outputLabel,
-        isInputStable,
-        sellDecimals,
-        enteredQuantity,
-        estimatedGrossUsd: activeGrossUsd,
-      })
+      const activeNetUsd =
+        tradeSide === 'buy'
+          ? activeGrossUsd
+          : computeEstimatedNetProceedsUsd({
+              guard: activeGuard,
+              outputMint: swapOutputMint,
+              outputLabel,
+              isInputStable,
+              sellDecimals,
+              enteredQuantity,
+              estimatedGrossUsd: activeGrossUsd,
+            })
       const card = buildSwapSignCard({
         guard: activeGuard,
         fresh: true,
-        outputMint,
-        outputLabel,
+        outputMint: swapOutputMint,
+        outputLabel: tradeSide === 'buy' ? 'USDC' : outputLabel,
         giveUsd: activeGrossUsd,
         netUsd: activeNetUsd,
       })
@@ -1319,10 +1447,10 @@ export function PreTradeGuardSheet({
         : reviewedMinOutAtomic ?? activeMinOutAtomic
       const res = await executeMainnetSafeSwap({
         userPublicKey: String(wallet.account.address),
-        inputMint: mint,
-        outputMint,
+        inputMint: swapInputMint,
+        outputMint: swapOutputMint,
         amountAtomic,
-        inputSymbol: symbol,
+        inputSymbol: swapInputLabel,
         slippageBps: effectiveSlippageBps,
         overrideWarn,
         pinnedMinOutAmountAtomic: pinnedMinOut ?? undefined,
@@ -1337,7 +1465,9 @@ export function PreTradeGuardSheet({
       void triggerSuccessHaptic()
     } catch (err) {
       if (isWalletCancelledError(err)) {
-        setCancelledNotice('Sell cancelled. No funds moved.')
+        setCancelledNotice(
+          tradeSide === 'buy' ? 'Buy cancelled. No funds moved.' : 'Sell cancelled. No funds moved.',
+        )
       } else if (err instanceof QuoteWorsenedError) {
         if (err.latestGuard) {
           setGuardResult(err.latestGuard)
@@ -1357,7 +1487,7 @@ export function PreTradeGuardSheet({
         setErrorMessage(formatted)
       } else {
         setSignFailed(true)
-        const formatted = formatSignError(err, 'mainnet_swap', symbol).message
+        const formatted = formatSignError(err, 'mainnet_swap', symbol, tradeSide).message
         if (isFastPriceMoveError(err, formatted)) {
           setShowWiderBufferRetry(true)
         }
@@ -1521,7 +1651,7 @@ export function PreTradeGuardSheet({
     ? !busy
     : Boolean(guardResult) && !isBlocked && !needsWarnOverride && !busy
 
-  const jupiterSwapUrl = `https://jup.ag/swap/${encodeURIComponent(mint)}-${encodeURIComponent(outputMint)}`
+  const jupiterSwapUrl = `https://jup.ag/swap/${encodeURIComponent(swapInputMint)}-${encodeURIComponent(swapOutputMint)}`
   const hasErrorOrWarningState = Boolean(
     errorMessage ||
       quoteFailed ||
@@ -1550,16 +1680,49 @@ export function PreTradeGuardSheet({
   const outputDisplayLabel = outputLabel === 'USDC' ? 'Dollars (USDC)' : 'SOL'
 
   const sheetTitle =
-    mode === 'auto_tp' ? `Auto-Sell · ${symbol}` : `Sell ${symbol}`
+    mode === 'auto_tp'
+      ? `Auto-Sell · ${symbol}`
+      : tradeSide === 'buy'
+        ? `Buy ${symbol}`
+        : `Sell ${symbol}`
 
   const sheetSubtitle =
-    mode === 'auto_tp' ? `Auto-Sell · ${outputDisplayLabel}` : outputDisplayLabel
+    mode === 'auto_tp'
+      ? `Auto-Sell · ${outputDisplayLabel}`
+      : tradeSide === 'buy'
+        ? `Pay with ${outputDisplayLabel}`
+        : outputDisplayLabel
 
   const autoSellHoldQty = amountInput.trim() || '0'
   const autoSellPreviewLine =
     estimatedAutoTpProceedsUsd !== null
       ? `Holds ${autoSellHoldQty} ${symbol} in this sell order until it fills or you cancel → ~${formatUsd(estimatedAutoTpProceedsUsd)}`
       : `Holds ${autoSellHoldQty} ${symbol} in this sell order until it fills or you cancel`
+
+  const estCostPct = useMemo(() => {
+    if (!guardResult) return null
+    const impact =
+      guardResult.priceImpactPct !== null && Number.isFinite(guardResult.priceImpactPct)
+        ? Math.abs(guardResult.priceImpactPct)
+        : null
+    const spreadPct =
+      guardResult.deviationBps !== null && Number.isFinite(guardResult.deviationBps)
+        ? Math.abs(guardResult.deviationBps) / 100
+        : null
+    if (impact !== null && spreadPct !== null) {
+      return Math.max(impact, spreadPct)
+    }
+    return impact ?? spreadPct
+  }, [guardResult])
+
+  const estCostUsd =
+    estCostPct !== null && estimatedGrossUsd !== null
+      ? (estCostPct / 100) * estimatedGrossUsd
+      : null
+
+  const isHighCostOver3Pct = Boolean(
+    (estCostPct !== null && estCostPct > 3) || isBlocked,
+  )
 
   const priceCostLine = (() => {
     if (!guardResult) return ''
@@ -1573,6 +1736,9 @@ export function PreTradeGuardSheet({
     return parts.length > 0 ? parts.join(' · ') : 'Price cost --'
   })()
 
+  const activeBuyPresets = outputLabel === 'SOL' ? BUY_SOL_PRESETS : BUY_USDC_PRESETS
+  const activePayBalance = outputLabel === 'SOL' ? payBalances.SOL : payBalances.USDC
+
   return (
     <InteractiveLiquidSheet
       visible={visible}
@@ -1583,15 +1749,54 @@ export function PreTradeGuardSheet({
       maxHeightRatio={0.9}
       contentStyle={styles.sheetBody}
     >
-      <LiquidSegmentedControl
-        testID="pretrade-mode-segmented"
-        accessibilityLabel="Choose sell mode"
-        options={PRETRADE_MODE_OPTIONS}
-        value={mode}
-        onChange={switchMode}
-        outerRadius={20}
-        height={40}
-      />
+      <View testID="pretrade-side-toggle" style={styles.outputPills}>
+        <GlassPill
+          testID="pretrade-side-buy"
+          tone={tradeSide === 'buy' ? 'safe' : 'neutral'}
+          active={tradeSide === 'buy'}
+          disabled={busy}
+          onPress={() => switchSide('buy')}
+          style={styles.sideTogglePill}
+        >
+          <Text
+            style={
+              tradeSide === 'buy'
+                ? [styles.accentToggleText, { color: SUNLIT_COLORS.safeFg }]
+                : styles.secondaryBtnText
+            }
+          >
+            Buy
+          </Text>
+        </GlassPill>
+        <GlassPill
+          testID="pretrade-side-sell"
+          tone={tradeSide === 'sell' ? 'accent' : 'neutral'}
+          active={tradeSide === 'sell'}
+          disabled={busy}
+          onPress={() => switchSide('sell')}
+          style={styles.sideTogglePill}
+        >
+          <Text
+            style={
+              tradeSide === 'sell' ? styles.accentToggleText : styles.secondaryBtnText
+            }
+          >
+            Sell
+          </Text>
+        </GlassPill>
+      </View>
+
+      {tradeSide === 'sell' ? (
+        <LiquidSegmentedControl
+          testID="pretrade-mode-segmented"
+          accessibilityLabel="Choose sell mode"
+          options={PRETRADE_MODE_OPTIONS}
+          value={mode}
+          onChange={switchMode}
+          outerRadius={20}
+          height={40}
+        />
+      ) : null}
 
       <GestureDetector gesture={subTabPanGesture}>
         <ScrollView
@@ -2063,7 +2268,9 @@ export function PreTradeGuardSheet({
           ) : (
             <GlassCard style={styles.panel}>
               <View style={styles.outputRow}>
-                <Text style={styles.inputLabel}>Receive</Text>
+                <Text style={styles.inputLabel}>
+                  {tradeSide === 'buy' ? 'Pay with' : 'Receive'}
+                </Text>
                 <View style={styles.outputPills}>
                   <GlassPill
                     testID="sell-output-usdc"
@@ -2106,56 +2313,94 @@ export function PreTradeGuardSheet({
 
               <View style={styles.balanceRow}>
                 <Text style={styles.balanceHintText}>
-                  {wallet.connected
-                    ? tokenBalanceLoading
-                      ? 'Checking balance...'
-                      : tokenBalance !== null
-                        ? `Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0 ? ` (~${formatUsd(tokenBalance * priceUsd)})` : ''}`
-                        : `Balance unavailable (${symbol})`
-                    : `Amount (${symbol})`}
+                  {tradeSide === 'buy'
+                    ? wallet.connected
+                      ? tokenBalanceLoading
+                        ? 'Checking balance...'
+                        : activePayBalance !== null
+                          ? `Available: ${formatTokenQuantityInput(activePayBalance, swapInputDecimals)} ${outputLabel}`
+                          : `Enter amount (${outputDisplayLabel})`
+                      : `Amount (${outputDisplayLabel})`
+                    : wallet.connected
+                      ? tokenBalanceLoading
+                        ? 'Checking balance...'
+                        : tokenBalance !== null
+                          ? `Balance: ${formatTokenQuantityInput(tokenBalance, sellDecimals)} ${symbol}${typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0 ? ` (~${formatUsd(tokenBalance * priceUsd)})` : ''}`
+                          : `Balance unavailable (${symbol})`
+                      : `Amount (${symbol})`}
                 </Text>
               </View>
 
-              <View style={styles.sizePresetRow}>
-                {SELL_SIZE_PRESETS.map((preset) => {
-                  const presetAmount =
-                    tokenBalance !== null && tokenBalance > 0
-                      ? computePresetSellAmount(tokenBalance, preset.pct, isInputSol)
-                      : null
-                  const presetMatches =
-                    presetAmount !== null &&
-                    presetAmount > 0 &&
-                    amountInput.trim() ===
-                      formatTokenQuantityInput(presetAmount, sellDecimals)
-                  return (
-                    <GlassPill
-                      key={preset.testID}
-                      testID={preset.testID}
-                      tone={presetMatches ? 'accent' : 'neutral'}
-                      active={presetMatches}
-                      disabled={busy}
-                      onPress={() => handleApplySellPreset(preset.pct)}
-                      style={styles.sizePresetPill}
-                    >
-                      <Text
-                        style={[
-                          styles.sizePresetText,
-                          presetMatches ? styles.sizePresetTextActive : undefined,
-                        ]}
+              {tradeSide === 'buy' ? (
+                <View style={styles.sizePresetRow}>
+                  {activeBuyPresets.map((preset) => {
+                    const presetMatches = amountInput.trim() === preset.amount
+                    return (
+                      <GlassPill
+                        key={preset.testID}
+                        testID={preset.testID}
+                        tone={presetMatches ? 'accent' : 'neutral'}
+                        active={presetMatches}
+                        disabled={busy}
+                        onPress={() => handleApplyBuyPreset(preset.amount)}
+                        style={styles.sizePresetPill}
                       >
-                        {preset.label}
-                      </Text>
-                    </GlassPill>
-                  )
-                })}
-              </View>
+                        <Text
+                          style={[
+                            styles.sizePresetText,
+                            presetMatches ? styles.sizePresetTextActive : undefined,
+                          ]}
+                        >
+                          {preset.label}
+                        </Text>
+                      </GlassPill>
+                    )
+                  })}
+                </View>
+              ) : (
+                <View style={styles.sizePresetRow}>
+                  {SELL_SIZE_PRESETS.map((preset) => {
+                    const presetAmount =
+                      tokenBalance !== null && tokenBalance > 0
+                        ? computePresetSellAmount(tokenBalance, preset.pct, isInputSol)
+                        : null
+                    const presetMatches =
+                      presetAmount !== null &&
+                      presetAmount > 0 &&
+                      amountInput.trim() ===
+                        formatTokenQuantityInput(presetAmount, sellDecimals)
+                    return (
+                      <GlassPill
+                        key={preset.testID}
+                        testID={preset.testID}
+                        tone={presetMatches ? 'accent' : 'neutral'}
+                        active={presetMatches}
+                        disabled={busy}
+                        onPress={() => handleApplySellPreset(preset.pct)}
+                        style={styles.sizePresetPill}
+                      >
+                        <Text
+                          style={[
+                            styles.sizePresetText,
+                            presetMatches ? styles.sizePresetTextActive : undefined,
+                          ]}
+                        >
+                          {preset.label}
+                        </Text>
+                      </GlassPill>
+                    )
+                  })}
+                </View>
+              )}
 
               {quoteSizeNote ? (
                 <Text style={styles.quoteNoteText}>{quoteSizeNote}</Text>
               ) : null}
 
               <View style={styles.inputRow}>
-                <Text style={styles.inputLabel}>Sell ({symbol})</Text>
+                <Text style={styles.inputLabel}>
+                  {tradeSide === 'buy' ? `Pay (${outputLabel})` : `Sell (${symbol})`}
+                </Text>
                 <TextInput
                   testID="swap-amount-input"
                   value={amountInput}
@@ -2234,9 +2479,13 @@ export function PreTradeGuardSheet({
                 </Text>
               ) : quoteStale || estimatedNetProceedsUsd !== null ? null : (
                 <Text testID="sell-estimated-usd" style={styles.estimatedUsdText}>
-                  {estimatedGrossUsd !== null
-                    ? `Selling ~${formatUsd(estimatedGrossUsd)} → ${outputDisplayLabel}`
-                    : `Enter ${symbol} amount to quote ${outputDisplayLabel}.`}
+                  {tradeSide === 'buy'
+                    ? estimatedGrossUsd !== null
+                      ? `Buying ~${formatUsd(estimatedGrossUsd)} of ${symbol}`
+                      : `Enter ${outputDisplayLabel} amount to buy ${symbol}.`
+                    : estimatedGrossUsd !== null
+                      ? `Selling ~${formatUsd(estimatedGrossUsd)} → ${outputDisplayLabel}`
+                      : `Enter ${symbol} amount to quote ${outputDisplayLabel}.`}
                 </Text>
               )}
 
@@ -2295,10 +2544,30 @@ export function PreTradeGuardSheet({
                       </Text>
                     )}
                   </View>
-                  {estimatedNetProceedsUsd !== null && !quoteStale ? (
+                  {tradeSide === 'buy' && estimatedBuyTokens !== null && !quoteStale ? (
+                    <Text testID="trade-guard-net-proceeds" style={styles.guardProceedsText}>
+                      {`You receive: ~${formatTokenQuantityInput(estimatedBuyTokens, sellDecimals)} ${symbol}${estimatedNetProceedsUsd !== null ? ` (~${formatUsd(estimatedNetProceedsUsd)})` : ''}`}
+                    </Text>
+                  ) : estimatedNetProceedsUsd !== null && !quoteStale ? (
                     <Text testID="trade-guard-net-proceeds" style={styles.guardProceedsText}>
                       {`You get: ~${formatUsd(estimatedNetProceedsUsd)} (${outputDisplayLabel})`}
                     </Text>
+                  ) : null}
+
+                  {estCostPct !== null && !quoteStale ? (
+                    <Text testID="trade-guard-cost-line" style={styles.guardDetail}>
+                      {estCostUsd !== null
+                        ? `Est. Trading Cost: ~${formatUsd(estCostUsd)} (${estCostPct.toFixed(2)}%)`
+                        : `Est. Trading Cost: ${estCostPct.toFixed(2)}%`}
+                    </Text>
+                  ) : null}
+
+                  {isHighCostOver3Pct && !quoteStale ? (
+                    <View testID="pretrade-high-cost-warning" style={styles.errorBanner}>
+                      <Text style={styles.errorText}>
+                        High trading cost (&gt;3%) — consider a smaller order.
+                      </Text>
+                    </View>
                   ) : null}
 
                   <SignCard card={swapCard} />
@@ -2355,12 +2624,16 @@ export function PreTradeGuardSheet({
                   {!wallet.account
                     ? busy
                       ? 'Connecting...'
-                      : 'Connect Wallet to Sell'
+                      : tradeSide === 'buy'
+                        ? 'Connect Wallet to Buy'
+                        : 'Connect Wallet to Sell'
                     : isBlocked
                       ? 'Blocked — cost over 3%'
                       : busy
                         ? 'Signing...'
-                        : `Sell ${symbol} for ${outputDisplayLabel}`}
+                        : tradeSide === 'buy'
+                          ? `Buy ${symbol} with ${outputDisplayLabel}`
+                          : `Sell ${symbol} for ${outputDisplayLabel}`}
                 </Text>
               </GlassPill>
 
@@ -2552,6 +2825,11 @@ const styles = StyleSheet.create({
   compactTogglePill: {
     minWidth: 74,
     minHeight: 36,
+    paddingHorizontal: 14,
+  },
+  sideTogglePill: {
+    flex: 1,
+    minHeight: 38,
     paddingHorizontal: 14,
   },
   accentToggleText: {

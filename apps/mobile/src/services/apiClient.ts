@@ -22,6 +22,7 @@ import type {
   WalletMirrorResponse,
   WalletShieldResponse,
 } from '@tapcheck/shared'
+import type { OpportunitiesResponse } from '@/src/services/tradingIntelligenceAdapter'
 
 export type ApiErrorKind =
   | 'OFFLINE'
@@ -319,6 +320,9 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
     getSolanaRadar(): Promise<RadarResponse> {
       return request<RadarResponse>('/api/radar/solana', { method: 'GET' })
+    },
+    getOpportunities(): Promise<OpportunitiesResponse> {
+      return request<OpportunitiesResponse>('/api/opportunities', { method: 'GET' })
     },
     getWalletShield(address: string): Promise<WalletShieldResponse> {
       return request<WalletShieldResponse>(`/api/wallet/${encodeURIComponent(address.trim())}/shield`, {

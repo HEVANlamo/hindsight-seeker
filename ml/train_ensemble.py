@@ -38,6 +38,19 @@ ANALOG_STATE_COUNT = 1600
 ANALOG_TOP_K_DEFAULT = 60
 PURGE_GAP_SEC = 86400
 
+FIVE_STATE_POLICY_CONFIG: dict[str, Any] = {
+    "baseUpside24h": 0.229,
+    "baseDrop24h": 0.270,
+    "frictionBps": 50,
+    "maxTradeCostPct": 3.0,
+    "strongBuyMinNetEvPct": 0.40,
+    "strongBuyMinRewardRisk": 1.6,
+    "strongBuyMaxDrop24h": 0.35,
+    "buyMinNetEvPct": 0.0,
+    "buyMinRewardRisk": 1.2,
+    "pillarWeights": {"trend": 0.35, "momentumPatterns": 0.40, "riskSafety": 0.25},
+}
+
 
 def sigmoid_np(x: np.ndarray | float) -> np.ndarray | float:
     x_clip = np.clip(x, -30.0, 30.0)
@@ -1175,6 +1188,169 @@ def simulate_pnl_backtest(
     }
 
 
+def evaluate_five_state_policy(
+    X_feats: np.ndarray,
+    r24: np.ndarray,
+    p_drop4: np.ndarray,
+    p_drop24: np.ndarray,
+    p_up24: np.ndarray,
+    tp_pred: np.ndarray,
+    sl_pred: np.ndarray,
+    friction_bps: int = 50,
+) -> dict[str, Any]:
+    """
+    Evaluate the 5-state runtime signal policy (STRONG_BUY, BUY, WAIT, SELL, AVOID)
+    against empirical 24h base rates and >=50 bps transaction friction.
+    """
+    cfg = FIVE_STATE_POLICY_CONFIG
+    base_up = float(cfg["baseUpside24h"])
+    base_drop = float(cfg["baseDrop24h"])
+    min_friction_pct = max(0.50, float(friction_bps) / 100.0)
+
+    n = len(r24)
+    verdicts: list[str] = []
+    policy_rets = np.zeros(n, dtype=np.float64)
+    dir_hits = 0
+    fric_hits = 0
+    dir_count = 0
+
+    for i in range(n):
+        range_pos_7d = float(np.clip(X_feats[i, 1], 0.0, 1.0))
+        range_pos_30d = float(np.clip(X_feats[i, 2], 0.0, 1.0))
+        atr14 = float(np.clip(X_feats[i, 9], 0.002, 0.25))
+        slip1k_pct = float(np.clip(X_feats[i, 20] * 100.0, 0.0, 25.0))
+        mean_ret_24h = float(X_feats[i, 26])
+
+        trend_score = float(
+            np.clip(
+                (range_pos_7d - 0.5) * 1.1
+                + (range_pos_30d - 0.5) * 0.7
+                + np.clip(mean_ret_24h * 70.0, -1.0, 1.0) * 0.6,
+                -1.0,
+                1.0,
+            )
+        )
+        trend_label = "Bullish" if trend_score >= 0.16 else ("Bearish" if trend_score <= -0.16 else "Neutral")
+
+        u24 = float(p_up24[i])
+        d24 = float(p_drop24[i])
+        d4 = float(p_drop4[i])
+        up_ratio = max(0.05, u24 / base_up)
+        drop_ratio = max(0.05, d24 / base_drop)
+        up_lift = float(np.clip(up_ratio - 1.0, -1.0, 2.5))
+        drop_lift = float(np.clip(drop_ratio - 1.0, -1.0, 2.5))
+        p_dir_up = up_ratio / (up_ratio + drop_ratio)
+        p_dir_down = 1.0 - p_dir_up
+
+        mom_score = float(np.clip((p_dir_up - 0.5) * 2.8, -1.0, 1.0))
+        mom_label = "Positive" if mom_score >= 0.12 else ("Negative" if mom_score <= -0.12 else "Neutral")
+
+        tp1_pct = float(np.clip(tp_pred[i] * 100.0, 2.0, 35.0))
+        sl_pct = float(np.clip(sl_pred[i] * 100.0, 2.0, 35.0))
+        half_band = float(np.clip(max(0.004, atr14 * 0.55), 0.004, 0.025))
+        buy_mid_frac = 1.0 - half_band * 0.5
+        rr = (1.0 + tp1_pct / 100.0 - buy_mid_frac) / max(0.005, buy_mid_frac - (1.0 - sl_pct / 100.0))
+
+        cost_pct = max(min_friction_pct, slip1k_pct)
+        risk_score = float(
+            np.clip(
+                np.clip((atr14 - 0.012) / 0.055, 0.0, 1.0) * 0.35
+                + np.clip((sl_pct - 4.5) / 14.0, 0.0, 1.0) * 0.25
+                + np.clip((d24 * 100.0 - 27.0) / 40.0, 0.0, 1.0) * 0.25
+                + np.clip(slip1k_pct / 3.0, 0.0, 1.0) * 0.15,
+                0.0,
+                1.0,
+            )
+        )
+        high_cost = slip1k_pct > float(cfg["maxTradeCostPct"])
+        high_risk = high_cost or risk_score >= 0.58 or (d4 >= 0.48 and d24 >= 0.55)
+        low_risk = (not high_risk) and risk_score < 0.30 and slip1k_pct < 1.2
+
+        gross_ev = p_dir_up * max(5.0, tp1_pct) - p_dir_down * max(5.0, sl_pct)
+        net_ev = 0.0 if abs(gross_ev) <= cost_pct else math.copysign(abs(gross_ev) - cost_pct, gross_ev)
+
+        drop24_pct = d24 * 100.0
+        drop4_pct = d4 * 100.0
+        up24_pct = u24 * 100.0
+        is_two_way_split = drop24_pct >= 45.0 and up24_pct >= 45.0 and abs(drop24_pct - up24_pct) < 8.0
+        is_balanced_low = u24 <= 0.25 and d24 <= 0.25 and abs(up_lift - drop_lift) < 0.17
+
+        constructive = (
+            (mom_label == "Positive" and (trend_label != "Bearish" or low_risk))
+            or (trend_label == "Bullish" and mom_label != "Negative" and up_lift >= 0.10)
+        )
+
+        if high_cost or (high_risk and ((net_ev < -0.5 and (drop24_pct >= 44.0 or drop4_pct >= 34.0)) or (drop4_pct >= 55.0 and drop24_pct >= 58.0))):
+            verdict = "AVOID"
+        elif (not is_two_way_split) and (
+            (net_ev < 0.0 and (drop_lift >= -0.05 or drop24_pct > up24_pct or mom_label == "Negative" or trend_label == "Bearish"))
+            or (drop24_pct >= 52.0 and (drop24_pct - up24_pct) >= 8.0)
+            or (drop4_pct >= 60.0 and drop24_pct >= 48.0 and (drop24_pct - up24_pct) >= 12.0)
+        ):
+            verdict = "SELL"
+        elif (
+            (not is_two_way_split)
+            and (not is_balanced_low)
+            and (not high_risk)
+            and d24 <= float(cfg["strongBuyMaxDrop24h"])
+            and net_ev > float(cfg["strongBuyMinNetEvPct"])
+            and rr >= float(cfg["strongBuyMinRewardRisk"])
+            and trend_label == "Bullish"
+            and mom_label == "Positive"
+        ):
+            verdict = "STRONG_BUY"
+        elif (
+            (not is_two_way_split)
+            and (not is_balanced_low)
+            and (not high_risk)
+            and net_ev > float(cfg["buyMinNetEvPct"])
+            and rr >= float(cfg["buyMinRewardRisk"])
+            and constructive
+        ):
+            verdict = "BUY"
+        else:
+            verdict = "WAIT"
+
+        verdicts.append(verdict)
+        r24_pct = float(r24[i]) * 100.0
+        if verdict in ("STRONG_BUY", "BUY"):
+            policy_rets[i] = r24_pct - cost_pct
+            dir_count += 1
+            if r24_pct >= 0.0:
+                dir_hits += 1
+            if r24_pct >= cost_pct:
+                fric_hits += 1
+        elif verdict in ("SELL", "AVOID"):
+            policy_rets[i] = -cost_pct
+            dir_count += 1
+            if r24_pct <= 0.0:
+                dir_hits += 1
+            if r24_pct <= -cost_pct:
+                fric_hits += 1
+
+    dist: dict[str, dict[str, Any]] = {}
+    for v_name in ("STRONG_BUY", "BUY", "WAIT", "SELL", "AVOID"):
+        idx_mask = np.array([v == v_name for v in verdicts], dtype=bool)
+        cnt = int(np.sum(idx_mask))
+        dist[v_name] = {
+            "count": cnt,
+            "sharePct": round((cnt / max(n, 1)) * 100.0, 1),
+            "meanReturn24hPct": round(float(np.mean(r24[idx_mask]) * 100.0), 2) if cnt > 0 else None,
+        }
+
+    return {
+        "evaluatedStates": int(n),
+        "frictionBps": int(friction_bps),
+        "marketMeanReturn24hPct": round(float(np.mean(r24) * 100.0), 2) if n > 0 else 0.0,
+        "policyMeanReturn24hPct": round(float(np.mean(policy_rets)), 2) if n > 0 else 0.0,
+        "waitSharePct": dist["WAIT"]["sharePct"],
+        "directionalSignals": int(dir_count),
+        "directionalHitRatePct": round((dir_hits / dir_count) * 100.0, 1) if dir_count > 0 else None,
+        "frictionAdjustedHitRatePct": round((fric_hits / dir_count) * 100.0, 1) if dir_count > 0 else None,
+        "classDistribution": dist,
+    }
+
+
 def main() -> int:
     default_data = os.path.join(
         os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp",
@@ -1777,9 +1953,15 @@ def main() -> int:
         np.clip(gbdt_test_logits[:, 4], 0.02, 0.35),
         analog_test["optTp24h"],
     ])
+    test_sl_mat = np.column_stack([
+        np.clip(cnn_test_logits[:, 5], 0.02, 0.35),
+        np.clip(gbdt_test_logits[:, 5], 0.02, 0.35),
+        analog_test["optSl24h"],
+    ])
     oof_tp_pred = oof_tp_mat @ np.array(tp_blend, dtype=np.float64)
     val_tp_pred = val_tp_mat @ np.array(tp_blend, dtype=np.float64)
     test_tp_pred = test_tp_mat @ np.array(tp_blend, dtype=np.float64)
+    test_sl_pred = test_sl_mat @ np.array(sl_blend, dtype=np.float64)
 
     # Select drift-neutral, slippage-aware Ensemble Risk-Asymmetry Exit Filter strictly on OOF+Val
     policy = select_expected_edge_policy(
@@ -1808,6 +1990,17 @@ def main() -> int:
         p_ens_up24=test_ens_probs["upside24h"],
         policy=policy,
         p_ens_drop12=test_ens_probs["drop12h"],
+    )
+
+    five_state_report = evaluate_five_state_policy(
+        X_feats=X_feats[test_idx],
+        r24=R_outcomes[test_idx, 1],
+        p_drop4=test_ens_probs["drop4h"],
+        p_drop24=p24_ens,
+        p_up24=test_ens_probs["upside24h"],
+        tp_pred=test_tp_pred,
+        sl_pred=test_sl_pred,
+        friction_bps=int(FIVE_STATE_POLICY_CONFIG["frictionBps"]),
     )
 
     # ==========================================
@@ -1870,6 +2063,7 @@ def main() -> int:
             "highConviction3of3Count": hc_count,
             "highConviction3of3PrecisionPct": hc_prec,
             "pnlBacktest": pnl_report,
+            "fiveStatePolicy": five_state_report,
         },
         "parityCheck": {
             "sampleSeq": round_nested(sample_seq[0], 5),
@@ -2003,6 +2197,16 @@ def main() -> int:
 | Buy & Hold | {pnl_report['buyAndHold']['meanReturn24hPct']:+.4f}% | {pnl_report['buyAndHold']['stdReturn24hPct']:.4f}% | {pnl_report['buyAndHold']['riskAdjRatio']:+.4f} | {pnl_report['buyAndHold']['p10Return24hPct']:+.4f}% | {pnl_report['buyAndHold']['severeLoss5PctRate']:.2f}% | 0.00% |
 | RSI(14) >= 70 Exit | {pnl_report['rsiBaseline']['meanReturn24hPct']:+.4f}% | {pnl_report['rsiBaseline']['stdReturn24hPct']:.4f}% | {pnl_report['rsiBaseline']['riskAdjRatio']:+.4f} | {pnl_report['rsiBaseline']['p10Return24hPct']:+.4f}% | {pnl_report['rsiBaseline']['severeLoss5PctRate']:.2f}% | {pnl_report['rsiBaseline']['exitRatePct']:.2f}% |
 | **3-Model Exit Timing Ensemble** | **{pnl_report['ensembleExit']['meanReturn24hPct']:+.4f}%** | {pnl_report['ensembleExit']['stdReturn24hPct']:.4f}% | **{pnl_report['ensembleExit']['riskAdjRatio']:+.4f}** | **{pnl_report['ensembleExit']['p10Return24hPct']:+.4f}%** | **{pnl_report['ensembleExit']['severeLoss5PctRate']:.2f}%** | {pnl_report['ensembleExit']['exitRatePct']:.2f}% |
+
+## 6. 5-State Runtime Signal Policy (`packages/shared/src/exitEnsemble.ts`)
+
+| Verdict | Test States | Share (%) | Mean 24h Return (%) |
+| --- | ---: | ---: | ---: |
+| `STRONG BUY` | {five_state_report['classDistribution']['STRONG_BUY']['count']:,} | {five_state_report['classDistribution']['STRONG_BUY']['sharePct']:.1f}% | {five_state_report['classDistribution']['STRONG_BUY']['meanReturn24hPct'] or 0:+.2f}% |
+| `BUY` | {five_state_report['classDistribution']['BUY']['count']:,} | {five_state_report['classDistribution']['BUY']['sharePct']:.1f}% | {five_state_report['classDistribution']['BUY']['meanReturn24hPct'] or 0:+.2f}% |
+| `WAIT` | {five_state_report['classDistribution']['WAIT']['count']:,} | {five_state_report['classDistribution']['WAIT']['sharePct']:.1f}% | {five_state_report['classDistribution']['WAIT']['meanReturn24hPct'] or 0:+.2f}% |
+| `SELL` | {five_state_report['classDistribution']['SELL']['count']:,} | {five_state_report['classDistribution']['SELL']['sharePct']:.1f}% | {five_state_report['classDistribution']['SELL']['meanReturn24hPct'] or 0:+.2f}% |
+| `AVOID` | {five_state_report['classDistribution']['AVOID']['count']:,} | {five_state_report['classDistribution']['AVOID']['sharePct']:.1f}% | {five_state_report['classDistribution']['AVOID']['meanReturn24hPct'] or 0:+.2f}% |
 """
 
     model_card_md = f"""# Model Card — Hindsight Exit Timing Ensemble (v{artifacts["version"]})

@@ -10,7 +10,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'
 import Svg, { Defs, LinearGradient, Path, Stop } from 'react-native-svg'
 import { scheduleOnRN } from 'react-native-worklets'
-import { useOuterSwipeRef } from '@/src/components/SwipeTabWrapper'
+import { useOuterSwipeRef } from '@/src/components/MainPagerContainer'
 import { triggerSelectionHaptic } from '@/src/services/haptics'
 import { formatUsd, GLASS_RADII, SUNLIT_COLORS, SUNLIT_SHADOWS, TABULAR_NUMS_STYLE } from '@/src/theme/tokens'
 

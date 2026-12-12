@@ -18,6 +18,7 @@ import {
   WIF_MINT,
   buildPredictionReceiptHash,
   clearTrackRecordMemoryStore,
+  evaluatePredictionHorizon,
   getTrackRecord,
   gradePendingPredictions,
   lockPrediction,
@@ -1819,5 +1820,52 @@ describe('Cycle #3 Track Record Hardening (Batched Cron, Canonical Receipts, ent
     const secondRead = await getTrackRecord(env, { autoSeedIfEmpty: false });
     expect(ledgerPuts).toBe(1);
     expect(secondRead.recentEntries).toEqual(firstRead.recentEntries);
+  });
+
+  it('grades all 5-state verdicts (STRONG_BUY, BUY, WAIT, SELL, AVOID) cleanly alongside legacy actions', async () => {
+    const gradedAt = '2026-12-12T12:00:00.000Z';
+    expect(evaluatePredictionHorizon('HOLD', 100, 105, '24h', gradedAt, 'STRONG_BUY').grade).toBe('HIT');
+    expect(evaluatePredictionHorizon('HOLD', 100, 96, '24h', gradedAt, 'BUY').grade).toBe('MISS');
+    expect(evaluatePredictionHorizon('TAKE_PROFIT', 100, 95, '24h', gradedAt, 'SELL').grade).toBe('HIT');
+    expect(evaluatePredictionHorizon('STOP_LOSS_RISK', 100, 102, '4h', gradedAt, 'AVOID').grade).toBe('MISS');
+    expect(evaluatePredictionHorizon('WAIT_NO_EDGE', 100, 104, '24h', gradedAt, 'WAIT').grade).toBe('NEUTRAL');
+
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-01T00:00:00.000Z');
+    const mockAudit = buildMockAuditForRecord(SAMPLE_MINTS.SOL, {
+      symbol: 'SOL',
+      priceUsd: 100,
+      action: 'HOLD',
+    });
+    (mockAudit.ensembleForecast as Record<string, unknown>).verdict = 'STRONG_BUY';
+
+    const lockRes = await lockScheduledPredictions(env, {
+      nowFn: () => t0,
+      radarFn: async () => ({ updatedAt: new Date(t0).toISOString(), source: 'fallback', items: [] }),
+      getTokenAuditFn: async (mint) =>
+        mint === SAMPLE_MINTS.SOL
+          ? mockAudit
+          : buildMockAuditForRecord(mint, { symbol: 'TOK', priceUsd: 1, action: 'WAIT_NO_EDGE' }),
+    });
+
+    const solEntry = lockRes.lockedEntries.find((e) => e.mint === SAMPLE_MINTS.SOL) as
+      | (typeof lockRes.lockedEntries[number] & { verdict?: string })
+      | undefined;
+    expect(solEntry?.verdict).toBe('STRONG_BUY');
+
+    const gradeRes = await gradePendingPredictions(env, {
+      nowFn: () => t0 + 25 * 60 * 60 * 1000,
+      fetchFn: async () =>
+        jsonResponse({
+          [SAMPLE_MINTS.SOL]: { usd: 112 },
+          [SAMPLE_MINTS.JUP]: { usd: 1 },
+          [SAMPLE_MINTS.BONK]: { usd: 1 },
+          [WIF_MINT]: { usd: 1 },
+        }),
+    });
+    const gradedSol = gradeRes.entries.find((e) => e.mint === SAMPLE_MINTS.SOL);
+    expect(gradedSol?.grade4h?.grade).toBe('HIT');
+    expect(gradedSol?.grade24h?.grade).toBe('HIT');
   });
 });

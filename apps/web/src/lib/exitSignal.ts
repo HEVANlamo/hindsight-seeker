@@ -8,6 +8,11 @@ import type {
   ExitLadderPlan,
   ExitLadderTranche,
   ExitLadderTrancheId,
+  KeyPriceLevels as SharedKeyPriceLevels,
+  TechnicalDiagnostics as SharedTechnicalDiagnostics,
+  ThreePillarBreakdown as SharedThreePillarBreakdown,
+  TradingVerdict as SharedTradingVerdict,
+  WhyThisCallSummary as SharedWhyThisCallSummary,
 } from '@tapcheck/shared/src/schemas';
 import { formatUsd } from './tokens';
 
@@ -327,6 +332,16 @@ export interface EnsembleExitForecast {
   safetyCapReason?: string;
   receiptSha256: string;
   unavailableReason?: string;
+  verdict?: SharedTradingVerdict;
+  verdictLabel?: string;
+  confidencePct?: number;
+  netExpectedReturnPct?: number | null;
+  netExpectedReturn24hPct?: number | null;
+  rewardRiskRatio?: number | null;
+  pillars?: SharedThreePillarBreakdown | null;
+  whyThisCall?: SharedWhyThisCallSummary | null;
+  keyLevels?: SharedKeyPriceLevels | null;
+  technicalDetails?: SharedTechnicalDiagnostics | null;
 }
 
 export interface TokenCausalSignal {
@@ -435,6 +450,10 @@ export interface TokenAuditResponse {
     available: boolean;
     candles: OhlcvCandle[];
   };
+  ohlcvDaily?: {
+    available: boolean;
+    candles: OhlcvCandle[];
+  };
   recentTrades?: {
     available: boolean;
     trades: TradeItem[];
@@ -462,6 +481,14 @@ export interface TokenAuditResponse {
     jupiterImpliedPriceUsd: number | null;
   };
   exitReality: ExitReality;
+  riskScore?: {
+    totalScore: number;
+    overallStatus: 'SAFE' | 'WARN' | 'DANGER';
+    isPartial?: boolean;
+    availableMaxScore?: number;
+    rawScore?: number;
+    factors?: unknown[];
+  };
   marketRegime?: MarketRegimeSummary;
   rugCheck?: RugCheckSummary;
   dexFlow?: DexFlowSummary;
@@ -533,11 +560,21 @@ function toSolMint(mint: string): string {
   return mint === NATIVE_SOL_SYSTEM_MINT ? SOL_MINT : mint;
 }
 
-export function buildJupiterSwapUrl(inputMint: string): string {
-  const raw = typeof inputMint === 'string' ? inputMint.trim() : '';
+export function buildJupiterTradeUrl(
+  tokenMint: string,
+  side: 'buy' | 'sell' = 'sell',
+): string {
+  const raw = typeof tokenMint === 'string' ? tokenMint.trim() : '';
   const resolved = toSolMint(extractSolanaMintFromInput(raw) ?? raw);
-  const outputMint = resolved === USDC_MINT ? SOL_MINT : USDC_MINT;
-  return `https://jup.ag/swap/${encodeURIComponent(resolved)}-${outputMint}`;
+  const counterpartMint = resolved === USDC_MINT ? SOL_MINT : USDC_MINT;
+  if (side === 'buy') {
+    return `https://jup.ag/swap/${encodeURIComponent(counterpartMint)}-${encodeURIComponent(resolved)}`;
+  }
+  return `https://jup.ag/swap/${encodeURIComponent(resolved)}-${encodeURIComponent(counterpartMint)}`;
+}
+
+export function buildJupiterSwapUrl(inputMint: string): string {
+  return buildJupiterTradeUrl(inputMint, 'sell');
 }
 
 export function formatEnsembleActionLabel(action: EnsembleAction): string {

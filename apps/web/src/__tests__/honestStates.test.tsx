@@ -42,8 +42,8 @@ describe('Proof-first web honest states (LiveSellCheckHero)', () => {
     const allText = container.textContent ?? '';
     expect(allText).not.toMatch(TIMESTAMP_RE);
     expect(screen.queryByTestId('live-spot-price')).not.toBeInTheDocument();
-    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(
-      'Optional reference levels are paused while refreshing live prices.',
+    expect(screen.getByTestId('price-plan-paused')).toHaveTextContent(
+      'Price plan levels are paused while refreshing live prices.',
     );
 
     const sellCta = screen.getByTestId('cash-out-cta');
@@ -65,8 +65,8 @@ describe('Proof-first web honest states (LiveSellCheckHero)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('old-data-chip')).toBeInTheDocument();
     });
-    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(
-      'Optional reference levels are paused while refreshing live prices.',
+    expect(screen.getByTestId('price-plan-paused')).toHaveTextContent(
+      'Price plan levels are paused while refreshing live prices.',
     );
   });
 

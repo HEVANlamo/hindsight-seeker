@@ -10,10 +10,11 @@ import {
   type TrackRecordResponse,
   type TradeGuardResponse,
 } from '@tapcheck/shared'
+import * as Sharing from 'expo-sharing'
 import * as WebBrowser from 'expo-web-browser'
 import React from 'react'
-import { Share } from 'react-native'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
+import { captureRef } from 'react-native-view-shot'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
 import { WalletSeekerSheet } from '@/src/components/WalletSeekerSheet'
@@ -604,97 +605,85 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     expect(mocks.resetShareIntent).toHaveBeenCalled()
   })
 
-  it('ForecastScreen renders proof-first layout, About & Model Proof modal, guest alert isolation, and zero jargon on main screen', async () => {
+  it('ForecastScreen renders clean first screen without headline slogan, Technical Details drawer, guest alert isolation, and zero jargon on main screen', async () => {
     const onSetTpSlAlert = vi.fn()
     const onOpenTrackRecord = vi.fn()
-    const shareSpy = vi
-      .spyOn(Share, 'share')
-      .mockResolvedValue({ action: 'sharedAction', activityType: undefined })
-    try {
-      const screen = await wrapSafe(
-        <ForecastScreen
-          onSetTpSlAlert={onSetTpSlAlert}
-          onOpenTrackRecord={onOpenTrackRecord}
-        />,
-      )
+    const screen = await wrapSafe(
+      <ForecastScreen
+        onSetTpSlAlert={onSetTpSlAlert}
+        onOpenTrackRecord={onOpenTrackRecord}
+      />,
+    )
 
-      expect(await screen.findByTestId('forecast-hero-card')).toBeTruthy()
-      expect(screen.getByTestId('forecast-headline').props.children).toBe(
-        'Should you sell now or wait?',
-      )
-      expect(within(screen.getByTestId('forecast-search-bar')).getByText(
-        'Search any coin (Solana, Bonk...) or paste a link',
-      )).toBeTruthy()
-      expect(within(screen.getByTestId('forecast-action-pill')).getByText('Sell some')).toBeTruthy()
-      expect(screen.getByTestId('forecast-verdict-text').props.children).toBe(
-        'Good time to take some profit',
-      )
-      expect(screen.getByTestId('forecast-why-proof')).toBeTruthy()
-      expect(screen.getByTestId('forecast-token-strip').props.nestedScrollEnabled).toBe(true)
+    expect(await screen.findByTestId('forecast-hero-card')).toBeTruthy()
+    expect(screen.queryByTestId('forecast-headline')).toBeNull()
+    expect(screen.getByTestId('forecast-utility-bar')).toBeTruthy()
+    expect(screen.getByTestId('forecast-search-bar')).toBeTruthy()
+    expect(screen.getByTestId('forecast-share-btn')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Sell')).toBeTruthy()
+    expect(screen.getByTestId('forecast-three-pillars')).toBeTruthy()
+    expect(screen.getByTestId('forecast-why-proof')).toBeTruthy()
+    expect(screen.getByTestId('forecast-token-strip').props.nestedScrollEnabled).toBe(true)
 
-      // Progressive disclosure: no Amount to cash out, no More Details drawer, no model jargon on main screen
-      expect(screen.queryByTestId('forecast-amount-picker')).toBeNull()
-      expect(screen.queryByTestId('forecast-details-toggle')).toBeNull()
-      expect(screen.queryByTestId('forecast-judge-drawer')).toBeNull()
-      expect(screen.queryByTestId('forecast-position-plan')).toBeNull()
-      expect(screen.queryByTestId('proof-tile-exit')).toBeNull()
-      expect(screen.queryByTestId('forecast-about-proof-modal')).toBeNull()
+    // Progressive disclosure: Technical Details collapsed by default, no old clutter
+    expect(screen.queryByTestId('forecast-technical-details-body')).toBeNull()
+    expect(screen.queryByTestId('forecast-amount-picker')).toBeNull()
+    expect(screen.queryByTestId('forecast-about-proof-modal')).toBeNull()
 
-      // Zero AI-slop, tutorial copy, academic jargon, or legacy branding on main screen
-      const mainTreeJson = JSON.stringify(screen.toJSON())
-      expect(
-        mainTreeJson.match(
-          /Judge drawer|1-Tap|3-Model|Neural Ensemble|Causal Proof|Exit Reality|Historical Analogs|Proof Tiles|technical votes|WAIT — NO EDGE|Set TP\/SL Push Alert|Drag Target|drawdown|\bBrier\b|\bECE\b|\bAUC\b|\bbps\b|1D-CNN|\bP25\b|\bP75\b|slippage|\bmint\b|Blink|45% Buys|60% Buys|exit plan|Liquidity isn't locked|\$1k sell cost|Amount to cash out|More Details|Diamond Vault|Fake Wallet|TapCheck|House-Money|Pull initials|runner/gi,
-        ),
-      ).toBeNull()
+    // Zero AI-slop, tutorial copy, academic jargon, or legacy branding on main screen
+    const mainTreeJson = JSON.stringify(screen.toJSON())
+    expect(
+      mainTreeJson.match(
+        /Should you sell now or wait\?|1D-CNN|LightGBM|XGBoost|ML Ensemble|Solana Blink|\.skr\b|\bmint\b|slippage|\bbps\b|\bATR\b|\bRSI\b|\bMACD\b|EMA 9\/21|multi-TF|\bR:R\b|\bTP1\b|\bTP2\b|\bSL\b|EV_net|\bP25\b|\bP75\b|ROC-AUC|RugCheck|Jupiter|\bDEX\b|\bMWA\b|analog tail drawdown|SHA-256|TapCheck/gi,
+      ),
+    ).toBeNull()
 
-      // Live Proof link navigates to Track Record history
-      await fireEvent.press(screen.getByTestId('forecast-live-proof-link'))
-      expect(onOpenTrackRecord).toHaveBeenCalledTimes(1)
+    // Live Proof link navigates to Track Record history
+    await fireEvent.press(screen.getByTestId('forecast-live-proof-link'))
+    expect(onOpenTrackRecord).toHaveBeenCalledTimes(1)
 
-      // Open quiet About & Model Proof modal -> reveals 3-model breakdown, quantiles, Share, and Blink copy
-      await fireEvent.press(screen.getByTestId('forecast-about-proof-btn'))
-      const modal = screen.getByTestId('forecast-about-proof-modal')
-      expect(within(modal).getByText('4h 3%+ Dip: 28.0%')).toBeTruthy()
-      expect(within(modal).getByText('12h 4%+ Dip: 44.0%')).toBeTruthy()
-      expect(within(modal).getByText('24h 5%+ Dip: 68.0%')).toBeTruthy()
-      expect(within(modal).getByText('24h 5%+ Rise: 31.0%')).toBeTruthy()
-      expect(within(modal).getByText('1D-CNN: 65.0%')).toBeTruthy()
-      expect(within(modal).getByText('LightGBM: 71.0%')).toBeTruthy()
-      expect(within(modal).getByText('Analogs: 66.0%')).toBeTruthy()
-      expect(within(modal).getByText('P25: -12.1% · P75: +1.8%')).toBeTruthy()
-      expect(within(modal).getByText(/Coin backtest \(50 bps friction\): 75% \(15\/20\)/)).toBeTruthy()
-      expect(within(modal).getByTestId('about-proof-copy-blink-btn')).toBeTruthy()
+    // Expand collapsed Technical Details drawer -> reveals raw ensemble breakdown & quantiles
+    await fireEvent.press(screen.getByTestId('forecast-technical-details-toggle'))
+    const drawer = screen.getByTestId('forecast-technical-details-body')
+    expect(within(drawer).getByText('4h 3%+ Dip: 28.0%')).toBeTruthy()
+    expect(within(drawer).getByText('12h 4%+ Dip: 44.0%')).toBeTruthy()
+    expect(within(drawer).getByText('24h 5%+ Dip: 68.0%')).toBeTruthy()
+    expect(within(drawer).getByText('24h 5%+ Rise: 31.0%')).toBeTruthy()
+    expect(within(drawer).getByText('1D-CNN: 65.0%')).toBeTruthy()
+    expect(within(drawer).getByText('LightGBM: 71.0%')).toBeTruthy()
+    expect(within(drawer).getByText('100-Analog: 66.0%')).toBeTruthy()
+    expect(within(drawer).getByText(/P25: -12\.1% · P75: \+1\.8%/)).toBeTruthy()
+    expect(within(drawer).getByText(/Coin backtest \(50 bps friction\): 75% \(15\/20\)/)).toBeTruthy()
 
-      // Share link inside About & Model Proof modal uses live web origin ?mint= URL
-      await fireEvent.press(within(modal).getByTestId('about-proof-share-btn'))
-      expect(shareSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          url: `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SAMPLE_MINTS.SOL}`,
-        }),
-      )
+    // Open Visual Share Card modal from header Share icon & export PNG via view-shot + expo-sharing
+    await fireEvent.press(screen.getByTestId('forecast-share-btn'))
+    const shareModal = screen.getByTestId('trading-share-card-modal')
+    expect(within(shareModal).getByTestId('trading-share-card-preview')).toBeTruthy()
+    await fireEvent.press(within(shareModal).getByTestId('share-card-export-btn'))
+    await waitFor(() => {
+      expect(captureRef).toHaveBeenCalled()
+      expect(Sharing.shareAsync).toHaveBeenCalled()
+    })
+    await fireEvent.press(screen.getByTestId('trading-share-card-modal-backdrop'))
 
-      // Primary CTAs: Set Price Alert uses random Base58 guest owner ID + alertToken
-      await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
-      expect(onSetTpSlAlert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          mint: SAMPLE_MINTS.SOL,
-          symbol: 'SOL',
-          targetPriceUsd: 1.62,
-          condition: 'above',
-        }),
-      )
-      await waitFor(() => {
-        expect(mocks.getAndRegisterExpoPushToken).toHaveBeenCalled()
-      })
-      const [guestId, guestOpts] = mocks.getAndRegisterExpoPushToken.mock.calls[0] ?? []
-      expect(guestId).not.toBe(SAMPLE_MINTS.SOL)
-      expect(isValidSolanaAddress(String(guestId))).toBe(true)
-      expect(guestOpts).toEqual({ alertToken: expect.any(String) })
-      expect(mocks.savePinnedWidgetSnapshot).toHaveBeenCalled()
-    } finally {
-      shareSpy.mockRestore()
-    }
+    // Primary CTAs: Set Price Alert uses random Base58 guest owner ID + alertToken
+    await fireEvent.press(screen.getByTestId('forecast-set-alert-btn'))
+    expect(onSetTpSlAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        targetPriceUsd: 1.62,
+        condition: 'above',
+      }),
+    )
+    await waitFor(() => {
+      expect(mocks.getAndRegisterExpoPushToken).toHaveBeenCalled()
+    })
+    const [guestId, guestOpts] = mocks.getAndRegisterExpoPushToken.mock.calls[0] ?? []
+    expect(guestId).not.toBe(SAMPLE_MINTS.SOL)
+    expect(isValidSolanaAddress(String(guestId))).toBe(true)
+    expect(guestOpts).toEqual({ alertToken: expect.any(String) })
+    expect(mocks.savePinnedWidgetSnapshot).toHaveBeenCalled()
   })
 
   it('TrackRecordScreen suppresses % when N < 10, renders plain outcomes, verifies SHA-256 receipt, and appends ?cluster=devnet on devnet Solscan links', async () => {
@@ -862,19 +851,19 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     }
   })
 
-  it('ForecastScreen renders optional reference levels in Why this call?, Target 2 in About & Model Proof, and clean Sell CTA without ~$X', async () => {
+  it('ForecastScreen renders Price Plan row, Target 2 in Technical Details, and clean Sell CTA without ~$X', async () => {
     const onSetTpSlAlert = vi.fn()
     const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
 
-    const whyLevels = await screen.findByTestId('forecast-why-levels')
-    expect(whyLevels.props.children).toBe(
-      'Optional levels from recent swings: Profit zone ~$1.62 (+8%) · Safety floor ~$1.35 (-10%) — reference levels, not a command to sell now.',
-    )
+    const pricePlan = await screen.findByTestId('forecast-price-plan-row')
+    expect(within(pricePlan).getByText('Buy Zone')).toBeTruthy()
+    expect(within(pricePlan).getByText('Price Target')).toBeTruthy()
+    expect(within(pricePlan).getByText('Risk Floor')).toBeTruthy()
+    expect(within(pricePlan).getByText(/Reward vs\. Risk:/)).toBeTruthy()
 
-    await fireEvent.press(screen.getByTestId('forecast-about-proof-btn'))
-    const modal = screen.getByTestId('forecast-about-proof-modal')
-    expect(within(modal).getByText('Target 2: $1.80')).toBeTruthy()
-    await fireEvent.press(screen.getByTestId('forecast-about-proof-modal-backdrop'))
+    await fireEvent.press(screen.getByTestId('forecast-technical-details-toggle'))
+    const drawer = screen.getByTestId('forecast-technical-details-body')
+    expect(within(drawer).getByText(/Target 2: \$1\.80/)).toBeTruthy()
 
     // Clean Sell CTA (no ~$X clutter)
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
@@ -893,7 +882,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     )
   })
 
-  it('ForecastScreen avoids misleading low-sample hit rates (<5 checks) and displays plain 1h activity cleanly', async () => {
+  it('ForecastScreen avoids misleading low-sample hit rates (<5 checks) and keeps rate-limit copy hidden', async () => {
     const base = buildV5Audit(SAMPLE_MINTS.SOL, 'SOL', 'Solana')
     const lowSampleAudit: TokenAuditResponse = {
       ...base,
@@ -928,17 +917,16 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     mocks.getTokenAudit.mockResolvedValueOnce(lowSampleAudit)
 
     const screen = await wrapSafe(<ForecastScreen />)
-    const activityLine = await screen.findByTestId('forecast-why-activity')
-    expect(activityLine.props.children).toBe('Last hour: more buyers than sellers')
+    await screen.findByTestId('forecast-hero-card')
     expect(JSON.stringify(screen.toJSON())).not.toMatch(/rate.?limited|60% Buys|0% hit rate/i)
 
-    await fireEvent.press(screen.getByTestId('forecast-about-proof-btn'))
-    const modal = screen.getByTestId('forecast-about-proof-modal')
-    expect(within(modal).queryByText(/0% hit rate/i)).toBeNull()
-    expect(within(modal).getByText('0/2 coin checks (5+ needed for hit rate)')).toBeTruthy()
+    await fireEvent.press(screen.getByTestId('forecast-technical-details-toggle'))
+    const drawer = screen.getByTestId('forecast-technical-details-body')
+    expect(within(drawer).queryByText(/0% hit rate/i)).toBeNull()
+    expect(within(drawer).getByText('0/2 coin checks (5+ needed for hit rate)')).toBeTruthy()
   })
 
-  it('ForecastScreen renders concise Safety warning banner with plain consequences and no Liquidity isn\'t locked', async () => {
+  it('ForecastScreen renders concise Safety warning banner with High Risk override badge and no Liquidity isn\'t locked', async () => {
     const base = buildV5Audit(SAMPLE_MINTS.LONG_TAIL_SAMPLE, 'MNGO', 'Mango')
     const cappedAudit: TokenAuditResponse = {
       ...base,
@@ -965,23 +953,19 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     mocks.getTokenAudit.mockResolvedValueOnce(cappedAudit)
 
     const screen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.LONG_TAIL_SAMPLE} />)
-    expect(within(await screen.findByTestId('forecast-action-pill')).getByText('Sell now')).toBeTruthy()
-    expect(screen.getByTestId('forecast-verdict-text').props.children).toBe(
-      'High drop risk — consider selling now',
-    )
+    expect(within(await screen.findByTestId('forecast-action-pill')).getByText('Avoid')).toBeTruthy()
+    expect(screen.getByTestId('pillar-risk-override-badge')).toBeTruthy()
     const banner = await screen.findByTestId('forecast-safety-cap-banner')
     expect(within(banner).getByText('Safety warning')).toBeTruthy()
     expect(
       within(banner).getByText('Warning: Creator can block selling · Warning: Creator can print extra tokens'),
     ).toBeTruthy()
-    expect(screen.queryByTestId('forecast-safety-cap-distinction')).toBeNull()
-    expect(screen.queryByTestId('forecast-agreement-badge')).toBeNull()
     expect(JSON.stringify(screen.toJSON())).not.toMatch(
       /CONTRACT SAFETY OVERRIDE|technical votes|Liquidity isn't locked/i,
     )
   })
 
-  it('ForecastScreen uses 50-bps frictionAdjustedHitRatePct in About & Model Proof, shows Verified badge, and opens PreTradeGuardSheet without hardcoded $1,000 initialPositionUsd', async () => {
+  it('ForecastScreen uses 50-bps frictionAdjustedHitRatePct in Technical Details, strips .skr from wallet pill, and opens PreTradeGuardSheet', async () => {
     const base = buildV5Audit(SAMPLE_MINTS.SOL, 'SOL', 'Solana')
     const frictionAudit: TokenAuditResponse = {
       ...base,
@@ -1004,6 +988,8 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       },
     }
     mocks.getTokenAudit.mockResolvedValueOnce(frictionAudit)
+    mocks.walletState.connected = true
+    mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'trader.skr' }
 
     const screen = await wrapSafe(
       <ForecastScreen
@@ -1023,17 +1009,16 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       />,
     )
 
-    // Verified badge replaces unexplained SGT pill
+    // Verified badge replaces unexplained SGT pill and .skr is never rendered on main screen
     expect(within(await screen.findByTestId('forecast-sgt-badge')).getByText('Verified')).toBeTruthy()
     expect(screen.queryByText('SGT')).toBeNull()
-    expect(screen.queryByTestId('forecast-amount-picker')).toBeNull()
+    expect(screen.queryByText(/\.skr/i)).toBeNull()
 
-    // Historical proof inside About & Model Proof displays 50-bps frictionAdjustedHitRatePct (65%, not 75%)
-    await fireEvent.press(screen.getByTestId('forecast-about-proof-btn'))
-    const modal = screen.getByTestId('forecast-about-proof-modal')
-    expect(within(modal).getByText(/65% \(13\/20\)/)).toBeTruthy()
-    expect(within(modal).queryByText(/75%/)).toBeNull()
-    await fireEvent.press(screen.getByTestId('forecast-about-proof-modal-backdrop'))
+    // Historical proof inside Technical Details displays 50-bps frictionAdjustedHitRatePct (65%, not 75%)
+    await fireEvent.press(screen.getByTestId('forecast-technical-details-toggle'))
+    const drawer = screen.getByTestId('forecast-technical-details-body')
+    expect(within(drawer).getByText(/65% \(13\/20\)/)).toBeTruthy()
+    expect(within(drawer).queryByText(/75%/)).toBeNull()
 
     // Tapping Sell opens PreTradeGuardSheet directly (without $1,000 -> 666.67 hardcoded override)
     await fireEvent.press(screen.getByTestId('forecast-sell-now-btn'))
@@ -1168,9 +1153,11 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     const chip = await oldScreen.findByTestId('old-data-chip')
     expect(within(chip).getByText('Old data')).toBeTruthy()
     expect(oldScreen.queryByTestId('forecast-spot-price')).toBeNull()
-    expect(oldScreen.getByTestId('forecast-why-levels').props.children).toBe(
-      'Optional levels from recent swings: paused while showing old data.',
-    )
+    expect(
+      within(oldScreen.getByTestId('forecast-price-plan-row')).getByText(
+        'Levels paused while showing old data.',
+      ),
+    ).toBeTruthy()
     const oldSellBtn = oldScreen.getByTestId('forecast-sell-now-btn')
     expect(oldSellBtn.props.accessibilityState?.disabled).not.toBe(true)
     expect(within(oldSellBtn).getByText('Sell')).toBeTruthy()
@@ -1184,10 +1171,8 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
     })
 
     const freshScreen = await wrapSafe(<ForecastScreen />)
-    const whyLevels = await freshScreen.findByTestId('forecast-why-levels')
+    const pricePlan = await freshScreen.findByTestId('forecast-price-plan-row')
     expect(freshScreen.queryByTestId('old-data-chip')).toBeNull()
-    expect(whyLevels.props.children).toBe(
-      'Optional levels from recent swings: Profit zone ~$1.62 (+8%) · Safety floor ~$1.35 (-10%) — reference levels, not a command to sell now.',
-    )
+    expect(within(pricePlan).getByText(/\$1\.62/)).toBeTruthy()
   })
 })

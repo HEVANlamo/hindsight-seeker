@@ -7,7 +7,6 @@ import React, { useEffect } from 'react'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import 'react-native-reanimated'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
-import { BrandIntroOverlay } from '@/src/components/BrandIntroOverlay'
 import {
   configureForegroundNotificationHandler,
   extractDeepLinkRouteFromNotificationResponse,
@@ -66,7 +65,6 @@ export default function RootLayout() {
               <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
               <Stack.Screen name="xray" options={{ headerShown: false }} />
             </Stack>
-            <BrandIntroOverlay />
             <StatusBar style="dark" />
           </TapCheckWalletProvider>
         </QueryClientProvider>

@@ -457,4 +457,81 @@ describe('rankPortfolioExitTriage', () => {
     ]);
     expect(r2.items.map((i) => i.mint)).toEqual(r1.items.map((i) => i.mint));
   });
+
+  it('maps 5-state TradingVerdict seamlessly alongside legacy action in portfolio triage', () => {
+    const res = rankPortfolioExitTriage([
+      {
+        mint: SAMPLE_MINTS.SOL,
+        symbol: 'SOL',
+        balanceUi: 5,
+        valueUsd: 1000,
+        priceUsd: 200,
+        forecast: makeForecast({
+          mint: SAMPLE_MINTS.SOL,
+          action: 'HOLD',
+          verdict: 'STRONG_BUY',
+          verdictLabel: 'STRONG BUY',
+          dropProb24hPct: 22,
+          upsideProb24hPct: 65,
+        }),
+        liquidityUsd: 10_000_000,
+      },
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        balanceUi: 500,
+        valueUsd: 500,
+        priceUsd: 1,
+        forecast: makeForecast({
+          mint: SAMPLE_MINTS.JUP,
+          action: 'WAIT_NO_EDGE',
+          verdict: 'WAIT',
+          verdictLabel: 'WAIT',
+          dropProb24hPct: 30,
+          upsideProb24hPct: 30,
+        }),
+        liquidityUsd: 2_000_000,
+      },
+      {
+        mint: SAMPLE_MINTS.BONK,
+        symbol: 'BONK',
+        balanceUi: 50_000_000,
+        valueUsd: 500,
+        priceUsd: 0.00001,
+        forecast: makeForecast({
+          mint: SAMPLE_MINTS.BONK,
+          action: 'SCALE_OUT',
+          verdict: 'SELL',
+          verdictLabel: 'SELL',
+          dropProb24hPct: 56,
+          upsideProb24hPct: 32,
+        }),
+        liquidityUsd: 500_000,
+      },
+      {
+        mint: 'AVOID11111111111111111111111111111111111111',
+        symbol: 'BAD',
+        balanceUi: 100,
+        valueUsd: 500,
+        priceUsd: 5,
+        forecast: makeForecast({
+          mint: 'AVOID11111111111111111111111111111111111111',
+          action: 'STOP_LOSS_RISK',
+          verdict: 'AVOID',
+          verdictLabel: 'AVOID',
+          dropProb24hPct: 72,
+          dropProb4hPct: 58,
+        }),
+        liquidityUsd: 500_000,
+      },
+    ]);
+
+    expect(PortfolioTriageResponseSchema.parse(res)).toBeTruthy();
+    expect(res.items.map((i) => `${i.symbol}:${i.verdict}:${i.triageBucket}`)).toEqual([
+      'BAD:AVOID:EXIT_NOW',
+      'BONK:SELL:TRIM_PROFIT',
+      'JUP:WAIT:WATCH_RISK',
+      'SOL:STRONG_BUY:HOLD',
+    ]);
+  });
 });

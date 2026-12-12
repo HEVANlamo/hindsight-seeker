@@ -546,10 +546,10 @@ describe('TapCheck v2.1.0 Core Components', () => {
   })
 
   describe('MainPagerContainer & FloatingTabBar', () => {
-    it('disables outer horizontal scrollEnabled on main-pager-scroll so coin swipes never hijack into tab switches', async () => {
+    it('enables outer horizontal scrollEnabled on main-pager-scroll for 2-tab swipe navigation', async () => {
       const screen = await wrapSafe(<MainPagerContainer />)
       const pagerScroll = screen.getByTestId('main-pager-scroll')
-      expect(pagerScroll.props.scrollEnabled).toBe(false)
+      expect(pagerScroll.props.scrollEnabled).toBe(true)
     })
 
     it('maps Expo Router pathnames accurately and hosts 2 side-by-side screens with Check & Alerts dock and /shield Proof History modal', async () => {
@@ -566,7 +566,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(screen.getByTestId('main-pager-container')).toBeTruthy()
       const pagerScroll = screen.getByTestId('main-pager-scroll')
       expect(pagerScroll.props.horizontal).toBe(true)
-      expect(pagerScroll.props.scrollEnabled).toBe(false)
+      expect(pagerScroll.props.scrollEnabled).toBe(true)
       expect(pagerScroll.props.pagingEnabled).toBe(true)
       expect(pagerScroll.props.bounces).toBe(false)
       expect([0.9, 'fast']).toContain(pagerScroll.props.decelerationRate)

@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
   triggerSelectionHaptic: vi.fn(async () => undefined),
 }))
 
-vi.mock('@/src/components/SwipeTabWrapper', () => ({
+vi.mock('@/src/components/MainPagerContainer', () => ({
   useOuterSwipeRef: () => null,
 }))
 
@@ -237,7 +237,7 @@ describe('DraggableTargetChart', () => {
     expect(screen.getByTestId('draggable-target-readout')).toBeTruthy()
 
     // Initial +10% target ($1.20 -> $1.32): one dollar figure, no percentage, no hardcoded $1k estimate
-    expect(screen.getByText('Sell target $1.32')).toBeTruthy()
+    expect(screen.getByText('Alert target $1.32')).toBeTruthy()
 
     const panInstance = panSpy.mock.results[panSpy.mock.results.length - 1]?.value as {
       activeOffsetY: ReturnType<typeof vi.fn>
@@ -295,7 +295,7 @@ describe('DraggableTargetChart', () => {
     panSpy.mockRestore()
   })
 
-  it('renders TP1-TP2 green zone, SL red zone, pulsing Live Price dot, and legend when tp1Usd/tp2Usd/slUsd are provided', async () => {
+  it('renders clean-by-default TP/SL visual bands, candlesticks, volume, and pulsing Live Price dot without colliding zone text', async () => {
     const screen = await wrapSafe(
       <DraggableTargetChart
         symbol="JUP"
@@ -309,18 +309,19 @@ describe('DraggableTargetChart', () => {
       />,
     )
 
-    expect(screen.getByTestId('chart-tp-zone')).toBeTruthy()
-    expect(screen.getByTestId('chart-sl-zone')).toBeTruthy()
-    expect(screen.getByTestId('chart-tp-label')).toBeTruthy()
-    expect(screen.getByTestId('chart-sl-label')).toBeTruthy()
+    expect(screen.getByTestId('chart-candlesticks')).toBeTruthy()
+    expect(screen.getByTestId('chart-volume-bars')).toBeTruthy()
+    expect(screen.getByTestId('chart-target-zone')).toBeTruthy()
+    expect(screen.getByTestId('chart-risk-floor-zone')).toBeTruthy()
+    expect(screen.queryByTestId('chart-tp-label')).toBeNull()
+    expect(screen.queryByTestId('chart-sl-label')).toBeNull()
+    expect(screen.queryByTestId('chart-overlays-group')).toBeNull()
     expect(screen.getByTestId('chart-now-label')).toBeTruthy()
-    expect(screen.getByText('Sell target $1.30–$1.45')).toBeTruthy()
-    expect(screen.getByText('Safety floor $1.08')).toBeTruthy()
     expect(screen.queryByTestId('draggable-target-rail-badge')).toBeNull()
     expect(screen.getByTestId('chart-live-price-dot')).toBeTruthy()
     expect(screen.getByTestId('chart-live-pulse-ring')).toBeTruthy()
     expect(screen.getByTestId('draggable-target-legend')).toBeTruthy()
-    expect(screen.getByText('● Now · ○ Sell target')).toBeTruthy()
+    expect(screen.getByText('● Now · ○ Alert target · Scrub to inspect')).toBeTruthy()
   })
 })
 

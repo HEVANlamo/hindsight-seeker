@@ -123,7 +123,7 @@ describe('Hono API routes', () => {
 
     // Plain-language pipeline breakdown for judges & founders (Mentor Kay guidance)
     expect(json.pipeline.summary).toContain('Calibrated');
-    expect(json.pipeline.summary).toContain('Sell / Trim / Hold / Wait');
+    expect(json.pipeline.summary).toContain('STRONG BUY / BUY / WAIT / SELL / AVOID');
     expect(json.pipeline.inputs).toEqual([
       '48h hourly price & wick shape',
       'Momentum & range position',
@@ -137,11 +137,11 @@ describe('Hono API routes', () => {
       expect(member.name.length).toBeGreaterThan(3);
       expect(member.role.length).toBeGreaterThan(15);
     }
-    expect(json.pipeline.decisionRule).toContain('Take Profit');
-    expect(json.pipeline.decisionRule).toContain('Trim');
-    expect(json.pipeline.decisionRule).toContain('Hold');
-    expect(json.pipeline.decisionRule).toContain('Exit Risk');
-    expect(json.pipeline.decisionRule).toContain('Wait');
+    expect(json.pipeline.decisionRule).toContain('STRONG BUY');
+    expect(json.pipeline.decisionRule).toContain('BUY');
+    expect(json.pipeline.decisionRule).toContain('SELL');
+    expect(json.pipeline.decisionRule).toContain('AVOID');
+    expect(json.pipeline.decisionRule).toContain('WAIT');
     expect(json.pipeline.decisionRule).toContain('RugCheck');
     expect(json.pipeline.zeroLeakage).toContain('24h purge gaps');
     expect(json.pipeline.zeroLeakage).toContain('SHA-256');
@@ -1757,5 +1757,56 @@ describe('Hono API routes', () => {
       env,
     );
     expect(delOk.status).toBe(200);
+  });
+
+  it('GET /api/opportunities returns ranked opportunities with Cache-Control headers', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    await cacheSet(
+      'opportunities:solana:v1',
+      {
+        updatedAt: '2026-12-12T12:00:00.000Z',
+        cached: false,
+        items: [
+          {
+            mint: SAMPLE_MINTS.SOL,
+            symbol: 'SOL',
+            name: 'Solana',
+            imageUrl: null,
+            priceUsd: 185,
+            priceChange24hPct: 4.5,
+            verdict: 'BUY',
+            verdictLabel: 'BUY',
+            confidencePct: 74,
+            rewardRiskRatio: 1.5,
+            estTradingCostPct: 0.12,
+            thesisSentence: 'SOL holds a constructive upside edge.',
+            cachedAt: '2026-12-12T12:00:00.000Z',
+            stale: false,
+          },
+        ],
+      },
+      180,
+      kv,
+    );
+
+    const app = createApp();
+    const res = await app.request('http://localhost/api/opportunities', {}, env);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe(
+      'public, max-age=60, stale-while-revalidate=180',
+    );
+    const json = (await res.json()) as {
+      updatedAt: string;
+      cached: boolean;
+      items: Array<{ symbol: string; verdict: string; verdictLabel: string }>;
+    };
+    expect(json.cached).toBe(true);
+    expect(json.items).toHaveLength(1);
+    expect(json.items[0]).toMatchObject({
+      symbol: 'SOL',
+      verdict: 'BUY',
+      verdictLabel: 'BUY',
+    });
   });
 });

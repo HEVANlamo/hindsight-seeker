@@ -1,15 +1,27 @@
 import { type TokenAuditResponse } from '../lib/exitSignal';
 
 export function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResponse {
-  const baseCandles = Array.from({ length: 24 }, (_, idx) => {
-    const close = 100 + idx * 0.8;
+  const baseCandles = Array.from({ length: 72 }, (_, idx) => {
+    const close = 100 + idx * 0.25;
     return {
       timestamp: 1_760_000_000 + idx * 3600,
       open: close - 0.5,
       high: close + 1.0,
       low: close - 1.2,
       close,
-      volume: 120_000,
+      volume: 120_000 + idx * 1_500,
+    };
+  });
+
+  const dailyCandles = Array.from({ length: 30 }, (_, idx) => {
+    const close = 92 + idx * 0.85;
+    return {
+      timestamp: 1_757_500_000 + idx * 86_400,
+      open: close - 1.1,
+      high: close + 1.9,
+      low: close - 1.8,
+      close,
+      volume: 2_800_000 + idx * 45_000,
     };
   });
 
@@ -41,6 +53,10 @@ export function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): Tok
     ohlcvHourly: {
       available: true,
       candles: baseCandles,
+    },
+    ohlcvDaily: {
+      available: true,
+      candles: dailyCandles,
     },
     topHolders: {
       available: true,

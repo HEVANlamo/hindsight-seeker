@@ -446,6 +446,112 @@ export const EnsembleActionSchema = z.enum([
 ]);
 export type EnsembleAction = z.infer<typeof EnsembleActionSchema>;
 
+export const TradingVerdictSchema = z.enum(['STRONG_BUY', 'BUY', 'WAIT', 'SELL', 'AVOID']);
+export type TradingVerdict = z.infer<typeof TradingVerdictSchema>;
+
+export const PillarSentimentSchema = z.enum(['positive', 'neutral', 'negative']);
+export type PillarSentiment = z.infer<typeof PillarSentimentSchema>;
+
+export const TrendPillarSchema = z.object({
+  id: z.literal('trend'),
+  title: z.literal('Trend'),
+  ratingLabel: z.enum(['Bullish', 'Neutral', 'Bearish']),
+  sentiment: PillarSentimentSchema,
+  confidencePct: z.number().finite().min(0).max(100),
+  weightPct: z.literal(35),
+  summary: z.string(),
+});
+export type TrendPillar = z.infer<typeof TrendPillarSchema>;
+
+export const MomentumPatternsPillarSchema = z.object({
+  id: z.literal('momentum_patterns'),
+  title: z.literal('Momentum & Patterns'),
+  ratingLabel: z.enum(['Positive', 'Neutral', 'Negative']),
+  sentiment: PillarSentimentSchema,
+  confidencePct: z.number().finite().min(0).max(100),
+  weightPct: z.literal(40),
+  summary: z.string(),
+});
+export type MomentumPatternsPillar = z.infer<typeof MomentumPatternsPillarSchema>;
+
+export const RiskSafetyPillarSchema = z.object({
+  id: z.literal('risk_safety'),
+  title: z.literal('Risk & Safety'),
+  ratingLabel: z.enum(['Low Risk', 'Medium Risk', 'High Risk']),
+  sentiment: PillarSentimentSchema,
+  confidencePct: z.number().finite().min(0).max(100),
+  weightPct: z.literal(25),
+  summary: z.string(),
+  overrideActive: z.boolean(),
+  overrideReason: z.string().nullable(),
+});
+export type RiskSafetyPillar = z.infer<typeof RiskSafetyPillarSchema>;
+
+export const ThreePillarBreakdownSchema = z.object({
+  legend: z.string(),
+  trend: TrendPillarSchema,
+  momentumPatterns: MomentumPatternsPillarSchema,
+  riskSafety: RiskSafetyPillarSchema,
+  safetyOverrideApplied: z.boolean(),
+  safetyOverrideReason: z.string().nullable(),
+  synthesisSummary: z.string(),
+});
+export type ThreePillarBreakdown = z.infer<typeof ThreePillarBreakdownSchema>;
+
+export const WhyThisCallSummarySchema = z.object({
+  thesisSentence: z.string(),
+  reasonsFor: z.array(z.string()),
+  risksToWatch: z.array(z.string()),
+});
+export type WhyThisCallSummary = z.infer<typeof WhyThisCallSummarySchema>;
+
+export const KeyPriceLevelsSchema = z.object({
+  buyZoneLowUsd: z.number().finite().positive(),
+  buyZoneHighUsd: z.number().finite().positive(),
+  buyZoneMidUsd: z.number().finite().positive(),
+  priceTargetUsd: z.number().finite().positive(),
+  priceTargetPct: z.number().finite(),
+  riskFloorUsd: z.number().finite().positive(),
+  riskFloorPct: z.number().finite(),
+  rewardRiskRatio: z.number().finite().nonnegative().nullable(),
+  estTradingCostUsd: z.number().finite().nonnegative().nullable(),
+  estTradingCostPct: z.number().finite().nonnegative().nullable(),
+  highCostWarning: z.boolean(),
+});
+export type KeyPriceLevels = z.infer<typeof KeyPriceLevelsSchema>;
+
+export const TechnicalDiagnosticsSchema = z.object({
+  stackerWeights: z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]),
+  empiricalBaseRates: z.object({
+    upside24hPct: z.number().finite(),
+    drop24hPct: z.number().finite(),
+    flat24hPct: z.number().finite(),
+  }),
+  cnnDrop24hPct: z.number().finite().min(0).max(100),
+  lgbmDrop24hPct: z.number().finite().min(0).max(100),
+  xgbActiveHeads: z.array(z.string()),
+  analogDrop24hPct: z.number().finite().min(0).max(100),
+  analogUpside24hPct: z.number().finite().min(0).max(100),
+  dropProb4hPct: z.number().finite().min(0).max(100),
+  dropProb12hPct: z.number().finite().min(0).max(100),
+  dropProb24hPct: z.number().finite().min(0).max(100),
+  upsideProb24hPct: z.number().finite().min(0).max(100),
+  analogQuantiles: z.object({
+    sampleCount: z.number().int().nonnegative(),
+    p25Return24hPct: z.number().finite(),
+    medianReturn24hPct: z.number().finite(),
+    p75Return24hPct: z.number().finite(),
+    medianReturn4hPct: z.number().finite(),
+  }),
+  tieredSlippage: z.object({
+    exit1kPct: z.number().finite().nullable(),
+    exit5kPct: z.number().finite().nullable(),
+    exit25kPct: z.number().finite().nullable(),
+  }),
+  receiptSha256: z.string(),
+});
+export type TechnicalDiagnostics = z.infer<typeof TechnicalDiagnosticsSchema>;
+
 export const ConvictionTierSchema = z.enum(['HIGH', 'MEDIUM', 'LOW_NO_EDGE']);
 export type ConvictionTier = z.infer<typeof ConvictionTierSchema>;
 
@@ -498,6 +604,15 @@ export const EnsembleExitForecastSchema = z.object({
   modelBreakdown: EnsembleModelBreakdownSchema.nullable(),
   analogSummary: EnsembleAnalogSummarySchema.nullable(),
   action: EnsembleActionSchema,
+  verdict: TradingVerdictSchema.optional(),
+  verdictLabel: z.string().optional(),
+  confidencePct: z.number().finite().min(0).max(100).optional(),
+  netExpectedReturnPct: z.number().finite().nullable().optional(),
+  rewardRiskRatio: z.number().finite().nonnegative().nullable().optional(),
+  pillars: ThreePillarBreakdownSchema.nullable().optional(),
+  whyThisCall: WhyThisCallSummarySchema.nullable().optional(),
+  keyLevels: KeyPriceLevelsSchema.nullable().optional(),
+  technicalDetails: TechnicalDiagnosticsSchema.nullable().optional(),
   takeProfitZone: EnsembleTakeProfitZoneSchema.nullable(),
   stopLossZone: EnsembleStopLossZoneSchema.nullable(),
   plainSummary: z.string(),
@@ -511,6 +626,7 @@ export type EnsembleExitForecast = z.infer<typeof EnsembleExitForecastSchema>;
 export const TokenCausalSignalSchema = z.object({
   timestamp: z.number(),
   action: EnsembleActionSchema,
+  verdict: TradingVerdictSchema.optional(),
   entryPriceUsd: z.number(),
   outcome24hPct: z.number(),
   hit: z.boolean(),
@@ -799,6 +915,7 @@ export const PredictionLedgerEntrySchema = z.object({
   lockedAt: z.string(),
   entryPriceUsd: z.number(),
   action: EnsembleActionSchema,
+  verdict: TradingVerdictSchema.optional(),
   dropProb4hPct: z.number(),
   dropProb24hPct: z.number(),
   upsideProb24hPct: z.number(),
@@ -838,6 +955,7 @@ export const RecordPredictionRequestSchema = z.object({
   walletAddress: SolanaAddressSchema.optional(),
   entryPriceUsd: z.number().finite().positive(),
   action: EnsembleActionSchema,
+  verdict: TradingVerdictSchema.optional(),
   dropProb4hPct: z.number().finite().min(0).max(100),
   dropProb24hPct: z.number().finite().min(0).max(100),
   upsideProb24hPct: z.number().finite().min(0).max(100),
@@ -944,6 +1062,7 @@ export const PortfolioTriageItemSchema = z.object({
   triageBucket: PortfolioTriageBucketSchema,
   urgencyScore: z.number().int().min(0).max(100),
   action: EnsembleActionSchema.nullable(),
+  verdict: TradingVerdictSchema.nullable().optional(),
   dropProb24hPct: z.number().finite().min(0).max(100).nullable(),
   dropProb4hPct: z.number().finite().min(0).max(100).nullable(),
   estimatedSlippagePct: z.number().finite().min(0).max(100).nullable(),

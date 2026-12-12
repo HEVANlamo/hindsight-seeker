@@ -26,6 +26,7 @@ import {
   type CoingeckoServiceOptions,
 } from './coingecko';
 import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
+import { extractVerdictFromForecast, type OpportunityVerdict } from './opportunities';
 
 export { buildPredictionReceiptHash, sha256Hex };
 
@@ -33,6 +34,7 @@ export type PredictionMemoCluster = 'devnet' | 'mainnet-beta';
 export type StoredPredictionLedgerEntry = PredictionLedgerEntry & {
   memoCluster?: PredictionMemoCluster | null;
   safetyCapApplied?: boolean;
+  verdict?: OpportunityVerdict;
 };
 export type AttachPredictionMemoInput = {
   entryId: string;
@@ -88,6 +90,7 @@ export interface LockPredictionInput {
   memoCluster?: PredictionMemoCluster | null;
   walletAddress?: string | null;
   safetyCapApplied?: boolean;
+  verdict?: OpportunityVerdict;
 }
 
 export interface MemoVerificationResult {
@@ -124,6 +127,13 @@ function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntr
     e.memoCluster === 'mainnet-beta';
   const validSafetyCap =
     e.safetyCapApplied === undefined || typeof e.safetyCapApplied === 'boolean';
+  const validVerdict =
+    e.verdict === undefined ||
+    e.verdict === 'STRONG_BUY' ||
+    e.verdict === 'BUY' ||
+    e.verdict === 'WAIT' ||
+    e.verdict === 'SELL' ||
+    e.verdict === 'AVOID';
   return (
     typeof e.id === 'string' &&
     e.id.length > 0 &&
@@ -135,7 +145,8 @@ function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntr
     Number.isFinite(e.entryPriceUsd) &&
     e.entryPriceUsd > 0 &&
     validCluster &&
-    validSafetyCap
+    validSafetyCap &&
+    validVerdict
   );
 }
 
@@ -281,6 +292,7 @@ function buildLedgerEntry(
     ...(entryInput.safetyCapApplied !== undefined
       ? { safetyCapApplied: Boolean(entryInput.safetyCapApplied) }
       : {}),
+    ...(entryInput.verdict !== undefined ? { verdict: entryInput.verdict } : {}),
     status: 'LOCKED',
     grade4h: null,
     grade24h: null,
@@ -307,18 +319,27 @@ export async function lockPrediction(
   return entry;
 }
 
-const BEARISH_EXIT_ACTIONS = new Set<EnsembleAction>([
+const BEARISH_EXIT_SIGNALS = new Set<string>([
   'TAKE_PROFIT',
   'SCALE_OUT',
   'STOP_LOSS_RISK',
+  'SELL',
+  'AVOID',
+]);
+
+const BULLISH_ENTRY_SIGNALS = new Set<string>([
+  'HOLD',
+  'STRONG_BUY',
+  'BUY',
 ]);
 
 export function evaluatePredictionHorizon(
-  action: EnsembleAction,
+  action: EnsembleAction | OpportunityVerdict,
   entryPriceUsd: number,
   resolvedPriceUsd: number,
   horizon: '4h' | '24h',
   gradedAt: string,
+  verdict?: OpportunityVerdict | null,
 ): PredictionHorizonGrade {
   if (
     !Number.isFinite(entryPriceUsd) ||
@@ -336,11 +357,12 @@ export function evaluatePredictionHorizon(
 
   const realizedPct = Number((((resolvedPriceUsd - entryPriceUsd) / entryPriceUsd) * 100).toFixed(2));
   let grade: PredictionHorizonGrade['grade'];
+  const signal = verdict ?? action;
 
-  if (BEARISH_EXIT_ACTIONS.has(action)) {
+  if (BEARISH_EXIT_SIGNALS.has(signal)) {
     const thresholdPct = horizon === '4h' ? -1.0 : -2.0;
     grade = realizedPct <= thresholdPct ? 'HIT' : 'MISS';
-  } else if (action === 'HOLD') {
+  } else if (BULLISH_ENTRY_SIGNALS.has(signal)) {
     grade = realizedPct >= 0 ? 'HIT' : 'MISS';
   } else {
     grade = 'NEUTRAL';
@@ -421,6 +443,7 @@ export async function gradePendingPredictions(
         resolvedPriceUsd,
         '4h',
         gradedAt,
+        entry.verdict ?? null,
       );
       graded4hCount += 1;
       modified = true;
@@ -433,6 +456,7 @@ export async function gradePendingPredictions(
         resolvedPriceUsd,
         '24h',
         gradedAt,
+        entry.verdict ?? null,
       );
       graded24hCount += 1;
       modified = true;
@@ -516,6 +540,7 @@ export async function lockScheduledPredictions(
       forecast.currentPriceUsd ?? audit.token?.priceUsd ?? audit.primaryPool?.priceUsd;
     if (entryPriceUsd === null || entryPriceUsd === undefined || entryPriceUsd <= 0) continue;
 
+    const verdict = extractVerdictFromForecast(forecast);
     lockedEntries.push(
       buildLedgerEntry(
         {
@@ -532,6 +557,7 @@ export async function lockScheduledPredictions(
           tp1Usd: forecast.takeProfitZone?.tp1Usd ?? null,
           slUsd: forecast.stopLossZone?.slUsd ?? null,
           safetyCapApplied: Boolean(forecast.safetyCapApplied),
+          ...(verdict !== null ? { verdict } : {}),
         },
         nowMs,
       ),
@@ -903,6 +929,7 @@ export async function recordUserPrediction(
 
   // Never trust client-supplied memoTxSignature / memoCluster on initial create without entryId;
   // every Solscan receipt link must pass through verifyPredictionMemoOnChain via the entryId attach path.
+  const verdict = extractVerdictFromForecast(forecast);
   const entry = await lockPrediction(
     {
       mint: req.mint,
@@ -922,6 +949,7 @@ export async function recordUserPrediction(
       memoTxSignature: null,
       memoCluster: null,
       safetyCapApplied: Boolean(forecast.safetyCapApplied),
+      ...(verdict !== null ? { verdict } : {}),
     },
     env,
     opts,

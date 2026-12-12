@@ -308,9 +308,11 @@ describe('ForecastScreen honest states & contract safety', () => {
     expect(within(chip).getByText('Old data')).toBeTruthy()
     expect(screen.queryByText(/Cached price/i)).toBeNull()
     expect(screen.queryByTestId('forecast-spot-price')).toBeNull()
-    expect(screen.getByTestId('forecast-why-levels').props.children).toBe(
-      'Optional levels from recent swings: paused while showing old data.',
-    )
+    expect(
+      within(screen.getByTestId('forecast-price-plan-row')).getByText(
+        'Levels paused while showing old data.',
+      ),
+    ).toBeTruthy()
     expect(screen.getByTestId('forecast-sell-now-btn').props.accessibilityState?.disabled).not.toBe(true)
 
     const treeText = JSON.stringify(screen.toJSON())

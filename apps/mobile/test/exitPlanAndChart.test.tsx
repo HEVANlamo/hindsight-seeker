@@ -52,7 +52,7 @@ const mocks = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('@/src/components/SwipeTabWrapper', () => ({
+vi.mock('@/src/components/MainPagerContainer', () => ({
   useOuterSwipeRef: () => null,
 }))
 
@@ -539,7 +539,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
       expect(screen.getByTestId('chart-entry-line')).toBeTruthy()
       const entryLabel = screen.getByTestId('chart-entry-label')
       expect(within(entryLabel).getByText('Entry $0.6000')).toBeTruthy()
-      expect(screen.getByText('● Now · ○ Sell target · ┈ Entry')).toBeTruthy()
+      expect(screen.getByText('● Now · ○ Alert target · ┈ Entry · Scrub to inspect')).toBeTruthy()
 
       await fireEvent(screen.getByTestId('draggable-target-canvas'), 'layout', {
         nativeEvent: { layout: { width: 340, height: 200 } },
@@ -580,7 +580,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
 
     expect(nearEvenScreen.queryByTestId('chart-entry-line')).toBeNull()
     expect(nearEvenScreen.queryByTestId('chart-entry-label')).toBeNull()
-    expect(nearEvenScreen.getByText('● Now · ○ Sell target')).toBeTruthy()
+    expect(nearEvenScreen.getByText('● Now · ○ Alert target · Scrub to inspect')).toBeTruthy()
 
     const extremeEntryScreen = await wrapSafe(
       <DraggableTargetChart
@@ -601,7 +601,7 @@ describe('DraggableTargetChart entryPriceUsd', () => {
     expect(JSON.stringify(extremeEntryScreen.toJSON())).not.toContain('NaN')
   })
 
-  it('renders tiny memecoin prices cleanly on a narrow 320px viewport without overlapping TP/SL labels', async () => {
+  it('keeps clean-by-default entry label inside bounds on a narrow 320px viewport without overlapping chart badges', async () => {
     const microCandles: OhlcvCandle[] = [
       { timestamp: 1700000000, open: 0.000018, high: 0.00002, low: 0.000017, close: 0.000018, volume: 900 },
       { timestamp: 1700003600, open: 0.000018, high: 0.000021, low: 0.000018, close: 0.00002, volume: 1100 },
@@ -622,19 +622,16 @@ describe('DraggableTargetChart entryPriceUsd', () => {
     )
 
     await fireEvent(screen.getByTestId('draggable-target-canvas'), 'layout', {
-      nativeEvent: { layout: { width: 320, height: 200 } },
+      nativeEvent: { layout: { width: 320, height: 216 } },
     })
 
-    const tpLabel = screen.getByTestId('chart-tp-label')
-    const slLabel = screen.getByTestId('chart-sl-label')
+    expect(screen.queryByTestId('chart-tp-label')).toBeNull()
+    expect(screen.queryByTestId('chart-sl-label')).toBeNull()
     const entryLabel = screen.getByTestId('chart-entry-label')
-    const tpTop = (tpLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
-    const slTop = (slLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
     const entryTop =
       (entryLabel.props.style as { top?: number }[]).find((s) => s?.top !== undefined)?.top ?? 0
 
-    expect(Math.abs(slTop - tpTop)).toBeGreaterThanOrEqual(20)
-    expect(entryTop).toBeGreaterThanOrEqual(16)
+    expect(entryTop).toBeGreaterThanOrEqual(14)
     expect(entryTop).toBeLessThanOrEqual(178)
     expect(JSON.stringify(screen.toJSON())).not.toContain('NaN')
   })
@@ -664,7 +661,7 @@ describe('ForecastScreen Proof-First View & About/Model Proof Modal', () => {
     })
   })
 
-  it('renders proof-first hero with 3-line Why this call?, nestedScrollEnabled token strip, Live Proof link, and zero jargon', async () => {
+  it('renders 5-state verdict, 3-pillar breakdown, Why This Call, nestedScrollEnabled token strip, Live Proof link, and zero jargon', async () => {
     const onSetTpSlAlert = vi.fn()
     const onOpenTrackRecord = vi.fn()
     const base = buildAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
@@ -698,32 +695,24 @@ describe('ForecastScreen Proof-First View & About/Model Proof Modal', () => {
     )
 
     await screen.findByTestId('forecast-hero-card')
-    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Sell some')).toBeTruthy()
-    expect(screen.getByTestId('forecast-verdict-text').props.children).toBe(
-      'Good time to take some profit',
-    )
+    expect(screen.queryByTestId('forecast-headline')).toBeNull()
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Sell')).toBeTruthy()
+    expect(screen.getByTestId('forecast-confidence-pill')).toBeTruthy()
+    expect(screen.getByTestId('forecast-verdict-text')).toBeTruthy()
 
     // Horizontal coin strip allows nested scrolling so parent container does not hijack swipe
     expect(screen.getByTestId('forecast-token-strip').props.nestedScrollEnabled).toBe(true)
+    expect(screen.getByTestId('forecast-opportunities-pill')).toBeTruthy()
 
-    // 3-line "Why this call?" proof block
-    const whyBox = screen.getByTestId('forecast-why-proof')
-    expect(within(whyBox).getByText('Why this call?')).toBeTruthy()
-    expect(screen.getByTestId('forecast-why-analogs').props.children).toBe(
-      'In 100 similar past Solana setups, 38 dropped 5%+ and 41 rose 5%+ within 24h (typical 24h move: -4% to +5%).',
-    )
-    expect(screen.getByTestId('forecast-why-levels').props.children).toBe(
-      'Optional levels from recent swings: Profit zone ~$1.62 (+8%) · Safety floor ~$1.35 (-10%) — reference levels, not a command to sell now.',
-    )
-    expect(screen.getByTestId('forecast-why-activity').props.children).toBe(
-      'Last hour: more buyers than sellers',
-    )
+    // 3-pillar breakdown & Price Plan row
+    expect(screen.getByTestId('forecast-three-pillars')).toBeTruthy()
+    expect(screen.getByTestId('forecast-price-plan-row')).toBeTruthy()
+    expect(screen.getByTestId('forecast-why-proof')).toBeTruthy()
+    expect(screen.getByTestId('forecast-reasons-for')).toBeTruthy()
+    expect(screen.getByTestId('forecast-risks-to-watch')).toBeTruthy()
 
-    // Removed clutter: no Amount to cash out, no More Details drawer, no inline Blink/agreement badge
-    expect(screen.queryByTestId('forecast-amount-picker')).toBeNull()
-    expect(screen.queryByTestId('forecast-details-toggle')).toBeNull()
-    expect(screen.queryByTestId('forecast-details-body')).toBeNull()
-    expect(screen.queryByTestId('forecast-agreement-badge')).toBeNull()
+    // Collapsed Technical Details drawer by default
+    expect(screen.queryByTestId('forecast-technical-details-body')).toBeNull()
 
     // Primary Actions Row: Sell + Set Price Alert
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
@@ -738,46 +727,45 @@ describe('ForecastScreen Proof-First View & About/Model Proof Modal', () => {
     await fireEvent.press(liveProofLink)
     expect(onOpenTrackRecord).toHaveBeenCalledTimes(1)
 
-    // Zero forbidden jargon on the main screen
+    // Zero forbidden jargon on the main screen (excluding Jupiter name on JUP token identity)
     const treeJson = JSON.stringify(screen.toJSON())
     expect(
       treeJson.match(
-        /\bBrier\b|\bECE\b|\bAUC\b|\bbps\b|1D-CNN|\bP25\b|\bP75\b|slippage|\bmint\b|Blink|45% Buys|60% Buys|exit plan|Liquidity isn't locked|\$1k sell cost|Amount to cash out|More Details|TapCheck/gi,
+        /1D-CNN|LightGBM|XGBoost|ML Ensemble|Solana Blink|\.skr\b|\bmint\b|slippage|\bbps\b|\bATR\b|\bRSI\b|\bMACD\b|EMA 9\/21|multi-TF|\bR:R\b|\bTP1\b|\bTP2\b|\bSL\b|EV_net|\bP25\b|\bP75\b|ROC-AUC|RugCheck|\bDEX\b|\bMWA\b|analog tail drawdown|SHA-256/gi,
       ),
     ).toBeNull()
   })
 
-  it('renders distinct plain verdicts for HOLD vs WAIT_NO_EDGE, STOP_LOSS_RISK, and non-critical safety cap', async () => {
+  it('renders distinct 5-state verdicts for BUY vs WAIT, AVOID, and non-critical safety cap', async () => {
     const base = buildAudit(SAMPLE_MINTS.JUP, 'JUP', 'Jupiter')
 
     mocks.getTokenAudit.mockResolvedValueOnce({
       ...base,
-      ensembleForecast: { ...base.ensembleForecast!, action: 'HOLD' },
+      ensembleForecast: {
+        ...base.ensembleForecast!,
+        action: 'HOLD',
+        takeProfitZone: { tp1Usd: 1.8, tp2Usd: 2.0, tp1Pct: 20, tp2Pct: 33 },
+        stopLossZone: { slUsd: 1.35, slPct: 10 },
+      },
     })
-    const holdScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
-    expect((await holdScreen.findByTestId('forecast-verdict-text')).props.children).toBe(
-      'Keep holding — upside stronger than drop risk',
-    )
-    expect(within(holdScreen.getByTestId('forecast-action-pill')).getByText('Hold')).toBeTruthy()
+    const buyScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
+    expect(within(await buyScreen.findByTestId('forecast-action-pill')).getByText('Buy')).toBeTruthy()
+    expect(within(buyScreen.getByTestId('forecast-sell-now-btn')).getByText('Buy')).toBeTruthy()
 
     mocks.getTokenAudit.mockResolvedValueOnce({
       ...base,
       ensembleForecast: { ...base.ensembleForecast!, action: 'WAIT_NO_EDGE' },
     })
     const waitScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
-    expect((await waitScreen.findByTestId('forecast-verdict-text')).props.children).toBe(
-      'No clear edge right now — wait & watch',
-    )
-    expect(within(waitScreen.getByTestId('forecast-action-pill')).getByText('Wait & watch')).toBeTruthy()
+    expect(within(await waitScreen.findByTestId('forecast-action-pill')).getByText('Wait')).toBeTruthy()
 
     mocks.getTokenAudit.mockResolvedValueOnce({
       ...base,
+      riskScore: { ...base.riskScore, overallStatus: 'DANGER' },
       ensembleForecast: { ...base.ensembleForecast!, action: 'STOP_LOSS_RISK' },
     })
-    const stopScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
-    expect((await stopScreen.findByTestId('forecast-verdict-text')).props.children).toBe(
-      'High drop risk — consider selling now',
-    )
+    const avoidScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
+    expect(within(await avoidScreen.findByTestId('forecast-action-pill')).getByText('Avoid')).toBeTruthy()
 
     mocks.getTokenAudit.mockResolvedValueOnce({
       ...base,
@@ -789,45 +777,33 @@ describe('ForecastScreen Proof-First View & About/Model Proof Modal', () => {
       },
     })
     const cappedScreen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
-    expect((await cappedScreen.findByTestId('forecast-verdict-text')).props.children).toBe(
-      'Drop risk rising — consider selling some',
-    )
+    expect(within(await cappedScreen.findByTestId('forecast-action-pill')).getByText('Sell')).toBeTruthy()
   })
 
-  it('opens About & Model Proof modal on header info tap with 3-model breakdown, quantiles, Share, and Copy Solana Blink', async () => {
-    const shareSpy = vi
-      .spyOn(Share, 'share')
-      .mockResolvedValue({ action: 'sharedAction', activityType: undefined })
+  it('expands Technical Details drawer to reveal raw ensemble diagnostics and opens Visual Share Card modal on header share tap', async () => {
+    const screen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
+    await screen.findByTestId('forecast-hero-card')
+    expect(screen.queryByTestId('forecast-technical-details-body')).toBeNull()
 
-    try {
-      const screen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
-      await screen.findByTestId('forecast-hero-card')
-      expect(screen.queryByTestId('forecast-about-proof-modal')).toBeNull()
+    await fireEvent.press(screen.getByTestId('forecast-technical-details-toggle'))
+    const drawer = screen.getByTestId('forecast-technical-details-body')
+    expect(drawer).toBeTruthy()
 
-      await fireEvent.press(screen.getByTestId('forecast-about-proof-btn'))
-      const modal = screen.getByTestId('forecast-about-proof-modal')
-      expect(modal).toBeTruthy()
+    expect(within(drawer).getByText('1D-CNN: 60.0%')).toBeTruthy()
+    expect(within(drawer).getByText('LightGBM: 64.0%')).toBeTruthy()
+    expect(within(drawer).getByText('100-Analog: 62.0%')).toBeTruthy()
+    expect(within(drawer).getByText('4h 3%+ Dip: 24.0%')).toBeTruthy()
+    expect(within(drawer).getByText('12h 4%+ Dip: 40.0%')).toBeTruthy()
+    expect(within(drawer).getByText('24h 5%+ Dip: 62.0%')).toBeTruthy()
+    expect(within(drawer).getByText('24h 5%+ Rise: 35.0%')).toBeTruthy()
+    expect(within(drawer).getByText(/Target 2: \$1\.80/)).toBeTruthy()
+    expect(within(drawer).getByText(/P25: -11\.0% · P75: \+2\.0%/)).toBeTruthy()
 
-      expect(within(modal).getByText('1D-CNN: 60.0%')).toBeTruthy()
-      expect(within(modal).getByText('LightGBM: 64.0%')).toBeTruthy()
-      expect(within(modal).getByText('Analogs: 62.0%')).toBeTruthy()
-      expect(within(modal).getByText('4h 3%+ Dip: 24.0%')).toBeTruthy()
-      expect(within(modal).getByText('12h 4%+ Dip: 40.0%')).toBeTruthy()
-      expect(within(modal).getByText('24h 5%+ Dip: 62.0%')).toBeTruthy()
-      expect(within(modal).getByText('24h 5%+ Rise: 35.0%')).toBeTruthy()
-      expect(within(modal).getByText('Target 2: $1.80')).toBeTruthy()
-      expect(within(modal).getByText('P25: -11.0% · P75: +2.0%')).toBeTruthy()
-      expect(within(modal).getByTestId('about-proof-copy-blink-btn')).toBeTruthy()
-
-      await fireEvent.press(within(modal).getByTestId('about-proof-share-btn'))
-      expect(shareSpy).toHaveBeenCalledTimes(1)
-      const shareArg = shareSpy.mock.calls[0]?.[0] as { message?: string; url?: string }
-      const expectedShareUrl = `https://hindsight.tapcheck-proxy.workers.dev/?mint=${SAMPLE_MINTS.JUP}`
-      expect(shareArg.url).toBe(expectedShareUrl)
-      expect(shareArg.message).toContain(expectedShareUrl)
-      expect(shareArg.message).toContain('$JUP')
-    } finally {
-      shareSpy.mockRestore()
-    }
+    await fireEvent.press(screen.getByTestId('forecast-share-btn'))
+    const shareModal = screen.getByTestId('trading-share-card-modal')
+    expect(shareModal).toBeTruthy()
+    expect(within(shareModal).getByTestId('trading-share-card-preview')).toBeTruthy()
+    expect(within(shareModal).getByTestId('share-card-export-btn')).toBeTruthy()
+    expect(within(shareModal).getByTestId('share-card-copy-link-btn')).toBeTruthy()
   })
 })

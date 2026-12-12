@@ -72,7 +72,7 @@ import {
 } from '@/src/services/auditCache'
 import { triggerRiskHaptic } from '@/src/services/haptics'
 import { pickAndDecodeQrFromGallery } from '@/src/services/qrDecoder'
-import { shareRiskCardPng } from '@/src/services/riskCardShare'
+import { captureAndShareViewPng } from '@/src/components/TradingShareCardModal'
 import { useTapCheckShareIntent } from '@/src/services/shareIntent'
 import { useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
@@ -717,14 +717,17 @@ export function XRayScreen({
     setShareBusy(true)
     setShareNotice(null)
     try {
-      const res = await shareRiskCardPng({
+      const symbol = (audit.token?.symbol ?? audit.mint.slice(0, 6)).toUpperCase()
+      const res = await captureAndShareViewPng({
         viewRef: receiptCardRef,
-        audit,
+        dialogTitle: `Share ${symbol} Safety Card`,
+        fallbackText: `${symbol}: ${audit.riskScore.totalScore}/100 (${audit.riskScore.overallStatus})`,
+        fallbackTitle: `Hindsight ${symbol} Safety Card`,
       })
       setShareNotice(
         res.method === 'expo-sharing'
-          ? `Risk Receipt PNG shared (${res.source === 'view-shot' ? 'card snapshot' : 'rendered PNG'}).`
-          : 'Risk summary shared via system sheet.',
+          ? 'Card PNG shared via system sheet.'
+          : 'Summary shared via system sheet.',
       )
     } catch {
       setShareNotice('Unable to share Risk Card right now.')

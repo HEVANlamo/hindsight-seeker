@@ -65,18 +65,16 @@ describe('probability display (display-only)', () => {
     );
   });
 
-  it('pins the verdict thresholds the display layer must never cross', () => {
+  it('pins the 5-state verdict thresholds the display layer must never cross', () => {
     const expectedFragments = [
-      'dropProb24hPct >= 52 && downsideEdge >= 8',
-      'dropProb4hPct >= 60 && dropProb24hPct >= 48 && downsideEdge >= 12',
-      'upsideProb24hPct >= 50 &&',
-      'upsideEdge >= 10 &&',
-      'dropProb24hPct <= 42',
-      'dropProb24hPct >= 62 || dropProb4hPct >= 60',
+      'drop24Pct >= 52 && drop24Pct - up24Pct >= 8',
+      'drop4Pct >= 60 && drop24Pct >= 48 && drop24Pct - up24Pct >= 12',
+      'drop24Pct <= 35',
+      'drop4Pct >= 48 && drop24Pct >= 55',
+      'd4 >= 55',
+      'dropProb24hPct >= 66',
       'dropProb24hPct >= 54 || dropProb4hPct >= 60',
-      'dropProb24hPct >= 66 &&',
-      'dropProb4hPct >= 55',
-      'dropProb24hPct <= 35',
+      'dropProb24hPct >= 62 || dropProb4hPct >= 60',
       'upsideProb24hPct >= 58',
     ];
     for (const fragment of expectedFragments) {
@@ -87,10 +85,11 @@ describe('probability display (display-only)', () => {
     }
   });
 
-  it('pins the abstain rule (WAIT_NO_EDGE below 52% drop and 50% rise)', () => {
-    expect(ensembleSource).toContain("action = 'WAIT_NO_EDGE';");
+  it('pins the 5-state WAIT abstain rule and legacy WAIT_NO_EDGE adapter', () => {
+    expect(ensembleSource).toContain("return { verdict: 'WAIT', isTwoWaySplit };");
+    expect(ensembleSource).toContain("return 'WAIT_NO_EDGE';");
     expect(ensembleSource).toContain(
-      "dropProb24hPct < 52 && upsideProb24hPct < 50 ? 'Low conviction' : 'Split signals'",
+      "dropProb24hPct < 52 && upsideProb24hPct < 50\n        ? 'Low conviction'\n        : 'Split signals'",
     );
   });
 

@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_XGB_ACTIVE_HEADS,
+  EMPIRICAL_BASE_RATES_24H,
   EnsembleExitForecastSchema,
   OhlcvCandleSchema,
   PositionPlanSchema,
   SAMPLE_MINTS,
+  THREE_PILLAR_LEGEND,
   TokenCausalProofSchema,
   extractEnsembleFeatures,
   formatTraderActionLabel,
+  formatVerdictLabel,
   getDefaultEnsembleArtifacts,
   inferEnsembleFromFeatures,
+  mapLegacyActionToVerdict,
+  mapVerdictToLegacyAction,
   positionPlan,
+  runAnalogBankCausalOosEvaluation,
   runEnsembleExitForecast,
   runTokenCausalProof,
   sha256Hex,
@@ -1242,5 +1249,282 @@ describe('exitEnsemble pure TS engine', () => {
     expect(ds.upsideRatePct!).toBeGreaterThanOrEqual(0);
     expect(ds.upsideRatePct!).toBeLessThanOrEqual(100);
     expect(EnsembleExitForecastSchema.parse(defaultForecast)).toBeTruthy();
+  });
+
+  it('produces all 5 mutually exclusive verdicts, honest 3-pillar semantics, zero-jargon primary copy, and separated technicalDetails', () => {
+    const upCandles = makeHourlySeries(96, 1.0, 0.008);
+    const downCandles = makeHourlySeries(96, 10.0, -0.008);
+    const flatCandles = makeHourlySeries(96, 2.0, 0);
+    const logit = (p: number) => Math.log(p / (1 - p));
+
+    const makeVerdictFixture = (opts: {
+      drop4: number;
+      drop12: number;
+      drop24: number;
+      upside24: number;
+      tp?: number;
+      sl?: number;
+      analogMedian?: number;
+    }) => {
+      const f = makeFixtureArtifacts();
+      f.stacker.drop4h = { weights: [0, 0, 0], bias: logit(opts.drop4), temp: 1 };
+      f.stacker.drop12h = { weights: [0, 0, 0], bias: logit(opts.drop12), temp: 1 };
+      f.stacker.drop24h = { weights: [0, 0, 0], bias: logit(opts.drop24), temp: 1 };
+      f.stacker.upside24h = { weights: [0, 0, 0], bias: logit(opts.upside24), temp: 1 };
+      const tpVal = opts.tp ?? 0.14;
+      const slVal = opts.sl ?? 0.06;
+      f.cnn.head.weight = f.cnn.head.weight.map(() => Array.from({ length: 48 }, () => 0));
+      f.cnn.head.bias = [0, 0, 0, 0, tpVal, slVal];
+      f.lgbm.heads.optTp24h = { baseScore: tpVal, trees: [[[-1, 0, 0, 0]]] };
+      f.lgbm.heads.optSl24h = { baseScore: slVal, trees: [[[-1, 0, 0, 0]]] };
+      const medTenthPct = Math.round((opts.analogMedian ?? 4) * 10);
+      f.analog.states = f.analog.states.map((s) => ({
+        ...s,
+        r24: medTenthPct,
+        mg24: Math.round(tpVal * 1000),
+        md24: -Math.round(slVal * 1000),
+      }));
+      return f;
+    };
+
+    const strongBuy = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: upCandles[upCandles.length - 1].close,
+      candlesHourly: upCandles,
+      liquidityUsd: 5_000_000,
+      dexFlow: {
+        available: true,
+        crossPoolLiquidityUsd: 5_000_000,
+        buys5m: 40,
+        sells5m: 15,
+        buys1h: 220,
+        sells1h: 90,
+        buys6h: 900,
+        sells6h: 450,
+        buys24h: 2400,
+        sells24h: 1500,
+        buySellRatio5m: 0.72,
+        buySellRatio1h: 0.71,
+        buySellRatio6h: 0.67,
+        buySellRatio24h: 0.62,
+        sellAccel5mVs1h: -0.05,
+        paidBoostCount: 0,
+        paidPromotionFlag: false,
+      },
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 997,
+        exitSlippagePct: 0.3,
+        exitLossUsd: 3,
+        priceImpactPct: 0.3,
+      },
+      artifacts: makeVerdictFixture({
+        drop4: 0.14,
+        drop12: 0.18,
+        drop24: 0.22,
+        upside24: 0.66,
+        tp: 0.16,
+        sl: 0.06,
+        analogMedian: 6,
+      }),
+    });
+    expect(strongBuy.verdict).toBe('STRONG_BUY');
+    expect(strongBuy.verdictLabel).toBe('STRONG BUY');
+    expect(strongBuy.action).toBe('HOLD');
+    expect(strongBuy.rewardRiskRatio!).toBeGreaterThanOrEqual(1.6);
+
+    const buy = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: flatCandles[flatCandles.length - 1].close,
+      candlesHourly: flatCandles,
+      liquidityUsd: 2_000_000,
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 996,
+        exitSlippagePct: 0.4,
+        exitLossUsd: 4,
+        priceImpactPct: 0.4,
+      },
+      artifacts: makeVerdictFixture({
+        drop4: 0.18,
+        drop12: 0.24,
+        drop24: 0.28,
+        upside24: 0.52,
+        tp: 0.1,
+        sl: 0.06,
+        analogMedian: 2.5,
+      }),
+    });
+    expect(buy.verdict).toBe('BUY');
+    expect(buy.verdictLabel).toBe('BUY');
+    expect(buy.action).toBe('HOLD');
+    expect(buy.rewardRiskRatio!).toBeGreaterThanOrEqual(1.2);
+
+    const wait = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: flatCandles[flatCandles.length - 1].close,
+      candlesHourly: flatCandles,
+      liquidityUsd: 2_000_000,
+      artifacts: makeVerdictFixture({
+        drop4: 0.14,
+        drop12: 0.16,
+        drop24: 0.18,
+        upside24: 0.17,
+        tp: 0.06,
+        sl: 0.06,
+        analogMedian: 0,
+      }),
+    });
+    expect(wait.verdict).toBe('WAIT');
+    expect(wait.verdictLabel).toBe('WAIT');
+    expect(wait.action).toBe('WAIT_NO_EDGE');
+
+    const sell = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.BONK,
+      currentPriceUsd: downCandles[downCandles.length - 1].close,
+      candlesHourly: downCandles,
+      liquidityUsd: 1_500_000,
+      artifacts: makeVerdictFixture({
+        drop4: 0.36,
+        drop12: 0.48,
+        drop24: 0.56,
+        upside24: 0.22,
+        tp: 0.06,
+        sl: 0.08,
+        analogMedian: -3,
+      }),
+    });
+    expect(sell.verdict).toBe('SELL');
+    expect(sell.verdictLabel).toBe('SELL');
+    expect(['SCALE_OUT', 'TAKE_PROFIT', 'STOP_LOSS_RISK']).toContain(sell.action);
+
+    const avoidHighCost = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: upCandles[upCandles.length - 1].close,
+      candlesHourly: upCandles,
+      liquidityUsd: 2_000_000,
+      exitReality: {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 960,
+        exitSlippagePct: 4.0,
+        exitLossUsd: 40,
+        priceImpactPct: 4.0,
+      },
+      artifacts: makeVerdictFixture({
+        drop4: 0.14,
+        drop12: 0.18,
+        drop24: 0.22,
+        upside24: 0.66,
+      }),
+    });
+    expect(avoidHighCost.verdict).toBe('AVOID');
+    expect(avoidHighCost.verdictLabel).toBe('AVOID');
+    expect(avoidHighCost.action).toBe('STOP_LOSS_RISK');
+    expect(avoidHighCost.keyLevels?.highCostWarning).toBe(true);
+    expect(avoidHighCost.pillars?.safetyOverrideApplied).toBe(true);
+    expect(avoidHighCost.pillars?.riskSafety.overrideActive).toBe(true);
+    expect(avoidHighCost.pillars?.riskSafety.overrideReason).toContain('3%');
+
+    const bannedPrimaryJargon =
+      /1D-CNN|LightGBM|XGBoost|ML Ensemble|Solana Blink|\.skr\b|\bmint\b|slippage|\bbps\b|\bATR\b|\bRSI\b|\bMACD\b|\bEMA\b|multi-TF|R:R|\bTP1\b|\bTP2\b|\bSL\b|EV_net|\bP25\b|\bP75\b|ROC-AUC|RugCheck|Jupiter|\bDEX\b|\bMWA\b|analog tail drawdown|SHA-256|isotonic|logit|tensor|\bBrier\b/i;
+
+    for (const f of [strongBuy, buy, wait, sell, avoidHighCost]) {
+      expect(EnsembleExitForecastSchema.parse(f)).toBeTruthy();
+      expect(f.pillars).toBeTruthy();
+      expect(f.whyThisCall).toBeTruthy();
+      expect(f.keyLevels).toBeTruthy();
+      expect(f.technicalDetails).toBeTruthy();
+
+      const p = f.pillars!;
+      expect(p.legend).toBe(THREE_PILLAR_LEGEND);
+      expect(p.trend.weightPct + p.momentumPatterns.weightPct + p.riskSafety.weightPct).toBe(100);
+      expect(p.trend.weightPct).toBe(35);
+      expect(p.momentumPatterns.weightPct).toBe(40);
+      expect(p.riskSafety.weightPct).toBe(25);
+      expect(p.trend.title).toBe('Trend');
+      expect(p.momentumPatterns.title).toBe('Momentum & Patterns');
+      expect(p.riskSafety.title).toBe('Risk & Safety');
+
+      const w = f.whyThisCall!;
+      expect(w.thesisSentence.trim().split(/\s+/).length).toBeLessThan(15);
+      const totalBullets = w.reasonsFor.length + w.risksToWatch.length;
+      expect(totalBullets).toBeGreaterThanOrEqual(2);
+      expect(totalBullets).toBeLessThanOrEqual(4);
+
+      const primaryTexts = [
+        f.plainSummary,
+        p.legend,
+        p.synthesisSummary,
+        p.trend.summary,
+        p.momentumPatterns.summary,
+        p.riskSafety.summary,
+        p.riskSafety.overrideReason ?? '',
+        w.thesisSentence,
+        ...w.reasonsFor,
+        ...w.risksToWatch,
+      ];
+      for (const txt of primaryTexts) {
+        expect(txt, `Jargon leak in: ${txt}`).not.toMatch(bannedPrimaryJargon);
+      }
+
+      const td = f.technicalDetails!;
+      expect(td.empiricalBaseRates.upside24hPct).toBe(EMPIRICAL_BASE_RATES_24H.upside24hPct);
+      expect(td.xgbActiveHeads).toEqual([...DEFAULT_XGB_ACTIVE_HEADS]);
+      expect(td.receiptSha256).toBe(f.receiptSha256);
+    }
+
+    // Check real default artifact stacker weights [0.15, 0.85, 0]
+    const realForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: upCandles[upCandles.length - 1].close,
+      candlesHourly: upCandles,
+    });
+    expect(realForecast.technicalDetails?.stackerWeights).toEqual([0.15, 0.85, 0]);
+  });
+
+  it('provides backward-compatible verdict <-> legacy action adapters', () => {
+    expect(formatVerdictLabel('STRONG_BUY')).toBe('STRONG BUY');
+    expect(formatVerdictLabel('BUY')).toBe('BUY');
+    expect(formatVerdictLabel('WAIT')).toBe('WAIT');
+    expect(formatVerdictLabel('SELL')).toBe('SELL');
+    expect(formatVerdictLabel('AVOID')).toBe('AVOID');
+
+    expect(mapVerdictToLegacyAction('STRONG_BUY')).toBe('HOLD');
+    expect(mapVerdictToLegacyAction('BUY')).toBe('HOLD');
+    expect(mapVerdictToLegacyAction('WAIT')).toBe('WAIT_NO_EDGE');
+    expect(mapVerdictToLegacyAction('AVOID')).toBe('STOP_LOSS_RISK');
+    expect(mapVerdictToLegacyAction('SELL', { safetyCapApplied: true, critical: false })).toBe(
+      'SCALE_OUT',
+    );
+    expect(mapVerdictToLegacyAction('SELL', { dropProb24hPct: 68, dropProb4hPct: 45 })).toBe(
+      'TAKE_PROFIT',
+    );
+
+    expect(mapLegacyActionToVerdict('HOLD', { convictionTier: 'HIGH', rewardRiskRatio: 1.8 })).toBe(
+      'STRONG_BUY',
+    );
+    expect(mapLegacyActionToVerdict('HOLD')).toBe('BUY');
+    expect(mapLegacyActionToVerdict('WAIT_NO_EDGE')).toBe('WAIT');
+    expect(mapLegacyActionToVerdict('SCALE_OUT')).toBe('SELL');
+    expect(mapLegacyActionToVerdict('STOP_LOSS_RISK')).toBe('AVOID');
+    expect(mapLegacyActionToVerdict('HOLD', { estTradingCostPct: 3.5 })).toBe('AVOID');
+  });
+
+  it('validates the runtime 5-state policy via strictly causal purged walk-forward OOS evaluation', () => {
+    const oos = runAnalogBankCausalOosEvaluation({ frictionBps: 50 });
+    expect(oos.evaluatedStates).toBe(1120);
+    expect(oos.frictionBps).toBe(50);
+    expect(oos.purgeBlocks).toBe(1);
+    expect(oos.waitSharePct).toBeGreaterThanOrEqual(20);
+    expect(oos.waitSharePct).toBeLessThanOrEqual(35);
+    expect(oos.buyMinusSellSpreadPct).toBeGreaterThan(0);
+    expect(oos.policyMeanReturn24hPct).toBeGreaterThan(oos.marketMeanReturn24hPct);
+
+    for (const verdict of ['STRONG_BUY', 'BUY', 'WAIT', 'SELL', 'AVOID'] as const) {
+      expect(oos.classDistribution[verdict].count).toBeGreaterThan(0);
+    }
   });
 });

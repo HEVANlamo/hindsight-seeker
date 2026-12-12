@@ -14,13 +14,15 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { formatExactProbability } from '@tapcheck/shared/src/probabilityDisplay';
 import {
   buildExitBlinkUrl,
   buildShareMintUrl,
   type ModelMetricsResponse,
   type TokenAuditResponse,
 } from '../lib/exitSignal';
+import { deriveTradingIntelligence } from '../lib/tradingIntelligenceAdapter';
+import { TechnicalDetailsDrawer } from './TechnicalDetailsDrawer';
+import { ThreePillarBreakdownCard } from './ThreePillarBreakdownCard';
 
 interface ProofItem {
   readonly title: string;
@@ -178,6 +180,13 @@ const INSPECTOR_ENDPOINTS: readonly EndpointOption[] = [
     path: '/api/predictions/track-record',
     description:
       'Public SHA-256 prediction ledger graded every 5 minutes against CoinGecko spot prices.',
+  },
+  {
+    id: 'opportunities',
+    label: '/api/opportunities',
+    path: '/api/opportunities',
+    description:
+      'KV-cached ranked Solana opportunities with 5-state verdicts, confidence %, and Reward vs. Risk.',
   },
   {
     id: 'radar',
@@ -439,8 +448,10 @@ export function ArchitectureProofStrip({
   const activeForecast = inspectedAudit?.ensembleForecast?.available
     ? inspectedAudit.ensembleForecast
     : null;
-  const activeAnalog = activeForecast?.analogSummary ?? null;
-  const activeExit = inspectedAudit?.exitReality?.available ? inspectedAudit.exitReality : null;
+  const inspectedIntelligence = useMemo(
+    () => (inspectedAudit ? deriveTradingIntelligence(inspectedAudit) : null),
+    [inspectedAudit],
+  );
 
   const handleCopySolanaBlink = async () => {
     if (!activeMint || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
@@ -596,129 +607,10 @@ export function ArchitectureProofStrip({
                   )}
                 </div>
 
-                {activeForecast && (
-                  <div className="mt-3 space-y-2.5 text-xs tabular-nums text-[#475569]">
-                    <div data-testid="model-breakdown" className="flex flex-wrap gap-x-5 gap-y-1.5">
-                      <span>
-                        4h 3%+ Dip:{' '}
-                        <strong className="text-[#0B1220]">
-                          {formatExactProbability(activeForecast.dropProb4hPct)}
-                        </strong>
-                      </span>
-                      <span>
-                        12h 4%+ Dip:{' '}
-                        <strong className="text-[#0B1220]">
-                          {formatExactProbability(activeForecast.dropProb12hPct)}
-                        </strong>
-                      </span>
-                      <span>
-                        24h 5%+ Dip:{' '}
-                        <strong className="text-[#0B1220]">
-                          {formatExactProbability(activeForecast.dropProb24hPct)}
-                        </strong>
-                      </span>
-                      <span>
-                        24h 5%+ Rise:{' '}
-                        <strong className="text-[#15803D]">
-                          {formatExactProbability(activeForecast.upsideProb24hPct)}
-                        </strong>
-                      </span>
-                      {activeForecast.modelBreakdown && (
-                        <>
-                          <span>
-                            1D-CNN:{' '}
-                            <strong className="text-[#0B1220]">
-                              {activeForecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
-                            </strong>
-                          </span>
-                          <span>
-                            LightGBM:{' '}
-                            <strong className="text-[#0B1220]">
-                              {activeForecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
-                            </strong>
-                          </span>
-                          <span>
-                            Analogs:{' '}
-                            <strong className="text-[#0B1220]">
-                              {activeForecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
-                            </strong>
-                          </span>
-                          <span className="font-semibold text-[#0062CC]">
-                            {activeForecast.modelBreakdown.agreementCount}/3 agree (
-                            {activeForecast.modelBreakdown.convictionTier})
-                          </span>
-                        </>
-                      )}
-                    </div>
-
-                    {activeAnalog && (
-                      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-[#E6ECF5] pt-2">
-                        <span>
-                          Analogs N=<strong>{activeAnalog.sampleCount}</strong>
-                        </span>
-                        <span>
-                          Median 24h:{' '}
-                          <strong>
-                            {activeAnalog.medianReturn24hPct >= 0 ? '+' : ''}
-                            {activeAnalog.medianReturn24hPct.toFixed(1)}%
-                          </strong>
-                        </span>
-                        <span>
-                          P25:{' '}
-                          <strong>
-                            {activeAnalog.p25Return24hPct >= 0 ? '+' : ''}
-                            {activeAnalog.p25Return24hPct.toFixed(1)}%
-                          </strong>
-                        </span>
-                        <span>
-                          P75:{' '}
-                          <strong>
-                            {activeAnalog.p75Return24hPct >= 0 ? '+' : ''}
-                            {activeAnalog.p75Return24hPct.toFixed(1)}%
-                          </strong>
-                        </span>
-                        <span>
-                          Drop rate: <strong>{activeAnalog.dropRatePct.toFixed(1)}%</strong>
-                          {typeof activeAnalog.dropCount === 'number'
-                            ? ` (${activeAnalog.dropCount}/${activeAnalog.sampleCount})`
-                            : ''}
-                        </span>
-                        {typeof activeAnalog.upsideRatePct === 'number' && (
-                          <span>
-                            Upside rate: <strong>{activeAnalog.upsideRatePct.toFixed(1)}%</strong>
-                            {typeof activeAnalog.upsideCount === 'number'
-                              ? ` (${activeAnalog.upsideCount}/${activeAnalog.sampleCount})`
-                              : ''}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {activeExit && (
-                      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-[#E6ECF5] pt-2">
-                        <span>
-                          $1k exit slippage:{' '}
-                          <strong>
-                            {(activeExit.exit1kSlippagePct ?? activeExit.exitSlippagePct ?? 0).toFixed(2)}%
-                          </strong>
-                        </span>
-                        {activeExit.exit5kSlippagePct != null && (
-                          <span>
-                            $5k exit slippage: <strong>{activeExit.exit5kSlippagePct.toFixed(2)}%</strong>
-                          </span>
-                        )}
-                        {activeExit.exit25kSlippagePct != null && (
-                          <span>
-                            $25k exit slippage: <strong>{activeExit.exit25kSlippagePct.toFixed(2)}%</strong>
-                          </span>
-                        )}
-                        {activeMint && (
-                          <span className="font-mono text-[11px] text-[#64748B]">
-                            Blink: {buildExitBlinkUrl(activeMint)}
-                          </span>
-                        )}
-                      </div>
-                    )}
+                {inspectedIntelligence && (
+                  <div className="mt-3">
+                    <ThreePillarBreakdownCard breakdown={inspectedIntelligence.pillars} />
+                    <TechnicalDetailsDrawer diagnostics={inspectedIntelligence.technicalDetails} />
                   </div>
                 )}
               </div>

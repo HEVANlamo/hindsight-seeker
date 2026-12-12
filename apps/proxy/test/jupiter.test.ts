@@ -898,4 +898,189 @@ describe('jupiter pre-trade guard & swap service', () => {
     expect(invalidRes.available).toBe(false);
     expect(invalidRes.unavailableReason).toBe('INVALID_JUPITER_QUOTE');
   });
+
+  it('verifies bidirectional buy (USDC/SOL -> token) and sell (token -> USDC/SOL) guard + swap across SAFE, WARN, and BLOCK', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/swap/v1/quote')) {
+        const parsed = new URL(url);
+        const inMint = parsed.searchParams.get('inputMint');
+        const outMint = parsed.searchParams.get('outputMint');
+        const amount = parsed.searchParams.get('amount');
+
+        // BUY USDC ($100 = 100_000_000) -> JUP ($0.20)
+        if (inMint === SAMPLE_MINTS.USDC && outMint === SAMPLE_MINTS.JUP) {
+          if (amount === '100000000') {
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.USDC,
+              inAmount: '100000000',
+              outputMint: SAMPLE_MINTS.JUP,
+              outAmount: '500000000', // $0.20 => 0 bps SAFE
+              priceImpactPct: '0.001',
+            });
+          }
+          if (amount === '200000000') {
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.USDC,
+              inAmount: '200000000',
+              outputMint: SAMPLE_MINTS.JUP,
+              outAmount: '980000000', // $0.20408 => 204 bps WARN
+              priceImpactPct: '0.004',
+            });
+          }
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.USDC,
+            inAmount: '300000000',
+            outputMint: SAMPLE_MINTS.JUP,
+            outAmount: '1200000000', // $0.25 => 2500 bps BLOCK
+            priceImpactPct: '0.005',
+          });
+        }
+
+        // BUY SOL ($100) -> JUP
+        if (inMint === SAMPLE_MINTS.SOL && outMint === SAMPLE_MINTS.JUP) {
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.SOL,
+            inAmount: '1000000000',
+            outputMint: SAMPLE_MINTS.JUP,
+            outAmount: '500000000', // 0 bps SAFE
+            priceImpactPct: '0.001',
+          });
+        }
+
+        // SELL JUP -> USDC
+        if (inMint === SAMPLE_MINTS.JUP && outMint === SAMPLE_MINTS.USDC) {
+          if (amount === '500000000') {
+            return jsonResponse({
+              inputMint: SAMPLE_MINTS.JUP,
+              inAmount: '500000000',
+              outputMint: SAMPLE_MINTS.USDC,
+              outAmount: '100000000', // SAFE
+              priceImpactPct: '0.001',
+            });
+          }
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.JUP,
+            inAmount: '500000000',
+            outputMint: SAMPLE_MINTS.USDC,
+            outAmount: '90000000',
+            priceImpactPct: '0.07', // >5% BLOCK
+          });
+        }
+      }
+
+      if (url.includes('/swap/v1/swap')) {
+        return jsonResponse({
+          swapTransaction: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+          lastValidBlockHeight: 312345888,
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.USDC}`)) {
+        return jsonResponse({ data: { attributes: { decimals: 6, symbol: 'USDC', price_usd: '1.0' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.SOL}`)) {
+        return jsonResponse({ data: { attributes: { decimals: 9, symbol: 'SOL', price_usd: '100.0' } } });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({ data: { attributes: { decimals: 6, symbol: 'JUP', price_usd: '0.20' } } });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    // Buy USDC -> JUP SAFE
+    const buyUsdcSafe = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.USDC,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '100000000',
+      },
+      env,
+      { fetchFn: mockFetch },
+    );
+    expect(buyUsdcSafe.guard.severity).toBe('SAFE');
+    expect(buyUsdcSafe.swapTransactionBase64).toBeTruthy();
+
+    // Buy SOL -> JUP SAFE
+    const buySolSafe = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.SOL,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '1000000000',
+      },
+      env,
+      { fetchFn: mockFetch },
+    );
+    expect(buySolSafe.guard.severity).toBe('SAFE');
+
+    // Buy USDC -> JUP WARN requires overrideWarn
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.USDC,
+          outputMint: SAMPLE_MINTS.JUP,
+          amountAtomic: '200000000',
+        },
+        env,
+        { fetchFn: mockFetch },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'TRADE_GUARD_WARN_CONFIRM_REQUIRED' });
+
+    const buyUsdcWarn = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.USDC,
+        outputMint: SAMPLE_MINTS.JUP,
+        amountAtomic: '200000000',
+        overrideWarn: true,
+      },
+      env,
+      { fetchFn: mockFetch },
+    );
+    expect(buyUsdcWarn.guard.severity).toBe('WARN');
+
+    // Buy USDC -> JUP BLOCK even with overrideWarn
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.USDC,
+          outputMint: SAMPLE_MINTS.JUP,
+          amountAtomic: '300000000',
+          overrideWarn: true,
+        },
+        env,
+        { fetchFn: mockFetch },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
+
+    // Sell JUP -> USDC SAFE & BLOCK
+    const sellSafe = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '500000000',
+      },
+      env,
+      { fetchFn: mockFetch },
+    );
+    expect(sellSafe.guard.severity).toBe('SAFE');
+
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          amountAtomic: '999000000',
+          overrideWarn: true,
+        },
+        env,
+        { fetchFn: mockFetch },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
+  });
 });

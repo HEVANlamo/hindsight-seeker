@@ -64,6 +64,10 @@ import {
   setSolanaActionHeadersOnResponse,
   type BlinksServiceOptions,
 } from '../services/blinks';
+import {
+  getTrackedOpportunities,
+  type OpportunitiesServiceOptions,
+} from '../services/opportunities';
 
 export interface RouteDependencies {
   coingeckoOpts?: CoingeckoServiceOptions;
@@ -73,6 +77,7 @@ export interface RouteDependencies {
   trackRecordOpts?: TrackRecordOptions;
   triageOpts?: TriageServiceOptions;
   blinksOpts?: BlinksServiceOptions;
+  opportunitiesOpts?: OpportunitiesServiceOptions;
 }
 
 interface ValidationIssue {
@@ -197,7 +202,8 @@ async function parseRpcJsonBody(req: Request): Promise<unknown> {
 
 function buildModelPipelineSummary(purgeGapHours: number) {
   return {
-    summary: 'Inputs -> Calibrated 24h risk/upside odds & TP/SL -> Sell / Trim / Hold / Wait',
+    summary:
+      'Inputs -> Calibrated 24h directional edge & key levels -> STRONG BUY / BUY / WAIT / SELL / AVOID',
     inputs: [
       '48h hourly price & wick shape',
       'Momentum & range position',
@@ -225,7 +231,7 @@ function buildModelPipelineSummary(purgeGapHours: number) {
       },
     ],
     decisionRule:
-      'Exit Risk when 4h drop risk >= 55% inside a strong downside signal or RugCheck flags critical contract risk; Take Profit when 24h drop risk >= 66% (or safety cap triggers on insider/unlocked LP risk); Trim when 24h drop risk >= 52% with >= 8pt downside edge; Hold when 24h upside >= 50%, drop risk <= 42%, and >= 10pt upside edge; otherwise Wait.',
+      'AVOID when RugCheck flags critical contract risk, >3% $1k trading cost, or severe downside skew; STRONG BUY on clean safety, positive net expected return, >= 1.6x reward vs. risk, and aligned bullish trend + flow; BUY on positive net expected return and >= 1.2x reward vs. risk; SELL on negative net expected return, rising downside pressure, or non-critical safety cap; otherwise WAIT.',
     zeroLeakage: `${purgeGapHours}h purge gaps between Train/Val/Test; strictly causal historical candles; live predictions sealed with SHA-256 before grading`,
   };
 }
@@ -288,6 +294,15 @@ export function createApiRouter(deps: RouteDependencies = {}) {
   api.get('/api/radar/solana', async (c) => {
     const radar = await getSolanaLongTailRadar(c.env ?? ({} as Env), deps.coingeckoOpts);
     return c.json(radar, 200);
+  });
+
+  api.get('/api/opportunities', async (c) => {
+    const opportunities = await getTrackedOpportunities(c.env ?? ({} as Env), {
+      ...deps.coingeckoOpts,
+      ...deps.opportunitiesOpts,
+    });
+    c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=180');
+    return c.json(opportunities, 200);
   });
 
   api.get('/api/tokens/search', async (c) => {

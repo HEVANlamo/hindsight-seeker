@@ -10,7 +10,6 @@ import {
   USDC_MINT,
 } from '../lib/exitSignal';
 import {
-  COINGECKO_API_URL,
   FEATURED_SOLANA_COINS,
   formatDecimalInput,
   formatPct,
@@ -20,7 +19,7 @@ import {
 import { buildMockAudit } from './auditFixture';
 
 const BANNED_MAIN_COPY_RE =
-  /Brier|\bECE\b|\bAUC\b|\bbps\b|1D-CNN|\bP25\b|\bP75\b|slippage|\bmint\b|Blink|45% Buys|exit plan|Liquidity isn't locked|\$1k sell cost|Amount to cash out|More Details|TapCheck/i;
+  /Brier|\bECE\b|\bROC-?AUC\b|\bbps\b|1D-CNN|LightGBM|XGBoost|ML Ensemble|\bP25\b|\bP75\b|slippage|\bmint\b|Blink|45% Buys|exit plan|Liquidity isn't locked|\$1k sell cost|Amount to cash out|More Details|TapCheck|\b(?:ATR|RSI|MACD|multi-TF|R:R|TP1|TP2|SL|EV_net|RugCheck|Jupiter|DEX|MWA|SHA-256)\b|EMA\s*9\/21|\.skr\b|analog tail drawdown/i;
 
 describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () => {
   beforeEach(() => {
@@ -57,31 +56,22 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
 
-    // Left column: plain headline, inline Live Proof trust line, Check a Wallet, CoinGecko link
-    expect(screen.getByRole('heading', { name: 'Should you sell now or wait?' })).toBeInTheDocument();
+    // Header strip: Verified Track Record pill without removed marketing heading/duplication
+    expect(screen.queryByRole('heading', { name: 'Should you sell now or wait?' })).not.toBeInTheDocument();
     const proofBtn = screen.getByTestId('hero-live-proof-link');
-    expect(proofBtn).toHaveTextContent('Live Proof: 69% right across 26 checked 24h calls · View history →');
+    expect(proofBtn).toHaveTextContent('Verified Track Record: 69% right across 26 checked 24h calls →');
     fireEvent.click(proofBtn);
     expect(onOpenTrackRecord).toHaveBeenCalledTimes(1);
 
-    const walletLinks = screen.getAllByRole('link', { name: 'Check a Wallet' });
-    expect(walletLinks.length).toBeGreaterThanOrEqual(1);
-    for (const link of walletLinks) {
-      expect(link).toHaveAttribute('href', '#portfolio-triage');
-    }
-    expect(screen.getByRole('link', { name: 'Data powered by CoinGecko' })).toHaveAttribute(
-      'href',
-      COINGECKO_API_URL,
-    );
-
-    // Top bar coin tabs: SOL, JUP, BONK, WIF
+    // Top bar coin tabs: Top Opportunities + SOL, JUP, BONK, WIF
+    expect(screen.getByTestId('top-opportunities-pill')).toHaveTextContent('Top Opportunities');
     const tabs = screen.getAllByRole('tab');
     expect(tabs.map((tab) => tab.textContent)).toEqual(['SOL', 'JUP', 'BONK', 'WIF']);
 
-    // Plain verdict pill
-    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent(
-      'Good time to take some profit',
-    );
+    // 5-state verdict pill + confidence + Share icon button
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Sell');
+    expect(screen.getByTestId('verdict-confidence-badge')).toHaveTextContent('% confidence');
+    expect(screen.getByTestId('hero-share-btn')).toBeInTheDocument();
     expect(screen.queryByTestId('safety-cap-banner')).not.toBeInTheDocument();
 
     // Removed clutter is completely absent
@@ -92,24 +82,30 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
     expect(screen.queryByRole('button', { name: '+5%' })).not.toBeInTheDocument();
     expect(screen.queryByRole('slider')).not.toBeInTheDocument();
 
-    // 3-line "Why this call?" proof block
+    // Single compact Price Plan row
+    const pricePlan = screen.getByTestId('price-plan-row');
+    expect(pricePlan).toHaveTextContent('Buy Zone');
+    expect(pricePlan).toHaveTextContent('Price Target');
+    expect(pricePlan).toHaveTextContent('Risk Floor');
+    expect(pricePlan).toHaveTextContent('Reward vs. Risk');
+    expect(pricePlan).toHaveTextContent('Est. Trading Cost');
+
+    // Interactive OHLCV chart (Candles default, Overlays off by default)
+    expect(screen.getByTestId('interactive-ohlcv-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-candlesticks')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-volume-bars')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-overlays-toggle')).toHaveAttribute('aria-expanded', 'false');
+
+    // Redesigned "Why this call?" with thesis + Reasons For / Risks to Watch
     const whyBlock = screen.getByTestId('why-this-call');
     expect(whyBlock).toHaveTextContent('Why this call?');
-    expect(screen.getByTestId('why-line-setups')).toHaveTextContent(
-      'In 50 similar past Solana setups, 33 dropped 5%+ and 14 rose 5%+ within 24h (typical 24h move: -8% to +1%).',
-    );
-    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(
-      'Optional levels from recent swings: Profit zone ~$127.87 (+8%) · Safety floor ~$111.30 (-6%) — reference levels, not a command to sell now.',
-    );
-    expect(screen.getByTestId('why-line-activity')).toHaveTextContent(
-      'Last hour: more buyers than sellers',
-    );
+    expect(screen.getByTestId('why-thesis')).toBeInTheDocument();
+    expect(screen.getByTestId('why-reasons-for')).toHaveTextContent('Reasons For');
+    expect(screen.getByTestId('why-risks-to-watch')).toHaveTextContent('Risks to Watch');
 
-    // Clean chart context without naked green sell target pill
-    const chartSvg = screen.getByLabelText(/SOL 24-hour price curve/i);
-    expect(chartSvg).toHaveTextContent('Now');
-    expect(chartSvg).toHaveTextContent('Profit zone');
-    expect(chartSvg).toHaveTextContent('Safety floor');
+    // 3-Pillar Breakdown & collapsed Technical Details
+    expect(screen.getByTestId('three-pillar-breakdown')).toBeInTheDocument();
+    expect(screen.getByTestId('technical-details-toggle')).toHaveAttribute('aria-expanded', 'false');
 
     // Primary Sell CTA
     expect(screen.getByTestId('cash-out-cta')).toHaveTextContent('Sell');
@@ -153,12 +149,23 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValueOnce(
-        new Response(JSON.stringify(cleanSolAudit), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      ),
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/opportunities')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(cleanSolAudit), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }),
     );
 
     const { unmount } = render(<LiveSellCheckHero />);
@@ -205,12 +212,23 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValueOnce(
-        new Response(JSON.stringify(hazardAudit), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      ),
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/opportunities')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(hazardAudit), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }),
     );
 
     render(<LiveSellCheckHero selectedMint={hazardMint} />);
@@ -218,9 +236,7 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
       expect(screen.getByTestId('safety-cap-banner')).toBeInTheDocument();
     });
 
-    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent(
-      'High drop risk — consider selling now',
-    );
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Avoid');
     const banner = screen.getByTestId('safety-cap-banner');
     expect(banner).toHaveTextContent('Warning: Creator can block selling');
     expect(banner).toHaveTextContent('Warning: Creator can print extra tokens');
@@ -275,9 +291,9 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
     });
 
     const jupLink = screen.getByTestId('sell-modal-jupiter-link');
-    expect(jupLink).toHaveTextContent('Open directly in Jupiter ↗');
+    expect(jupLink).toHaveTextContent('Open in Jupiter ↗');
     expect(jupLink).toHaveAttribute('href', `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`);
-    expect(modal.textContent ?? '').not.toMatch(BANNED_MAIN_COPY_RE);
+    expect(modal.textContent ?? '').not.toMatch(/\bbps\b|slippage|\bmint\b|1D-CNN|LightGBM|SHA-256/i);
 
     fireEvent.click(screen.getByTestId('sell-modal-close'));
     expect(screen.queryByTestId('web-sell-modal')).not.toBeInTheDocument();
@@ -389,10 +405,19 @@ describe('LiveSellCheckHero — Proof-First Main Screen & Web Sell Modal', () =>
     vi.useFakeTimers();
 
     try {
-      let callCount = 0;
-      const fetchMock = vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
-        callCount += 1;
-        if (callCount === 1) {
+      let auditCallCount = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/opportunities')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        auditCallCount += 1;
+        if (auditCallCount === 1) {
           return new Promise<Response>((_resolve, reject) => {
             init?.signal?.addEventListener('abort', () => {
               reject(new DOMException('The operation was aborted', 'AbortError'));

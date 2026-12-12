@@ -7,7 +7,7 @@ import {
 } from '@tapcheck/shared';
 import { createApp } from '../src/index';
 import { CACHE_TTLS, cacheGet, cacheSet, clearMemoryCache } from '../src/services/cache';
-import { getSolanaLongTailRadar } from '../src/services/coingecko';
+import { computeRadarPreScore, getSolanaLongTailRadar } from '../src/services/coingecko';
 import type { Env } from '../src/types';
 import { createMockKv, jsonResponse } from './helpers';
 
@@ -604,5 +604,92 @@ describe('Solana long-tail radar service & route', () => {
       symbol: 'SURV',
       bucket: 'trending',
     });
+  });
+
+  it('enriches radar pools with zero-extra-call momentum/flow/liquidity preScore bounded 0..100', async () => {
+    let fetchCalls = 0;
+    const env: Env = {
+      COINGECKO_API_KEY: 'test-pro-key',
+      COINGECKO_API_TIER: 'pro',
+    };
+
+    const strongPool = makePoolEntry({
+      mint: TEST_MINTS[0],
+      symbol: 'STRONG',
+      priceChange24h: '24.5',
+      reserveUsd: '850000',
+      volume24hUsd: '950000',
+      createdAt: '2025-01-01T00:00:00.000Z',
+    });
+    (strongPool.pool.attributes as Record<string, unknown>).transactions = {
+      h1: { buys: 90, sells: 10 },
+      h24: { buys: 650, sells: 220 },
+    };
+
+    const thinPool = makePoolEntry({
+      mint: TEST_MINTS[1],
+      symbol: 'THIN',
+      priceChange24h: '-55',
+      reserveUsd: '4500',
+      volume24hUsd: '1200',
+      createdAt: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+    });
+    (thinPool.pool.attributes as Record<string, unknown>).transactions = {
+      h1: { buys: 2, sells: 18 },
+      h24: { buys: 15, sells: 60 },
+    };
+
+    const fetchFn: typeof fetch = async (input) => {
+      fetchCalls += 1;
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('trending_pools')) {
+        return jsonResponse(buildPoolsPayload([strongPool]));
+      }
+      if (url.includes('new_pools')) {
+        return jsonResponse(buildPoolsPayload([thinPool]));
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const radar = await getSolanaLongTailRadar(env, { fetchFn, sleepFn: async () => undefined });
+    // Strictly 2 fetches (trending_pools + new_pools) — ZERO extra upstream calls
+    expect(fetchCalls).toBe(2);
+    expect(RadarResponseSchema.safeParse(radar).success).toBe(true);
+
+    const strongItem = radar.items.find((i) => i.symbol === 'STRONG');
+    const thinItem = radar.items.find((i) => i.symbol === 'THIN');
+    expect(strongItem?.preScore).toBeDefined();
+    expect(strongItem?.preScore?.label).toBe('Strong Flow');
+    expect(strongItem?.preScore?.momentumScore).toBeGreaterThanOrEqual(70);
+    expect(strongItem?.preScore?.flowScore).toBeGreaterThanOrEqual(75);
+    expect(strongItem?.preScore?.liquidityScore).toBeGreaterThanOrEqual(80);
+    expect(strongItem?.preScore?.compositeScore).toBeGreaterThanOrEqual(72);
+
+    expect(thinItem?.preScore).toBeDefined();
+    expect(thinItem?.preScore?.label).toBe('Caution');
+    expect(thinItem?.preScore?.compositeScore).toBeLessThanOrEqual(39);
+
+    for (const item of radar.items) {
+      const ps = item.preScore!;
+      for (const score of [ps.momentumScore, ps.flowScore, ps.liquidityScore, ps.compositeScore]) {
+        expect(score).toBeGreaterThanOrEqual(0);
+        expect(score).toBeLessThanOrEqual(100);
+      }
+    }
+
+    // Direct unit check when tx counts are missing in payload
+    const fallbackFlow = computeRadarPreScore({
+      priceChange24hPct: 12,
+      volume24hUsd: 120_000,
+      liquidityUsd: 200_000,
+      poolAgeHours: 200,
+      h1Buys: null,
+      h1Sells: null,
+      h24Buys: null,
+      h24Sells: null,
+    });
+    expect(fallbackFlow.flowScore).toBeGreaterThanOrEqual(35);
+    expect(fallbackFlow.flowScore).toBeLessThanOrEqual(65);
+    expect(['Building', 'Neutral']).toContain(fallbackFlow.label);
   });
 });

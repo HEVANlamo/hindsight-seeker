@@ -16,6 +16,7 @@ import { fetchBatchSpotPrices } from './alerts';
 import { cacheGet, cacheSet } from './cache';
 import { getTokenAudit, getWalletShield, type CoingeckoServiceOptions } from './coingecko';
 import { computeExitReality1k, computeTokenSpreadVsCoingecko } from './jupiter';
+import { extractVerdictFromForecast, type OpportunityVerdict } from './opportunities';
 import { getSolBalance, getWalletSplHoldingsRpc } from './rpc';
 import {
   looksLikeSkrDomain,
@@ -229,6 +230,22 @@ function mapActionToLabel(action: EnsembleAction | null | undefined): string {
   }
 }
 
+function mapVerdictToTriageLabel(verdict: OpportunityVerdict): string {
+  switch (verdict) {
+    case 'STRONG_BUY':
+      return 'Strong Buy';
+    case 'BUY':
+      return 'Buy';
+    case 'SELL':
+      return 'Sell';
+    case 'AVOID':
+      return 'Avoid';
+    case 'WAIT':
+    default:
+      return 'Wait';
+  }
+}
+
 function selectExitSlippagePct(audit: TokenAuditResponse, valueUsd: number | null): number | null {
   const er = audit.exitReality;
   if (!er?.available) return null;
@@ -271,6 +288,7 @@ function classifyHolding(
   const dropProb24hPct = forecast?.dropProb24hPct ?? null;
   const upsideProb24hPct = forecast?.upsideProb24hPct ?? null;
   const action = forecast?.action ?? null;
+  const verdict = extractVerdictFromForecast(forecast);
   const safetyCapApplied = forecast?.safetyCapApplied ?? false;
   const criticalRug = audit.rugCheck?.criticalRiskFlag ?? false;
 
@@ -292,6 +310,7 @@ function classifyHolding(
   const capVerdict = safetyCapVerdict({ safetyCapApplied, critical: capCritical });
 
   if (
+    verdict === 'AVOID' ||
     action === 'STOP_LOSS_RISK' ||
     capVerdict === 'Sell now' ||
     criticalRug ||
@@ -301,13 +320,19 @@ function classifyHolding(
     urgency = 'EXIT_NOW';
     suggestedSellPct = 100;
   } else if (
+    verdict === 'SELL' ||
     capVerdict === 'Sell some' ||
     action === 'TAKE_PROFIT' ||
     action === 'SCALE_OUT' ||
     (dropProb24hPct !== null && dropProb24hPct >= 58)
   ) {
     urgency = 'TRIM_PROFIT';
-    suggestedSellPct = capVerdict === 'Sell some' ? 75 : action === 'TAKE_PROFIT' ? 50 : 25;
+    suggestedSellPct =
+      capVerdict === 'Sell some'
+        ? 75
+        : action === 'TAKE_PROFIT' || verdict === 'SELL'
+          ? 50
+          : 25;
   } else if (
     (dropProb24hPct !== null && dropProb24hPct >= 45) ||
     (dropProb4hPct !== null && dropProb4hPct >= 40) ||
@@ -365,7 +390,7 @@ function classifyHolding(
     urgencyScore,
     suggestedSellPct,
     action,
-    actionLabel: mapActionToLabel(action),
+    actionLabel: verdict ? mapVerdictToTriageLabel(verdict) : mapActionToLabel(action),
     dropProb4hPct,
     dropProb24hPct,
     upsideProb24hPct,

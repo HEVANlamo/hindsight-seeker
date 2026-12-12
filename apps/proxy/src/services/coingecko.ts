@@ -991,6 +991,10 @@ async function fetchTokenHourlyOhlcv(
   return bestCandles;
 }
 
+export function getTokenAuditCacheKey(mode: CoingeckoMode, mint: string): string {
+  return `token_audit:v7:${mode}:${mint}`;
+}
+
 export async function getTokenAudit(
   mint: string,
   env: Env,
@@ -1008,7 +1012,7 @@ export async function getTokenAudit(
   const randomFn = opts.randomFn ?? defaultRandom;
   const httpOpts = { fetchFn, sleepFn, randomFn, timeoutMs: opts.timeoutMs };
 
-  const cacheKey = `token_audit:v7:${mode}:${mint}`;
+  const cacheKey = getTokenAuditCacheKey(mode, mint);
   const cachedAudit = await cacheGet<TokenAuditResponse>(cacheKey, env.TAPCHECK_KV, nowMs);
   if (cachedAudit) {
     return { ...cachedAudit, cached: true };
@@ -1823,6 +1827,170 @@ export async function getWalletShield(
   return shield;
 }
 
+export type RadarPreScoreLabel = 'Strong Flow' | 'Building' | 'Neutral' | 'Caution';
+
+export interface RadarPreScore {
+  momentumScore: number;
+  flowScore: number;
+  liquidityScore: number;
+  compositeScore: number;
+  label: RadarPreScoreLabel;
+}
+
+export type ScoredRadarTokenItem = RadarTokenItem & { preScore?: RadarPreScore };
+export type ScoredRadarResponse = Omit<RadarResponse, 'items'> & { items: ScoredRadarTokenItem[] };
+
+function clampScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function computeTxRatioScore(buys: number | null, sells: number | null): number | null {
+  if (buys === null || sells === null) return null;
+  const safeBuys = Math.max(0, buys);
+  const safeSells = Math.max(0, sells);
+  const total = safeBuys + safeSells;
+  if (total <= 0) return null;
+  const rawScore = (safeBuys / total) * 100;
+  const weight = Math.min(1, total / 10);
+  return 50 + (rawScore - 50) * weight;
+}
+
+/**
+ * Computes zero-extra-call momentum, flow, and liquidity pre-scores strictly from
+ * fields already returned in the CoinGecko/GeckoTerminal radar pool payload.
+ */
+export function computeRadarPreScore(input: {
+  priceChange24hPct: number | null;
+  volume24hUsd: number | null;
+  liquidityUsd: number | null;
+  poolAgeHours: number | null;
+  h1Buys: number | null;
+  h1Sells: number | null;
+  h24Buys: number | null;
+  h24Sells: number | null;
+}): RadarPreScore {
+  const change =
+    typeof input.priceChange24hPct === 'number' && Number.isFinite(input.priceChange24hPct)
+      ? input.priceChange24hPct
+      : null;
+  const vol =
+    typeof input.volume24hUsd === 'number' && Number.isFinite(input.volume24hUsd)
+      ? Math.max(0, input.volume24hUsd)
+      : null;
+  const liq =
+    typeof input.liquidityUsd === 'number' && Number.isFinite(input.liquidityUsd)
+      ? Math.max(0, input.liquidityUsd)
+      : null;
+  const age =
+    typeof input.poolAgeHours === 'number' && Number.isFinite(input.poolAgeHours)
+      ? Math.max(0, input.poolAgeHours)
+      : null;
+
+  // 1. Momentum score (0..100)
+  let momentumRaw = 50;
+  if (change !== null) {
+    if (change >= 0) {
+      momentumRaw += Math.min(35, change * 0.7);
+      if (change > 80) {
+        momentumRaw -= Math.min(18, (change - 80) * 0.25);
+      }
+    } else {
+      momentumRaw -= Math.min(45, Math.abs(change) * 0.75);
+    }
+  }
+  if (vol !== null && liq !== null && liq > 0) {
+    const turnover = vol / liq;
+    if (turnover >= 0.5 && turnover <= 8) {
+      momentumRaw += 10;
+    } else if (turnover >= 0.2) {
+      momentumRaw += 5;
+    } else if (turnover < 0.05) {
+      momentumRaw -= 8;
+    }
+  }
+  const momentumScore = clampScore(momentumRaw);
+
+  // 2. Flow score (0..100)
+  const h1Score = computeTxRatioScore(input.h1Buys, input.h1Sells);
+  const h24Score = computeTxRatioScore(input.h24Buys, input.h24Sells);
+  let flowRaw: number;
+  if (h1Score !== null && h24Score !== null) {
+    flowRaw = h1Score * 0.6 + h24Score * 0.4;
+  } else if (h1Score !== null) {
+    flowRaw = h1Score;
+  } else if (h24Score !== null) {
+    flowRaw = h24Score;
+  } else {
+    flowRaw = 50;
+    if (change !== null) {
+      flowRaw += Math.max(-10, Math.min(10, change * 0.25));
+    }
+    if (vol !== null && liq !== null && liq > 0 && vol / liq >= 0.3) {
+      flowRaw += 5;
+    }
+    flowRaw = Math.max(35, Math.min(65, flowRaw));
+  }
+  const flowScore = clampScore(flowRaw);
+
+  // 3. Liquidity score (0..100)
+  let liquidityRaw = 30;
+  if (liq !== null) {
+    if (liq < 10_000) {
+      liquidityRaw = 10;
+    } else if (liq < 50_000) {
+      liquidityRaw = 25 + ((liq - 10_000) / 40_000) * 20;
+    } else if (liq < 100_000) {
+      liquidityRaw = 45 + ((liq - 50_000) / 50_000) * 15;
+    } else if (liq < 500_000) {
+      liquidityRaw = 60 + ((liq - 100_000) / 400_000) * 20;
+    } else {
+      liquidityRaw = Math.min(95, 80 + Math.log10(liq / 500_000) * 10);
+    }
+  }
+  if (age !== null) {
+    if (age < 2) {
+      liquidityRaw -= 20;
+    } else if (age < 24) {
+      liquidityRaw -= 10;
+    } else if (age >= 168) {
+      liquidityRaw += 5;
+    }
+  }
+  const liquidityScore = clampScore(liquidityRaw);
+
+  // 4. Composite & label
+  let compositeScore = clampScore(
+    momentumScore * 0.35 + flowScore * 0.35 + liquidityScore * 0.30,
+  );
+  const isCriticalPoolRisk =
+    (liq !== null && liq < 10_000) ||
+    (age !== null && age < 2 && (liq === null || liq < 25_000)) ||
+    (change !== null && change <= -50);
+  if (isCriticalPoolRisk) {
+    compositeScore = Math.min(compositeScore, 39);
+  }
+
+  let label: RadarPreScoreLabel;
+  if (compositeScore >= 72 && liquidityScore >= 50 && flowScore >= 55) {
+    label = 'Strong Flow';
+  } else if (compositeScore >= 56 && liquidityScore >= 40) {
+    label = 'Building';
+  } else if (compositeScore >= 40) {
+    label = 'Neutral';
+  } else {
+    label = 'Caution';
+  }
+
+  return {
+    momentumScore,
+    flowScore,
+    liquidityScore,
+    compositeScore,
+    label,
+  };
+}
+
 const RADAR_CACHE_KEY = 'radar:solana:v1';
 const RADAR_BUCKET_LIMIT = 5;
 const RADAR_TOTAL_LIMIT = 10;
@@ -1846,7 +2014,7 @@ function normalizeRadarBucket(
   nowMs: number,
   seenMints: Set<string>,
   maxItems: number = RADAR_BUCKET_LIMIT,
-): RadarTokenItem[] {
+): ScoredRadarTokenItem[] {
   if (!rawPayload || !Array.isArray(rawPayload.data)) {
     return [];
   }
@@ -1860,7 +2028,7 @@ function normalizeRadarBucket(
     }
   }
 
-  const items: RadarTokenItem[] = [];
+  const items: ScoredRadarTokenItem[] = [];
 
   for (const pool of rawPayload.data) {
     if (items.length >= maxItems) break;
@@ -1927,6 +2095,22 @@ function normalizeRadarBucket(
       priceChange24hPct,
     });
 
+    const h1Buys = toFiniteNumber(attrs.transactions?.h1?.buys);
+    const h1Sells = toFiniteNumber(attrs.transactions?.h1?.sells);
+    const h24Buys = toFiniteNumber(attrs.transactions?.h24?.buys);
+    const h24Sells = toFiniteNumber(attrs.transactions?.h24?.sells);
+
+    const preScore = computeRadarPreScore({
+      priceChange24hPct,
+      volume24hUsd,
+      liquidityUsd,
+      poolAgeHours,
+      h1Buys,
+      h1Sells,
+      h24Buys,
+      h24Sells,
+    });
+
     items.push({
       mint: baseMint,
       symbol,
@@ -1939,6 +2123,7 @@ function normalizeRadarBucket(
       bucket,
       quickStatus,
       quickReason,
+      preScore,
     });
   }
 
@@ -1948,9 +2133,9 @@ function normalizeRadarBucket(
 export async function getSolanaLongTailRadar(
   env: Env,
   opts: CoingeckoServiceOptions = {},
-): Promise<RadarResponse> {
+): Promise<ScoredRadarResponse> {
   const nowMs = opts.nowFn?.() ?? Date.now();
-  const cached = await cacheGet<RadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
+  const cached = await cacheGet<ScoredRadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
   if (cached) {
     return cached;
   }
@@ -1967,8 +2152,8 @@ export async function getSolanaLongTailRadar(
   const gtNewUrl = `${GECKOTERMINAL_BASE}/networks/solana/new_pools?include=base_token`;
 
   const seenMints = new Set<string>();
-  let trendingItems: RadarTokenItem[] = [];
-  let newItems: RadarTokenItem[] = [];
+  let trendingItems: ScoredRadarTokenItem[] = [];
+  let newItems: ScoredRadarTokenItem[] = [];
   let proContributed = false;
   let gtContributed = false;
 
@@ -2059,7 +2244,7 @@ export async function getSolanaLongTailRadar(
 
   const items = [...trendingItems, ...newItems].slice(0, RADAR_TOTAL_LIMIT);
   if (items.length === 0) {
-    const stale = await cacheGetStale<RadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
+    const stale = await cacheGetStale<ScoredRadarResponse>(RADAR_CACHE_KEY, env.TAPCHECK_KV, nowMs);
     if (stale) {
       return stale;
     }
@@ -2076,7 +2261,7 @@ export async function getSolanaLongTailRadar(
       ? 'geckoterminal'
       : 'fallback';
 
-  const result: RadarResponse = {
+  const result: ScoredRadarResponse = {
     updatedAt: new Date(nowMs).toISOString(),
     source,
     items,

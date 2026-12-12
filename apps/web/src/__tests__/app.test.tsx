@@ -282,21 +282,15 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     });
 
     expect(
-      screen.getByRole('heading', { name: 'Should you sell now or wait?' }),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent(
-      'Good time to take some profit',
-    );
+      screen.queryByRole('heading', { name: 'Should you sell now or wait?' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('ensemble-action-pill')).toHaveTextContent('Sell');
     expect(screen.queryByTestId('exit-verdict-badge')).not.toBeInTheDocument();
 
     expect(screen.getByTestId('why-this-call')).toHaveTextContent('Why this call?');
-    expect(screen.getByTestId('why-line-setups')).toHaveTextContent(
-      /In 50 similar past Solana setups, 33 dropped 5%\+ and 14 rose 5%\+ within 24h/i,
-    );
-    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(/Profit zone ~\$127\.87/i);
-    expect(screen.getByTestId('why-line-activity')).toHaveTextContent(
-      'Last hour: more buyers than sellers',
-    );
+    expect(screen.getByTestId('why-thesis')).toBeInTheDocument();
+    expect(screen.getByTestId('price-plan-row')).toHaveTextContent('Price Target');
+    expect(screen.getByTestId('three-pillar-breakdown')).toBeInTheDocument();
 
     // Chart zones
     expect(screen.getByTestId('tp-zone-rect')).toBeInTheDocument();
@@ -308,22 +302,35 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     fireEvent.click(screen.getByTestId('cash-out-cta'));
     expect(screen.getByTestId('web-sell-modal')).toBeInTheDocument();
     expect(screen.getByTestId('sell-modal-jupiter-link')).toHaveTextContent(
-      'Open directly in Jupiter ↗',
+      'Open in Jupiter ↗',
     );
 
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
   });
 
   it('shows a clean retry state without fabricating prices when the live proxy fails', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response('Upstream error', { status: 503 }))
-      .mockResolvedValueOnce(
+    let auditAttempts = 0;
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/opportunities')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      auditAttempts += 1;
+      if (auditAttempts === 1) {
+        return Promise.resolve(new Response('Upstream error', { status: 503 }));
+      }
+      return Promise.resolve(
         new Response(JSON.stringify(buildMockAudit()), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
       );
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     render(<LiveSellCheckHero />);
@@ -598,12 +605,9 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
 
-    expect(screen.getByTestId('why-line-setups')).toHaveTextContent(
-      'Need at least 48h of price history to match similar past Solana setups.',
-    );
-    expect(screen.getByTestId('why-line-activity')).toHaveTextContent(
-      'Last hour: live trading activity unavailable',
-    );
+    expect(screen.getByTestId('why-this-call')).toBeInTheDocument();
+    expect(screen.getByTestId('why-thesis')).toBeInTheDocument();
+    expect(screen.getByTestId('three-pillar-breakdown')).toBeInTheDocument();
     expect(document.body.textContent ?? '').not.toMatch(/rate-limited/i);
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
   });
@@ -1125,10 +1129,10 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     fireEvent.click(screen.getByTestId('judges-proof-modal-close'));
     expect(screen.queryByTestId('judges-proof-modal')).not.toBeInTheDocument();
 
-    // Inline Live Proof link opens History modal -> selecting JUP closes modal and loads JUP into Hero
+    // Inline Verified Track Record link opens History modal -> selecting JUP closes modal and loads JUP into Hero
     await waitFor(() => {
       expect(screen.getByTestId('hero-live-proof-link')).toHaveTextContent(
-        'Live Proof: 1 checked 24h calls · View history →',
+        'Verified Track Record: 1 checked 24h calls →',
       );
     });
     fireEvent.click(screen.getByTestId('hero-live-proof-link'));
@@ -1180,9 +1184,9 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
       expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.5000');
     });
 
-    // CoinGecko attribution links across Hero and Footer
+    // Single CoinGecko attribution link in Footer (no duplicate in Hero)
     const cgLinks = screen.getAllByRole('link', { name: 'Data powered by CoinGecko' });
-    expect(cgLinks).toHaveLength(2);
+    expect(cgLinks).toHaveLength(1);
     for (const link of cgLinks) {
       expect(link).toHaveAttribute('href', COINGECKO_API_URL);
     }

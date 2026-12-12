@@ -266,7 +266,7 @@ export function MainPagerContainer() {
             ref={scrollViewRef}
             testID="main-pager-scroll"
             horizontal
-            scrollEnabled={false}
+            scrollEnabled={true}
             pagingEnabled
             bounces={false}
             decelerationRate="fast"

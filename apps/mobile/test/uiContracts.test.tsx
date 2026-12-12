@@ -80,9 +80,7 @@ const mocks = vi.hoisted(() => ({
   getAndRegisterExpoPushToken: vi.fn(async () => 'ExponentPushToken[mock]'),
   shareRiskCardPng: vi.fn(async () => ({
     method: 'expo-sharing' as const,
-    source: 'view-shot' as const,
     uri: 'file:///tmp/risk-card.png',
-    summary: 'TapCheck Risk X-Ray summary',
   })),
   ensureNotificationPermissions: vi.fn(async () => true),
   triggerLocalAlertNotification: vi.fn(async () => 'notif-1'),
@@ -177,9 +175,13 @@ vi.mock('@/src/services/qrDecoder', () => ({
   pickAndDecodeQrFromGallery: mocks.pickAndDecodeQrFromGallery,
 }))
 
-vi.mock('@/src/services/riskCardShare', () => ({
-  shareRiskCardPng: mocks.shareRiskCardPng,
-}))
+vi.mock('@/src/components/TradingShareCardModal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/src/components/TradingShareCardModal')>()
+  return {
+    ...actual,
+    captureAndShareViewPng: mocks.shareRiskCardPng,
+  }
+})
 
 vi.mock('@/src/services/shareIntent', () => ({
   useTapCheckShareIntent: mocks.useTapCheckShareIntent,
@@ -578,7 +580,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(await screen.findByTestId('share-card-notice')).toBeTruthy()
       expect(mocks.shareRiskCardPng).toHaveBeenCalledWith(
         expect.objectContaining({
-          audit: expect.objectContaining({ mint: SAMPLE_MINTS.LONG_TAIL_SAMPLE }),
+          dialogTitle: expect.stringContaining('MNGO'),
         }),
       )
     })
@@ -2048,8 +2050,16 @@ describe('Gate 4 UI & Contract Tests', () => {
     })
   })
 
-  describe('BrandIntroOverlay & FloatingTabBar', () => {
-    it('renders BrandIntroOverlay on #F5F7FB with "20/20 Solana Hindsight." and unmounts non-blockingly after durationMs', async () => {
+  describe('RootLayout & FloatingTabBar', () => {
+    it('removes the 550ms BrandIntroOverlay cold-launch stall from app/_layout.tsx', () => {
+      const rootLayoutSrc = fs.readFileSync(
+        path.resolve(__dirname, '../app/_layout.tsx'),
+        'utf8',
+      )
+      expect(rootLayoutSrc).not.toContain('BrandIntroOverlay')
+    })
+
+    it('renders BrandIntroOverlay component cleanly when mounted directly', async () => {
       vi.useFakeTimers()
       const onFinish = vi.fn()
       try {
