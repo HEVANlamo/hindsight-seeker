@@ -637,4 +637,58 @@ describe('jupiter pre-trade guard & swap service', () => {
       ).rejects.toMatchObject({ status: 400, code: 'INVALID_AMOUNT' });
     }
   });
+
+  it('separates confirmed no-route responses (NO_JUPITER_EXIT_ROUTE) from transient upstream failures (JUPITER_UNAVAILABLE)', async () => {
+    const noRouteCases: Array<{ status: number; body: Record<string, unknown> }> = [
+      { status: 400, body: { errorCode: 'COULD_NOT_FIND_ANY_ROUTE', error: 'Could not find any route' } },
+      { status: 400, body: { errorCode: 'NO_ROUTES_FOUND' } },
+      { status: 400, body: { errorCode: 'TOKEN_NOT_TRADABLE' } },
+      { status: 400, body: {} },
+    ];
+
+    for (const testCase of noRouteCases) {
+      const fetchFn: typeof fetch = async () => jsonResponse(testCase.body, testCase.status);
+      const res = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, fetchFn);
+      expect(res.available).toBe(false);
+      expect(res.unavailableReason).toBe('NO_JUPITER_EXIT_ROUTE');
+    }
+
+    const abortFetch: typeof fetch = async () => {
+      throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+    };
+    const abortRes = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, abortFetch);
+    expect(abortRes.available).toBe(false);
+    expect(abortRes.unavailableReason).toBe('JUPITER_UNAVAILABLE');
+
+    const networkFetch: typeof fetch = async () => {
+      throw new Error('fetch failed');
+    };
+    const networkRes = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, networkFetch);
+    expect(networkRes.available).toBe(false);
+    expect(networkRes.unavailableReason).toBe('JUPITER_UNAVAILABLE');
+
+    for (const status of [429, 503, 500]) {
+      const transientFetch: typeof fetch = async () =>
+        jsonResponse({ error: 'upstream busy' }, status);
+      const transientRes = await computeExitRealityMultiSize(SAMPLE_MINTS.JUP, 0.2, 6, env, transientFetch);
+      expect(transientRes.available).toBe(false);
+      expect(transientRes.unavailableReason).toBe('JUPITER_UNAVAILABLE');
+    }
+
+    const invalidPayloadFetch: typeof fetch = async () =>
+      jsonResponse({
+        inputMint: SAMPLE_MINTS.JUP,
+        inAmount: '0',
+        outAmount: 'invalid',
+      });
+    const invalidRes = await computeExitRealityMultiSize(
+      SAMPLE_MINTS.JUP,
+      0.2,
+      6,
+      env,
+      invalidPayloadFetch,
+    );
+    expect(invalidRes.available).toBe(false);
+    expect(invalidRes.unavailableReason).toBe('INVALID_JUPITER_QUOTE');
+  });
 });

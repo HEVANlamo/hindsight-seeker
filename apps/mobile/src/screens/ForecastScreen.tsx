@@ -398,6 +398,7 @@ export function ForecastScreen({
       if (isValidSolanaAddress(mint)) {
         setSelectedMint(mint)
         setManualTarget(null)
+        setTechnicalExpanded(false)
         setPinNotice(null)
       }
     },
@@ -423,13 +424,14 @@ export function ForecastScreen({
   const [auditRefreshing, setAuditRefreshing] = useState<boolean>(false)
   const [auditError, setAuditError] = useState<ApiError | Error | null>(null)
   const [cachedOfflineNote, setCachedOfflineNote] = useState<boolean>(false)
+  const [auditObservedAtMs, setAuditObservedAtMs] = useState<number>(() => Date.now())
 
   const [manualTarget, setManualTarget] = useState<{ mint: string; priceUsd: number } | null>(null)
   const [selectedPositionUsd, setSelectedPositionUsd] = useState<100 | 500 | 1000>(1000)
   const [positionPreset, setPositionPreset] = useState<PositionPresetId>('even')
   const [customEntryText, setCustomEntryText] = useState<string>('')
   const [detailsExpanded, setDetailsExpanded] = useState<boolean>(false)
-  const [judgeExpanded, setJudgeExpanded] = useState<boolean>(false)
+  const [technicalExpanded, setTechnicalExpanded] = useState<boolean>(false)
 
   const [walletSheetOpen, setWalletSheetOpen] = useState<boolean>(false)
   const [anyCoinSheetOpen, setAnyCoinSheetOpen] = useState<boolean>(false)
@@ -458,6 +460,7 @@ export function ForecastScreen({
     if (externalSelectedMint && isValidSolanaAddress(externalSelectedMint)) {
       setSelectedMint(externalSelectedMint)
       setManualTarget(null)
+      setTechnicalExpanded(false)
       setPinNotice(null)
     }
   }
@@ -483,6 +486,7 @@ export function ForecastScreen({
     setSelectedMint(mint)
     setManualTarget(null)
     setDetailsExpanded(false)
+    setTechnicalExpanded(false)
     setPinNotice(null)
     if (!DEFAULT_QUICK_MINTS.has(mint)) {
       const symbol = meta?.symbol?.trim() || shortenAddress(mint, 4)
@@ -533,6 +537,7 @@ export function ForecastScreen({
       if (cached?.audit) {
         hasCached = true
         setAudit(cached.audit)
+        setAuditObservedAtMs(Date.now())
         setAuditLoading(false)
         setAuditRefreshing(true)
       } else {
@@ -547,6 +552,7 @@ export function ForecastScreen({
           return
         }
         setAudit(fresh)
+        setAuditObservedAtMs(Date.now())
         setAuditError(null)
         setCachedOfflineNote(false)
         void saveCachedTokenAudit(fresh)
@@ -903,15 +909,20 @@ export function ForecastScreen({
     return Math.max(0, selectedPositionUsd - estimatedCashOutUsd)
   }, [estimatedCashOutUsd, selectedPositionUsd])
 
+  const cachedFetchedMs = activeAudit?.cached ? Date.parse(activeAudit.fetchedAt) : Number.NaN
+  const cachedAgeOld =
+    Number.isFinite(cachedFetchedMs) && auditObservedAtMs - cachedFetchedMs > 5 * 60_000
   const isOldData =
     cachedOfflineNote ||
     Boolean(activeAudit?.warnings?.some((w) => /stale|fallback/i.test(w))) ||
-    activeAudit?.dataSource === 'geckoterminal_public'
+    activeAudit?.dataSource === 'geckoterminal_public' ||
+    cachedAgeOld
   const isUnroutable = Boolean(
     activeAudit &&
       (!activeAudit.pooled ||
         activeAudit.exitReality?.unavailableReason === 'no_route' ||
         activeAudit.exitReality?.unavailableReason === 'NO_ROUTE' ||
+        activeAudit.exitReality?.unavailableReason === 'NO_JUPITER_EXIT_ROUTE' ||
         activeAudit.exitReality?.unavailableReason === 'UNPOOLED_MINT'),
   )
   const isQuoteMissing = Boolean(
@@ -1281,7 +1292,7 @@ export function ForecastScreen({
                             ]}
                           >
                             {!isOldData && tp1Usd !== null
-                              ? formatUsd(tp1Usd)
+                              ? `Target ${formatUsd(tp1Usd)}`
                               : '--'}
                           </Text>
                         </SpringPressable>
@@ -1305,7 +1316,7 @@ export function ForecastScreen({
                             ]}
                           >
                             {!isOldData && slUsd !== null
-                              ? formatUsd(slUsd)
+                              ? `Floor ${formatUsd(slUsd)}`
                               : '--'}
                           </Text>
                         </SpringPressable>
@@ -1562,7 +1573,7 @@ export function ForecastScreen({
                                   },
                                 ]}
                               >
-                                {exitLadderPlan.roundTripWarning}
+                                {floorProbabilitiesInText(exitLadderPlan.roundTripWarning)}
                               </Text>
                             </View>
                           ) : null}
@@ -1873,80 +1884,81 @@ export function ForecastScreen({
                       </View>
 
                     </View>
-                  </View>
-                ) : null}
-              </GlassCard>
 
-              {/* Collapsed judge drawer: exact model values + share tooling */}
-              <GlassCard testID="forecast-judge-drawer" style={styles.marketDataCard}>
-                <SpringPressable
-                  testID="forecast-judge-toggle"
-                  haptic={false}
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: judgeExpanded }}
-                  onPress={() => setJudgeExpanded((prev) => !prev)}
-                  style={styles.detailsSummaryBar}
-                >
-                  <Text style={styles.detailsToggleLabel}>Judge drawer</Text>
-                  <Ionicons
-                    name={judgeExpanded ? 'chevron-up' : 'chevron-down'}
-                    size={15}
-                    color={SUNLIT_COLORS.textSecondary}
-                  />
-                </SpringPressable>
+                    <View style={styles.sectionDivider} />
 
-                {judgeExpanded ? (
-                  <View testID="forecast-judge-body" style={styles.detailsBody}>
-                    {forecast ? (
-                      <>
-                        <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
-                          <Text style={styles.horizonInlineItem}>
-                            {`4h 5%+ Dip: ${formatExactProbability(forecast.dropProb4hPct)}`}
-                          </Text>
-                          <Text style={styles.horizonInlineItem}>
-                            {`12h 5%+ Dip: ${formatExactProbability(forecast.dropProb12hPct)}`}
-                          </Text>
-                          <Text style={styles.horizonInlineItem}>
-                            {`24h 5%+ Dip: ${formatExactProbability(forecast.dropProb24hPct)}`}
-                          </Text>
-                        </View>
+                    <View testID="forecast-technical-section" style={styles.marketSection}>
+                      <SpringPressable
+                        testID="forecast-technical-toggle"
+                        haptic={false}
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: technicalExpanded }}
+                        onPress={() => setTechnicalExpanded((prev) => !prev)}
+                        style={styles.detailsSummaryBar}
+                      >
+                        <Text style={styles.detailsToggleLabel}>Technical details</Text>
+                        <Ionicons
+                          name={technicalExpanded ? 'chevron-up' : 'chevron-down'}
+                          size={15}
+                          color={SUNLIT_COLORS.textSecondary}
+                        />
+                      </SpringPressable>
 
-                        <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
-                          <Text style={styles.horizonInlineItem}>
-                            {`24h 5%+ Rise: ${formatExactProbability(forecast.upsideProb24hPct)}`}
-                          </Text>
-                          {tp2Usd !== null ? (
-                            <Text style={styles.horizonInlineItem}>
-                              {`Target 2: ${formatUsd(tp2Usd)}`}
-                            </Text>
+                      {technicalExpanded ? (
+                        <View testID="forecast-technical-body" style={styles.expandedBlock}>
+                          {forecast ? (
+                            <>
+                              <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
+                                <Text style={styles.horizonInlineItem}>
+                                  {`4h 3%+ Dip: ${formatExactProbability(forecast.dropProb4hPct)}`}
+                                </Text>
+                                <Text style={styles.horizonInlineItem}>
+                                  {`12h 4%+ Dip: ${formatExactProbability(forecast.dropProb12hPct)}`}
+                                </Text>
+                                <Text style={styles.horizonInlineItem}>
+                                  {`24h 5%+ Dip: ${formatExactProbability(forecast.dropProb24hPct)}`}
+                                </Text>
+                              </View>
+
+                              <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
+                                <Text style={styles.horizonInlineItem}>
+                                  {`24h 5%+ Rise: ${formatExactProbability(forecast.upsideProb24hPct)}`}
+                                </Text>
+                                {tp2Usd !== null ? (
+                                  <Text style={styles.horizonInlineItem}>
+                                    {`Target 2: ${formatUsd(tp2Usd)}`}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </>
                           ) : null}
+
+                          {forecast?.modelBreakdown ? (
+                            <View style={styles.modelBreakdownRow}>
+                              <Text style={styles.modelItem}>
+                                {`1D-CNN: ${formatExactProbability(forecast.modelBreakdown.cnnDrop24hPct)}`}
+                              </Text>
+                              <Text style={styles.modelItem}>
+                                {`LightGBM: ${formatExactProbability(forecast.modelBreakdown.lgbmDrop24hPct)}`}
+                              </Text>
+                              <Text style={styles.modelItem}>
+                                {`Analogs: ${formatExactProbability(forecast.modelBreakdown.analogDrop24hPct)}`}
+                              </Text>
+                            </View>
+                          ) : null}
+
+                          <SpringPressable
+                            testID="forecast-copy-blink-btn"
+                            accessibilityRole="button"
+                            onPress={handleCopySolanaBlink}
+                            style={styles.copyBlinkBtn}
+                          >
+                            <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
+                            <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
+                          </SpringPressable>
                         </View>
-                      </>
-                    ) : null}
-
-                    {forecast?.modelBreakdown ? (
-                      <View style={styles.modelBreakdownRow}>
-                        <Text style={styles.modelItem}>
-                          {`1D-CNN: ${formatExactProbability(forecast.modelBreakdown.cnnDrop24hPct)}`}
-                        </Text>
-                        <Text style={styles.modelItem}>
-                          {`LightGBM: ${formatExactProbability(forecast.modelBreakdown.lgbmDrop24hPct)}`}
-                        </Text>
-                        <Text style={styles.modelItem}>
-                          {`Analogs: ${formatExactProbability(forecast.modelBreakdown.analogDrop24hPct)}`}
-                        </Text>
-                      </View>
-                    ) : null}
-
-                    <SpringPressable
-                      testID="forecast-copy-blink-btn"
-                      accessibilityRole="button"
-                      onPress={handleCopySolanaBlink}
-                      style={styles.copyBlinkBtn}
-                    >
-                      <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
-                      <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
-                    </SpringPressable>
+                      ) : null}
+                    </View>
                   </View>
                 ) : null}
               </GlassCard>

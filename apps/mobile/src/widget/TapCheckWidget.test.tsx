@@ -608,7 +608,7 @@ describe('TapCheckWidget', () => {
     const snap = snapshotFromTokenAudit(v5Audit)
     expect(snap).toMatchObject({
       neuralAction: 'TAKE_PROFIT',
-      actionLabel: 'Take Profit',
+      actionLabel: 'Sell some',
       dropProb24hPct: 68,
       agreementCount: 3,
       tp1Usd: 1.62,
@@ -624,7 +624,8 @@ describe('TapCheckWidget', () => {
     expect(texts).toContain('$JUP')
     expect(texts).toContain('$1.50')
     expect(texts).toContain('24h +6.20%')
-    expect(texts).toContain('Take profit')
+    expect(texts).toContain('Sell some')
+    expect(texts).not.toContain('Take profit')
     expect(texts).toContain('Target $1.62 · 24h 5%+ Dip 68%')
     // Single header action pill and single summary dip readout (no duplicate chips or 3/3 clutter)
     expect(texts.filter((t) => t.includes('24h 5%+ Dip'))).toHaveLength(1)
@@ -681,13 +682,13 @@ describe('TapCheckWidget', () => {
     expect(cgNode?.props.clickActionData).toEqual({ uri: 'https://www.coingecko.com/en/api' })
   })
 
-  it('renders crisp native verdict labels (Take profit, Sell some, Hold, Sell now, Wait) with fontSize >= 10', () => {
+  it('renders unified 3-verdict set (Sell now, Sell some, Hold) and normalizes legacy labels with fontSize >= 10', () => {
     const cases = [
-      { action: 'TAKE_PROFIT' as const, expected: 'Take profit' },
+      { action: 'TAKE_PROFIT' as const, expected: 'Sell some' },
       { action: 'SCALE_OUT' as const, expected: 'Sell some' },
       { action: 'HOLD' as const, expected: 'Hold' },
       { action: 'STOP_LOSS_RISK' as const, expected: 'Sell now' },
-      { action: 'WAIT_NO_EDGE' as const, expected: 'Wait' },
+      { action: 'WAIT_NO_EDGE' as const, expected: 'Hold' },
     ]
     for (const item of cases) {
       const tree = expandElementTree(
@@ -708,10 +709,43 @@ describe('TapCheckWidget', () => {
         }),
       )
       const textNodes = tree.filter((n) => typeof n.props.text === 'string')
-      expect(textNodes.map((n) => n.props.text)).toContain(item.expected)
+      const texts = textNodes.map((n) => String(n.props.text))
+      expect(texts).toContain(item.expected)
+      expect(texts).not.toContain('Take profit')
+      expect(texts).not.toContain('Wait')
       for (const node of textNodes) {
         expect((node.props.style as { fontSize?: number })?.fontSize).toBeGreaterThanOrEqual(10)
       }
+    }
+
+    const legacyCases = [
+      { actionLabel: 'Take Profit', expected: 'Sell some' },
+      { actionLabel: 'Trim', expected: 'Sell some' },
+      { actionLabel: 'Exit Risk', expected: 'Sell now' },
+      { actionLabel: 'Wait', expected: 'Hold' },
+    ]
+    for (const legacy of legacyCases) {
+      const tree = expandElementTree(
+        React.createElement(TapCheckWidget, {
+          snapshot: {
+            mint: SAMPLE_MINTS.JUP,
+            symbol: 'JUP',
+            name: 'Jupiter',
+            priceUsd: 1.5,
+            priceChange24hPct: 2.1,
+            riskScore: 85,
+            overallStatus: 'SAFE',
+            neuralAction: null,
+            actionLabel: legacy.actionLabel,
+            updatedAt: '2026-12-10T06:00:00.000Z',
+          },
+        }),
+      )
+      const texts = tree
+        .filter((n) => typeof n.props.text === 'string')
+        .map((n) => String(n.props.text))
+      expect(texts).toContain(legacy.expected)
+      expect(texts).not.toContain(legacy.actionLabel)
     }
   })
 })

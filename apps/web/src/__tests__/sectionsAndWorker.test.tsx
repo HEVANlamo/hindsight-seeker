@@ -624,8 +624,10 @@ describe('Honest LiveTrackRecordSection', () => {
     expect(within(list).getAllByRole('article')).toHaveLength(4);
     expect(screen.queryByTestId('track-record-toggle-all')).not.toBeInTheDocument();
 
-    // Duplicate CoinGecko attribution link removed from Track Record section
-    expect(screen.queryByRole('link', { name: 'Data powered by CoinGecko' })).not.toBeInTheDocument();
+    // Below-the-fold CoinGecko attribution link preserved in Track Record section
+    const cgLink = screen.getByRole('link', { name: 'Data powered by CoinGecko' });
+    expect(cgLink).toBeInTheDocument();
+    expect(cgLink).toHaveAttribute('href', 'https://www.coingecko.com/en/api');
 
     // Clicking first entry selects mint
     fireEvent.click(within(within(list).getAllByRole('article')[0]).getByRole('button', { name: 'JUP' }));

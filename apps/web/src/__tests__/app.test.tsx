@@ -164,7 +164,7 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
         slPct: 6.0,
       },
       plainSummary:
-        'Strong zone to lock in profit (68.4% pullback risk in 24h). Consider selling into strength around $127.87.',
+        'Higher chance of a dip — consider selling some.',
       safetyCapApplied: false,
       receiptSha256: 'aed70e8806c1034ffd9e34117be2a9d355702343f9b7b69c0b32385b6cd5ab97',
     },
@@ -290,13 +290,13 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(metricsBar).toHaveTextContent('65%');
     expect(metricsBar).toHaveTextContent('20% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
-    expect(metricsBar).toHaveTextContent('$127.87');
-    expect(metricsBar).toHaveTextContent('$111.30');
+    expect(metricsBar).toHaveTextContent('Target $127.87');
+    expect(metricsBar).toHaveTextContent('Floor $111.30');
     expect(metricsBar).toHaveTextContent('Cash out $1,000');
     expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('$994');
 
     expect(screen.getByTestId('ensemble-plain-summary')).toHaveTextContent(
-      /Strong zone to lock in profit/i,
+      /Higher chance of a dip — consider selling some\./i,
     );
 
     // Single More Details drawer starts collapsed
@@ -335,12 +335,15 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
     expect(screen.getByTestId('market-tile-flow')).toBeInTheDocument();
     expect(screen.getByTestId('market-tile-analogs')).toBeInTheDocument();
     expect(screen.queryByTestId('model-breakdown')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('judge-drawer-toggle')).not.toBeInTheDocument();
 
-    // Expand Judge drawer for exact probabilities and model breakdown
-    const judgeToggle = screen.getByTestId('judge-drawer-toggle');
-    expect(judgeToggle).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(judgeToggle);
-    expect(judgeToggle).toHaveAttribute('aria-expanded', 'true');
+    // Expand Technical details inside More Details for exact probabilities and model breakdown
+    const technicalToggle = screen.getByTestId('technical-details-toggle');
+    expect(technicalToggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(technicalToggle);
+    expect(technicalToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('4h 3%+ Dip: 42.5%');
+    expect(screen.getByTestId('model-breakdown')).toHaveTextContent('12h 4%+ Dip: 58.1%');
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('3/3 agree');
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('68.4%');
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('24.2%');
@@ -751,7 +754,7 @@ describe('LiveSellCheckHero (Calm Solana Trading Instrument)', () => {
       );
     });
     expect(screen.queryByTestId('copy-solana-blink-btn')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('judge-drawer-toggle'));
+    fireEvent.click(screen.getByTestId('technical-details-toggle'));
     const solanaBlinkBtn = screen.getByTestId('copy-solana-blink-btn');
     fireEvent.click(solanaBlinkBtn);
     await waitFor(() => {
@@ -1300,9 +1303,9 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     });
     expect(screen.queryByTestId('hero-amount-holding')).not.toBeInTheDocument();
 
-    // CoinGecko attribution links across Hero and Footer (duplicate Track Record link removed)
+    // CoinGecko attribution links across Hero, Track Record, and Footer
     const cgLinks = screen.getAllByRole('link', { name: 'Data powered by CoinGecko' });
-    expect(cgLinks).toHaveLength(2);
+    expect(cgLinks).toHaveLength(3);
     for (const link of cgLinks) {
       expect(link).toHaveAttribute('href', COINGECKO_API_URL);
     }

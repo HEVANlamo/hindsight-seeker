@@ -295,12 +295,12 @@ describe('Track Record Ledger & Auto-Grading', () => {
     expect(summary.overallWinRatePct).toBe(50);
   });
 
-  it('records user predictions with Solana Memo tx signature and deduplicates repeat submissions', async () => {
+  it('strips unverified memoTxSignature on initial create and deduplicates verified entryId memo attachments', async () => {
     const kv = createMockKv();
     const env: Env = { TAPCHECK_KV: kv };
     const getTokenAuditFn = async (mint: string) => buildMockAuditForRecord(mint);
 
-    const first = await recordUserPrediction(
+    const created = await recordUserPrediction(
       {
         mint: SAMPLE_MINTS.JUP,
         symbol: 'JUP',
@@ -320,32 +320,44 @@ describe('Track Record Ledger & Auto-Grading', () => {
       { getTokenAuditFn },
     );
 
-    expect(first.ok).toBe(true);
-    expect(first.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
-    expect(first.entry.memoCluster).toBe('devnet');
-    expect(first.entry.walletAddress).toBe(WALLET_A);
-    expect(first.trackRecord.totalLocked).toBe(1);
+    expect(created.ok).toBe(true);
+    expect(created.entry.memoTxSignature).toBeNull();
+    expect(created.entry.memoCluster).toBeNull();
+    expect(created.entry.walletAddress).toBe(WALLET_A);
+    expect(created.trackRecord.totalLocked).toBe(1);
 
-    const second = await recordUserPrediction(
+    const firstAttach = await recordUserPrediction(
       {
+        entryId: created.entry.id,
         mint: SAMPLE_MINTS.JUP,
-        symbol: 'JUP',
         walletAddress: WALLET_A,
-        entryPriceUsd: 0.62,
-        action: 'SCALE_OUT',
-        dropProb4hPct: 58,
-        dropProb24hPct: 63,
-        upsideProb24hPct: 29,
-        agreementCount: 2,
-        convictionTier: 'MEDIUM',
         memoTxSignature: MOCK_MEMO_SIG,
+        memoCluster: 'devnet',
       },
       env,
-      { getTokenAuditFn },
+      { verifyMemoTxFn: async () => ({ verified: true }) },
     );
 
-    expect(second.entry.id).toBe(first.entry.id);
-    expect(second.trackRecord.totalLocked).toBe(1);
+    expect(firstAttach.entry.id).toBe(created.entry.id);
+    expect(firstAttach.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(firstAttach.entry.memoCluster).toBe('devnet');
+    expect(firstAttach.trackRecord.totalLocked).toBe(1);
+
+    const secondAttach = await recordUserPrediction(
+      {
+        entryId: created.entry.id,
+        mint: SAMPLE_MINTS.JUP,
+        walletAddress: WALLET_A,
+        memoTxSignature: MOCK_MEMO_SIG,
+        memoCluster: 'devnet',
+      },
+      env,
+      { verifyMemoTxFn: async () => ({ verified: true }) },
+    );
+
+    expect(secondAttach.entry.id).toBe(created.entry.id);
+    expect(secondAttach.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
+    expect(secondAttach.trackRecord.totalLocked).toBe(1);
   });
 
   it('ignores spoofed client prediction fields, recomputes authoritative server audit + canonical receiptSha256, and stores memoCluster', async () => {
@@ -399,7 +411,8 @@ describe('Track Record Ledger & Auto-Grading', () => {
     expect(recorded.entry.convictionTier).toBe('HIGH');
     expect(recorded.entry.tp1Usd).toBe(0.96);
     expect(recorded.entry.slUsd).toBe(0.77);
-    expect(recorded.entry.memoCluster).toBe('mainnet-beta');
+    expect(recorded.entry.memoTxSignature).toBeNull();
+    expect(recorded.entry.memoCluster).toBeNull();
 
     const expectedReceipt = buildPredictionReceiptHash({
       mint: SAMPLE_MINTS.JUP,
@@ -889,8 +902,8 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
         action: string;
         dropProb24hPct: number;
         receiptSha256: string;
-        memoTxSignature: string;
-        memoCluster: string;
+        memoTxSignature: string | null;
+        memoCluster: string | null;
       };
       trackRecord: { totalLocked: number };
     };
@@ -910,8 +923,8 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
         upsideProb24hPct: 24,
       }),
     );
-    expect(recJson.entry.memoTxSignature).toBe(MOCK_MEMO_SIG);
-    expect(recJson.entry.memoCluster).toBe('devnet');
+    expect(recJson.entry.memoTxSignature).toBeNull();
+    expect(recJson.entry.memoCluster).toBeNull();
     expect(recJson.trackRecord.totalLocked).toBe(1);
 
     // 3. GET /api/predictions/track-record returns valid TrackRecordResponse
@@ -922,7 +935,7 @@ describe('Push Token Registration, Cron Expo Push & API Routes', () => {
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data.totalLocked).toBe(1);
-      expect(parsed.data.recentEntries[0].memoTxSignature).toBe(MOCK_MEMO_SIG);
+      expect(parsed.data.recentEntries[0].memoTxSignature).toBeNull();
     }
 
     // 4. runScheduledMaintenance completes cleanly with Promise.allSettled even when upstream fails
@@ -1479,5 +1492,161 @@ describe('Cycle #3 Track Record Hardening (Batched Cron, Canonical Receipts, ent
     expect(summary.winRate4hPct).toBe(100);
     expect(summary.winRate24hPct).toBe(100);
     expect(summary.overallWinRatePct).toBe(100);
+  });
+
+  it('rejects unverified client-supplied memoTxSignature on initial create without entryId and enforces verifyPredictionMemoOnChain + duplicate prevention on attach', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-10T14:00:00.000Z');
+    const spoofedSig = '7yK8A9wZm9L4W6qP5rU3S9xN7oM2yC1dE5gH8jK3lM6nP9rS4tV7wX2zB5cD8eF1g';
+
+    let rpcFound = false;
+    const app = createApp({
+      trackRecordOpts: {
+        autoSeedIfEmpty: false,
+        nowFn: () => t0,
+        sleepFn: async () => undefined,
+        getTokenAuditFn: async (mint) =>
+          buildMockAuditForRecord(mint, {
+            symbol: 'JUP',
+            poolPriceUsd: 0.82,
+            action: 'TAKE_PROFIT',
+            dropProb4hPct: 62,
+            dropProb24hPct: 70,
+            upsideProb24hPct: 24,
+          }),
+        fetchFn: async () => {
+          if (!rpcFound) {
+            return jsonResponse({ jsonrpc: '2.0', id: 1, result: null });
+          }
+          const entries = JSON.parse((await kv.get('predictions:ledger:v1')) ?? '[]') as Array<{
+            receiptSha256: string;
+          }>;
+          const prefix = entries[0].receiptSha256.slice(0, 16);
+          return jsonResponse({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              meta: {
+                err: null,
+                logMessages: [`Program log: Memo (len 64): "Hindsight|sha:${prefix}"`],
+              },
+              transaction: { message: { instructions: [] } },
+            },
+          });
+        },
+      },
+    });
+
+    // 1. Initial create without entryId ignores spoofed memoTxSignature + memoCluster
+    const createRes1 = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mint: SAMPLE_MINTS.JUP,
+          walletAddress: WALLET_A,
+          entryPriceUsd: 0.82,
+          action: 'TAKE_PROFIT',
+          dropProb4hPct: 62,
+          dropProb24hPct: 70,
+          upsideProb24hPct: 24,
+          agreementCount: 3,
+          convictionTier: 'HIGH',
+          memoTxSignature: spoofedSig,
+          memoCluster: 'mainnet-beta',
+        }),
+      },
+      env,
+    );
+    expect(createRes1.status).toBe(201);
+    const created1 = (await createRes1.json()) as {
+      entry: { id: string; memoTxSignature: string | null; memoCluster: string | null };
+    };
+    expect(created1.entry.memoTxSignature).toBeNull();
+    expect(created1.entry.memoCluster).toBeNull();
+
+    // 2. Attaching via entryId when RPC returns null fails with 422 MEMO_TX_NOT_FOUND
+    const unconfirmedRes = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entryId: created1.entry.id,
+          mint: SAMPLE_MINTS.JUP,
+          memoTxSignature: spoofedSig,
+          memoCluster: 'mainnet-beta',
+        }),
+      },
+      env,
+    );
+    expect(unconfirmedRes.status).toBe(422);
+    expect(((await unconfirmedRes.json()) as { error: string }).error).toBe('MEMO_TX_NOT_FOUND');
+
+    // 3. Once RPC confirms the memo containing receiptSha256 prefix, attach succeeds (200)
+    rpcFound = true;
+    const confirmedRes = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entryId: created1.entry.id,
+          mint: SAMPLE_MINTS.JUP,
+          memoTxSignature: spoofedSig,
+          memoCluster: 'mainnet-beta',
+        }),
+      },
+      env,
+    );
+    expect(confirmedRes.status).toBe(200);
+    const confirmedJson = (await confirmedRes.json()) as {
+      entry: { id: string; memoTxSignature: string | null; memoCluster: string | null };
+    };
+    expect(confirmedJson.entry.id).toBe(created1.entry.id);
+    expect(confirmedJson.entry.memoTxSignature).toBe(spoofedSig);
+    expect(confirmedJson.entry.memoCluster).toBe('mainnet-beta');
+
+    // 4. Reusing the same memoTxSignature on a second entryId fails with 409 MEMO_SIGNATURE_ALREADY_USED
+    const createRes2 = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mint: SAMPLE_MINTS.SOL,
+          walletAddress: WALLET_A,
+          entryPriceUsd: 150,
+          action: 'HOLD',
+          dropProb4hPct: 20,
+          dropProb24hPct: 25,
+          upsideProb24hPct: 70,
+          agreementCount: 3,
+          convictionTier: 'HIGH',
+        }),
+      },
+      env,
+    );
+    expect(createRes2.status).toBe(201);
+    const created2 = (await createRes2.json()) as { entry: { id: string } };
+
+    const reuseRes = await app.request(
+      'http://localhost/api/predictions/record',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entryId: created2.entry.id,
+          mint: SAMPLE_MINTS.SOL,
+          memoTxSignature: spoofedSig,
+          memoCluster: 'mainnet-beta',
+        }),
+      },
+      env,
+    );
+    expect(reuseRes.status).toBe(409);
+    expect(((await reuseRes.json()) as { error: string }).error).toBe('MEMO_SIGNATURE_ALREADY_USED');
   });
 });

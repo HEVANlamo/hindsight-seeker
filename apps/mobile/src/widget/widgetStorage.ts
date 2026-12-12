@@ -56,15 +56,13 @@ const VALID_NEURAL_ACTIONS = new Set<EnsembleAction>([
 function mapEnsembleActionToLabel(action: EnsembleAction | null): string | null {
   switch (action) {
     case 'TAKE_PROFIT':
-      return 'Take Profit'
     case 'SCALE_OUT':
-      return 'Trim'
+      return 'Sell some'
     case 'STOP_LOSS_RISK':
-      return 'Exit Risk'
+      return 'Sell now'
     case 'HOLD':
-      return 'Hold'
     case 'WAIT_NO_EDGE':
-      return 'Wait'
+      return 'Hold'
     default:
       return null
   }

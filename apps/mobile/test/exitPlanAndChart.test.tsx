@@ -320,8 +320,17 @@ describe('shared exitLadder math', () => {
         ...DEEP_EXIT_REALITY,
         exit1kSlippagePct: -0.8,
         exitSlippagePct: -0.8,
+        priceImpactPct: 0,
       }),
     ).toBe(0)
+    expect(
+      interpolateExitSlippagePct(1000, {
+        ...DEEP_EXIT_REALITY,
+        exit1kSlippagePct: -0.8,
+        exitSlippagePct: -0.8,
+        priceImpactPct: 0.2,
+      }),
+    ).toBe(0.2)
   })
 
   it('computes underwater (-20%) HOLD plan without starting-cash recovery or round-trip warning', () => {
@@ -643,10 +652,12 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
 
   it('defaults to plain 2-second view (icon Share Sell Link, 3-slot money readout, collapsed More Details)', async () => {
     const onSetTpSlAlert = vi.fn()
-    const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
+    const screen = await wrapSafe(
+      <ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} onSetTpSlAlert={onSetTpSlAlert} />,
+    )
 
     const hero = await screen.findByTestId('forecast-hero-card')
-    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Take profit')).toBeTruthy()
+    expect(within(screen.getByTestId('forecast-action-pill')).getByText('Sell some')).toBeTruthy()
     expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
     // Compact icon-only Share Sell Link pill in header
@@ -656,7 +667,7 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
     // Clean 3-slot money readout above the fold
     const statsStrip = screen.getByTestId('forecast-exit-levels-strip')
     expect(within(statsStrip).getByText('Chance of 5%+ dip (24h)')).toBeTruthy()
-    expect(within(statsStrip).getByText('35% chance of 5%+ rise')).toBeTruthy()
+    expect(within(statsStrip).getByText('35% chance of 5%+ rise (24h)')).toBeTruthy()
     expect(within(statsStrip).getByText('Sell target / Safety floor')).toBeTruthy()
     expect(within(statsStrip).getByText('Cash out $1,000')).toBeTruthy()
     expect(within(hero).queryByTestId('forecast-level-tp2')).toBeNull()
@@ -665,13 +676,13 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
     // Primary Actions Row
     const sellBtn = screen.getByTestId('forecast-sell-now-btn')
     expect(within(sellBtn).getByText('Sell')).toBeTruthy()
-    expect(within(sellBtn).getByText('~$992')).toBeTruthy()
+    expect(within(sellBtn).queryByText(/~\$/)).toBeNull()
     expect(screen.getByTestId('forecast-set-alert-btn')).toBeTruthy()
 
     // Single collapsed More Details drawer with 1-line summary
     expect(screen.getByTestId('forecast-proof-strip')).toBeTruthy()
     expect(screen.getByTestId('forecast-details-summary').props.children).toBe(
-      'Safe · Exit plan · ~$992/$1k · 60% Buys',
+      'Safe · Exit plan · 60% Buys',
     )
     expect(screen.queryByTestId('forecast-details-body')).toBeNull()
 
@@ -690,7 +701,9 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
       .mockResolvedValue({ action: 'sharedAction', activityType: undefined })
 
     try {
-      const screen = await wrapSafe(<ForecastScreen onSetTpSlAlert={onSetTpSlAlert} />)
+      const screen = await wrapSafe(
+        <ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} onSetTpSlAlert={onSetTpSlAlert} />,
+      )
       await screen.findByTestId('forecast-details-toggle')
 
       await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
@@ -720,10 +733,11 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
       expect(screen.getByTestId('exit-ladder-row-tp2')).toBeTruthy()
       expect(screen.getByTestId('exit-ladder-row-stop')).toBeTruthy()
 
-      // Switch size to $5k -> honest large-order liquidity-impact notice appears
-      await fireEvent.press(screen.getByTestId('ladder-size-5k'))
-      const clipSplit = screen.getByTestId('exit-ladder-clip-split')
-      expect(within(clipSplit).getByText(/Large sale moves price ~2\.1%/)).toBeTruthy()
+      // Cash Out by Size tile displays $5k liquidity impact (2.10% cost) cleanly inside More Details
+      const exitTile = screen.getByTestId('proof-tile-exit')
+      expect(within(exitTile).getByText('$5k')).toBeTruthy()
+      expect(within(exitTile).getByText('$4,895')).toBeTruthy()
+      expect(within(exitTile).getByText('2.10% cost')).toBeTruthy()
 
       // Tap Target 2 row -> snaps chart target & Alert prefill to ~$1.80
       await fireEvent.press(screen.getByTestId('exit-ladder-row-tp2'))
@@ -738,7 +752,8 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
       expect(alertCall.condition).toBe('above')
       expect(alertCall.targetPriceUsd).toBeCloseTo(1.8, 6)
 
-      // Press Share button -> uses human-readable ?mint= URL and keeps Copy Solana Blink inside More Details
+      // Press Share button -> uses human-readable ?mint= URL and keeps Copy Solana Blink inside Technical details
+      await fireEvent.press(screen.getByTestId('forecast-technical-toggle'))
       expect(screen.getByTestId('forecast-copy-blink-btn')).toBeTruthy()
       await fireEvent.press(screen.getByTestId('forecast-share-blink-btn'))
       expect(shareSpy).toHaveBeenCalledTimes(1)
@@ -754,7 +769,7 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
   })
 
   it('expands More Details to show Cash Out by Size, Safety, Recent Trading, Model & History, and flags High Risk when collapsed', async () => {
-    const screen = await wrapSafe(<ForecastScreen />)
+    const screen = await wrapSafe(<ForecastScreen externalSelectedMint={SAMPLE_MINTS.JUP} />)
     await screen.findByTestId('forecast-details-toggle')
 
     await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
@@ -764,14 +779,15 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
     expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
     expect(screen.getByTestId('proof-tile-analogs')).toBeTruthy()
     expect(within(screen.getByTestId('forecast-agreement-badge')).getByText('3/3')).toBeTruthy()
-    expect(screen.getByText('24h 5%+ Rise: 35%')).toBeTruthy()
+    await fireEvent.press(screen.getByTestId('forecast-technical-toggle'))
+    expect(screen.getByText('24h 5%+ Rise: 35.0%')).toBeTruthy()
     expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
-    expect(screen.getByText('4h 5%+ Dip: 24%')).toBeTruthy()
-    expect(screen.getByText('12h 5%+ Dip: 40%')).toBeTruthy()
-    expect(screen.getByText('24h 5%+ Dip: 62%')).toBeTruthy()
-    expect(screen.getByText('1D-CNN: 60%')).toBeTruthy()
-    expect(screen.getByText('LightGBM: 64%')).toBeTruthy()
-    expect(screen.getByText('Analogs: 62%')).toBeTruthy()
+    expect(screen.getByText('4h 3%+ Dip: 24.0%')).toBeTruthy()
+    expect(screen.getByText('12h 4%+ Dip: 40.0%')).toBeTruthy()
+    expect(screen.getByText('24h 5%+ Dip: 62.0%')).toBeTruthy()
+    expect(screen.getByText('1D-CNN: 60.0%')).toBeTruthy()
+    expect(screen.getByText('LightGBM: 64.0%')).toBeTruthy()
+    expect(screen.getByText('Analogs: 62.0%')).toBeTruthy()
 
     const base = buildAudit(SAMPLE_MINTS.BONK, 'BONK', 'Bonk')
     mocks.getTokenAudit.mockResolvedValueOnce({
@@ -784,7 +800,7 @@ describe('ForecastScreen 2-Second Plain View & Collapsed More Details Drawer', (
     await fireEvent.press(screen.getByTestId('forecast-coin-pill-BONK'))
     expect(
       await within(await screen.findByTestId('forecast-details-toggle')).findByText(
-        /High Risk · Exit plan · .* · 60% Buys/,
+        'High Risk · Exit plan · 60% Buys',
       ),
     ).toBeTruthy()
   })

@@ -245,7 +245,12 @@ function isUnroutableAudit(audit: TokenAuditResponse | null): boolean {
   if (!audit) return false;
   if (audit.pooled === false) return true;
   const reason = audit.exitReality?.unavailableReason;
-  return reason === 'no_route' || reason === 'NO_ROUTE' || reason === 'UNPOOLED_MINT';
+  return (
+    reason === 'no_route' ||
+    reason === 'NO_ROUTE' ||
+    reason === 'UNPOOLED_MINT' ||
+    reason === 'NO_JUPITER_EXIT_ROUTE'
+  );
 }
 
 function buildPlainContractWarnings(
@@ -342,7 +347,7 @@ export function LiveSellCheckHero({
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   const [moreDetailsOpen, setMoreDetailsOpen] = useState<boolean>(false);
-  const [judgeDrawerOpen, setJudgeDrawerOpen] = useState<boolean>(false);
+  const [technicalDetailsOpen, setTechnicalDetailsOpen] = useState<boolean>(false);
 
   const [positionPresetId, setPositionPresetId] = useState<PositionPresetId>('even');
   const [positionSizeUsd, setPositionSizeUsd] = useState<number>(() =>
@@ -750,6 +755,8 @@ export function LiveSellCheckHero({
   );
 
   const isSyncingNewCoin = loading && audit !== null && audit.mint !== selectedMint;
+  const isOldData = isOldAuditData(audit);
+  const isUnroutable = isUnroutableAudit(audit);
 
   const handlePointerDown = (e: PointerEvent<SVGSVGElement>) => {
     if (!spotPrice || isSyncingNewCoin) return;
@@ -782,7 +789,7 @@ export function LiveSellCheckHero({
   };
 
   const handleSliderKeyDown = (e: KeyboardEvent<SVGGElement>) => {
-    if (!spotPrice || !effectiveTarget) return;
+    if (!spotPrice || !effectiveTarget || isSyncingNewCoin) return;
     let stepMultiplier = 0;
     if (e.key === 'ArrowUp' || e.key === 'ArrowRight') stepMultiplier = 0.01;
     else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') stepMultiplier = -0.01;
@@ -798,7 +805,7 @@ export function LiveSellCheckHero({
   };
 
   const applyPreset = (preset: PresetOption) => {
-    if (!spotPrice || isSyncingNewCoin) return;
+    if (!spotPrice || isSyncingNewCoin || isOldData) return;
     setTargetPriceUsd(roundTargetPrice(spotPrice * preset.multiplier));
     setActivePresetId(preset.id);
   };
@@ -898,9 +905,6 @@ export function LiveSellCheckHero({
     const height = Math.max(8, PLOT_BOTTOM - top);
     return { top, height };
   }, [slZone, spotPrice, minBound, maxBound]);
-
-  const isOldData = isOldAuditData(audit);
-  const isUnroutable = isUnroutableAudit(audit);
 
   const targetPillLabel = isOldData
     ? isDipTarget
@@ -1436,11 +1440,19 @@ export function LiveSellCheckHero({
                       <div className="text-[11px] font-medium text-[#64748B]">
                         Sell target / Safety floor
                       </div>
-                      <div className="tabular-nums mt-1 text-sm font-bold text-[#0B1220]">
-                        <span>{isOldData ? '--' : formatUsd(targetDisplayUsd)}</span>
+                      <div className="tabular-nums mt-1 text-sm font-bold text-[#15803D]">
+                        <span>
+                          {isOldData || targetDisplayUsd == null
+                            ? '--'
+                            : `Target ${formatUsd(targetDisplayUsd)}`}
+                        </span>
                       </div>
-                      <div className="tabular-nums mt-0.5 text-xs font-semibold text-[#475569]">
-                        <span>{isOldData ? '--' : formatUsd(stopDisplayUsd)}</span>
+                      <div className="tabular-nums mt-0.5 text-xs font-semibold text-[#B91C1C]">
+                        <span>
+                          {isOldData || stopDisplayUsd == null
+                            ? '--'
+                            : `Floor ${formatUsd(stopDisplayUsd)}`}
+                        </span>
                       </div>
                     </div>
 
@@ -1733,7 +1745,7 @@ export function LiveSellCheckHero({
                         <button
                           key={preset.id}
                           type="button"
-                          disabled={isSyncingNewCoin}
+                          disabled={isSyncingNewCoin || isOldData}
                           onClick={() => applyPreset(preset)}
                           className={`tabular-nums rounded-full px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
                             active
@@ -1956,7 +1968,7 @@ export function LiveSellCheckHero({
                                       data-testid="round-trip-warning"
                                       className="mt-0.5 text-[11px] leading-[1.45] text-[#475569]"
                                     >
-                                      {exitLadder.roundTripWarning}
+                                      {floorProbabilitiesInText(exitLadder.roundTripWarning)}
                                     </p>
                                   )}
                                 </div>
@@ -2140,125 +2152,124 @@ export function LiveSellCheckHero({
                           </div>
                         </div>
 
+                        {/* 3. Technical details (exact probabilities, 3-model breakdown & Blink) */}
+                        <div className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD]">
+                          <button
+                            type="button"
+                            data-testid="technical-details-toggle"
+                            aria-expanded={technicalDetailsOpen}
+                            onClick={() => setTechnicalDetailsOpen((prev) => !prev)}
+                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-[11px] font-semibold text-[#64748B] transition-colors hover:bg-[#F1F5F9]/60"
+                          >
+                            <span>Technical details</span>
+                            <ChevronDown
+                              className={`h-4 w-4 shrink-0 text-[#64748B] transition-transform ${
+                                technicalDetailsOpen ? 'rotate-180' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+
+                          {technicalDetailsOpen && (
+                            <div
+                              data-testid="technical-details-content"
+                              className="space-y-3 border-t border-[#E2E8F0] bg-white p-3"
+                            >
+                              {forecast && (
+                                <div
+                                  data-testid="model-breakdown"
+                                  className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] tabular-nums"
+                                >
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#475569]">
+                                    <span>
+                                      4h 3%+ Dip:{' '}
+                                      <strong className="text-[#0B1220]">
+                                        {formatExactProbability(forecast.dropProb4hPct)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      12h 4%+ Dip:{' '}
+                                      <strong className="text-[#0B1220]">
+                                        {formatExactProbability(forecast.dropProb12hPct)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      24h 5%+ Dip:{' '}
+                                      <strong className="text-[#0B1220]">
+                                        {formatExactProbability(forecast.dropProb24hPct)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      24h 5%+ Rise:{' '}
+                                      <strong className="text-[#15803D]">
+                                        {formatExactProbability(forecast.upsideProb24hPct)}
+                                      </strong>
+                                    </span>
+                                    {tpZone && (
+                                      <span>
+                                        Stretch Target:{' '}
+                                        <strong className="text-[#15803D]">
+                                          {formatUsd(tpZone.tp2Usd)}
+                                        </strong>
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {forecast.modelBreakdown && (
+                                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[#E2E8F0] pt-2 text-[#475569]">
+                                      <span className="font-semibold text-[#0B1220]">
+                                        Chart shape {forecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
+                                      </span>
+                                      <span className="font-semibold text-[#0B1220]">
+                                        Market rules {forecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
+                                      </span>
+                                      <span className="font-semibold text-[#0B1220]">
+                                        Past setups {forecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
+                                      </span>
+                                      <span className="ml-auto font-semibold text-[#0062CC]">
+                                        {forecast.modelBreakdown.agreementCount}/3 agree
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  data-testid="copy-solana-blink-btn"
+                                  disabled={isSyncingNewCoin}
+                                  onClick={() => void handleCopySolanaBlink()}
+                                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                    blinkCopyStatus === 'failed'
+                                      ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
+                                      : 'border-[#DCE5F2] bg-[#FAFBFD] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
+                                  }`}
+                                >
+                                  {blinkCopyStatus === 'copied' ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
+                                      <span>Copied Solana Blink</span>
+                                    </>
+                                  ) : blinkCopyStatus === 'failed' ? (
+                                    <>
+                                      <AlertCircle className="h-3 w-3 text-[#B91C1C]" aria-hidden="true" />
+                                      <span>Copy failed</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" aria-hidden="true" />
+                                      <span>Copy Solana Blink</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
-                </div>
-
-                {/* Collapsed judge drawer: exact model values + share tooling */}
-                <div className="mt-3 rounded-2xl border border-[#E2E8F0] bg-[#FAFBFD]">
-                  <button
-                    type="button"
-                    data-testid="judge-drawer-toggle"
-                    aria-expanded={judgeDrawerOpen}
-                    onClick={() => setJudgeDrawerOpen((prev) => !prev)}
-                    className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-[11px] font-semibold text-[#64748B] transition-colors hover:bg-[#F1F5F9]/60"
-                  >
-                    <span>Judge drawer</span>
-                    <ChevronDown
-                      className={`h-4 w-4 shrink-0 text-[#64748B] transition-transform ${
-                        judgeDrawerOpen ? 'rotate-180' : ''
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {judgeDrawerOpen && (
-                    <div
-                      data-testid="judge-drawer-content"
-                      className="space-y-3.5 border-t border-[#E2E8F0] bg-white p-3.5"
-                    >
-                                                {forecast && (
-                          <div
-                            data-testid="model-breakdown"
-                            className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] tabular-nums"
-                          >
-                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#475569]">
-                              <span>
-                                4h 5%+ Dip:{' '}
-                                <strong className="text-[#0B1220]">
-                                  {formatExactProbability(forecast.dropProb4hPct)}
-                                </strong>
-                              </span>
-                              <span>
-                                12h 5%+ Dip:{' '}
-                                <strong className="text-[#0B1220]">
-                                  {formatExactProbability(forecast.dropProb12hPct)}
-                                </strong>
-                              </span>
-                              <span>
-                                24h 5%+ Dip:{' '}
-                                <strong className="text-[#0B1220]">
-                                  {formatExactProbability(forecast.dropProb24hPct)}
-                                </strong>
-                              </span>
-                              <span>
-                                24h 5%+ Rise:{' '}
-                                <strong className="text-[#15803D]">
-                                  {formatExactProbability(forecast.upsideProb24hPct)}
-                                </strong>
-                              </span>
-                              {tpZone && (
-                                <span>
-                                  Stretch Target:{' '}
-                                  <strong className="text-[#15803D]">
-                                    {formatUsd(tpZone.tp2Usd)}
-                                  </strong>
-                                </span>
-                              )}
-                            </div>
-
-                            {forecast.modelBreakdown && (
-                              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[#E2E8F0] pt-2 text-[#475569]">
-                                <span className="font-semibold text-[#0B1220]">
-                                  Chart shape {forecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
-                                </span>
-                                <span className="font-semibold text-[#0B1220]">
-                                  Market rules {forecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
-                                </span>
-                                <span className="font-semibold text-[#0B1220]">
-                                  Past setups {forecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
-                                </span>
-                                <span className="ml-auto font-semibold text-[#0062CC]">
-                                  {forecast.modelBreakdown.agreementCount}/3 agree
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            data-testid="copy-solana-blink-btn"
-                            disabled={isSyncingNewCoin}
-                            onClick={() => void handleCopySolanaBlink()}
-                            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                              blinkCopyStatus === 'failed'
-                                ? 'border-[#DC2626]/30 bg-[#FFE4E6] text-[#B91C1C]'
-                                : 'border-[#DCE5F2] bg-[#FAFBFD] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0B1220]'
-                            }`}
-                          >
-                            {blinkCopyStatus === 'copied' ? (
-                              <>
-                                <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
-                                <span>Copied Solana Blink</span>
-                              </>
-                            ) : blinkCopyStatus === 'failed' ? (
-                              <>
-                                <AlertCircle className="h-3 w-3 text-[#B91C1C]" aria-hidden="true" />
-                                <span>Copy failed</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" aria-hidden="true" />
-                                <span>Copy Solana Blink</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                    </div>
-                  )}
                 </div>
               </div>
             )}

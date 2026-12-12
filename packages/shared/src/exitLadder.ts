@@ -6,6 +6,7 @@ import type {
   ExitLadderTranche,
   ExitReality,
 } from './schemas';
+import { displayedExitCostPct } from './moneyTruth';
 
 export interface ExitLadderInput {
   currentPriceUsd: number;
@@ -64,20 +65,23 @@ function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAncho
     return null;
   }
 
-  let s1k: number | null = null;
+  let measuredGapPct: number | null = null;
   if (typeof exitReality.exit1kSlippagePct === 'number' && Number.isFinite(exitReality.exit1kSlippagePct)) {
-    s1k = clamp(Math.max(0, exitReality.exit1kSlippagePct), 0, 99);
+    measuredGapPct = exitReality.exit1kSlippagePct;
   } else if (typeof exitReality.exitSlippagePct === 'number' && Number.isFinite(exitReality.exitSlippagePct)) {
-    s1k = clamp(Math.max(0, exitReality.exitSlippagePct), 0, 99);
+    measuredGapPct = exitReality.exitSlippagePct;
   } else if (typeof exitReality.exit1kUsd === 'number' && Number.isFinite(exitReality.exit1kUsd)) {
-    s1k = clamp(Math.max(0, ((1000 - exitReality.exit1kUsd) / 1000) * 100), 0, 99);
-  } else if (typeof exitReality.priceImpactPct === 'number' && Number.isFinite(exitReality.priceImpactPct)) {
-    s1k = clamp(Math.max(0, exitReality.priceImpactPct), 0, 99);
+    measuredGapPct = ((1000 - exitReality.exit1kUsd) / 1000) * 100;
   }
 
-  if (s1k === null) {
+  const displayCostPct = displayedExitCostPct({
+    measuredGapPct,
+    jupiterImpactPct: exitReality.priceImpactPct,
+  });
+  if (displayCostPct === null) {
     return null;
   }
+  const s1k = clamp(displayCostPct, 0, 99);
 
   let s5k: number | null = null;
   if (typeof exitReality.exit5kSlippagePct === 'number' && Number.isFinite(exitReality.exit5kSlippagePct)) {

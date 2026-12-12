@@ -294,7 +294,7 @@ function buildV5Audit(mint: string, symbol: string, name: string): TokenAuditRes
         slUsd: 1.35,
         slPct: 10,
       },
-      plainSummary: 'Strong zone to lock in profit (68% pullback risk in 24h).',
+      plainSummary: 'High chance of a 5%+ dip in 24h (68%) — consider selling some.',
       safetyCapApplied: false,
       receiptSha256: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
     },
@@ -625,6 +625,9 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       expect(screen.getByTestId('forecast-plain-summary')).toBeTruthy()
 
       // Progressive disclosure: ONE collapsed More Details drawer (both Exit Plan and market tiles live inside)
+      expect(screen.queryByTestId('forecast-judge-drawer')).toBeNull()
+      expect(screen.queryByTestId('forecast-judge-toggle')).toBeNull()
+      expect(screen.queryByText(/Judge drawer/i)).toBeNull()
       expect(screen.queryByTestId('forecast-position-plan')).toBeNull()
       expect(screen.queryByTestId('proof-tile-exit')).toBeNull()
       expect(screen.queryByTestId('exit-ladder-toggle')).toBeNull()
@@ -645,7 +648,8 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       expect(screen.getByText('75% hit rate (15/20) · Median 24h -6.4%')).toBeTruthy()
       expect(screen.getByTestId('proof-analogs-expanded')).toBeTruthy()
 
-      // Model jargon & exact probabilities stay hidden until Judge drawer opens
+      // Model jargon & exact probabilities stay hidden until Technical details opens
+      expect(screen.getByTestId('forecast-technical-toggle')).toBeTruthy()
       expect(screen.queryByText(/1D-CNN:/)).toBeNull()
       expect(screen.queryByText(/LightGBM:/)).toBeNull()
       expect(screen.queryByText(/Analogs:/)).toBeNull()
@@ -661,18 +665,20 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       expect(screen.getByTestId('proof-tile-flow')).toBeTruthy()
       expect(screen.queryByTestId('proof-paid-boost-badge')).toBeNull()
 
-      // Expand Judge drawer for exact probabilities & model breakdown
-      await fireEvent.press(screen.getByTestId('forecast-judge-toggle'))
-      expect(screen.getByText('4h 5%+ Dip: 28.0%')).toBeTruthy()
-      expect(screen.getByText('12h 5%+ Dip: 44.0%')).toBeTruthy()
+      // Expand Technical details for exact probabilities & model breakdown
+      await fireEvent.press(screen.getByTestId('forecast-technical-toggle'))
+      expect(screen.getByText('4h 3%+ Dip: 28.0%')).toBeTruthy()
+      expect(screen.getByText('12h 4%+ Dip: 44.0%')).toBeTruthy()
       expect(screen.getByText('24h 5%+ Dip: 68.0%')).toBeTruthy()
       expect(screen.getByText('24h 5%+ Rise: 31.0%')).toBeTruthy()
       expect(screen.getByText('1D-CNN: 65.0%')).toBeTruthy()
       expect(screen.getByText('LightGBM: 71.0%')).toBeTruthy()
       expect(screen.getByText('Analogs: 66.0%')).toBeTruthy()
+      expect(screen.getByTestId('forecast-copy-blink-btn')).toBeTruthy()
 
       // Zero AI-slop, tutorial copy, academic jargon, or legacy branding anywhere
       const treeJson = JSON.stringify(screen.toJSON())
+      expect(treeJson).not.toMatch(/Judge drawer/i)
       expect(treeJson).not.toMatch(/Your Entry · 1-Tap Exit Plan/i)
       expect(treeJson).not.toMatch(/1-Tap/i)
       expect(treeJson).not.toMatch(/Running 3-model/i)
@@ -902,11 +908,12 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
 
     const exitStrip = await screen.findByTestId('forecast-exit-levels-strip')
     expect(within(exitStrip).getByText('Sell target / Safety floor')).toBeTruthy()
-    expect(within(exitStrip).getByText(/\$1\.62/)).toBeTruthy()
-    expect(within(exitStrip).getByText(/\$1\.35/)).toBeTruthy()
+    expect(within(exitStrip).getByText('Target $1.62')).toBeTruthy()
+    expect(within(exitStrip).getByText('Floor $1.35')).toBeTruthy()
     expect(screen.queryByTestId('forecast-level-tp2')).toBeNull()
 
-    await fireEvent.press(screen.getByTestId('forecast-judge-toggle'))
+    await fireEvent.press(screen.getByTestId('forecast-details-toggle'))
+    await fireEvent.press(screen.getByTestId('forecast-technical-toggle'))
     expect(screen.getByText('Target 2: $1.80')).toBeTruthy()
 
     // Clean Sell CTA (no ~$X clutter)
@@ -1026,6 +1033,7 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
         exit1kUsd: 1012,
         exitSlippagePct: -1.2,
         exit1kSlippagePct: -1.2,
+        priceImpactPct: 0,
       },
       historicalProof: {
         available: true,
@@ -1142,5 +1150,92 @@ describe('Hindsight v5.0 Forecast, Track Record, Custom Coins & True Sell', () =
       />,
     )
     expect(JSON.stringify(walletSheet.toJSON())).not.toMatch(/TapCheck/i)
+  })
+
+  it('ForecastScreen treats NO_JUPITER_EXIT_ROUTE as unroutable ("Can\'t sell right now") and JUPITER_UNAVAILABLE as retryable ("Can\'t check right now")', async () => {
+    const base = buildV5Audit(SAMPLE_MINTS.SOL, 'SOL', 'Solana')
+
+    mocks.getTokenAudit.mockResolvedValueOnce({
+      ...base,
+      pooled: true,
+      exitReality: {
+        available: false,
+        tradeSizeUsd: 1000,
+        exit1kUsd: null,
+        exitSlippagePct: null,
+        exitLossUsd: null,
+        priceImpactPct: null,
+        unavailableReason: 'NO_JUPITER_EXIT_ROUTE',
+      },
+    })
+
+    const unroutableScreen = await wrapSafe(<ForecastScreen />)
+    const unroutableSellBtn = await unroutableScreen.findByTestId('forecast-sell-now-btn')
+    expect(unroutableSellBtn.props.accessibilityState?.disabled).toBe(true)
+    expect(within(unroutableSellBtn).getByText("Can't sell right now")).toBeTruthy()
+    expect(unroutableScreen.getByTestId('forecast-cash-out-value').props.children).toBe('--')
+    expect(unroutableScreen.queryByTestId('forecast-quote-retry-btn')).toBeNull()
+
+    mocks.getTokenAudit.mockResolvedValueOnce({
+      ...base,
+      pooled: true,
+      exitReality: {
+        available: false,
+        tradeSizeUsd: 1000,
+        exit1kUsd: null,
+        exitSlippagePct: null,
+        exitLossUsd: null,
+        priceImpactPct: null,
+        unavailableReason: 'JUPITER_UNAVAILABLE',
+      },
+    })
+
+    const unavailableScreen = await wrapSafe(<ForecastScreen />)
+    expect(await unavailableScreen.findByTestId('forecast-quote-retry-btn')).toBeTruthy()
+    expect(unavailableScreen.getByTestId('forecast-cash-out-value').props.children).toBe(
+      "Can't check right now",
+    )
+    const retryableSellBtn = unavailableScreen.getByTestId('forecast-sell-now-btn')
+    expect(retryableSellBtn.props.accessibilityState?.disabled).not.toBe(true)
+    expect(within(retryableSellBtn).getByText('Sell')).toBeTruthy()
+  })
+
+  it('ForecastScreen flags cached audits older than 5 minutes as isOldData while keeping Sell openable', async () => {
+    const base = buildV5Audit(SAMPLE_MINTS.SOL, 'SOL', 'Solana')
+
+    mocks.getTokenAudit.mockResolvedValueOnce({
+      ...base,
+      cached: true,
+      dataSource: 'coingecko_pro',
+      warnings: [],
+      fetchedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+    })
+
+    const oldScreen = await wrapSafe(<ForecastScreen />)
+    const chip = await oldScreen.findByTestId('old-data-chip')
+    expect(within(chip).getByText('Old data')).toBeTruthy()
+    expect(oldScreen.queryByTestId('forecast-spot-price')).toBeNull()
+    expect(within(oldScreen.getByTestId('forecast-level-tp1')).getByText('--')).toBeTruthy()
+    expect(within(oldScreen.getByTestId('forecast-level-sl')).getByText('--')).toBeTruthy()
+    expect(oldScreen.getByTestId('forecast-cash-out-value').props.children).toBe(
+      "Can't check right now",
+    )
+    const oldSellBtn = oldScreen.getByTestId('forecast-sell-now-btn')
+    expect(oldSellBtn.props.accessibilityState?.disabled).not.toBe(true)
+    expect(within(oldSellBtn).getByText('Sell')).toBeTruthy()
+
+    mocks.getTokenAudit.mockResolvedValueOnce({
+      ...base,
+      cached: true,
+      dataSource: 'coingecko_pro',
+      warnings: [],
+      fetchedAt: new Date(Date.now() - 60_000).toISOString(),
+    })
+
+    const freshScreen = await wrapSafe(<ForecastScreen />)
+    const exitStrip = await freshScreen.findByTestId('forecast-exit-levels-strip')
+    expect(freshScreen.queryByTestId('old-data-chip')).toBeNull()
+    expect(within(exitStrip).getByText('Target $1.62')).toBeTruthy()
+    expect(within(exitStrip).getByText('Floor $1.35')).toBeTruthy()
   })
 })

@@ -1,33 +1,33 @@
 # How Hindsight Works — Plain-Language Guide for Founders & Judges
 
-> **One-sentence pitch:** Hindsight takes **36 live market, liquidity, and safety measurements** plus the **last 48 hours of price candles**, runs three independent prediction specialists in under **15 milliseconds** directly on your phone or Cloudflare edge, and turns their consensus into **24-hour `5%+` dip/rise odds**, a **Sell target**, a **Safety floor**, and a clear **`Sell now` / `Take profit` / `Sell some` / `Hold` / `Wait`** decision.
+> **Summary:** Hindsight takes **36 live market, liquidity, and safety measurements** plus the **last 48 hours of price candles**, runs three independent prediction specialists in under **15 milliseconds** directly on your phone or Cloudflare edge, and turns their consensus into **5%-step floored probabilities** on the main screen, green **`Target`** and red **`Floor`** levels, and a clear **`Sell now` / `Sell some` / `Hold`** decision — while exact calibrated probabilities (`4h 3%+ Dip`, `12h 4%+ Dip`, `24h 5%+ Dip`, `24h 5%+ Rise`), specialist votes, and `Copy Solana Blink` sit inside `More Details` -> `Technical details`.
 
 ```text
   Inputs f(x1, x2, x3, ...)              3 Prediction Specialists                Actionable Trader Output
 ┌───────────────────────────┐       ┌───────────────────────────────┐       ┌──────────────────────────────┐
 │ • 48h candlestick shape   │       │ 1. Chart Reader (1D-CNN)      │       │ • 4h / 12h / 24h Dip Risk %  │
 │ • Stretch & momentum      │ ────► │ 2. Rule Trees (LGBM + XGBoost)│ ────► │ • 24h Upside Odds % (5%+)    │
-│ • SOL / BTC backdrop      │       │ 3. Historical Memory (Analogs)│       │ • Sell target & Safety floor │
-│ • Jupiter $1k/$5k cliff   │       └───────────────────────────────┘       │ • Sell now / Take profit /   │
-│ • RugCheck & Top-10 %     │                      │                        │   Sell some / Hold / Wait    │
-│ • 5m vs 1h DEX order flow │                      ▼                        │ • SHA-256 Track Record Proof │
-└───────────────────────────┘         RugCheck Hard Safety Override         └──────────────────────────────┘
+│ • SOL / BTC backdrop      │       │ 3. Historical Memory (Analogs)│       │ • Target & Floor levels      │
+│ • Jupiter $1k/$5k cliff   │       └───────────────────────────────┘       │ • Sell now / Sell some / Hold│
+│ • RugCheck & Top-10 %     │                      │                        │ • SHA-256 Track Record Proof │
+│ • 5m vs 1h DEX order flow │                      ▼                        └──────────────────────────────┘
+└───────────────────────────┘     RugCheck Action-Only Safety Override
 ```
 
 ---
 
-## 1. The 60-Second Founder Explanation
+## 1. Plain-Language Overview
 
-If a judge or trader asks *"How does the AI actually decide when to sell?"*, here is the exact answer without math jargon:
+If someone asks *"How does Hindsight decide when to sell?"*, here is the exact process without math jargon:
 
 1. **First, we gather the facts (`x1, x2, x3, ...`).** At the moment you check a token, Hindsight reads 48 hours of hourly price/volume candles alongside live Jupiter exit quotes, RugCheck safety flags, holder concentration, short-term buy/sell flow, and whether SOL itself is rallying or dumping.
 2. **Next, three different "specialists" vote on the next 24 hours.**
    - **The Chart Eye (1D-CNN)** scans the 48-hour candlestick pattern for blow-off tops, upper-wick selling pressure, or steady support.
    - **The Rule Book (LightGBM + XGBoost)** runs hundreds of concrete *"if-then"* risk checks learned from 118,784 real past Solana market hours (for example: *"Is RSI over 70 while `$5k` exit slippage is 5x worse than `$1k` and SOL just turned red?"*).
    - **The Historian (Analog k-NN)** finds the **100 most similar past setups** (`Top-100`) in our database and checks what actually happened to price 4 hours and 24 hours later.
-3. **Finally, we turn odds into a plain action.** When downside risk clearly outweighs upside, Hindsight recommends **`Sell now`**, **`Take profit`**, or **`Sell some`** with an exact **`Safety floor`** and **`Sell target`**. When upside clearly leads, it recommends **`Hold`**. When neither side has an edge, it says **`Wait`** instead of guessing.
+3. **Finally, we turn odds into a plain action.** When downside risk clearly outweighs upside, Hindsight recommends **`Sell now`** or **`Sell some`** with green **`Target`** and red **`Floor`** levels. When upside clearly leads or signals are mixed, it recommends **`Hold`** (distinguishing clear bullish upside from mixed/low-conviction chop in the summary text).
 
-On screen, the primary Web and Mobile view surfaces only this 2-second profit decision (`Sell now / Take profit / Sell some / Hold / Wait`, `Sell target` / `Safety floor`, real Jupiter net cash, and conservative 50-bps friction-adjusted historical proof `frictionAdjustedHitRatePct`), while the underlying specialist votes, `Top-100` historical analogs, and model checks stay one tap away via progressive disclosure for traders and judges who want the full proof.
+On screen, the primary Web and Mobile view surfaces only this 2-second decision (`Sell now` / `Sell some` / `Hold`, 5%-step floored probabilities, green `Target` / red `Floor` levels, real Jupiter net cash using `displayedExitCostPct` so positive price impact is never masked as `0%`, and conservative 50-bps friction-adjusted historical proof `frictionAdjustedHitRatePct`). A single collapsed **`More Details`** drawer holds deeper context and nests a collapsed **`Technical details`** sub-toggle containing exact calibrated probabilities (`4h 3%+ Dip`, `12h 4%+ Dip`, `24h 5%+ Dip`, `24h 5%+ Rise`), the 3-model specialist breakdown, and **`Copy Solana Blink`**.
 
 ---
 
@@ -58,22 +58,21 @@ We benchmarked **10 architectures** (including Logistic Regression, LightGBM, XG
 
 ---
 
-## 4. From Probabilities to `Sell target`, `Safety floor`, and `Sell now / Take profit / Sell some / Hold / Wait`
+## 4. From Probabilities to `Target`, `Floor`, and `Sell now / Sell some / Hold`
 
-Once the three specialists produce calibrated probabilities for **4h drop (`<= -3%`)**, **12h drop (`<= -4%`)**, **24h drop (`<= -5%`)**, and **24h upside (`>= +5%`)**, Hindsight applies deterministic, transparent trader rules (`packages/shared/src/exitEnsemble.ts`):
+Once the three specialists produce calibrated probabilities for **4h drop (`<= -3%`)**, **12h drop (`<= -4%`)**, **24h drop (`<= -5%`)**, and **24h upside (`>= +5%`)**, Hindsight applies deterministic, transparent rules (`packages/shared/src/exitEnsemble.ts`) mapped cleanly to the 3-verdict consumer UI (`Sell now`, `Sell some`, `Hold`):
 
 1. **Action Rules:**
-   - **`Sell now` (`STOP_LOSS_RISK`):** Triggered when 24h drop odds dominate upside by `>= +8%` (or 4h drop `>= 60%`) AND 4h drop odds are already `>= 55%` — or when RugCheck raises a critical contract risk flag.
-   - **`Take profit` (`TAKE_PROFIT`):** Triggered when 24h drop odds are `>= 66%` (or 4h drop `>= 60%` with 24h `>= 52%`) and downside leads upside — time to lock gains into strength.
-   - **`Sell some` (`SCALE_OUT`):** Triggered when 24h drop odds are `>= 52%` and lead upside by `>= +8%`, but immediate 4h crash odds are not yet extreme — take partial profit and tighten your safety floor.
-   - **`Hold` (`HOLD`):** Triggered only when 24h upside odds are `>= 50%`, upside leads drop risk by `>= +10%`, and 24h drop risk is `<= 42%`.
-   - **`Wait` (`WAIT_NO_EDGE`):** Default whenever odds are low on both sides (chop) or split (`50/50`) — Hindsight never forces a `Hold` without an edge.
-2. **`Sell target` and `Safety floor` Levels:**
+   - **`Sell now` (`STOP_LOSS_RISK`):** Triggered when 24h drop odds dominate upside by `>= +8%` (or 4h drop `>= 60%`) AND 4h drop odds are already `>= 55%` — or when RugCheck raises a critical safety flag (`criticalRiskFlag`).
+   - **`Sell some` (`TAKE_PROFIT` / `SCALE_OUT`):** Triggered when 24h drop odds are `>= 52%` and lead upside by `>= +8%` without extreme immediate 4h crash odds (`TAKE_PROFIT` when 24h `>= 66%` or 4h `>= 60%` with 24h `>= 52%`; `SCALE_OUT` for moderate downside edge) — or when a non-critical RugCheck safety warning applies.
+   - **`Hold` (`HOLD` / `WAIT_NO_EDGE`):** Displayed when 24h upside clearly leads (`HOLD`: 24h upside `>= 50%`, leads drop risk by `>= +10%`, and 24h drop `<= 42%`) or when signals are mixed or low-conviction (`WAIT_NO_EDGE`, shown with `"Mixed signals — hold for now."`).
+2. **`Target` and `Floor` Levels:**
    - All three models also predict typical favorable (`TP1`, clamped `2%..35%`, with `TP2 = 1.75 × TP1`) and adverse (`SL`, clamped `2%..35%`) 24-hour price swings from the current price.
-   - When you enter your **Entry** price (`-20%`, `Even`, `+50%`, `2x`, or custom), Hindsight shifts the safety floor up to protect unrealized gains (e.g., locking profit if you are already up `+50%` or `2x`) and suggests a clean sell percentage (`0%`, `25%`, `50%`, or `100%`).
-3. **RugCheck Hard Safety Override (Non-Negotiable):**
-   - If a token has a **critical contract flag** (active mint/freeze danger), **insider supply risk**, or an **unlocked thin liquidity pool (`< 10%` locked LP)**, Hindsight automatically **caps 24h upside at `<= 25%`**, **floors 24h drop risk at `>= 65%`**, and **blocks `Hold` or `Wait`** regardless of how bullish the chart looks.
-   - Critical contract flags force **`Sell now` (`STOP_LOSS_RISK`)**, whereas non-critical `safetyCapApplied` warnings (`insiderRiskFlag` or unlocked LP risk) map to amber **`Sell some` (`SCALE_OUT`)** with the 1-line bridge `"Contract warning overrides price odds"`. Rows flagged with `safetyCapApplied` are excluded from directional price-model live KPIs in the Track Record so price-model accuracy is measured cleanly.
+   - When you enter your **Entry** price (`-20%`, `Even`, `+50%`, `2x`, or custom), Hindsight shifts the floor up to protect unrealized gains (e.g., locking profit if you are already up `+50%` or `2x`) and suggests a clean sell percentage (`0%`, `25%`, `50%`, or `100%`).
+3. **RugCheck Safety Override (Action-Only):**
+   - When RugCheck reports a **critical safety flag** (`criticalRiskFlag`, e.g., active mint/freeze danger), **insider supply risk** (`insiderRiskFlag`), or an **unlocked thin liquidity pool (`< 10%` locked LP)**, Hindsight alters the recommended **action only** while keeping all calibrated probabilities (`dropProb4hPct`, `dropProb12hPct`, `dropProb24hPct`, `upsideProb24hPct`) pure as output by the 3-model ensemble.
+   - Critical flags force **`Sell now` (`STOP_LOSS_RISK`)** with `"Safety warning overrides price odds — sell now."`, whereas non-critical `safetyCapApplied` warnings (`insiderRiskFlag` or unlocked LP risk) upgrade `HOLD` / `WAIT_NO_EDGE` to **`Sell some` (`SCALE_OUT`)** with `"Safety warning overrides price odds — consider selling some."`.
+   - Rows flagged with `safetyCapApplied` are excluded from directional price-model live KPIs in the Track Record (which reports separated `4h` and `24h` KPIs and requires `MIN_SAMPLE_FOR_HEADLINE_PCT = 10`) so price-model accuracy is measured cleanly.
 
 ---
 
@@ -91,7 +90,7 @@ Suppose you hold a Solana token trading at **`$1.20`**, entered at **`$0.80`** (
    - Calibrated `24h Risk = 67.2%` (`4h Risk = 50.8%`), `24h Upside = 29.4%` (`downside edge = +37.8%`)
    - Blended excursion model outputs `TP1 = +11.0%` (`$1.332`) and `SL = -7.5%` (`$1.110`)
 4. **Actionable Output:**
-   - Verdict: **`Take profit`** (`TAKE_PROFIT`) with **`Sell target $1.332`** and **`Safety floor $1.110`** (and with your `+50%` entry selected, Hindsight protects your cost basis + locked profit floor and recommends trimming/exiting into Jupiter liquidity).
+   - Verdict: **`Sell some`** (`TAKE_PROFIT` action) with **`Target $1.332`** and **`Floor $1.110`** (and with your `+50%` entry selected, Hindsight protects your cost basis + locked profit floor and recommends trimming/exiting into Jupiter liquidity).
    - Every benchmark forecast is stamped with a canonical **SHA-256** receipt and graded automatically every 5 minutes against real CoinGecko prices in **Track Record** (on-chain memo sealing is optional; 0 of the 50 most recent live rows carry a memo as of 2026-12-11).
 
 ---

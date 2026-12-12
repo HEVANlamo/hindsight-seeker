@@ -1,3 +1,14 @@
+import { getAddMemoInstruction } from '@solana-program/memo'
+import {
+  type Address,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createTransactionMessage,
+  getTransactionEncoder,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from '@solana/kit'
 import { fireEvent, render, waitFor, within } from '@testing-library/react-native'
 import { SAMPLE_MINTS, type TradeGuardResponse } from '@tapcheck/shared'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -6,6 +17,7 @@ import React from 'react'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreTradeGuardSheet } from '@/src/components/PreTradeGuardSheet'
+import { ApiError } from '@/src/services/apiClient'
 import {
   buildCancelSignCard,
   buildSignCard,
@@ -13,6 +25,7 @@ import {
   createCardGatedSigner,
   SignCardMissingError,
 } from '@/src/services/signCard'
+import { createAndSignTriggerOrder } from '@/src/services/triggerOrders'
 
 const safeAreaInitialMetrics = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -375,5 +388,178 @@ describe('no signing call is reachable without the card', () => {
       expect(text, file).toMatch(/getAddMemoInstruction|memo/i)
       expect(text, file).not.toMatch(/executeMainnetSafeSwap|buildTradeSwap/)
     }
+  })
+})
+
+function buildDummyCompiledTxBytes(feePayer: string = MAKER_WALLET): Uint8Array {
+  const compiled = pipe(
+    createTransactionMessage({ version: 0 }),
+    (msg) => setTransactionMessageFeePayer(feePayer as Address, msg),
+    (msg) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: '11111111111111111111111111111111' as never,
+          lastValidBlockHeight: 500n,
+        },
+        msg,
+      ),
+    (msg) =>
+      appendTransactionMessageInstructions(
+        [
+          getAddMemoInstruction(
+            { memo: 'Hindsight|trigger-test' },
+            { programAddress: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr' as Address },
+          ),
+        ],
+        msg,
+      ),
+    compileTransaction,
+  )
+  return new Uint8Array(getTransactionEncoder().encode(compiled))
+}
+
+describe('trigger order pre-sign amount verification', () => {
+  const txBase64 = Buffer.from(buildDummyCompiledTxBytes(MAKER_WALLET)).toString('base64')
+
+  function makeCreateFetch(overrides: {
+    makingAmountAtomic?: string
+    takingAmountAtomic?: string
+    targetPriceUsd?: number | null
+  }): typeof fetch {
+    return vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          order: 'OrderPubkey1111111111111111111111111111111111',
+          transactionBase64: txBase64,
+          requestId: 'req-trigger-1',
+          makingAmountAtomic: overrides.makingAmountAtomic ?? '1000000',
+          takingAmountAtomic: overrides.takingAmountAtomic ?? '2000000',
+          targetPriceUsd: overrides.targetPriceUsd === undefined ? 2.0 : overrides.targetPriceUsd,
+          expiresAtIso: '2026-12-20T00:00:00.000Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+  }
+
+  function makeConfirmedRpc() {
+    return {
+      simulateTransaction: vi.fn(() => ({ send: async () => ({ value: { err: null } }) })),
+      getLatestBlockhash: vi.fn(() => ({
+        send: async () => ({ value: { blockhash: '1'.repeat(44), lastValidBlockHeight: 500n } }),
+      })),
+      getSignatureStatuses: vi.fn(() => ({
+        send: async () => ({ value: [{ err: null, confirmationStatus: 'confirmed' }] }),
+      })),
+      getBlockHeight: vi.fn(() => ({ send: async () => 450n })),
+    }
+  }
+
+  it('aborts before simulation and signing when server-returned makingAmountAtomic differs', async () => {
+    const signAndSend = vi.fn(async () => SIG)
+    const rpc = makeConfirmedRpc()
+
+    let caught: unknown = null
+    try {
+      await createAndSignTriggerOrder({
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000',
+        targetPriceUsd: 2.0,
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: makeCreateFetch({ makingAmountAtomic: '1500000', takingAmountAtomic: '2000000' }),
+        rpc: rpc as never,
+      })
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(ApiError)
+    expect((caught as ApiError).code).toBe('JUPITER_TRIGGER_AMOUNT_MISMATCH')
+    expect((caught as ApiError).message).toMatch(/Order amounts changed/i)
+    expect(rpc.simulateTransaction).not.toHaveBeenCalled()
+    expect(signAndSend).not.toHaveBeenCalled()
+  })
+
+  it('aborts before simulation and signing when server-returned takingAmountAtomic is below approved worst-case amount', async () => {
+    const signAndSend = vi.fn(async () => SIG)
+    const rpc = makeConfirmedRpc()
+
+    // 1) targetPriceUsd flow: 1 JUP @ $2.00 expects 2000000 USDC atomic; server returns 1800000
+    let caughtTargetFlow: unknown = null
+    try {
+      await createAndSignTriggerOrder({
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000',
+        targetPriceUsd: 2.0,
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: makeCreateFetch({ makingAmountAtomic: '1000000', takingAmountAtomic: '1800000' }),
+        rpc: rpc as never,
+      })
+    } catch (err) {
+      caughtTargetFlow = err
+    }
+    expect(caughtTargetFlow).toBeInstanceOf(ApiError)
+    expect((caughtTargetFlow as ApiError).code).toBe('JUPITER_TRIGGER_AMOUNT_MISMATCH')
+    expect((caughtTargetFlow as ApiError).message).toMatch(/Order amounts changed/i)
+
+    // 2) explicit takingAmountAtomic flow: expects 2000000; server returns 1990000
+    let caughtExplicitFlow: unknown = null
+    try {
+      await createAndSignTriggerOrder({
+        maker: MAKER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        makingAmountAtomic: '1000000',
+        takingAmountAtomic: '2000000',
+        signAndSendTransactionBytes: signAndSend,
+        fetchFn: makeCreateFetch({ makingAmountAtomic: '1000000', takingAmountAtomic: '1990000' }),
+        rpc: rpc as never,
+      })
+    } catch (err) {
+      caughtExplicitFlow = err
+    }
+    expect(caughtExplicitFlow).toBeInstanceOf(ApiError)
+    expect((caughtExplicitFlow as ApiError).code).toBe('JUPITER_TRIGGER_AMOUNT_MISMATCH')
+    expect(rpc.simulateTransaction).not.toHaveBeenCalled()
+    expect(signAndSend).not.toHaveBeenCalled()
+  })
+
+  it('proceeds to signAndSendTransactionBytes when makingAmountAtomic matches and takingAmountAtomic matches or beats approved amount', async () => {
+    const signAndSend = vi.fn(async () => SIG)
+    const rpc = makeConfirmedRpc()
+
+    const exactRes = await createAndSignTriggerOrder({
+      maker: MAKER_WALLET,
+      inputMint: SAMPLE_MINTS.JUP,
+      outputMint: SAMPLE_MINTS.USDC,
+      makingAmountAtomic: '1000000',
+      targetPriceUsd: 2.0,
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: makeCreateFetch({ makingAmountAtomic: '1000000', takingAmountAtomic: '2000000' }),
+      rpc: rpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 2,
+    })
+    expect(exactRes.confirmationStatus).toBe('confirmed')
+    expect(exactRes.signature).toBe(SIG)
+
+    const betterRes = await createAndSignTriggerOrder({
+      maker: MAKER_WALLET,
+      inputMint: SAMPLE_MINTS.JUP,
+      outputMint: SAMPLE_MINTS.USDC,
+      makingAmountAtomic: '1000000',
+      targetPriceUsd: 2.0,
+      signAndSendTransactionBytes: signAndSend,
+      fetchFn: makeCreateFetch({ makingAmountAtomic: '1000000', takingAmountAtomic: '2050000' }),
+      rpc: rpc as never,
+      pollIntervalMs: 1,
+      maxPolls: 2,
+    })
+    expect(betterRes.confirmationStatus).toBe('confirmed')
+    expect(signAndSend).toHaveBeenCalledTimes(2)
   })
 })

@@ -841,14 +841,30 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
           })
         }
         if (url.includes('/api/trade/trigger/create')) {
+          const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+            makingAmountAtomic?: string
+            targetPriceUsd?: number
+            inputDecimals?: number
+          }
+          const makingAmountAtomic = reqBody.makingAmountAtomic ?? '100000000'
+          const targetPriceUsd =
+            typeof reqBody.targetPriceUsd === 'number' ? reqBody.targetPriceUsd : 1.5
+          const inputDecimals =
+            typeof reqBody.inputDecimals === 'number' ? reqBody.inputDecimals : 6
+          const takingAmountAtomic = String(
+            Math.max(
+              1,
+              Math.floor((Number(makingAmountAtomic) / 10 ** inputDecimals) * targetPriceUsd * 1e6),
+            ),
+          )
           return new Response(
             JSON.stringify({
               order: 'CancelTestOrder1111111111111111111111111111',
               transactionBase64: triggerTxB64,
               requestId: 'req-cancel-test',
-              makingAmountAtomic: '100000000',
-              takingAmountAtomic: '150000000',
-              targetPriceUsd: 1.5,
+              makingAmountAtomic,
+              takingAmountAtomic,
+              targetPriceUsd,
               expiresAtIso: '2026-12-20T00:00:00.000Z',
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },

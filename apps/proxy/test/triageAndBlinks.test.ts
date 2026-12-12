@@ -752,7 +752,7 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
                 priceImpactPct: 0.4,
                 coingeckoPriceUsd: 2.0,
                 jupiterImpliedPriceUsd: 1.9964,
-                quote: {},
+                quote: { otherAmountThreshold: '118500000' },
                 reasons: ['Sell to USDC clear: 18 bps spread, 0.40% price impact.'],
                 checkedAt: '2026-12-10T16:00:00Z',
               },
@@ -780,6 +780,9 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(okBody.type).toBe('transaction');
       expect(okBody.transaction).toBe('AQIDBAUGBwg=');
       expect(okBody.message).toContain('sell 50% -> USDC');
+      expect(okBody.message).toContain('0.18% vs spot');
+      expect(okBody.message).toContain('min received 118.50 USDC');
+      expect(okBody.message).not.toMatch(/\bbps\b/i);
       expect(capturedSwapReqs[0]?.amountAtomic).toBe('60000000'); // 50% of 120 * 10^6
 
       // Zero balance -> 400 INSUFFICIENT_BALANCE
@@ -1102,9 +1105,13 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       const confirmedWarnBody = (await confirmedWarnRes.json()) as {
         type: string;
         transaction: string;
+        message: string;
       };
       expect(confirmedWarnBody.type).toBe('transaction');
       expect(confirmedWarnBody.transaction).toBe('AQIDBAUGBwgJ');
+      expect(confirmedWarnBody.message).toContain('1.50% vs spot');
+      expect(confirmedWarnBody.message).toContain('min received 98.50 USDC');
+      expect(confirmedWarnBody.message).not.toMatch(/\bbps\b/i);
 
       // BLOCK quote: spot=$2.00, implied=$1.90 (500 bps > 300 bps BLOCK) — unbypassable even with ?confirmWarn=1
       const blockApp = createApp({
@@ -1138,6 +1145,44 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(bypassAttemptRes.status).toBe(422);
       expect(bypassAttemptRes.headers.get('X-Action-Version')).toBe('2.2');
       expect(((await bypassAttemptRes.json()) as { error: string }).error).toBe('TRADE_GUARD_BLOCKED');
+
+      // SOL output formats 9-decimal otherAmountThreshold floor in SOL units with zero bps jargon
+      const solBlinkApp = createApp({
+        blinksOpts: {
+          getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
+          buildGuardedSwapFn: async () => ({
+            swapTransactionBase64: 'AQIDBAUGBwg=',
+            lastValidBlockHeight: 123456,
+            guard: {
+              available: true,
+              allowed: true,
+              severity: 'SAFE',
+              deviationBps: 45,
+              thresholdBps: 300,
+              priceImpactPct: 0.25,
+              coingeckoPriceUsd: 2.0,
+              jupiterImpliedPriceUsd: 1.991,
+              quote: { otherAmountThreshold: '1500000000' },
+              reasons: ['Sell to SOL clear'],
+              checkedAt: '2026-12-10T16:00:00Z',
+            },
+          }),
+        },
+      });
+      const solBlinkRes = await solBlinkApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=SOL`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(solBlinkRes.status).toBe(200);
+      const solBlinkBody = (await solBlinkRes.json()) as { message: string };
+      expect(solBlinkBody.message).toContain('0.45% vs spot');
+      expect(solBlinkBody.message).toContain('min received 1.50 SOL');
+      expect(solBlinkBody.message).not.toMatch(/\bbps\b/i);
     });
   });
 
@@ -1609,5 +1654,65 @@ describe('Step 1 money truth (display layer)', () => {
       );
       expect(triageVerdict(ranked.items[0].triageBucket)).toBe(expected);
     }
+  });
+
+  it('wires positive Jupiter priceImpactPct into estimatedNetExitUsd, urgency escalation, and floored probability reasons', async () => {
+    const watchAudit = buildStubAudit(MINT_WIF, 'WIF', {
+      priceUsd: 2.0,
+      action: 'HOLD',
+      dropProb4hPct: 43,
+      dropProb24hPct: 30,
+      exit1kSlippagePct: -0.4,
+    });
+    watchAudit.exitReality = {
+      ...watchAudit.exitReality,
+      available: true,
+      exitSlippagePct: -0.4,
+      exit1kSlippagePct: -0.4,
+      priceImpactPct: 4.5,
+    };
+
+    const exitAudit = buildStubAudit(MINT_POP, 'POPCAT', {
+      priceUsd: 1.0,
+      action: 'HOLD',
+      dropProb4hPct: 20,
+      dropProb24hPct: 68,
+      exit1kSlippagePct: 0,
+    });
+    exitAudit.exitReality = {
+      ...exitAudit.exitReality,
+      available: true,
+      exitSlippagePct: 0,
+      exit1kSlippagePct: 0,
+      priceImpactPct: 12.0,
+    };
+
+    const body = await runTriage({
+      items: [
+        { mint: MINT_WIF, symbol: 'WIF', name: 'dogwifhat', amount: 500, priceUsd: 2.0, valueUsd: 1000 },
+        { mint: MINT_POP, symbol: 'POPCAT', name: 'Popcat', amount: 500, priceUsd: 1.0, valueUsd: 500 },
+      ],
+      solBalance: 0,
+      audits: new Map([
+        [MINT_WIF, watchAudit],
+        [MINT_POP, exitAudit],
+      ]),
+    });
+
+    const wif = body.holdings.find((h) => h.mint === MINT_WIF);
+    const pop = body.holdings.find((h) => h.mint === MINT_POP);
+
+    expect(wif?.exitCostPct).toBe(4.5);
+    expect(wif?.estimatedNetExitUsd).toBe(955);
+    expect(wif?.urgency).toBe('WATCH_RISK');
+    expect(wif?.reason).toContain('4h drop risk 40%');
+    expect(wif?.reason).toContain('4.5% exit slippage');
+
+    expect(pop?.exitCostPct).toBe(12);
+    expect(pop?.estimatedNetExitUsd).toBe(440);
+    expect(pop?.urgency).toBe('EXIT_NOW');
+    expect(pop?.suggestedSellPct).toBe(100);
+    expect(pop?.reason).toContain('24h drop risk 65%');
+    expect(pop?.reason).toContain('12.0% exit slippage');
   });
 });

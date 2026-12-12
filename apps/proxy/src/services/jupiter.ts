@@ -98,6 +98,34 @@ export interface JupiterQuoteResponse {
 
 const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
 
+type JupiterQuoteFetchResult =
+  | { ok: true; quote: JupiterQuoteResponse }
+  | {
+      ok: false;
+      reason: 'NO_JUPITER_EXIT_ROUTE' | 'JUPITER_UNAVAILABLE' | 'INVALID_JUPITER_QUOTE';
+    };
+
+const CONFIRMED_NO_ROUTE_PATTERN =
+  /COULD_NOT_FIND_ANY_ROUTE|NO_ROUTES_FOUND|TOKEN_NOT_TRADABLE|could not find any route|token not tradable|\bno[\s_-]*routes?\b/i;
+
+function isConfirmedNoRouteErrorBody(rawBody: string): boolean {
+  if (!rawBody) return false;
+  try {
+    const parsed = JSON.parse(rawBody) as Record<string, unknown> | null;
+    if (parsed && typeof parsed === 'object') {
+      const fields = [parsed.errorCode, parsed.code, parsed.error, parsed.message];
+      for (const field of fields) {
+        if (typeof field === 'string' && CONFIRMED_NO_ROUTE_PATTERN.test(field)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Fall through to raw text check
+  }
+  return CONFIRMED_NO_ROUTE_PATTERN.test(rawBody);
+}
+
 async function fetchJupiterQuote(
   params: {
     inputMint: string;
@@ -107,7 +135,7 @@ async function fetchJupiterQuote(
   },
   env: Env,
   fetchFn: typeof fetch,
-): Promise<JupiterQuoteResponse | null> {
+): Promise<JupiterQuoteFetchResult> {
   const baseUrl = env.JUPITER_QUOTE_URL?.trim() || DEFAULT_JUPITER_QUOTE_URL;
   const url = new URL(baseUrl);
   url.searchParams.set('inputMint', params.inputMint);
@@ -125,9 +153,21 @@ async function fetchJupiterQuote(
       signal: controller.signal,
     });
     if (!res.ok) {
-      return null;
+      if (res.status === 429 || res.status >= 500) {
+        return { ok: false, reason: 'JUPITER_UNAVAILABLE' };
+      }
+      const bodyText = await res.text().catch(() => '');
+      if (res.status === 400 || isConfirmedNoRouteErrorBody(bodyText)) {
+        return { ok: false, reason: 'NO_JUPITER_EXIT_ROUTE' };
+      }
+      return { ok: false, reason: 'JUPITER_UNAVAILABLE' };
     }
-    const json = (await res.json()) as JupiterQuoteResponse;
+    let json: JupiterQuoteResponse;
+    try {
+      json = (await res.json()) as JupiterQuoteResponse;
+    } catch {
+      return { ok: false, reason: 'INVALID_JUPITER_QUOTE' };
+    }
     if (
       !json ||
       typeof json.inAmount !== 'string' ||
@@ -135,11 +175,14 @@ async function fetchJupiterQuote(
       !POSITIVE_INT_REGEX.test(json.inAmount) ||
       !POSITIVE_INT_REGEX.test(json.outAmount)
     ) {
-      return null;
+      if (isConfirmedNoRouteErrorBody(JSON.stringify(json ?? ''))) {
+        return { ok: false, reason: 'NO_JUPITER_EXIT_ROUTE' };
+      }
+      return { ok: false, reason: 'INVALID_JUPITER_QUOTE' };
     }
-    return json;
+    return { ok: true, quote: json };
   } catch {
-    return null;
+    return { ok: false, reason: 'JUPITER_UNAVAILABLE' };
   } finally {
     globalThis.clearTimeout(timer);
   }
@@ -192,7 +235,7 @@ export async function computeTokenSpreadVsCoingecko(
   }
 
   // Quote 10 USDC -> target mint
-  const quote = await fetchJupiterQuote(
+  const quoteRes = await fetchJupiterQuote(
     {
       inputMint: SAMPLE_MINTS.USDC,
       outputMint: mint,
@@ -202,9 +245,10 @@ export async function computeTokenSpreadVsCoingecko(
     env,
     fetchFn,
   );
-  if (!quote) {
+  if (!quoteRes.ok) {
     return { available: false, deviationBps: null, jupiterImpliedPriceUsd: null };
   }
+  const quote = quoteRes.quote;
 
   const inUi = Number(quote.inAmount) / 10 ** 6;
   const outUi = Number(quote.outAmount) / 10 ** targetDecimals;
@@ -307,7 +351,10 @@ export async function computeExitRealityMultiSize(
     MULTI_EXIT_SIZES_USD.map((sizeUsd) => {
       const amountAtomic = computeAtomicAmountString(sizeUsd, coingeckoPriceUsd, targetDecimals);
       if (!amountAtomic) {
-        return Promise.resolve(null);
+        return Promise.resolve<JupiterQuoteFetchResult>({
+          ok: false,
+          reason: 'NO_JUPITER_EXIT_ROUTE',
+        });
       }
       return fetchJupiterQuote(
         {
@@ -322,16 +369,21 @@ export async function computeExitRealityMultiSize(
     }),
   );
 
-  const [quote1k, quote5k, quote25k] = quoteResults.map((res) =>
-    res.status === 'fulfilled' ? res.value : null,
+  const [res1k, res5k, res25k] = quoteResults.map(
+    (res): JupiterQuoteFetchResult =>
+      res.status === 'fulfilled' ? res.value : { ok: false, reason: 'JUPITER_UNAVAILABLE' },
   );
+  const quote1k = res1k.ok ? res1k.quote : null;
+  const quote5k = res5k.ok ? res5k.quote : null;
+  const quote25k = res25k.ok ? res25k.quote : null;
   const parsed1k = parseExitQuote(quote1k, targetDecimals, outputDecimals, coingeckoPriceUsd);
   const parsed5k = parseExitQuote(quote5k, targetDecimals, outputDecimals, coingeckoPriceUsd);
   const parsed25k = parseExitQuote(quote25k, targetDecimals, outputDecimals, coingeckoPriceUsd);
 
   if (!parsed1k) {
+    const unavailableReason = res1k.ok ? 'INVALID_JUPITER_QUOTE' : res1k.reason;
     return {
-      ...buildUnavailableMultiExit(quote1k ? 'INVALID_JUPITER_QUOTE' : 'NO_JUPITER_EXIT_ROUTE'),
+      ...buildUnavailableMultiExit(unavailableReason),
       exit5kUsd: parsed5k?.exitUsd ?? null,
       exit5kSlippagePct: parsed5k?.slippagePct ?? null,
       exit25kUsd: parsed25k?.exitUsd ?? null,
@@ -396,7 +448,7 @@ export async function runTradeGuard(
     throw new AppError(400, 'INVALID_SLIPPAGE', 'slippageBps must be an integer between 1 and 5000');
   }
 
-  const [quote, inSnap, outSnap] = await Promise.all([
+  const [quoteRes, inSnap, outSnap] = await Promise.all([
     fetchJupiterQuote(
       {
         inputMint: req.inputMint,
@@ -410,6 +462,7 @@ export async function runTradeGuard(
     getCoinGeckoTokenMarketSnapshot(req.inputMint, env, opts),
     getCoinGeckoTokenMarketSnapshot(req.outputMint, env, opts),
   ]);
+  const quote = quoteRes.ok ? quoteRes.quote : null;
 
   if (!quote) {
     return {

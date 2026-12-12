@@ -384,6 +384,80 @@ export interface CreateAndSignTriggerOrderParams extends CreateTriggerOrderPaylo
   maxPolls?: number
 }
 
+function parsePositiveAtomicBigInt(value: unknown): bigint | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/^[0-9]+$/.test(trimmed)) return null
+  try {
+    const parsed = BigInt(trimmed)
+    return parsed > 0n ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function verifyCreatedTriggerAmounts(
+  normalizedPayload: CreateTriggerOrderPayload,
+  created: CreateTriggerOrderApiResponse,
+): void {
+  const mismatchError = () =>
+    new ApiError({
+      kind: 'VALIDATION_ERROR',
+      code: 'JUPITER_TRIGGER_AMOUNT_MISMATCH',
+      message: 'Order amounts changed from what you approved. Please review and try again.',
+    })
+
+  const expectedMaking = parsePositiveAtomicBigInt(normalizedPayload.makingAmountAtomic)
+  const createdMaking = parsePositiveAtomicBigInt(created.makingAmountAtomic)
+  const createdTaking = parsePositiveAtomicBigInt(created.takingAmountAtomic)
+
+  if (expectedMaking === null || createdMaking === null || createdTaking === null) {
+    throw mismatchError()
+  }
+  if (createdMaking !== expectedMaking) {
+    throw mismatchError()
+  }
+
+  if (normalizedPayload.takingAmountAtomic !== undefined) {
+    const expectedTaking = parsePositiveAtomicBigInt(normalizedPayload.takingAmountAtomic)
+    if (expectedTaking === null || createdTaking < expectedTaking) {
+      throw mismatchError()
+    }
+  } else if (
+    typeof normalizedPayload.targetPriceUsd === 'number' &&
+    Number.isFinite(normalizedPayload.targetPriceUsd) &&
+    normalizedPayload.targetPriceUsd > 0
+  ) {
+    if (
+      normalizedPayload.outputMint === SAMPLE_MINTS.USDC ||
+      normalizedPayload.outputMint === SAMPLE_MINTS.USDT
+    ) {
+      const inputDecimals =
+        normalizedPayload.inputDecimals ?? resolveTriggerTokenDecimals(normalizedPayload.inputMint)
+      const outputDecimals = resolveTriggerTokenDecimals(normalizedPayload.outputMint)
+      const makingUi = Number(expectedMaking) / 10 ** inputDecimals
+      const expectedTakingFloat =
+        makingUi * normalizedPayload.targetPriceUsd * 10 ** outputDecimals
+      if (!Number.isFinite(expectedTakingFloat) || expectedTakingFloat <= 0) {
+        throw mismatchError()
+      }
+      const expectedTaking = BigInt(Math.max(1, Math.floor(expectedTakingFloat)))
+      const tolerance = expectedTaking / 1000n > 1n ? expectedTaking / 1000n : 1n
+      const minAcceptableTaking = expectedTaking > tolerance ? expectedTaking - tolerance : 1n
+      if (createdTaking < minAcceptableTaking) {
+        throw mismatchError()
+      }
+    }
+    if (
+      typeof created.targetPriceUsd === 'number' &&
+      Number.isFinite(created.targetPriceUsd) &&
+      created.targetPriceUsd < normalizedPayload.targetPriceUsd * 0.999
+    ) {
+      throw mismatchError()
+    }
+  }
+}
+
 export async function createAndSignTriggerOrder({
   signAndSendTransactionBytes,
   rpc,
@@ -412,6 +486,7 @@ export async function createAndSignTriggerOrder({
       message: 'Jupiter could not build this limit order right now. Please retry.',
     })
   }
+  verifyCreatedTriggerAmounts(normalizedPayload, created)
   const targetRpc = rpc ?? createSolanaRpc(AppConfig.getRpcUrl('mainnet-beta'))
   const txBytes = decodeBase64TransactionBytes(created.transactionBase64)
   await verifyAndSimulateTransactionBytes({

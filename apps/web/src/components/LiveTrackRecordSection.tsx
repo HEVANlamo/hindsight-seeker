@@ -17,7 +17,7 @@ import {
   type PredictionLedgerEntry,
   type TrackRecordResponse,
 } from '../lib/exitSignal';
-import { formatUpdatedTime, formatUsd } from '../lib/tokens';
+import { COINGECKO_API_URL, formatUpdatedTime, formatUsd } from '../lib/tokens';
 
 export interface LiveTrackRecordSectionProps {
   onSelectMint?: (mint: string) => void;
@@ -610,6 +610,17 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             )}
           </div>
         )}
+
+        <p className="mt-6 text-right text-[11px] font-medium text-[#64748B]">
+          <a
+            href={COINGECKO_API_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-semibold text-[#475569] underline decoration-[#DCE5F2] underline-offset-4 transition-colors hover:text-[#007AFF] hover:decoration-[#007AFF]"
+          >
+            Data powered by CoinGecko
+          </a>
+        </p>
       </div>
     </section>
   );

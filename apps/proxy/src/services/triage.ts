@@ -3,6 +3,7 @@ import {
   SAMPLE_MINTS,
   consolidateSolAmount,
   displayedExitCostPct,
+  formatDisplayProbability,
   isCriticalSafetyCap,
   isValidSolanaAddress,
   safetyCapVerdict,
@@ -274,9 +275,10 @@ function classifyHolding(
   const criticalRug = audit.rugCheck?.criticalRiskFlag ?? false;
 
   const exitSlippagePct = selectExitSlippagePct(audit, valueUsd);
+  const exitCostPct = selectExitCostPct(audit, exitSlippagePct);
   const estimatedNetExitUsd =
-    exitSlippagePct !== null && valueUsd !== null
-      ? Math.min(valueUsd, roundUsd(Math.max(0, valueUsd * (1 - Math.min(99, Math.max(0, exitSlippagePct)) / 100))))
+    exitCostPct !== null && valueUsd !== null
+      ? Math.min(valueUsd, roundUsd(Math.max(0, valueUsd * (1 - Math.min(99, Math.max(0, exitCostPct)) / 100))))
       : 0;
 
   let urgency: TriageUrgency = 'HOLD';
@@ -294,7 +296,7 @@ function classifyHolding(
     capVerdict === 'Sell now' ||
     criticalRug ||
     (dropProb4hPct !== null && dropProb4hPct >= 55) ||
-    (exitSlippagePct !== null && exitSlippagePct >= 10)
+    (exitCostPct !== null && exitCostPct >= 10)
   ) {
     urgency = 'EXIT_NOW';
     suggestedSellPct = 100;
@@ -309,7 +311,7 @@ function classifyHolding(
   } else if (
     (dropProb24hPct !== null && dropProb24hPct >= 45) ||
     (dropProb4hPct !== null && dropProb4hPct >= 40) ||
-    (exitSlippagePct !== null && exitSlippagePct >= 3) ||
+    (exitCostPct !== null && exitCostPct >= 3) ||
     audit.riskScore.overallStatus === 'DANGER'
   ) {
     urgency = 'WATCH_RISK';
@@ -320,7 +322,7 @@ function classifyHolding(
   const rawRiskSignal =
     (dropProb4hPct ?? 0) * 0.4 +
     (dropProb24hPct ?? 0) * 0.25 +
-    Math.min(25, Math.max(0, exitSlippagePct ?? 0) * 1.5) +
+    Math.min(25, Math.max(0, exitCostPct ?? 0) * 1.5) +
     (safetyCapApplied || criticalRug ? 15 : 0);
   const urgencyScore = Math.min(100, Math.round(tierBase + Math.min(25, rawRiskSignal * 0.25)));
 
@@ -331,13 +333,13 @@ function classifyHolding(
     reasonParts.push('RugCheck flagged critical contract risk');
   }
   if (dropProb4hPct !== null && dropProb4hPct >= 40) {
-    reasonParts.push(`4h drop risk ${Math.round(dropProb4hPct)}%`);
+    reasonParts.push(`4h drop risk ${formatDisplayProbability(dropProb4hPct)}`);
   }
   if (dropProb24hPct !== null && dropProb24hPct >= 45) {
-    reasonParts.push(`24h drop risk ${Math.round(dropProb24hPct)}%`);
+    reasonParts.push(`24h drop risk ${formatDisplayProbability(dropProb24hPct)}`);
   }
-  if (exitSlippagePct !== null && exitSlippagePct >= 3) {
-    reasonParts.push(`${exitSlippagePct.toFixed(1)}% exit slippage`);
+  if (exitCostPct !== null && exitCostPct >= 3) {
+    reasonParts.push(`${exitCostPct.toFixed(1)}% exit slippage`);
   }
   if (reasonParts.length === 0) {
     reasonParts.push(
@@ -358,7 +360,7 @@ function classifyHolding(
     valueUsd,
     estimatedNetExitUsd,
     exitSlippagePct,
-    exitCostPct: selectExitCostPct(audit, exitSlippagePct),
+    exitCostPct,
     urgency,
     urgencyScore,
     suggestedSellPct,

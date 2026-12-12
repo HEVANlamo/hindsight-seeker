@@ -51,6 +51,8 @@ export interface DraggableTargetChartProps {
   tp2Usd?: number | null
   slUsd?: number | null
   entryPriceUsd?: number | null
+  /** @deprecated Ignored; kept for backward compatibility. */
+  exit1kSlippagePct?: number | null
   loading?: boolean
   errorMessage?: string | null
   onRetry?: () => void

@@ -1,3 +1,14 @@
+import {
+  computeExitLadderPlan as computeSharedExitLadderPlan,
+  interpolateExitSlippagePct,
+  resolveLiquidityCliffRatio,
+} from '@tapcheck/shared/src/exitLadder';
+import type {
+  ExitClipSplit,
+  ExitLadderPlan,
+  ExitLadderTranche,
+  ExitLadderTrancheId,
+} from '@tapcheck/shared/src/schemas';
 import { formatUsd } from './tokens';
 
 const SOLANA_MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -504,6 +515,11 @@ function round2(n: number): number {
   return rounded === 0 ? 0 : rounded;
 }
 
+function clampValue(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
 export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 export const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
@@ -964,51 +980,14 @@ export function sortTriageHoldings(
   });
 }
 
-export type ExitLadderTrancheId = 'NOW' | 'TARGET_1' | 'TARGET_2';
-
-export interface ExitLadderTranche {
-  id: ExitLadderTrancheId;
-  label: string;
-  targetPriceUsd: number;
-  priceDeltaPct: number;
-  sellPct: number;
-  grossUsd: number | null;
-  estimatedSlippagePct: number | null;
-  netReceiveUsd: number | null;
-  rationale: string;
-}
-
-export interface ExitClipSplit {
-  recommendedClips: number;
-  clipSizeUsd: number;
-  singleShotSlippagePct: number;
-  perClipSlippagePct: number;
-  estimatedSlippageSavedUsd: number;
-  clipAdvice: string;
-}
-
-export interface ExitLadderPlan {
-  available: boolean;
-  currentPriceUsd: number;
-  entryPriceUsd: number;
-  positionUsd: number | null;
-  unrealizedPnlPct: number;
-  recommendation: EnsembleAction;
-  initialsRecoverySellPct: number | null;
-  initialsRecoverySellUsd: number | null;
-  remainingRunnerUsd: number | null;
-  roundTripWarning: string | null;
-  stopFloorUsd: number | null;
-  totalPlannedSellPct: number;
-  moonbagPct: number;
-  moonbagUsd: number | null;
-  totalGrossUsd: number | null;
-  totalEstimatedSlippagePct: number | null;
-  totalNetReceiveUsd: number | null;
-  tranches: ExitLadderTranche[];
-  clipSplit: ExitClipSplit | null;
-  plainSummary: string;
-}
+export {
+  interpolateExitSlippagePct,
+  resolveLiquidityCliffRatio,
+  type ExitClipSplit,
+  type ExitLadderPlan,
+  type ExitLadderTranche,
+  type ExitLadderTrancheId,
+};
 
 export interface ExitLadderInput {
   currentPriceUsd: number;
@@ -1018,626 +997,35 @@ export interface ExitLadderInput {
   exitReality?: ExitReality | null;
 }
 
-interface SlippageAnchors {
-  s1k: number;
-  s5k: number | null;
-  s25k: number | null;
-}
-
-function clampValue(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  return Math.min(max, Math.max(min, value));
-}
-
-function round1(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  const rounded = Number(value.toFixed(1));
-  return rounded === 0 ? 0 : rounded;
-}
-
-function formatLadderAmount(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return '$0';
-  if (amount >= 1000) {
-    return `$${Math.round(amount).toLocaleString('en-US')}`;
-  }
-  return `$${amount.toFixed(0)}`;
-}
-
-function extractSlippageAnchors(exitReality?: ExitReality | null): SlippageAnchors | null {
-  if (!exitReality || !exitReality.available) {
-    return null;
-  }
-
-  let s1k: number | null = null;
-  if (
-    typeof exitReality.exit1kSlippagePct === 'number' &&
-    Number.isFinite(exitReality.exit1kSlippagePct)
-  ) {
-    s1k = clampValue(Math.max(0, exitReality.exit1kSlippagePct), 0, 99);
-  } else if (
-    typeof exitReality.exitSlippagePct === 'number' &&
-    Number.isFinite(exitReality.exitSlippagePct)
-  ) {
-    s1k = clampValue(Math.max(0, exitReality.exitSlippagePct), 0, 99);
-  } else if (
-    typeof exitReality.exit1kUsd === 'number' &&
-    Number.isFinite(exitReality.exit1kUsd)
-  ) {
-    s1k = clampValue(Math.max(0, ((1000 - exitReality.exit1kUsd) / 1000) * 100), 0, 99);
-  } else if (
-    typeof exitReality.priceImpactPct === 'number' &&
-    Number.isFinite(exitReality.priceImpactPct)
-  ) {
-    s1k = clampValue(Math.max(0, exitReality.priceImpactPct), 0, 99);
-  }
-
-  if (s1k === null) {
-    return null;
-  }
-
-  let s5k: number | null = null;
-  if (
-    typeof exitReality.exit5kSlippagePct === 'number' &&
-    Number.isFinite(exitReality.exit5kSlippagePct)
-  ) {
-    s5k = clampValue(Math.max(0, exitReality.exit5kSlippagePct), 0, 99);
-  } else if (
-    typeof exitReality.exit5kUsd === 'number' &&
-    Number.isFinite(exitReality.exit5kUsd)
-  ) {
-    s5k = clampValue(Math.max(0, ((5000 - exitReality.exit5kUsd) / 5000) * 100), 0, 99);
-  } else if (
-    typeof exitReality.liquidityCliffRatio === 'number' &&
-    Number.isFinite(exitReality.liquidityCliffRatio) &&
-    exitReality.liquidityCliffRatio > 0
-  ) {
-    s5k = clampValue(s1k * Math.max(1, exitReality.liquidityCliffRatio), s1k, 99);
-  }
-
-  if (s5k !== null) {
-    s5k = Math.max(s1k, s5k);
-  }
-
-  let s25k: number | null = null;
-  if (
-    typeof exitReality.exit25kSlippagePct === 'number' &&
-    Number.isFinite(exitReality.exit25kSlippagePct)
-  ) {
-    s25k = clampValue(Math.max(0, exitReality.exit25kSlippagePct), 0, 99);
-  } else if (
-    typeof exitReality.exit25kUsd === 'number' &&
-    Number.isFinite(exitReality.exit25kUsd)
-  ) {
-    s25k = clampValue(Math.max(0, ((25000 - exitReality.exit25kUsd) / 25000) * 100), 0, 99);
-  }
-
-  if (s25k !== null) {
-    s25k = Math.max(s5k ?? s1k, s25k);
-  }
-
-  return { s1k, s5k, s25k };
-}
-
-function scaleAmmFromAnchor(
-  tradeSizeUsd: number,
-  anchorSizeUsd: number,
-  anchorSlipPct: number,
-): number {
-  const safeAnchorPct = clampValue(anchorSlipPct, 0, 99);
-  if (safeAnchorPct <= 0) {
-    return 0;
-  }
-  const f = safeAnchorPct / 100;
-  const effectiveDepth = Math.max(100, (anchorSizeUsd * (1 - f)) / f);
-  const slipPct = (tradeSizeUsd / (effectiveDepth + tradeSizeUsd)) * 100;
-  return clampValue(slipPct, 0, 99);
-}
-
-function lerp(x: number, x0: number, y0: number, x1: number, y1: number): number {
-  if (x1 <= x0) return y1;
-  const t = clampValue((x - x0) / (x1 - x0), 0, 1);
-  return y0 + t * (y1 - y0);
-}
+const UNAVAILABLE_LADDER_FORECAST: EnsembleExitForecast = {
+  available: false,
+  mint: '',
+  evaluatedAt: '',
+  currentPriceUsd: null,
+  dropProb4hPct: null,
+  dropProb12hPct: null,
+  dropProb24hPct: null,
+  upsideProb24hPct: null,
+  modelBreakdown: null,
+  analogSummary: null,
+  action: 'WAIT_NO_EDGE',
+  takeProfitZone: null,
+  stopLossZone: null,
+  plainSummary: '',
+  safetyCapApplied: false,
+  receiptSha256: '',
+};
 
 /**
- * Interpolates expected Jupiter exit slippage % for any USD trade size using live $1k / $5k / $25k tiers,
- * falling back to constant-product AMM scaling beyond available anchors.
- */
-export function interpolateExitSlippagePct(
-  tradeSizeUsd: number,
-  exitReality?: ExitReality | null,
-): number | null {
-  const anchors = extractSlippageAnchors(exitReality);
-  if (!anchors) {
-    return null;
-  }
-
-  if (!Number.isFinite(tradeSizeUsd) || tradeSizeUsd <= 0) {
-    return 0;
-  }
-
-  const { s1k, s5k, s25k } = anchors;
-  let rawSlipPct: number;
-
-  if (tradeSizeUsd <= 1000) {
-    rawSlipPct = lerp(tradeSizeUsd, 0, 0, 1000, s1k);
-  } else if (tradeSizeUsd <= 5000) {
-    if (s5k !== null) {
-      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 5000, s5k);
-    } else if (s25k !== null) {
-      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 25000, s25k);
-    } else {
-      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
-    }
-  } else if (tradeSizeUsd <= 25000) {
-    if (s5k !== null && s25k !== null) {
-      rawSlipPct = lerp(tradeSizeUsd, 5000, s5k, 25000, s25k);
-    } else if (s5k !== null) {
-      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 5000, s5k);
-    } else if (s25k !== null) {
-      rawSlipPct = lerp(tradeSizeUsd, 1000, s1k, 25000, s25k);
-    } else {
-      rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
-    }
-  } else if (s25k !== null) {
-    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 25000, s25k);
-  } else if (s5k !== null) {
-    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 5000, s5k);
-  } else {
-    rawSlipPct = scaleAmmFromAnchor(tradeSizeUsd, 1000, s1k);
-  }
-
-  return round2(clampValue(rawSlipPct, 0, 99));
-}
-
-/**
- * Resolves the $5k vs $1k slippage jump multiplier when available.
- */
-export function resolveLiquidityCliffRatio(exitReality?: ExitReality | null): number | null {
-  if (!exitReality || !exitReality.available) {
-    return null;
-  }
-  if (
-    typeof exitReality.liquidityCliffRatio === 'number' &&
-    Number.isFinite(exitReality.liquidityCliffRatio) &&
-    exitReality.liquidityCliffRatio > 0
-  ) {
-    return round2(exitReality.liquidityCliffRatio);
-  }
-  const anchors = extractSlippageAnchors(exitReality);
-  if (anchors && anchors.s5k !== null) {
-    return round2(anchors.s5k / Math.max(0.05, anchors.s1k));
-  }
-  return null;
-}
-
-function buildClipSplitRecommendation(
-  positionUsd: number | null,
-  exitReality?: ExitReality | null,
-): ExitClipSplit | null {
-  if (positionUsd === null || positionUsd < 1500) {
-    return null;
-  }
-
-  const singleShotSlippagePct = interpolateExitSlippagePct(positionUsd, exitReality);
-  if (singleShotSlippagePct === null) {
-    return null;
-  }
-
-  const cliffRatio = resolveLiquidityCliffRatio(exitReality);
-  const hitsLiquidityCliff = cliffRatio !== null && cliffRatio >= 2.0;
-  const highSingleShotSlip = singleShotSlippagePct >= 2.0;
-
-  if (!hitsLiquidityCliff && !highSingleShotSlip) {
-    return null;
-  }
-
-  const recommendedClips = clampValue(Math.round(positionUsd / 1000), 2, 12);
-  const clipSizeUsd = round2(positionUsd / recommendedClips);
-  const perClipSlippagePct = interpolateExitSlippagePct(clipSizeUsd, exitReality) ?? 0;
-  const estimatedSlippageSavedUsd = 0;
-  const expectedNetUsd = round2(Math.max(0, positionUsd * (1 - singleShotSlippagePct / 100)));
-
-  const clipAdvice = `Large sale moves price ~${singleShotSlippagePct.toFixed(1)}% — expect ~${formatLadderAmount(expectedNetUsd)} cash.`;
-
-  return {
-    recommendedClips,
-    clipSizeUsd,
-    singleShotSlippagePct,
-    perClipSlippagePct,
-    estimatedSlippageSavedUsd,
-    clipAdvice,
-  };
-}
-
-function deriveLadderRecommendation(
-  forecast: EnsembleExitForecast,
-  unrealizedPnlPct: number,
-): EnsembleAction {
-  if (forecast.safetyCapApplied) {
-    return forecast.action;
-  }
-  let recommendation = forecast.action;
-  const drop24 =
-    typeof forecast.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
-      ? clampValue(forecast.dropProb24hPct, 0, 100)
-      : 50;
-
-  if (unrealizedPnlPct >= 100) {
-    if (drop24 >= 45 || forecast.action === 'SCALE_OUT' || forecast.action === 'TAKE_PROFIT') {
-      recommendation = 'TAKE_PROFIT';
-    } else if (forecast.action === 'WAIT_NO_EDGE') {
-      recommendation = 'SCALE_OUT';
-    }
-  } else if (unrealizedPnlPct >= 50) {
-    if (drop24 >= 48 || forecast.action === 'SCALE_OUT') {
-      recommendation = 'TAKE_PROFIT';
-    } else if (forecast.action === 'WAIT_NO_EDGE') {
-      recommendation = 'SCALE_OUT';
-    }
-  } else if (unrealizedPnlPct <= -15 && drop24 >= 55) {
-    recommendation = 'STOP_LOSS_RISK';
-  }
-
-  return recommendation;
-}
-
-function buildTranche(
-  id: ExitLadderTrancheId,
-  label: string,
-  targetPriceUsd: number,
-  currentPriceUsd: number,
-  sellPct: number,
-  positionUsd: number | null,
-  exitReality: ExitReality | null | undefined,
-  rationale: string,
-): ExitLadderTranche {
-  const safeCurrent = isPositiveFinite(currentPriceUsd) ? currentPriceUsd : 1;
-  const safeTarget = isPositiveFinite(targetPriceUsd) ? targetPriceUsd : safeCurrent;
-  const clampedSellPct = round2(clampValue(sellPct, 0, 100));
-  const priceDeltaPct = round2(((safeTarget - safeCurrent) / safeCurrent) * 100);
-  const grossUsd =
-    positionUsd !== null
-      ? round2(
-          Math.max(0, positionUsd * (clampedSellPct / 100) * (safeTarget / safeCurrent)),
-        )
-      : null;
-
-  let estimatedSlippagePct: number | null = null;
-  let netReceiveUsd: number | null = null;
-  if (grossUsd !== null) {
-    if (grossUsd === 0) {
-      estimatedSlippagePct = exitReality?.available ? 0 : null;
-      netReceiveUsd = exitReality?.available ? 0 : null;
-    } else {
-      estimatedSlippagePct = interpolateExitSlippagePct(grossUsd, exitReality);
-      netReceiveUsd =
-        estimatedSlippagePct !== null
-          ? round2(Math.max(0, grossUsd * (1 - estimatedSlippagePct / 100)))
-          : null;
-    }
-  }
-
-  return {
-    id,
-    label,
-    targetPriceUsd,
-    priceDeltaPct,
-    sellPct: clampedSellPct,
-    grossUsd,
-    estimatedSlippagePct,
-    netReceiveUsd,
-    rationale,
-  };
-}
-
-/**
- * Computes a plain-English exit plan, liquidity-impact notice, and 3-step profit/safety schedule.
+ * Computes a plain-English exit plan, liquidity-impact notice, and 3-step profit/safety schedule
+ * via `@tapcheck/shared/src/exitLadder`.
  */
 export function computeExitLadderPlan(input: ExitLadderInput): ExitLadderPlan {
-  const safeCurrent = isPositiveFinite(input.currentPriceUsd) ? input.currentPriceUsd : 1;
-  const safeEntry = isPositiveFinite(input.entryPriceUsd) ? input.entryPriceUsd : safeCurrent;
-  const safePositionUsd = isPositiveFinite(input.positionUsd) ? round2(input.positionUsd) : null;
-  const { forecast, exitReality } = input;
-
-  const unrealizedPnlPct = round2(((safeCurrent - safeEntry) / safeEntry) * 100);
-  let initialsRecoverySellPct: number | null = null;
-  if (safeCurrent > safeEntry * 1.15) {
-    const baseFraction = safeEntry / safeCurrent;
-    const estSaleUsd = safePositionUsd !== null ? safePositionUsd * baseFraction : 1000;
-    const estSlipPct = interpolateExitSlippagePct(estSaleUsd, exitReality) ?? 0;
-    const slip = Math.max(0, estSlipPct / 100);
-    if (slip >= 1 || safeCurrent <= 0) {
-      initialsRecoverySellPct = 95;
-    } else {
-      const rawPct = (safeEntry / (safeCurrent * (1 - slip))) * 100;
-      initialsRecoverySellPct = Number.isFinite(rawPct)
-        ? round2(clampValue(rawPct, 1, 95))
-        : 95;
-    }
-  }
-  const initialsRecoverySellUsd =
-    safePositionUsd !== null && initialsRecoverySellPct !== null
-      ? round2(safePositionUsd * (initialsRecoverySellPct / 100))
-      : null;
-  const remainingRunnerUsd =
-    safePositionUsd !== null && initialsRecoverySellUsd !== null
-      ? round2(Math.max(0, safePositionUsd - initialsRecoverySellUsd))
-      : null;
-
-  const drop24 =
-    typeof forecast?.dropProb24hPct === 'number' && Number.isFinite(forecast.dropProb24hPct)
-      ? clampValue(forecast.dropProb24hPct, 0, 100)
-      : 0;
-  let roundTripWarning: string | null = null;
-  if (
-    unrealizedPnlPct >= 30 &&
-    (drop24 >= 45 || Boolean(forecast?.safetyCapApplied))
-  ) {
-    const gainText = `+${Math.round(unrealizedPnlPct)}%`;
-    if (forecast?.safetyCapApplied) {
-      roundTripWarning = `Up ${gainText} with a safety warning active (${forecast.safetyCapReason ?? 'contract/liquidity risk'}). Get your starting cash back or exit before depth thins.`;
-    } else if (initialsRecoverySellPct !== null) {
-      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h dip odds. Sell ${initialsRecoverySellPct.toFixed(0)}% now to get your starting cash back and protect gains.`;
-    } else {
-      roundTripWarning = `Up ${gainText} with ${Math.round(drop24)}% 24h dip odds. Lock in partial profits so gains don't fade.`;
-    }
-  }
-
-  const clipSplit = buildClipSplitRecommendation(safePositionUsd, exitReality);
-
-  if (!forecast || !forecast.available) {
-    const fallbackTp1 = safeCurrent * 1.1;
-    const fallbackTp2 = safeCurrent * 1.2;
-    const tranches: ExitLadderTranche[] = [
-      buildTranche(
-        'NOW',
-        'Now',
-        safeCurrent,
-        safeCurrent,
-        0,
-        safePositionUsd,
-        exitReality,
-        'Waiting for 48h price history before sizing an immediate trim.',
-      ),
-      buildTranche(
-        'TARGET_1',
-        'Target 1',
-        fallbackTp1,
-        safeCurrent,
-        0,
-        safePositionUsd,
-        exitReality,
-        'Preliminary +10% sell target while signal history loads.',
-      ),
-      buildTranche(
-        'TARGET_2',
-        'Target 2',
-        fallbackTp2,
-        safeCurrent,
-        0,
-        safePositionUsd,
-        exitReality,
-        'Preliminary +20% stretch target while signal history loads.',
-      ),
-    ];
-
-    return {
-      available: false,
-      currentPriceUsd: safeCurrent,
-      entryPriceUsd: safeEntry,
-      positionUsd: safePositionUsd,
-      unrealizedPnlPct,
-      recommendation: 'WAIT_NO_EDGE',
-      initialsRecoverySellPct,
-      initialsRecoverySellUsd,
-      remainingRunnerUsd,
-      roundTripWarning,
-      stopFloorUsd: null,
-      totalPlannedSellPct: 0,
-      moonbagPct: 100,
-      moonbagUsd: safePositionUsd,
-      totalGrossUsd: safePositionUsd !== null ? 0 : null,
-      totalEstimatedSlippagePct: exitReality?.available ? 0 : null,
-      totalNetReceiveUsd: safePositionUsd !== null && exitReality?.available ? 0 : null,
-      tranches,
-      clipSplit,
-      plainSummary:
-        initialsRecoverySellPct !== null
-          ? `Up +${unrealizedPnlPct.toFixed(0)}% · Sell ${initialsRecoverySellPct.toFixed(0)}% to get your starting cash back · Needs 48h history for full targets.`
-          : 'Needs 48h of hourly price history for sell targets.',
-    };
-  }
-
-  const recommendation = deriveLadderRecommendation(forecast, unrealizedPnlPct);
-  const rawTp1Pct = forecast.takeProfitZone?.tp1Pct;
-  const tp1Pct =
-    typeof rawTp1Pct === 'number' && Number.isFinite(rawTp1Pct) ? Math.max(0, rawTp1Pct) : 10;
-  const rawTp2Pct = forecast.takeProfitZone?.tp2Pct;
-  const tp2Pct =
-    typeof rawTp2Pct === 'number' && Number.isFinite(rawTp2Pct)
-      ? Math.max(tp1Pct, rawTp2Pct)
-      : round1(tp1Pct * 1.75);
-  const rawSlPct = forecast.stopLossZone?.slPct;
-  const slPct =
-    typeof rawSlPct === 'number' && Number.isFinite(rawSlPct)
-      ? clampValue(Math.abs(rawSlPct), 0.1, 95)
-      : 8;
-
-  const tp1Usd = safeCurrent * (1 + tp1Pct / 100);
-  const tp2Usd = safeCurrent * (1 + tp2Pct / 100);
-  let stopFloorUsd = Math.max(safeCurrent * 0.05, safeCurrent * (1 - slPct / 100));
-
-  if (!forecast.safetyCapApplied) {
-    if (unrealizedPnlPct >= 100) {
-      const profitFloor = Math.min(safeEntry * 1.25, safeCurrent * 0.985);
-      stopFloorUsd = Math.max(stopFloorUsd, profitFloor);
-    } else if (unrealizedPnlPct >= 50) {
-      const profitFloor = safeEntry * 1.15;
-      if (profitFloor < safeCurrent) {
-        stopFloorUsd = Math.max(stopFloorUsd, profitFloor);
-      }
-    } else if (unrealizedPnlPct >= 20) {
-      const breakevenFloor = safeEntry * 1.02;
-      if (breakevenFloor < safeCurrent) {
-        stopFloorUsd = Math.max(stopFloorUsd, breakevenFloor);
-      }
-    }
-  }
-
-  let nowPct: number;
-  let t1Pct: number;
-  let t2Pct: number;
-  let nowRationale: string;
-  let t1Rationale: string;
-  let t2Rationale: string;
-
-  if (forecast.safetyCapApplied) {
-    if (recommendation === 'STOP_LOSS_RISK') {
-      nowPct = 100;
-      t1Pct = 0;
-      t2Pct = 0;
-      nowRationale = `Safety warning (${forecast.safetyCapReason ?? 'critical risk'}): exit full position now.`;
-      t1Rationale = 'No upside hold recommended while safety warning is active.';
-      t2Rationale = 'No remaining position recommended under critical safety or liquidity risk.';
-    } else {
-      nowPct = 75;
-      t1Pct = 15;
-      t2Pct = 0;
-      nowRationale = `Safety warning (${forecast.safetyCapReason ?? 'elevated risk'}): cash out 75% immediately.`;
-      t1Rationale = 'Sell remaining 15% on any bounce into Target 1.';
-      t2Rationale = 'Keep exposure capped; avoid holding a large remaining position.';
-    }
-  } else if (recommendation === 'STOP_LOSS_RISK') {
-    if (unrealizedPnlPct <= -15) {
-      nowPct = 75;
-      t1Pct = 25;
-      t2Pct = 0;
-      nowRationale = `High short-term dip risk (${Math.round(drop24)}% 24h): sell 75% now to protect cash.`;
-      t1Rationale = 'Exit remaining 25% on bounce toward Target 1 or if safety floor breaks.';
-      t2Rationale = 'No Target 2 allocation while downside risk dominates.';
-    } else {
-      nowPct = 60;
-      t1Pct = 25;
-      t2Pct = 0;
-      nowRationale = `Downside risk elevated (${Math.round(drop24)}% 24h): reduce 60% now.`;
-      t1Rationale = 'Exit 25% at Target 1; guard safety floor on remaining position.';
-      t2Rationale = 'Hold only 15% remaining position until trend stabilizes.';
-    }
-  } else if (initialsRecoverySellPct !== null) {
-    if (recommendation === 'TAKE_PROFIT') {
-      nowPct = clampValue(Math.round(initialsRecoverySellPct), 35, 55);
-      t1Pct = 20;
-      t2Pct = 15;
-      nowRationale = `Sell ${nowPct}% now to get your starting cash back (${initialsRecoverySellPct.toFixed(0)}% net of exit cost).`;
-      t1Rationale = `Sell 20% at Target 1 (+${tp1Pct.toFixed(1)}%) to lock in profit.`;
-      t2Rationale = `Sell 15% at Target 2 (+${tp2Pct.toFixed(1)}%) while keeping a ${100 - nowPct - t1Pct - t2Pct}% remaining position.`;
-    } else if (recommendation === 'SCALE_OUT') {
-      nowPct = clampValue(Math.round(initialsRecoverySellPct * 0.7), 20, 45);
-      t1Pct = 25;
-      t2Pct = 15;
-      nowRationale = `Sell ${nowPct}% now toward your ${initialsRecoverySellPct.toFixed(0)}% starting-cash recovery mark.`;
-      t1Rationale = `Sell 25% at Target 1 (+${tp1Pct.toFixed(1)}%) to finish locking starting cash + profit.`;
-      t2Rationale = `Sell 15% at Target 2 (+${tp2Pct.toFixed(1)}%) and keep a ${100 - nowPct - t1Pct - t2Pct}% remaining position.`;
-    } else if (unrealizedPnlPct >= 100) {
-      nowPct = Math.min(25, Math.round(initialsRecoverySellPct));
-      t1Pct = 30;
-      t2Pct = 25;
-      nowRationale = `Up +${unrealizedPnlPct.toFixed(0)}%: sell ${nowPct}% now toward starting cash recovery while trend holds.`;
-      t1Rationale = `Sell 30% at Target 1 (+${tp1Pct.toFixed(1)}%) into strength.`;
-      t2Rationale = `Sell 25% at Target 2 (+${tp2Pct.toFixed(1)}%), leaving ${100 - nowPct - t1Pct - t2Pct}% remaining position.`;
-    } else {
-      nowPct = 0;
-      t1Pct = 40;
-      t2Pct = 30;
-      nowRationale = `Hold current price; protect gains with safety floor at ${formatUsd(stopFloorUsd)}.`;
-      t1Rationale = `Get your starting cash back + profit by selling 40% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Sell 30% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping a 30% remaining position.`;
-    }
-  } else {
-    if (recommendation === 'TAKE_PROFIT') {
-      nowPct = 40;
-      t1Pct = 30;
-      t2Pct = 20;
-      nowRationale = `Dip risk elevated (${Math.round(drop24)}% 24h dip odds): sell 40% now.`;
-      t1Rationale = `Sell 30% into Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 10% remaining position.`;
-    } else if (recommendation === 'SCALE_OUT') {
-      nowPct = 30;
-      t1Pct = 30;
-      t2Pct = 20;
-      nowRationale = 'Sell 30% now to reduce downside exposure.';
-      t1Rationale = `Sell 30% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Sell 20% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 20% remaining position.`;
-    } else {
-      nowPct = 0;
-      t1Pct = 45;
-      t2Pct = 35;
-      nowRationale = `Hold current price; use safety floor at ${formatUsd(stopFloorUsd)}.`;
-      t1Rationale = `Sell 45% at Target 1 (+${tp1Pct.toFixed(1)}%).`;
-      t2Rationale = `Sell 35% at Target 2 (+${tp2Pct.toFixed(1)}%), keeping 20% remaining position.`;
-    }
-  }
-
-  const tranches: ExitLadderTranche[] = [
-    buildTranche('NOW', 'Now', safeCurrent, safeCurrent, nowPct, safePositionUsd, exitReality, nowRationale),
-    buildTranche('TARGET_1', 'Target 1', tp1Usd, safeCurrent, t1Pct, safePositionUsd, exitReality, t1Rationale),
-    buildTranche('TARGET_2', 'Target 2', tp2Usd, safeCurrent, t2Pct, safePositionUsd, exitReality, t2Rationale),
-  ];
-
-  const totalPlannedSellPct = round2(clampValue(nowPct + t1Pct + t2Pct, 0, 100));
-  const moonbagPct = round2(Math.max(0, 100 - totalPlannedSellPct));
-  const moonbagUsd =
-    safePositionUsd !== null ? round2(safePositionUsd * (moonbagPct / 100)) : null;
-
-  let totalGrossUsd: number | null = null;
-  let totalNetReceiveUsd: number | null = null;
-  let totalEstimatedSlippagePct: number | null = null;
-
-  if (safePositionUsd !== null) {
-    totalGrossUsd = round2(tranches.reduce((acc, t) => acc + (t.grossUsd ?? 0), 0));
-    if (exitReality?.available) {
-      totalNetReceiveUsd = round2(tranches.reduce((acc, t) => acc + (t.netReceiveUsd ?? 0), 0));
-      totalEstimatedSlippagePct =
-        totalGrossUsd > 0
-          ? round2(clampValue(((totalGrossUsd - totalNetReceiveUsd) / totalGrossUsd) * 100, 0, 99))
-          : 0;
-    }
-  }
-
-  const stopStr = formatUsd(stopFloorUsd);
-  const tp1Str = formatUsd(tp1Usd);
-  let plainSummary: string;
-  if (forecast.safetyCapApplied) {
-    plainSummary = `Safety warning: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, safety floor ${stopStr}.`;
-  } else if (initialsRecoverySellPct !== null) {
-    plainSummary = `Get your starting cash back: sell ${nowPct}% now (${initialsRecoverySellPct.toFixed(0)}% net of exit cost), ${t1Pct}% at ${tp1Str}, keep ${moonbagPct.toFixed(0)}% remaining position · Safety floor ${stopStr}.`;
-  } else if (nowPct > 0) {
-    plainSummary = `Exit plan: sell ${nowPct}% now, ${t1Pct}% at ${tp1Str}, ${t2Pct}% at ${formatUsd(tp2Usd)} · Safety floor ${stopStr}.`;
-  } else {
-    plainSummary = `Exit plan: hold for now, sell ${t1Pct}% at ${tp1Str} and ${t2Pct}% at ${formatUsd(tp2Usd)} · Safety floor ${stopStr}.`;
-  }
-
-  return {
-    available: true,
-    currentPriceUsd: safeCurrent,
-    entryPriceUsd: safeEntry,
-    positionUsd: safePositionUsd,
-    unrealizedPnlPct,
-    recommendation,
-    initialsRecoverySellPct,
-    initialsRecoverySellUsd,
-    remainingRunnerUsd,
-    roundTripWarning,
-    stopFloorUsd,
-    totalPlannedSellPct,
-    moonbagPct,
-    moonbagUsd,
-    totalGrossUsd,
-    totalEstimatedSlippagePct,
-    totalNetReceiveUsd,
-    tranches,
-    clipSplit,
-    plainSummary,
-  };
+  return computeSharedExitLadderPlan({
+    currentPriceUsd: input.currentPriceUsd,
+    entryPriceUsd: input.entryPriceUsd,
+    positionUsd: input.positionUsd,
+    forecast: input.forecast ?? UNAVAILABLE_LADDER_FORECAST,
+    exitReality: input.exitReality,
+  });
 }

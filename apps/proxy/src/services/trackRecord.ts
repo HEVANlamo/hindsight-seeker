@@ -862,13 +862,8 @@ export async function recordUserPrediction(
     upsideProb24hPct,
   });
 
-  const memoCluster: PredictionMemoCluster | null =
-    req.memoCluster === 'devnet' || req.memoCluster === 'mainnet-beta'
-      ? req.memoCluster
-      : req.memoTxSignature
-        ? 'devnet'
-        : null;
-
+  // Never trust client-supplied memoTxSignature / memoCluster on initial create without entryId;
+  // every Solscan receipt link must pass through verifyPredictionMemoOnChain via the entryId attach path.
   const entry = await lockPrediction(
     {
       mint: req.mint,
@@ -885,8 +880,8 @@ export async function recordUserPrediction(
       tp1Usd,
       slUsd,
       receiptSha256,
-      memoTxSignature: req.memoTxSignature ?? null,
-      memoCluster,
+      memoTxSignature: null,
+      memoCluster: null,
       safetyCapApplied: Boolean(forecast.safetyCapApplied),
     },
     env,

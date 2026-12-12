@@ -245,7 +245,7 @@ function buildAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResp
       takeProfitZone: { tp1Usd: 127.87, tp2Usd: 134.98, tp1Pct: 8.0, tp2Pct: 14.0 },
       stopLossZone: { slUsd: 111.3, slPct: 6.0 },
       plainSummary:
-        'Strong zone to lock in profit (68.4% pullback risk in 24h). Consider selling into strength around $127.87.',
+        'Higher chance of a dip — consider selling some.',
       safetyCapApplied: false,
       receiptSha256: 'aed70e8806c1034ffd9e34117be2a9d355702343f9b7b69c0b32385b6cd5ab97',
     },

@@ -404,9 +404,9 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
     const jsonText = JSON.stringify(screen.toJSON())
     expect(jsonText.indexOf('$BONK')).toBeLessThan(jsonText.indexOf('$JUP'))
     expect(jsonText.indexOf('$JUP')).toBeLessThan(jsonText.indexOf('$SOL'))
-    expect(within(screen.getByTestId(`wallet-holding-risk-${SAMPLE_MINTS.BONK}`)).getByText('81% 24h')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-risk-${SAMPLE_MINTS.BONK}`)).getByText('80% dip chance (24h)')).toBeTruthy()
     expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.BONK}`)).getByText('Sell now')).toBeTruthy()
-    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.JUP}`)).getByText('Take profit')).toBeTruthy()
+    expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.JUP}`)).getByText('Sell some')).toBeTruthy()
     expect(within(screen.getByTestId(`wallet-holding-action-${SAMPLE_MINTS.SOL}`)).getByText('Hold')).toBeTruthy()
     expect(within(screen.getByTestId(`wallet-holding-row-${SAMPLE_MINTS.JUP}`)).getByText('$1,500 · No live exit route')).toBeTruthy()
 
@@ -545,7 +545,8 @@ describe('Portfolio Exit Triage & Model-Risk Push Alerts', () => {
     expect(screen.getByTestId('watch-cond-below')).toBeTruthy()
     expect(screen.getByTestId('watch-cond-above')).toBeTruthy()
 
-    // Switch to 24h Risk, tap 75% preset, and submit
+    // Pick JUP, switch to 24h Risk, tap 75% preset, and submit
+    await fireEvent.press(await screen.findByTestId('watch-coin-pick-JUP'))
     await fireEvent.press(screen.getByTestId('watch-metric-drop24h'))
     expect(screen.getByTestId('watch-risk-preset-55')).toBeTruthy()
     expect(screen.getByTestId('watch-risk-preset-65')).toBeTruthy()

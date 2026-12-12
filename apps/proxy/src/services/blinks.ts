@@ -213,6 +213,41 @@ export async function getSellActionMetadata(
   };
 }
 
+function formatMinimumOutputFloor(
+  quote: Record<string, unknown> | null | undefined,
+  outputRaw: 'USDC' | 'SOL',
+): string | null {
+  const rawThreshold = quote?.otherAmountThreshold;
+  let atomicVal: number;
+  if (typeof rawThreshold === 'string') {
+    if (!/^[1-9][0-9]*$/.test(rawThreshold)) {
+      return null;
+    }
+    atomicVal = Number(rawThreshold);
+  } else if (typeof rawThreshold === 'number') {
+    atomicVal = rawThreshold;
+  } else {
+    return null;
+  }
+
+  const decimals = outputRaw === 'SOL' ? 9 : 6;
+  const uiAmount = atomicVal / 10 ** decimals;
+  if (!Number.isFinite(uiAmount) || uiAmount <= 0) {
+    return null;
+  }
+
+  const formatted =
+    outputRaw === 'USDC'
+      ? uiAmount >= 0.01
+        ? uiAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : uiAmount.toFixed(4)
+      : uiAmount >= 0.01
+        ? uiAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+        : uiAmount.toFixed(6);
+
+  return `${formatted} ${outputRaw}`;
+}
+
 export async function buildSellActionTransaction(
   params: {
     mint: string;
@@ -324,10 +359,15 @@ export async function buildSellActionTransaction(
     opts,
   );
 
-  const guardNote =
-    swap.guard.deviationBps !== null
-      ? ` (${swap.guard.deviationBps} bps vs spot)`
-      : '';
+  const details: string[] = [];
+  if (typeof swap.guard.deviationBps === 'number' && Number.isFinite(swap.guard.deviationBps)) {
+    details.push(`${(swap.guard.deviationBps / 100).toFixed(2)}% vs spot`);
+  }
+  const minOutputFloor = formatMinimumOutputFloor(swap.guard.quote, outputRaw);
+  if (minOutputFloor) {
+    details.push(`min received ${minOutputFloor}`);
+  }
+  const guardNote = details.length > 0 ? ` (${details.join(', ')})` : '';
 
   return {
     type: 'transaction',

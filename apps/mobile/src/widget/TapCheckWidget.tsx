@@ -146,7 +146,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
   switch (action) {
     case 'TAKE_PROFIT':
       return {
-        label: 'Take profit',
+        label: 'Sell some',
         bg: '#DCFCE7',
         border: '#86EFAC',
         text: '#15803D',
@@ -179,7 +179,7 @@ function getNeuralActionPalette(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'Wait',
+        label: 'Hold',
         bg: '#E7EDF6',
         border: '#DCE5F2',
         text: '#5B6475',

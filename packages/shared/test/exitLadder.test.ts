@@ -133,10 +133,10 @@ describe('interpolateExitSlippagePct & resolveLiquidityCliffRatio', () => {
     expect(at25k!).toBeGreaterThan(at5k!);
 
     // Sub-$1k AMM LP fee floor caps at min(s1k, 0.25%) and preserves 0% when s1k=0
-    const shallowFee = makeExitReality({ exit1kSlippagePct: 0.15, exitSlippagePct: 0.15 });
+    const shallowFee = makeExitReality({ exit1kSlippagePct: 0.15, exitSlippagePct: 0.15, priceImpactPct: 0.15 });
     expect(interpolateExitSlippagePct(100, shallowFee)).toBe(0.15);
     expect(interpolateExitSlippagePct(500, shallowFee)).toBe(0.15);
-    const zeroFee = makeExitReality({ exit1kSlippagePct: 0, exitSlippagePct: 0 });
+    const zeroFee = makeExitReality({ exit1kSlippagePct: 0, exitSlippagePct: 0, priceImpactPct: 0 });
     expect(interpolateExitSlippagePct(100, zeroFee)).toBe(0);
     expect(interpolateExitSlippagePct(500, zeroFee)).toBe(0);
   });
@@ -290,6 +290,7 @@ describe('computeExitLadderPlan', () => {
   it('reports honest large-order liquidity impact without fake AMM savings on >= $1,500', () => {
     const thinExitReality = makeExitReality({
       exit1kSlippagePct: 0.7,
+      priceImpactPct: 0.7,
       exit5kSlippagePct: 4.8,
       exit25kSlippagePct: 22.0,
       liquidityCliffRatio: 6.86,
@@ -324,6 +325,7 @@ describe('computeExitLadderPlan', () => {
     // Deep liquidity bag with < 2% slippage and < 2.0 cliff ratio should not trigger clip-splitting
     const deepLiquidity = makeExitReality({
       exit1kSlippagePct: 0.1,
+      priceImpactPct: 0.1,
       exit5kSlippagePct: 0.15,
       exit25kSlippagePct: 0.5,
       liquidityCliffRatio: 1.5,
@@ -667,9 +669,9 @@ describe('computeExitLadderPlan', () => {
       exit25kUsd: 25125,
       liquidityCliffRatio: null,
     });
-    expect(interpolateExitSlippagePct(1000, negSlipReality)).toBe(0);
-    expect(interpolateExitSlippagePct(5000, negSlipReality)).toBe(0);
-    expect(interpolateExitSlippagePct(25000, negSlipReality)).toBe(0);
+    expect(interpolateExitSlippagePct(1000, negSlipReality)).toBeNull();
+    expect(interpolateExitSlippagePct(5000, negSlipReality)).toBeNull();
+    expect(interpolateExitSlippagePct(25000, negSlipReality)).toBeNull();
 
     const negPlan = computeExitLadderPlan({
       currentPriceUsd: 2.0,
@@ -679,7 +681,24 @@ describe('computeExitLadderPlan', () => {
       exitReality: negSlipReality,
     });
     expect(negPlan.initialsRecoverySellPct).toBe(50);
-    expect(negPlan.totalEstimatedSlippagePct).toBe(0);
+    expect(negPlan.totalEstimatedSlippagePct).toBeNull();
+    expect(negPlan.totalNetReceiveUsd).toBeNull();
+
+    const zeroImpactNegGap = makeExitReality({
+      ...negSlipReality,
+      priceImpactPct: 0,
+    });
+    expect(interpolateExitSlippagePct(1000, zeroImpactNegGap)).toBe(0);
+    expect(interpolateExitSlippagePct(5000, zeroImpactNegGap)).toBe(0);
+    expect(interpolateExitSlippagePct(25000, zeroImpactNegGap)).toBe(0);
+    const zeroImpactPlan = computeExitLadderPlan({
+      currentPriceUsd: 2.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 2000,
+      forecast: makeForecast({ action: 'TAKE_PROFIT' }),
+      exitReality: zeroImpactNegGap,
+    });
+    expect(zeroImpactPlan.totalEstimatedSlippagePct).toBe(0);
 
     // Net-of-slippage recovery scales strictly with slippage and handles >= 100% safely
     const slip0 = computeExitLadderPlan({
@@ -687,7 +706,7 @@ describe('computeExitLadderPlan', () => {
       entryPriceUsd: 1.0,
       positionUsd: 2000,
       forecast: makeForecast(),
-      exitReality: makeExitReality({ exit1kSlippagePct: 0, exitSlippagePct: 0, exit5kSlippagePct: 0, exit25kSlippagePct: 0 }),
+      exitReality: makeExitReality({ exit1kSlippagePct: 0, exitSlippagePct: 0, priceImpactPct: 0, exit5kSlippagePct: 0, exit25kSlippagePct: 0 }),
     });
     const slip10 = computeExitLadderPlan({
       currentPriceUsd: 2.0,
@@ -823,5 +842,56 @@ describe('computeExitLadderPlan', () => {
     });
     expect(triageParsed.unquotedCount).toBe(1);
     expect(triageParsed.unquotedValueUsd).toBe(500);
+  });
+
+  it('derives the $1k anchor via displayedExitCostPct so positive priceImpactPct is never masked as 0%', () => {
+    const zeroGapPositiveImpact = makeExitReality({
+      exit1kSlippagePct: 0,
+      exitSlippagePct: 0,
+      priceImpactPct: 1.8,
+      exit5kSlippagePct: null,
+      exit5kUsd: null,
+      exit25kSlippagePct: null,
+      exit25kUsd: null,
+      liquidityCliffRatio: null,
+    });
+    expect(interpolateExitSlippagePct(1000, zeroGapPositiveImpact)).toBe(1.8);
+
+    const negGapPositiveImpact = makeExitReality({
+      ...zeroGapPositiveImpact,
+      exit1kSlippagePct: -0.5,
+      exitSlippagePct: -0.5,
+    });
+    expect(interpolateExitSlippagePct(1000, negGapPositiveImpact)).toBe(1.8);
+
+    const plan = computeExitLadderPlan({
+      currentPriceUsd: 2.0,
+      entryPriceUsd: 1.0,
+      positionUsd: 2000,
+      forecast: makeForecast({ action: 'TAKE_PROFIT', dropProb24hPct: 60 }),
+      exitReality: negGapPositiveImpact,
+    });
+    expect(plan.totalEstimatedSlippagePct).not.toBeNull();
+    expect(plan.totalEstimatedSlippagePct!).toBeGreaterThan(0);
+    expect(plan.totalNetReceiveUsd).not.toBeNull();
+    expect(plan.totalNetReceiveUsd!).toBeLessThan(plan.totalGrossUsd!);
+    expect(plan.roundTripWarning).toContain('get your starting cash back');
+    expect(plan.roundTripWarning).toContain('24h drop odds');
+
+    const largerGap = makeExitReality({
+      ...zeroGapPositiveImpact,
+      exit1kSlippagePct: 2.2,
+      exitSlippagePct: 2.2,
+      priceImpactPct: 0.4,
+    });
+    expect(interpolateExitSlippagePct(1000, largerGap)).toBe(2.2);
+
+    const negGapNullImpact = makeExitReality({
+      ...zeroGapPositiveImpact,
+      exit1kSlippagePct: -1.2,
+      exitSlippagePct: -1.2,
+      priceImpactPct: null,
+    });
+    expect(interpolateExitSlippagePct(1000, negGapNullImpact)).toBeNull();
   });
 });

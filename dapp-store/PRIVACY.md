@@ -28,7 +28,7 @@ Hindsight is built with a strict **zero-custody, zero-secret-leakage** architect
 
 ### B. Token Mint & URL Queries
 - When you search (`+ Add`), paste, share (via Android Share Intent), or scan a token mint address, Solana Pay URI, or DEX/Explorer URL (e.g., DexScreener, Birdeye, Pump.fun, Solscan, GeckoTerminal, Jupiter), only the extracted **public mint address** is sent to the API proxy to fetch live market, pool, OHLCV, holder, security, and Jupiter exit slippage telemetry.
-- Short-lived responses are cached in memory and Cloudflare Workers KV (`45s`–`120s` TTL) to protect upstream rate limits and improve speed.
+- Short-lived responses are cached in the Cloudflare Cache API (`caches.default`) and isolate memory (`45s`–`120s` TTL) to protect upstream rate limits and improve speed.
 
 ### C. Local Device Storage (`AsyncStorage`)
 - Hindsight stores lightweight preferences locally on your device in Android `AsyncStorage`:
@@ -40,7 +40,7 @@ Hindsight is built with a strict **zero-custody, zero-secret-leakage** architect
 - **SIWS Nonce (`siws_nonce:<nonce>`):** Single-use cryptographic nonces are stored in Cloudflare Workers KV with a **5-minute expiration (`300s` TTL)** and deleted immediately upon verification.
 - **SGT Anti-Sybil Claim (`sgt_claim:<sgtMint>`):** When a wallet verifies a Seeker Genesis Token (`SGT`) to unlock `SEEKER_PRO` tier benefits, the public `sgtMint` address is bound to that wallet's public address in Workers KV so the same SGT cannot be reused across multiple wallets.
 - **Alert Rules & Expo Push Tokens:** Custom TP/SL price, liquidity, risk score, and `4h` / `24h` model drop-probability alert rules (`drop_prob_4h`, `drop_prob_24h`), along with optional Expo Push notification tokens created on the **Alerts** tab, are stored in Workers KV keyed by your public wallet address and deleted immediately when you remove a rule.
-- **Public SHA-256 Prediction Ledger:** Scheduled benchmark forecasts and user-submitted on-chain Memo forecast receipts (`POST /api/predictions/record`) store only public token mints, model probabilities/targets, timestamps, SHA-256 receipt hashes, and optional public Solana Memo transaction signatures.
+- **Public SHA-256 Prediction Ledger:** Scheduled benchmark forecasts and user-submitted on-chain Memo forecast receipts (`POST /api/predictions/record`) store only public token mints, model probabilities/targets, timestamps, SHA-256 receipt hashes, and optional public Solana Memo transaction signatures (attached to existing entries only after confirmed on-chain verification via `verifyPredictionMemoOnChain`).
 
 ---
 

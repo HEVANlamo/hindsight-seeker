@@ -165,7 +165,7 @@ function buildMockAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAudit
         slPct: 6.0,
       },
       plainSummary:
-        'Strong zone to lock in profit (68.4% pullback risk in 24h). Consider selling into strength around $127.87.',
+        'Higher chance of a dip — consider selling some.',
       safetyCapApplied: false,
       receiptSha256: 'aed70e8806c1034ffd9e34117be2a9d355702343f9b7b69c0b32385b6cd5ab97',
     },
@@ -263,18 +263,18 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(metricsBar).toHaveTextContent('65%');
     expect(metricsBar).toHaveTextContent('20% chance of 5%+ rise');
     expect(metricsBar).toHaveTextContent('Sell target / Safety floor');
-    expect(metricsBar).toHaveTextContent('$127.87');
-    expect(metricsBar).toHaveTextContent('$111.30');
+    expect(metricsBar).toHaveTextContent('Target $127.87');
+    expect(metricsBar).toHaveTextContent('Floor $111.30');
     expect(screen.queryByTestId('target-level-net-delta')).not.toBeInTheDocument();
     expect(screen.queryByTestId('stop-level-net-delta')).not.toBeInTheDocument();
     expect(metricsBar).toHaveTextContent('Cash out $1,000');
     expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$994');
     expect(metricsBar.textContent ?? '').not.toMatch(/\bslip\b|\bbps\b|Jupiter|expected upside|expected downside/i);
 
-    // Selecting $100 and typing custom $2,500 updates Cash out readout
+    // Selecting $100 and typing custom $2,500 updates Cash out readout (includes 0.25% <$1k AMM fee floor)
     fireEvent.click(within(amountSelector).getByRole('button', { name: '$100' }));
     expect(metricsBar).toHaveTextContent('Cash out $100');
-    expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$99.94');
+    expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$99.72');
     fireEvent.change(customAmountInput, { target: { value: '2500' } });
     expect(metricsBar).toHaveTextContent('Cash out $2,500');
     fireEvent.click(within(amountSelector).getByRole('button', { name: '$1,000' }));
@@ -443,17 +443,18 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(screen.getByTestId('market-tile-analogs')).not.toHaveTextContent('63% hit rate');
     expect(screen.getByTestId('market-tile-analogs')).toHaveTextContent('33/50 dropped 5%+ · 13/24 coin checks');
 
-    // Model breakdown & Copy Solana Blink stay hidden until the Judge drawer is expanded
+    // Model breakdown & Copy Solana Blink stay hidden until Technical details inside More Details is expanded
     expect(screen.queryByTestId('model-breakdown')).not.toBeInTheDocument();
     expect(screen.queryByTestId('copy-solana-blink-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('judge-drawer-toggle')).not.toBeInTheDocument();
 
-    const judgeToggle = screen.getByTestId('judge-drawer-toggle');
-    fireEvent.click(judgeToggle);
-    expect(judgeToggle).toHaveAttribute('aria-expanded', 'true');
+    const technicalToggle = screen.getByTestId('technical-details-toggle');
+    fireEvent.click(technicalToggle);
+    expect(technicalToggle).toHaveAttribute('aria-expanded', 'true');
 
     const breakdown = screen.getByTestId('model-breakdown');
-    expect(breakdown).toHaveTextContent('4h 5%+ Dip: 42.5%');
-    expect(breakdown).toHaveTextContent('12h 5%+ Dip: 58.1%');
+    expect(breakdown).toHaveTextContent('4h 3%+ Dip: 42.5%');
+    expect(breakdown).toHaveTextContent('12h 4%+ Dip: 58.1%');
     expect(breakdown).toHaveTextContent('24h 5%+ Rise: 24.2%');
     expect(breakdown).toHaveTextContent('Chart shape 64.2%');
     expect(breakdown).toHaveTextContent('Market rules 71.0%');
@@ -461,7 +462,7 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(breakdown).toHaveTextContent('3/3 agree');
     expect(document.body.textContent ?? '').not.toMatch(/1D-CNN|LightGBM|\bAnalogs\b/);
 
-    // Copy Solana Blink lives inside Judge drawer
+    // Copy Solana Blink lives inside Technical details
     const blinkBtn = screen.getByTestId('copy-solana-blink-btn');
     expect(blinkBtn).toHaveTextContent('Copy Solana Blink');
     fireEvent.click(blinkBtn);
@@ -522,10 +523,11 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(banner).toHaveTextContent("Liquidity isn't locked");
     expect(banner).toHaveTextContent('Top holders control most supply');
 
-    // Consumer screen shows 5%-floored probabilities; Judge drawer preserves exact values
+    // Consumer screen shows 5%-floored probabilities; Technical details preserves exact values
     expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('30%');
     expect(screen.getByTestId('key-metrics-bar')).toHaveTextContent('45% chance of 5%+ rise');
-    fireEvent.click(screen.getByTestId('judge-drawer-toggle'));
+    fireEvent.click(screen.getByTestId('more-details-drawer-toggle'));
+    fireEvent.click(screen.getByTestId('technical-details-toggle'));
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('31.4%');
     expect(screen.getByTestId('model-breakdown')).toHaveTextContent('48.2%');
   });
@@ -838,7 +840,9 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     expect(formatDecimalInput(1.234e-9)).toBe('0.000000001234');
     expect(roundTargetPrice(Number.NaN)).toBe(0);
 
-    // Negative favorable quote spread clamps to 0% instead of showing a fake loss
+    // Shared exitLadder money-truth: negative gap + negative impact -> null (never fakes 0%);
+    // explicit 0 Jupiter impact -> 0%; positive Jupiter impact is never masked by negative gap;
+    // <$1k quotes include 0.25% AMM fee floor.
     const negativeSlipReality = {
       available: true,
       tradeSizeUsd: 1000 as const,
@@ -852,8 +856,27 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
       exit25kUsd: 25100,
       exit25kSlippagePct: -0.4,
     };
-    expect(interpolateExitSlippagePct(1000, negativeSlipReality)).toBe(0);
-    expect(interpolateExitSlippagePct(5000, negativeSlipReality)).toBe(0);
+    expect(interpolateExitSlippagePct(1000, negativeSlipReality)).toBeNull();
+    expect(
+      interpolateExitSlippagePct(1000, { ...negativeSlipReality, priceImpactPct: 0 }),
+    ).toBe(0);
+    expect(
+      interpolateExitSlippagePct(5000, { ...negativeSlipReality, priceImpactPct: 0 }),
+    ).toBe(0);
+    expect(
+      interpolateExitSlippagePct(1000, { ...negativeSlipReality, priceImpactPct: 1.5 }),
+    ).toBe(1.5);
+    expect(
+      interpolateExitSlippagePct(100, {
+        available: true,
+        tradeSizeUsd: 1000,
+        exit1kUsd: 990,
+        exitSlippagePct: 1.0,
+        exitLossUsd: 10,
+        priceImpactPct: 0.2,
+        exit1kSlippagePct: 1.0,
+      }),
+    ).toBe(0.33);
 
     const negTiming = computeExitTimingSignal({
       priceUsd: 100,
@@ -919,5 +942,185 @@ describe('LiveSellCheckHero — Plain-English 2-Second Sell Check', () => {
     const blinkUrl = buildExitBlinkUrl(`https://pump.fun/coin/${SOL_MINT}`);
     expect(blinkUrl).toBe(`${window.location.origin}/api/actions/sell/${SOL_MINT}`);
     expect(blinkUrl).not.toContain('tapcheck-proxy.tapcheck-proxy.workers.dev');
+  });
+
+  it('distinguishes NO_JUPITER_EXIT_ROUTE (disabled "Can\'t sell right now") from JUPITER_UNAVAILABLE ("Can\'t check right now" + Retry)', async () => {
+    const noRouteAudit = buildMockAudit({
+      pooled: true,
+      exitReality: {
+        available: false,
+        tradeSizeUsd: 1000,
+        exit1kUsd: null,
+        exitSlippagePct: null,
+        exitLossUsd: null,
+        priceImpactPct: null,
+        unavailableReason: 'NO_JUPITER_EXIT_ROUTE',
+      },
+    });
+    const jupiterDownAudit = buildMockAudit({
+      pooled: true,
+      exitReality: {
+        available: false,
+        tradeSizeUsd: 1000,
+        exit1kUsd: null,
+        exitSlippagePct: null,
+        exitLossUsd: null,
+        priceImpactPct: null,
+        unavailableReason: 'JUPITER_UNAVAILABLE',
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify(noRouteAudit), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+
+    const { unmount } = render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('unroutable-cant-sell-btn')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('unroutable-cant-sell-btn')).toBeDisabled();
+    expect(screen.getByTestId('unroutable-cant-sell-btn')).toHaveTextContent("Can't sell right now");
+    expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('--');
+    expect(screen.queryByTestId('cash-out-cta')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('quote-retry-btn')).not.toBeInTheDocument();
+    unmount();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify(jupiterDownAudit), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent("Can't check right now");
+    });
+    expect(screen.getByTestId('quote-retry-btn')).toHaveTextContent('Retry');
+    expect(screen.getByTestId('cash-out-cta')).toHaveTextContent('Sell ↗');
+    expect(screen.queryByTestId('unroutable-cant-sell-btn')).not.toBeInTheDocument();
+  });
+
+  it('disables target presets on isOldData while keeping them mounted and Sell ↗ openable, and floors roundTripWarning probabilities', async () => {
+    const oldAudit = buildMockAudit({
+      cached: true,
+      dataSource: 'geckoterminal_public',
+      fetchedAt: new Date(Date.now() - 48 * 3600 * 1000).toISOString(),
+      warnings: ['served_stale_cache'],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify(oldAudit), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+
+    const { unmount } = render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('old-data-chip')).toBeInTheDocument();
+    });
+
+    for (const label of ['+5%', '+15%', '+30%', '-8%']) {
+      const btn = screen.getByRole('button', { name: label });
+      expect(btn).toBeInTheDocument();
+      expect(btn).toBeDisabled();
+    }
+    const metricsBar = screen.getByTestId('key-metrics-bar');
+    expect(metricsBar).toHaveTextContent('--');
+    expect(screen.getByTestId('cash-out-cta')).toHaveTextContent('Sell ↗');
+    unmount();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify(buildMockAudit()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+    fireEvent.click(screen.getByTestId('more-details-drawer-toggle'));
+    fireEvent.click(screen.getByRole('button', { name: '2x' }));
+    // Raw dropProb24hPct is 68.4 -> 68% in roundTripWarning, floored at render to 65%
+    expect(screen.getByTestId('round-trip-warning')).toHaveTextContent('65% 24h drop odds');
+    expect(screen.getByTestId('round-trip-warning')).not.toHaveTextContent('68%');
+  });
+
+  it('guards slider keyboard adjustments while isSyncingNewCoin is true', async () => {
+    const jupMint = FEATURED_SOLANA_COINS[1].mint;
+    let resolveJup!: (res: Response) => void;
+    const jupPromise = new Promise<Response>((resolve) => {
+      resolveJup = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        if (String(input).includes(jupMint)) {
+          return jupPromise;
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(buildMockAudit()), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }),
+    );
+
+    render(<LiveSellCheckHero />);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
+    });
+
+    const slider = screen.getByRole('slider', { name: /Sell target price for SOL/i });
+    const initialValueText = slider.getAttribute('aria-valuetext');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'JUP' }));
+    fireEvent.keyDown(slider, { key: 'ArrowUp' });
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    expect(slider.getAttribute('aria-valuetext')).toBe(initialValueText);
+
+    resolveJup(
+      new Response(
+        JSON.stringify(
+          buildMockAudit({
+            mint: jupMint,
+            token: {
+              name: 'Jupiter',
+              symbol: 'JUP',
+              decimals: 6,
+              imageUrl: null,
+              priceUsd: 0.85,
+              fdvUsd: 8_500_000_000,
+              marketCapUsd: 1_200_000_000,
+              volume24hUsd: 120_000_000,
+              priceChange24hPct: 3.1,
+              coingeckoCoinId: 'jupiter-exchange-solana',
+            },
+          }),
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$0.8500');
+    });
   });
 });

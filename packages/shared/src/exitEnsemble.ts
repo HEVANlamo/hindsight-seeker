@@ -1386,37 +1386,25 @@ export function safetyCapVerdict(input: {
 
 function buildPlainSummary(params: {
   action: EnsembleAction;
-  dropProb24hPct: number;
-  upsideProb24hPct: number;
-  tp1Usd: number;
-  tp2Usd: number;
-  slUsd: number;
   safetyCapReason?: string;
 }): string {
-  const tp1 = formatUsdPrice(params.tp1Usd);
-  const tp2 = formatUsdPrice(params.tp2Usd);
-  const sl = formatUsdPrice(params.slUsd);
-
   if (params.safetyCapReason) {
-    const actionCue = params.action === 'STOP_LOSS_RISK' ? 'Sell now' : 'Sell some';
-    return `Contract warning overrides price odds. ${actionCue} or watch safety floor ${sl}.`;
+    return params.action === 'STOP_LOSS_RISK'
+      ? 'Safety warning overrides price odds — sell now.'
+      : 'Safety warning overrides price odds — consider selling some.';
   }
 
   switch (params.action) {
     case 'STOP_LOSS_RISK':
-      return `${params.dropProb24hPct}% 24h 5%+ dip chance. Sell now or watch safety floor ${sl}.`;
+      return 'High near-term drop risk — sell now.';
     case 'TAKE_PROFIT':
-      return `${params.dropProb24hPct}% 24h 5%+ dip chance. Take profit near ${tp1} · Safety floor ${sl}.`;
     case 'SCALE_OUT':
-      return `Higher chance of a 5%+ dip — consider selling some. Sell target ${tp1} · Safety floor ${sl}.`;
+      return 'Higher chance of a dip — consider selling some.';
     case 'HOLD':
-      return `${params.upsideProb24hPct}% 24h 5%+ rise vs ${params.dropProb24hPct}% dip chance. Hold toward ${tp1} / ${tp2} · Safety floor ${sl}.`;
+      return 'Upside outweighs drop risk — hold for now.';
     case 'WAIT_NO_EDGE':
     default:
-      if (params.dropProb24hPct < 52 && params.upsideProb24hPct < 50) {
-        return `No clear edge yet. Sell target ${tp1} · Safety floor ${sl}.`;
-      }
-      return `Mixed signal (${params.dropProb24hPct}% dip / ${params.upsideProb24hPct}% rise). Sell target ${tp1} · Safety floor ${sl}.`;
+      return 'Mixed signals — hold for now.';
   }
 }
 
@@ -1638,11 +1626,6 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
 
   const plainSummary = buildPlainSummary({
     action,
-    dropProb24hPct,
-    upsideProb24hPct,
-    tp1Usd,
-    tp2Usd,
-    slUsd,
     safetyCapReason,
   });
 
@@ -1821,17 +1804,13 @@ export function positionPlan(
 
   let plainSummary: string;
   if (forecast.safetyCapApplied) {
-    plainSummary = `Safety cap: sell ${suggestedSellPct}% or stop at ${slStr}`;
-  } else if (recommendation === 'TAKE_PROFIT') {
-    plainSummary = `${pnlTag} · Take ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}`;
-  } else if (recommendation === 'SCALE_OUT') {
-    plainSummary = `${pnlTag} · Trim ${suggestedSellPct}% near ${tp1Str} · Stop ${slStr}`;
+    plainSummary = `Safety warning · Sell ${suggestedSellPct}% · Floor ${slStr}`;
+  } else if (recommendation === 'TAKE_PROFIT' || recommendation === 'SCALE_OUT') {
+    plainSummary = `${pnlTag} · Sell ${suggestedSellPct}% near ${tp1Str} · Floor ${slStr}`;
   } else if (recommendation === 'STOP_LOSS_RISK') {
-    plainSummary = `${pnlTag} · Cut ${suggestedSellPct}% or stop at ${slStr}`;
-  } else if (recommendation === 'HOLD') {
-    plainSummary = `${pnlTag} · Hold · Target ${tp1Str} / ${tp2Str} · Stop ${slStr}`;
+    plainSummary = `${pnlTag} · Sell ${suggestedSellPct}% now · Floor ${slStr}`;
   } else {
-    plainSummary = `${pnlTag} · Wait · Target ${tp1Str} · Stop ${slStr}`;
+    plainSummary = `${pnlTag} · Hold · Target ${tp1Str}${recommendation === 'HOLD' ? ` / ${tp2Str}` : ''} · Floor ${slStr}`;
   }
 
   return {
