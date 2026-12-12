@@ -1,5 +1,5 @@
-// Delegates to @tapcheck/shared evaluateContractSafety once built
-import * as shared from '@tapcheck/shared';
+// Delegates to @tapcheck/shared evaluateContractSafety ESM source
+import * as shared from '@tapcheck/shared/src/contractSafety';
 import type { RugCheckSummary } from './exitSignal';
 
 export interface ContractSafetyInput {
