@@ -1699,6 +1699,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(within(screen.getByTestId('pretrade-guard-sheet')).queryByText(/^Close$/i)).toBeNull()
       expect(screen.queryByTestId('tab-devnet-memo')).toBeNull()
 
+      await fireEvent.changeText(screen.getByTestId('swap-amount-input'), '100')
       await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
       const guardResult = await screen.findByTestId('trade-guard-result')
       expect(within(guardResult).getByText(/Blocked — cost over 3%|Blocked \(>3% spread\)/)).toBeTruthy()
@@ -1717,7 +1718,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         priceImpactPct: 0.2,
         coingeckoPriceUsd: 1.2,
         jupiterImpliedPriceUsd: 1.201,
-        quote: { otherAmountThreshold: '1190000' },
+        quote: { outAmount: '1200000', otherAmountThreshold: '1190000' },
         reasons: [],
         checkedAt: '2026-12-06T09:00:00.000Z',
       }
@@ -1736,6 +1737,8 @@ describe('Gate 4 UI & Contract Tests', () => {
         />,
       )
 
+      await fireEvent.changeText(screen.getByTestId('swap-amount-input'), '100')
+      await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
       expect(await screen.findByTestId('trade-guard-result')).toBeTruthy()
       await fireEvent.press(screen.getByTestId('execute-mainnet-swap-button'))
       expect(await screen.findByTestId('wallet-cancelled-notice')).toBeTruthy()
@@ -1776,6 +1779,7 @@ describe('Gate 4 UI & Contract Tests', () => {
         />,
       )
 
+      await fireEvent.changeText(screen.getByTestId('swap-amount-input'), '100')
       await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
       expect(await screen.findByTestId('override-warn-checkbox')).toBeTruthy()
 
@@ -2067,17 +2071,15 @@ describe('Gate 4 UI & Contract Tests', () => {
       }
     })
 
-    it('renders FloatingTabBar with animated vector SVG icons, zero Unicode glyphs, gliding capsule, and all 3 single-line labels', async () => {
+    it('renders FloatingTabBar with animated vector SVG icons, zero Unicode glyphs, gliding capsule, and 2 single-line labels (Check + Alerts)', async () => {
       const navigateMock = vi.fn()
       const emitMock = vi.fn(() => ({ defaultPrevented: false }))
       const routes = [
         { key: 'index-key', name: 'index' },
-        { key: 'shield-key', name: 'shield' },
         { key: 'alerts-key', name: 'alerts' },
       ]
       const descriptors = {
         'index-key': { options: { title: 'Check', tabBarButtonTestID: 'tab-bar-index' } },
-        'shield-key': { options: { title: 'Track Record', tabBarButtonTestID: 'tab-bar-shield' } },
         'alerts-key': { options: { title: 'Alerts', tabBarButtonTestID: 'tab-bar-alerts' } },
       }
 
@@ -2091,17 +2093,16 @@ describe('Gate 4 UI & Contract Tests', () => {
 
       expect(screen.getByTestId('floating-tab-bar')).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
-      // All 3 equal-width slots render single-line labels simultaneously
+      // Both equal-width slots render single-line labels simultaneously
       const checkLabel = screen.getByText('Check')
-      const trackRecordLabel = screen.getByText('Track Record')
       const alertsLabel = screen.getByText('Alerts')
       expect(checkLabel.props.numberOfLines).toBe(1)
-      expect(trackRecordLabel.props.numberOfLines).toBe(1)
       expect(alertsLabel.props.numberOfLines).toBe(1)
+      expect(screen.queryByText('Track Record')).toBeNull()
 
       // Verify animated SVG tab icons and zero Unicode glyphs in rendered tree
       expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
-      expect(screen.getByTestId('tab-icon-shield')).toBeTruthy()
+      expect(screen.queryByTestId('tab-icon-shield')).toBeNull()
       expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
       const treeJson = JSON.stringify(screen.toJSON())
       expect(treeJson).toContain('"type":"Svg"')
@@ -2111,7 +2112,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
       expect(navigateMock).toHaveBeenCalledWith('alerts', undefined)
 
-      // Rerender with index=1 -> Track Record active
+      // Rerender with index=1 -> Alerts active
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
           <FloatingTabBar
@@ -2122,11 +2123,8 @@ describe('Gate 4 UI & Contract Tests', () => {
         </SafeAreaProvider>,
       )
       expect(screen.getByText('Check')).toBeTruthy()
-      expect(screen.getByText('Track Record')).toBeTruthy()
       expect(screen.getByText('Alerts')).toBeTruthy()
-      const switchedJson = JSON.stringify(screen.toJSON())
-      expect(switchedJson).not.toContain('#F59E0B')
-      expect(switchedJson).toContain('#FFFFFF')
+      expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
     })
 
     it('clamps LiquidSegmentedControl negative outerRadius and small height to safe positive minimums', async () => {
@@ -2309,7 +2307,7 @@ describe('Gate 4 UI & Contract Tests', () => {
       }
     })
 
-    it('TrackRecordScreen renders action badges, moves Lock Memo & 3/3 Agree inside Verify receipt drawer, removes duplicate KPI/outcome rows, and attaches entryId on Lock Memo', async () => {
+    it('TrackRecordScreen renders explainer, Checked / Checking in 24h labels, moves 3/3 Agree inside Verify timestamp drawer, and completely removes Sign this call', async () => {
       mocks.walletState.connected = true
       mocks.walletState.account = { address: SAMPLE_MINTS.SOL, label: 'Seeker' }
       mocks.walletState.cluster = 'devnet'
@@ -2403,28 +2401,26 @@ describe('Gate 4 UI & Contract Tests', () => {
         ],
       }
       mocks.getTrackRecord.mockResolvedValueOnce(record)
-      mocks.recordPrediction.mockResolvedValueOnce({
-        entry: {
-          ...record.recentEntries[0],
-          memoTxSignature: 'MemoSigTr11111111111111111111111111111111111111',
-          memoCluster: 'devnet',
-        },
-        trackRecord: record,
-      })
 
       const screen = await wrapSafe(<TrackRecordScreen />)
       expect(await screen.findByTestId('track-record-row-tr-1')).toBeTruthy()
+      expect(screen.getByTestId('track-record-explainer')).toBeTruthy()
       // Duplicate KPI / outcome rows removed
       expect(screen.queryByTestId('track-record-horizon-breakdown')).toBeNull()
       expect(screen.queryByTestId('track-grade-4h-tr-1')).toBeNull()
       expect(screen.queryByTestId('track-grade-24h-tr-1')).toBeNull()
       expect(screen.queryByTestId('track-grade-24h-pending-tr-2')).toBeNull()
 
+      expect(within(screen.getByTestId('track-filter-graded')).getByText('Checked')).toBeTruthy()
+      expect(within(screen.getByTestId('track-filter-pending')).getByText('Checking in 24h')).toBeTruthy()
+
       expect(within(screen.getByTestId('track-action-tr-1')).getByText('Sell some')).toBeTruthy()
-      expect(screen.getByTestId('track-grade-tr-1')).toBeTruthy()
-      // 3/3 Agree and Sign this call are hidden until Verify receipt drawer is expanded
+      expect(within(screen.getByTestId('track-grade-tr-1')).getByText('Checked: Right ✓')).toBeTruthy()
+      expect(within(screen.getByTestId('track-grade-tr-3')).getByText('Checking in 24h')).toBeTruthy()
+      // 3/3 Agree hidden until Verify timestamp drawer is expanded; Sign this call never exists
       expect(screen.queryByTestId('track-agree-tr-1')).toBeNull()
       expect(screen.queryByTestId('track-lock-memo-tr-1')).toBeNull()
+      expect(screen.queryByText(/Sign this call/i)).toBeNull()
 
       expect(within(screen.getByTestId('track-action-tr-2')).getByText('Sell now')).toBeTruthy()
       expect(within(screen.getByTestId('track-action-tr-3')).getByText('Sell some')).toBeTruthy()
@@ -2433,19 +2429,9 @@ describe('Gate 4 UI & Contract Tests', () => {
       expect(screen.getByTestId('track-receipt-panel-tr-1')).toBeTruthy()
       expect(within(screen.getByTestId('track-agree-tr-1')).getByText('3/3 Agree')).toBeTruthy()
       expect(screen.getByTestId('track-sha-tr-1')).toBeTruthy()
-      expect(screen.getByTestId('track-lock-memo-tr-1')).toBeTruthy()
-      expect(within(screen.getByTestId('track-lock-memo-tr-1')).getByText('Sign this call')).toBeTruthy()
-
-      await fireEvent.press(screen.getByTestId('track-lock-memo-tr-1'))
-      await waitFor(() => {
-        expect(mocks.recordPrediction).toHaveBeenCalledWith(
-          expect.objectContaining({
-            entryId: 'tr-1',
-            mint: SAMPLE_MINTS.JUP,
-            memoCluster: 'devnet',
-          }),
-        )
-      })
+      expect(screen.queryByTestId('track-lock-memo-tr-1')).toBeNull()
+      expect(screen.queryByText(/Sign this call/i)).toBeNull()
+      expect(mocks.walletState.sendInstructions).not.toHaveBeenCalled()
     })
 
     it('WatchScreen shows exact distance to Target/Stop and renders Sell CTA when close or hit', async () => {

@@ -13,7 +13,7 @@ import { getMintOnchainStatus } from './rpc';
 
 const DEFAULT_JUPITER_QUOTE_URL = 'https://lite-api.jup.ag/swap/v1/quote';
 const DEFAULT_JUPITER_SWAP_URL = 'https://lite-api.jup.ag/swap/v1/swap';
-const JUPITER_QUOTE_TIMEOUT_MS = 2500;
+const JUPITER_QUOTE_TIMEOUT_MS = 6000;
 const JUPITER_SWAP_TIMEOUT_MS = 5000;
 const MULTI_EXIT_SIZES_USD = [1000, 5000, 25000] as const;
 
@@ -600,7 +600,66 @@ export async function runTradeGuard(
     priceImpactPct >= RISK_THRESHOLDS.PRICE_IMPACT_WARN_PCT &&
     !isImpactBlock;
 
-  if (isDeviationBlock || isImpactBlock) {
+  let netUsdProceeds: number | null = null;
+  if (isTrueSell) {
+    if (outputIsStable) {
+      netUsdProceeds = outUi;
+    } else if (
+      req.outputMint === SAMPLE_MINTS.SOL &&
+      outSnap.priceUsd !== null &&
+      outSnap.priceUsd > 0
+    ) {
+      netUsdProceeds = outUi * outSnap.priceUsd;
+    }
+  }
+  const formattedNetUsd =
+    netUsdProceeds !== null && Number.isFinite(netUsdProceeds)
+      ? `~$${netUsdProceeds.toFixed(2)}`
+      : null;
+
+  if (isTrueSell) {
+    if (isImpactBlock) {
+      severity = 'BLOCK';
+      allowed = false;
+      reasons.push(
+        `${actionLabel} blocked: extreme ${priceImpactPct!.toFixed(2)}% pool price impact (max ${RISK_THRESHOLDS.PRICE_IMPACT_BLOCK_PCT}%${formattedNetUsd ? `, estimated net proceeds ${formattedNetUsd}` : ''}). High net-loss risk — split order size.`,
+      );
+    } else if (isDeviationBlock || isDeviationWarn || isImpactWarn || deviationBps === null) {
+      severity = 'WARN';
+      allowed = true;
+      if (isDeviationBlock || isDeviationWarn) {
+        if (formattedNetUsd) {
+          reasons.push(
+            `${actionLabel} quote is ${formattedNetUsd} (${deviationBps} bps off CoinGecko spot, ${(priceImpactPct ?? 0).toFixed(2)}% pool impact). Confirm to proceed.`,
+          );
+        } else {
+          reasons.push(
+            `${actionLabel} quote is ${deviationBps} bps off CoinGecko spot (${(priceImpactPct ?? 0).toFixed(2)}% pool impact). Confirm to proceed.`,
+          );
+        }
+      }
+      if (isImpactWarn) {
+        reasons.push(
+          `${actionLabel} impact ${priceImpactPct!.toFixed(2)}%${formattedNetUsd ? ` (${formattedNetUsd} net proceeds)` : ''} (spread ${deviationBps !== null ? `${deviationBps} bps` : 'n/a'}). Consider splitting size.`,
+        );
+      }
+      if (deviationBps === null) {
+        if (formattedNetUsd) {
+          reasons.push(
+            `${actionLabel} quote is ${formattedNetUsd} (spot price unavailable; ${priceImpactPct !== null ? `${priceImpactPct.toFixed(2)}%` : 'n/a'} pool impact). Confirm to proceed.`,
+          );
+        } else {
+          reasons.push(
+            `Spot price unavailable; ${actionLabel.toLowerCase()} spread unverified (impact ${priceImpactPct !== null ? `${priceImpactPct.toFixed(2)}%` : 'n/a'}). Confirm to proceed.`,
+          );
+        }
+      }
+    } else {
+      reasons.push(
+        `${actionLabel} clear: ${deviationBps} bps spread, ${(priceImpactPct ?? 0).toFixed(2)}% price impact.`,
+      );
+    }
+  } else if (isDeviationBlock || isImpactBlock) {
     severity = 'BLOCK';
     allowed = false;
     if (isDeviationBlock) {
@@ -709,6 +768,7 @@ export async function buildGuardedSwapTransaction(
         userPublicKey: req.userPublicKey,
         wrapAndUnwrapSol: true,
         dynamicComputeUnitLimit: true,
+        prioritizationFeeLamports: 'auto',
       }),
       signal: swapController.signal,
     });

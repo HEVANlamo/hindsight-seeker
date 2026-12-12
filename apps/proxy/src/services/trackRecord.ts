@@ -139,22 +139,63 @@ function isValidLedgerEntry(value: unknown): value is StoredPredictionLedgerEntr
   );
 }
 
+export function canonicalizeUnsignedLegacyReceipts(
+  entries: readonly StoredPredictionLedgerEntry[],
+): { entries: StoredPredictionLedgerEntry[]; repairedCount: number } {
+  let repairedCount = 0;
+  const canonicalized = entries.map((entry) => {
+    if (typeof entry.memoTxSignature === 'string' && entry.memoTxSignature.trim().length > 0) {
+      return entry;
+    }
+    const canonicalHash = buildPredictionReceiptHash({
+      mint: entry.mint,
+      lockedAt: entry.lockedAt,
+      entryPriceUsd: entry.entryPriceUsd,
+      action: entry.action,
+      dropProb4hPct: entry.dropProb4hPct,
+      dropProb24hPct: entry.dropProb24hPct,
+      upsideProb24hPct: entry.upsideProb24hPct,
+    });
+    if (entry.receiptSha256 === canonicalHash) {
+      return entry;
+    }
+    repairedCount += 1;
+    return {
+      ...entry,
+      receiptSha256: canonicalHash,
+    };
+  });
+  return { entries: canonicalized, repairedCount };
+}
+
 async function readLedger(kv?: KVNamespace): Promise<StoredPredictionLedgerEntry[]> {
+  let rawEntries: StoredPredictionLedgerEntry[] = [];
+  let fromKv = false;
   if (kv) {
     try {
       const kvVal = await kv.get<unknown[]>(PREDICTIONS_LEDGER_KV_KEY, 'json');
       if (Array.isArray(kvVal)) {
-        return kvVal.filter(isValidLedgerEntry);
+        rawEntries = kvVal.filter(isValidLedgerEntry);
+        fromKv = true;
+      } else if (kvVal === null && memLedgerKvFailed && memLedger) {
+        rawEntries = memLedger.filter(isValidLedgerEntry);
       }
-      if (kvVal === null && memLedgerKvFailed && memLedger) {
-        return memLedger.filter(isValidLedgerEntry);
-      }
-      return [];
     } catch {
-      return memLedger ? memLedger.filter(isValidLedgerEntry) : [];
+      rawEntries = memLedger ? memLedger.filter(isValidLedgerEntry) : [];
+    }
+  } else {
+    rawEntries = memLedger ? memLedger.filter(isValidLedgerEntry) : [];
+  }
+
+  const { entries, repairedCount } = canonicalizeUnsignedLegacyReceipts(rawEntries);
+  if (repairedCount > 0) {
+    if (fromKv && kv) {
+      await writeLedger(entries, kv);
+    } else {
+      memLedger = entries;
     }
   }
-  return memLedger ? memLedger.filter(isValidLedgerEntry) : [];
+  return entries;
 }
 
 async function writeLedger(
@@ -202,17 +243,15 @@ function buildLedgerEntry(
   const lockedAt = entryInput.lockedAt ?? new Date(nowMs).toISOString();
   const symbol = entryInput.symbol?.trim() || entryInput.mint.slice(0, 6);
 
-  const receiptSha256 =
-    entryInput.receiptSha256?.trim() ||
-    buildPredictionReceiptHash({
-      mint: entryInput.mint,
-      lockedAt,
-      entryPriceUsd: entryInput.entryPriceUsd,
-      action: entryInput.action,
-      dropProb4hPct: entryInput.dropProb4hPct,
-      dropProb24hPct: entryInput.dropProb24hPct,
-      upsideProb24hPct: entryInput.upsideProb24hPct,
-    });
+  const receiptSha256 = buildPredictionReceiptHash({
+    mint: entryInput.mint,
+    lockedAt,
+    entryPriceUsd: entryInput.entryPriceUsd,
+    action: entryInput.action,
+    dropProb4hPct: entryInput.dropProb4hPct,
+    dropProb24hPct: entryInput.dropProb24hPct,
+    upsideProb24hPct: entryInput.upsideProb24hPct,
+  });
 
   const memoCluster: PredictionMemoCluster | null =
     entryInput.memoCluster === 'devnet' || entryInput.memoCluster === 'mainnet-beta'

@@ -546,12 +546,18 @@ describe('TapCheck v2.1.0 Core Components', () => {
   })
 
   describe('MainPagerContainer & FloatingTabBar', () => {
-    it('maps Expo Router pathnames accurately and hosts 3 side-by-side screens with 1:1 scroll & gliding capsule dock', async () => {
+    it('disables outer horizontal scrollEnabled on main-pager-scroll so coin swipes never hijack into tab switches', async () => {
+      const screen = await wrapSafe(<MainPagerContainer />)
+      const pagerScroll = screen.getByTestId('main-pager-scroll')
+      expect(pagerScroll.props.scrollEnabled).toBe(false)
+    })
+
+    it('maps Expo Router pathnames accurately and hosts 2 side-by-side screens with Check & Alerts dock and /shield Proof History modal', async () => {
       expect(routeIndexFromPathname('/')).toBe(0)
       expect(routeIndexFromPathname('/index')).toBe(0)
       expect(routeIndexFromPathname('/(tabs)')).toBe(0)
-      expect(routeIndexFromPathname('/shield')).toBe(1)
-      expect(routeIndexFromPathname('/alerts')).toBe(2)
+      expect(routeIndexFromPathname('/shield')).toBe(0)
+      expect(routeIndexFromPathname('/alerts')).toBe(1)
       expect(routeIndexFromPathname('/xray')).toBe(0)
 
       const nativeSpy = vi.spyOn(Gesture, 'Native')
@@ -560,6 +566,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(screen.getByTestId('main-pager-container')).toBeTruthy()
       const pagerScroll = screen.getByTestId('main-pager-scroll')
       expect(pagerScroll.props.horizontal).toBe(true)
+      expect(pagerScroll.props.scrollEnabled).toBe(false)
       expect(pagerScroll.props.pagingEnabled).toBe(true)
       expect(pagerScroll.props.bounces).toBe(false)
       expect([0.9, 'fast']).toContain(pagerScroll.props.decelerationRate)
@@ -567,31 +574,26 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(pagerScroll.props.scrollEventThrottle).toBe(16)
       expect(nativeSpy).toHaveBeenCalled()
 
-      // All 3 Hindsight v5.0 screens mounted side-by-side
+      // 2 Hindsight screens mounted side-by-side (Check + Alerts); Track Record is modal-only
       expect(screen.getByTestId('forecast-screen')).toBeTruthy()
-      expect(screen.getByTestId('track-record-screen')).toBeTruthy()
       expect(screen.getByTestId('watch-screen')).toBeTruthy()
+      expect(screen.queryByTestId('track-record-screen')).toBeNull()
 
-      // FloatingTabBar renders bottom fade scrim, gliding capsule, and 3 single-line labels
+      // FloatingTabBar renders bottom fade scrim, gliding capsule, and 2 single-line labels
       const dock = screen.getByTestId('floating-tab-bar')
       expect(dock).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
       expect(within(dock).getByText('Check').props.numberOfLines).toBe(1)
-      expect(within(dock).getByText('Track Record').props.numberOfLines).toBe(1)
       expect(within(dock).getByText('Alerts').props.numberOfLines).toBe(1)
-
-      // Tapping Wallet tab updates selected tab state
-      await fireEvent.press(screen.getByTestId('tab-bar-shield'))
-      await waitFor(() => {
-        expect(screen.getByTestId('tab-bar-shield').props.accessibilityState?.selected).toBe(true)
-      })
-      expect(screen.getByTestId('tab-bar-index').props.accessibilityState?.selected).toBe(false)
+      expect(within(dock).queryByText('Track Record')).toBeNull()
+      expect(screen.queryByTestId('tab-bar-shield')).toBeNull()
 
       // Tapping Alerts tab updates selected tab state
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
       await waitFor(() => {
         expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
       })
+      expect(screen.getByTestId('tab-bar-index').props.accessibilityState?.selected).toBe(false)
 
       nativeSpy.mockRestore()
     })
@@ -615,12 +617,10 @@ describe('TapCheck v2.1.0 Core Components', () => {
       const screen = await wrapSafe(<Harness />)
       expect(screen.getByTestId('floating-tab-bar')).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
-
-      await fireEvent.press(screen.getByTestId('tab-bar-shield'))
-      expect(onSelectTab).toHaveBeenCalledWith(1)
+      expect(screen.queryByTestId('tab-bar-shield')).toBeNull()
 
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
-      expect(onSelectTab).toHaveBeenCalledWith(2)
+      expect(onSelectTab).toHaveBeenCalledWith(1)
 
       // Tapping active tab (index 0) does not fire redundant onSelectTab
       onSelectTab.mockClear()
@@ -628,7 +628,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(onSelectTab).not.toHaveBeenCalled()
     })
 
-    it('propagates repeated deep-link mint/nonce updates to XRayScreen and scopes /alerts params away from X-Ray', async () => {
+    it('propagates repeated deep-link mint/nonce updates, opens Proof History modal on /shield, and scopes /alerts params away from X-Ray', async () => {
       mocks.getTokenAudit.mockImplementation(async (mint: string) => {
         if (mint === SAMPLE_MINTS.SOL) {
           return makeSampleAudit(SAMPLE_MINTS.SOL, 'SOL', 'Solana')
@@ -653,8 +653,25 @@ describe('TapCheck v2.1.0 Core Components', () => {
         const screen = await wrapSafe(<MainPagerContainer />)
 
         await waitFor(() => {
-          expect(mocks.getTrackRecord).toHaveBeenCalled()
           expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.SOL)
+        })
+        expect(screen.queryByTestId('track-record-screen')).toBeNull()
+
+        // Navigating to /shield opens Proof History modal cleanly and close button dismisses it
+        currentPathname = '/shield'
+        currentParams = { nonce: 'shield-1' }
+        await screen.rerender(
+          <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+            <MainPagerContainer />
+          </SafeAreaProvider>,
+        )
+        await waitFor(() => {
+          expect(screen.getByTestId('track-record-screen')).toBeTruthy()
+          expect(mocks.getTrackRecord).toHaveBeenCalled()
+        })
+        await fireEvent.press(screen.getByTestId('track-record-close-btn'))
+        await waitFor(() => {
+          expect(screen.queryByTestId('track-record-screen')).toBeNull()
         })
 
         // Navigating to /xray with a mint param routes to tab 0 (Forecast) and audits that mint
@@ -669,7 +686,8 @@ describe('TapCheck v2.1.0 Core Components', () => {
           expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.USDC)
         })
 
-        // Navigating to /alerts with a mint param scopes prefill to Watch and never triggers X-Ray audit
+        // Navigating to /alerts with a mint param routes to Alerts (index 1) and never triggers Forecast X-Ray audit for BONK
+        mocks.getTokenAudit.mockClear()
         currentPathname = '/alerts'
         currentParams = { mint: SAMPLE_MINTS.BONK, symbol: 'BONK', nonce: 'alert-1' }
         await screen.rerender(
@@ -680,6 +698,7 @@ describe('TapCheck v2.1.0 Core Components', () => {
         await act(async () => {
           await Promise.resolve()
         })
+        expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
         expect(mocks.getTokenAudit).toHaveBeenCalledWith(SAMPLE_MINTS.BONK)
       } finally {
         pathnameSpy.mockRestore()

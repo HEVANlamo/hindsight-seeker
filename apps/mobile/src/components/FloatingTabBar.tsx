@@ -46,7 +46,6 @@ export interface FloatingTabRoute {
 
 const DEFAULT_ROUTES: FloatingTabRoute[] = [
   { key: 'index', name: 'index' },
-  { key: 'shield', name: 'shield' },
   { key: 'alerts', name: 'alerts' },
 ]
 
@@ -136,6 +135,7 @@ export function FloatingTabBar({
   const bottomOffset = Math.max(tabInsets?.bottom ?? safeAreaInsets.bottom, 16) + 8
   const slotWidth = routes.length > 0 ? innerWidth / routes.length : 0
   const maxSlotIndex = Math.max(0, routes.length - 1)
+  const fallbackCapsuleWidth = `${100 / Math.max(1, routes.length)}%` as `${number}%`
 
   const lensX = useSharedValue(0)
   const dropletScaleX = useSharedValue(1)
@@ -428,7 +428,7 @@ export function FloatingTabBar({
                 style={[
                   styles.activeLensCapsule,
                   {
-                    width: slotWidth > 0 ? slotWidth : '33.3333%',
+                    width: slotWidth > 0 ? slotWidth : fallbackCapsuleWidth,
                   },
                   capsuleAnimatedStyle,
                 ]}

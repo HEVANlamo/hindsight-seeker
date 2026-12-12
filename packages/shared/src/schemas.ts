@@ -465,6 +465,9 @@ export const EnsembleAnalogSummarySchema = z.object({
   p25Return24hPct: z.number().finite(),
   p75Return24hPct: z.number().finite(),
   dropRatePct: z.number().finite(),
+  upsideRatePct: z.number().finite().optional(),
+  dropCount: z.number().int().nonnegative().optional(),
+  upsideCount: z.number().int().nonnegative().optional(),
   medianReturn4hPct: z.number().finite(),
 });
 export type EnsembleAnalogSummary = z.infer<typeof EnsembleAnalogSummarySchema>;

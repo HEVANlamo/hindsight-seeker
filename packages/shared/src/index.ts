@@ -12,3 +12,4 @@ export * from './portfolioTriage';
 export * from './receiptHash';
 export * from './probabilityDisplay';
 export * from './moneyTruth';
+export * from './contractSafety';

@@ -360,21 +360,20 @@ describe('DemoVideoTheater & mediaManifest v5.0.0', () => {
   });
 });
 
-describe('Plain TopNav (Check, Check a Wallet, Track Record & gated Download APK)', () => {
-  it('renders 3 plain-English nav links and hides broken Download APK button in desktop and mobile menus', () => {
+describe('Plain TopNav (Check, Check a Wallet & gated Download APK)', () => {
+  it('renders 2 plain-English nav links (no Track Record) and hides broken Download APK button in desktop and mobile menus', () => {
     render(<TopNav currentPath="/" onNavigate={vi.fn()} />);
     const primaryNav = screen.getByRole('navigation', { name: 'Primary' });
     const links = within(primaryNav).getAllByRole('link');
     expect(links.map((a) => a.textContent)).toEqual([
       'Check',
       'Check a Wallet',
-      'Track Record',
     ]);
     expect(links.map((a) => a.getAttribute('href'))).toEqual([
       '/#live-sell-check',
       '/#portfolio-triage',
-      '/#track-record',
     ]);
+    expect(screen.queryByRole('link', { name: 'Track Record' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Open navigation menu/i }));
@@ -382,7 +381,6 @@ describe('Plain TopNav (Check, Check a Wallet, Track Record & gated Download APK
     expect(within(mobileNav).getAllByRole('link').map((a) => a.textContent)).toEqual([
       'Check',
       'Check a Wallet',
-      'Track Record',
     ]);
     expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
   });
@@ -604,7 +602,9 @@ describe('Honest LiveTrackRecordSection', () => {
     expect(screen.getByTestId('track-record-kpi-strip')).not.toHaveTextContent('99.9%');
 
     expect(
-      screen.getByText('Every past call is checked against real prices every 5 minutes.'),
+      screen.getByText(
+        "Every hour we lock predictions before price moves, then check actual prices 4h & 24h later. Neutral 'Wait' calls are shown for transparency and not counted as wins.",
+      ),
     ).toBeInTheDocument();
 
     const list = screen.getByTestId('track-record-list');
@@ -619,8 +619,8 @@ describe('Honest LiveTrackRecordSection', () => {
     fireEvent.click(toggleBtn);
     expect(within(list).getAllByRole('article')).toHaveLength(5);
 
-    // Filter Graded (4 items -> toggle disappears)
-    fireEvent.click(screen.getByRole('button', { name: 'Graded' }));
+    // Filter Checked (4 items -> toggle disappears)
+    fireEvent.click(screen.getByRole('button', { name: 'Checked' }));
     expect(within(list).getAllByRole('article')).toHaveLength(4);
     expect(screen.queryByTestId('track-record-toggle-all')).not.toBeInTheDocument();
 
@@ -792,15 +792,15 @@ describe('Honest LiveTrackRecordSection', () => {
     });
 
     const jupCard = screen.getByTestId('track-entry-JUP');
-    expect(jupCard).toHaveTextContent('Warned of drop → fell 5.4% (Right)');
-    expect(jupCard).toHaveTextContent('Warned of drop → rose 5.4% (Missed)');
+    expect(jupCard).toHaveTextContent('Checked: Right ✓ · Predicted drop vs Actual -5.4%');
+    expect(jupCard).toHaveTextContent('Checked: Missed ✗ · Predicted drop vs Actual +5.4%');
     expect(jupCard).not.toHaveTextContent('24h HIT');
 
     const bonkCard = screen.getByTestId('track-entry-BONK');
-    expect(bonkCard).toHaveTextContent('Expected rise → rose 6.1% (Right)');
-    expect(bonkCard).toHaveTextContent('Expected rise → fell 3.2% (Missed)');
+    expect(bonkCard).toHaveTextContent('Checked: Right ✓ · Predicted rise vs Actual +6.1%');
+    expect(bonkCard).toHaveTextContent('Checked: Missed ✗ · Predicted rise vs Actual -3.2%');
 
-    expect(screen.getByTestId('track-entry-WIF')).toHaveTextContent('Flat move (Neutral)');
+    expect(screen.getByTestId('track-entry-WIF')).toHaveTextContent('Neutral · Wait vs Actual +0.1%');
 
     // Receipt drawer collapsed by default
     expect(screen.queryByTestId('verify-receipt-panel-row-bearish-hit')).not.toBeInTheDocument();
@@ -936,7 +936,7 @@ describe('Honest LiveTrackRecordSection', () => {
         await Promise.resolve();
       });
 
-      expect(screen.getByTestId('track-entry-JUP')).toHaveTextContent('Sell some');
+      expect(screen.getByTestId('track-entry-JUP')).toHaveTextContent('Good time to take some profit');
     } finally {
       vi.useRealTimers();
     }
@@ -1028,7 +1028,7 @@ describe('Collapsed Judges Proof Drawer (ArchitectureProofStrip) & SiteFooter', 
     render(
       <>
         <ArchitectureProofStrip />
-        <SiteFooter onNavigate={vi.fn()} />
+        <SiteFooter onNavigate={vi.fn()} onOpenJudgesProof={vi.fn()} />
       </>,
     );
 
@@ -1055,7 +1055,8 @@ describe('Collapsed Judges Proof Drawer (ArchitectureProofStrip) & SiteFooter', 
       expect(screen.getByTestId('endpoint-inspector-panel')).toHaveTextContent('"pro_analyst"');
     });
 
-    // Footer hides GitHub link when githubRepoUrl is empty and keeps clickable CoinGecko attribution
+    // Footer includes quiet Model & Proof (Judges) button, hides GitHub link, and keeps CoinGecko link
+    expect(screen.getByTestId('footer-judges-proof-btn')).toHaveTextContent('Model & Proof (Judges)');
     expect(screen.queryByRole('link', { name: 'GitHub' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Data powered by CoinGecko' })).toHaveAttribute(
       'href',

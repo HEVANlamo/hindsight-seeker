@@ -10,7 +10,6 @@ export interface TopNavProps {
 const NAV_LINKS = [
   { label: 'Check', hash: '#live-sell-check' },
   { label: 'Check a Wallet', hash: '#portfolio-triage' },
-  { label: 'Track Record', hash: '#track-record' },
 ] as const;
 
 export function TopNav({ currentPath, onNavigate }: TopNavProps) {

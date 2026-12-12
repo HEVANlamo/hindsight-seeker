@@ -283,7 +283,7 @@ describe('sell sheet signing gate', () => {
 
       const { act } = await import('@testing-library/react-native')
       await act(async () => {
-        vi.advanceTimersByTime(16_000)
+        vi.advanceTimersByTime(31_000)
       })
 
       const chip = screen.getByTestId('old-data-chip')
@@ -294,14 +294,17 @@ describe('sell sheet signing gate', () => {
       expect(within(card).getAllByText(CANT_CHECK)).toHaveLength(4)
       expect(screen.getByTestId('execute-mainnet-swap-button').props.accessibilityState?.disabled).toBe(false)
 
-      mocks.checkTradeGuard.mockResolvedValueOnce(freshGuard())
+      mocks.checkTradeGuard.mockResolvedValueOnce({
+        ...freshGuard(),
+        quote: { outAmount: '139000000', otherAmountThreshold: '138000000' },
+      })
       await fireEvent.press(screen.getByTestId('execute-mainnet-swap-button'))
       await act(async () => {
         await Promise.resolve()
       })
       expect(mocks.walletState.signAndSendTransactionBytes).not.toHaveBeenCalled()
       expect(screen.queryByTestId('old-data-chip')).toBeNull()
-      expect(within(screen.getByTestId('sell-confirmation-summary')).getByText('$141.25')).toBeTruthy()
+      expect(within(screen.getByTestId('sell-confirmation-summary')).getByText('$138.00')).toBeTruthy()
     } finally {
       vi.useRealTimers()
     }
@@ -382,7 +385,6 @@ describe('no signing call is reachable without the card', () => {
       'src/components/WalletSeekerSheet.tsx',
       'src/screens/DailyChallengeScreen.tsx',
       'src/screens/MirrorScreen.tsx',
-      'src/screens/TrackRecordScreen.tsx',
     ])
     for (const { file, text } of sources.filter(({ file: f }) => callers.includes(f))) {
       expect(text, file).toMatch(/getAddMemoInstruction|memo/i)

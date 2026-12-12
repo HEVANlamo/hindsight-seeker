@@ -474,8 +474,9 @@ describe('jupiter pre-trade guard & swap service', () => {
     expect(capturedSwapBodies).toHaveLength(1);
     expect(capturedSwapBodies[0].wrapAndUnwrapSol).toBe(true);
     expect(capturedSwapBodies[0].userPublicKey).toBe(USER_WALLET);
+    expect(capturedSwapBodies[0].prioritizationFeeLamports).toBe('auto');
 
-    // TRUE SELL tokenMint -> SOL with >300 bps deviation blocks swap
+    // TRUE SELL tokenMint -> SOL with >300 bps lagged CoinGecko deviation is WARN (confirmable with overrideWarn=true)
     await expect(
       buildGuardedSwapTransaction(
         {
@@ -483,14 +484,30 @@ describe('jupiter pre-trade guard & swap service', () => {
           inputMint: SAMPLE_MINTS.JUP,
           outputMint: SAMPLE_MINTS.SOL,
           amountAtomic: '5000000000',
-          overrideWarn: true,
         },
         env,
         { fetchFn: sellFetch },
       ),
-    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
+    ).rejects.toMatchObject({ status: 409, code: 'TRADE_GUARD_WARN_CONFIRM_REQUIRED' });
 
-    // Crisp numbers-first messages across SAFE, WARN, and BLOCK verdicts for Token -> USDC & Token -> SOL
+    const sellSolWarnSwap = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.SOL,
+        amountAtomic: '5000000000',
+        overrideWarn: true,
+      },
+      env,
+      { fetchFn: sellFetch },
+    );
+    expect(sellSolWarnSwap.guard.severity).toBe('WARN');
+    expect(sellSolWarnSwap.guard.allowed).toBe(true);
+    expect(sellSolWarnSwap.swapTransactionBase64).toBeTruthy();
+    expect(capturedSwapBodies).toHaveLength(2);
+    expect(capturedSwapBodies[1].prioritizationFeeLamports).toBe('auto');
+
+    // Crisp numbers-first messages across SAFE and WARN verdicts for Token -> USDC & Token -> SOL
     expect(sellUsdcGuard.reasons[0]).toBe('Sell to USDC clear: 10 bps spread, 0.10% price impact.');
 
     const warnUsdcGuard = await runTradeGuard(
@@ -504,10 +521,10 @@ describe('jupiter pre-trade guard & swap service', () => {
     );
     expect(warnUsdcGuard.severity).toBe('WARN');
     expect(warnUsdcGuard.reasons[0]).toBe(
-      'Sell to USDC spread 250 bps vs spot (1.00% impact). Confirm to proceed.',
+      'Sell to USDC quote is ~$195.00 (250 bps off CoinGecko spot, 1.00% pool impact). Confirm to proceed.',
     );
 
-    const blockSolGuard = await runTradeGuard(
+    const warnSolGuard = await runTradeGuard(
       {
         inputMint: SAMPLE_MINTS.JUP,
         outputMint: SAMPLE_MINTS.SOL,
@@ -516,17 +533,207 @@ describe('jupiter pre-trade guard & swap service', () => {
       env,
       { fetchFn: sellFetch },
     );
-    expect(blockSolGuard.severity).toBe('BLOCK');
-    expect(blockSolGuard.reasons[0]).toBe(
-      'Sell to SOL blocked: 2000 bps off spot (max 300 bps). Thin or stale pool.',
+    expect(warnSolGuard.severity).toBe('WARN');
+    expect(warnSolGuard.allowed).toBe(true);
+    expect(warnSolGuard.reasons[0]).toBe(
+      'Sell to SOL quote is ~$800.00 (2000 bps off CoinGecko spot, 2.00% pool impact). Confirm to proceed.',
     );
 
     const allMessages = JSON.stringify([
       sellUsdcGuard.reasons,
       warnUsdcGuard.reasons,
-      blockSolGuard.reasons,
+      warnSolGuard.reasons,
     ]);
     expect(allMessages).not.toMatch(/TapCheck|looks clean|You could lose value|Neural|AI-powered|1-Tap/i);
+  });
+
+  it('downgrades lagged/unavailable CoinGecko spread on true sells to confirmable WARN while preserving BLOCK on extreme DEX impact and non-sell buys', async () => {
+    const customFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/swap/v1/quote')) {
+        const parsed = new URL(url);
+        const inMint = parsed.searchParams.get('inputMint');
+        const outMint = parsed.searchParams.get('outputMint');
+        const amount = parsed.searchParams.get('amount');
+        // Buy USDC -> JUP with 2500 bps deviation
+        if (inMint === SAMPLE_MINTS.USDC && outMint === SAMPLE_MINTS.JUP) {
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.USDC,
+            inAmount: '100000000', // $100
+            outputMint: SAMPLE_MINTS.JUP,
+            outAmount: '400000000', // 400 JUP => $0.25 vs $0.20 (2500 bps)
+            priceImpactPct: '0.002',
+          });
+        }
+        // Extreme impact sell: 500 JUP -> 40 USDC with 8% DEX impact
+        if (amount === '500000000' && outMint === SAMPLE_MINTS.USDC) {
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.JUP,
+            inAmount: '500000000',
+            outputMint: SAMPLE_MINTS.USDC,
+            outAmount: '40000000',
+            priceImpactPct: '0.08',
+          });
+        }
+        // Unavailable CoinGecko sell: BONK -> USDC
+        if (inMint === SAMPLE_MINTS.BONK && outMint === SAMPLE_MINTS.USDC) {
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.BONK,
+            inAmount: '100000000',
+            outputMint: SAMPLE_MINTS.USDC,
+            outAmount: '12340000',
+            priceImpactPct: '0.002',
+          });
+        }
+        // Lagged CoinGecko sell: 500 JUP ($0.20 = $100) -> 95 USDC (500 bps off spot, 0.20% pool impact)
+        if (outMint === SAMPLE_MINTS.USDC) {
+          return jsonResponse({
+            inputMint: SAMPLE_MINTS.JUP,
+            inAmount: '500000000',
+            outputMint: SAMPLE_MINTS.USDC,
+            outAmount: '95000000',
+            priceImpactPct: '0.002',
+          });
+        }
+      }
+      if (url.includes('/swap/v1/swap')) {
+        return jsonResponse({
+          swapTransaction: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+          lastValidBlockHeight: 312345999,
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.JUP}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 6, symbol: 'JUP', price_usd: '0.20' } },
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.USDC}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 6, symbol: 'USDC', price_usd: '1.00' } },
+        });
+      }
+      if (url.includes(`/tokens/${SAMPLE_MINTS.BONK}`)) {
+        return jsonResponse({
+          data: { attributes: { decimals: 5, symbol: 'BONK', price_usd: null } },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    // 1. Lagged CoinGecko spread (500 bps) on sell -> WARN with exact net USD proceeds
+    const laggedGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '1000000000',
+      },
+      env,
+      { fetchFn: customFetch },
+    );
+    expect(laggedGuard.severity).toBe('WARN');
+    expect(laggedGuard.allowed).toBe(true);
+    expect(laggedGuard.reasons[0]).toBe(
+      'Sell to USDC quote is ~$95.00 (500 bps off CoinGecko spot, 0.20% pool impact). Confirm to proceed.',
+    );
+
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          amountAtomic: '1000000000',
+        },
+        env,
+        { fetchFn: customFetch },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'TRADE_GUARD_WARN_CONFIRM_REQUIRED' });
+
+    const laggedSwap = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '1000000000',
+        overrideWarn: true,
+      },
+      env,
+      { fetchFn: customFetch },
+    );
+    expect(laggedSwap.swapTransactionBase64).toBeTruthy();
+
+    // 2. CoinGecko spot unavailable on sell -> WARN with net USD proceeds, confirmable
+    const unavailGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.BONK,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '100000000',
+      },
+      env,
+      { fetchFn: customFetch },
+    );
+    expect(unavailGuard.severity).toBe('WARN');
+    expect(unavailGuard.allowed).toBe(true);
+    expect(unavailGuard.reasons[0]).toBe(
+      'Sell to USDC quote is ~$12.34 (spot price unavailable; 0.20% pool impact). Confirm to proceed.',
+    );
+
+    const unavailSwap = await buildGuardedSwapTransaction(
+      {
+        userPublicKey: USER_WALLET,
+        inputMint: SAMPLE_MINTS.BONK,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '100000000',
+        overrideWarn: true,
+      },
+      env,
+      { fetchFn: customFetch },
+    );
+    expect(unavailSwap.swapTransactionBase64).toBeTruthy();
+
+    // 3. Extreme DEX priceImpactPct (8%) on sell -> BLOCK even with overrideWarn=true
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.JUP,
+          outputMint: SAMPLE_MINTS.USDC,
+          amountAtomic: '500000000',
+          overrideWarn: true,
+        },
+        env,
+        { fetchFn: customFetch },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
+
+    const impactGuard = await runTradeGuard(
+      {
+        inputMint: SAMPLE_MINTS.JUP,
+        outputMint: SAMPLE_MINTS.USDC,
+        amountAtomic: '500000000',
+      },
+      env,
+      { fetchFn: customFetch },
+    );
+    expect(impactGuard.severity).toBe('BLOCK');
+    expect(impactGuard.allowed).toBe(false);
+    expect(impactGuard.reasons[0]).toContain('~$40.00');
+    expect(impactGuard.reasons[0]).toContain('8.00% pool price impact');
+
+    // 4. Non-sell buy (USDC -> JUP) >300 bps deviation -> still BLOCK
+    await expect(
+      buildGuardedSwapTransaction(
+        {
+          userPublicKey: USER_WALLET,
+          inputMint: SAMPLE_MINTS.USDC,
+          outputMint: SAMPLE_MINTS.JUP,
+          amountAtomic: '100000000',
+          overrideWarn: true,
+        },
+        env,
+        { fetchFn: customFetch },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: 'TRADE_GUARD_BLOCKED' });
   });
 
   it('gracefully degrades computeExitRealityMultiSize when $25k or $5k/$25k routes throw timeout errors', async () => {

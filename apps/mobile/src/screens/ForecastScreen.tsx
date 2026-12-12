@@ -1,28 +1,22 @@
 import { Ionicons } from '@expo/vector-icons'
 import Clipboard from '@react-native-clipboard/clipboard'
 import {
-  CANT_CHECK_RIGHT_NOW,
-  CANT_SELL_RIGHT_NOW,
   CLASSIC_RADAR_TOKENS,
-  computeExitLadderPlan,
+  type EnsembleAction,
+  type EnsembleAnalogSummary,
+  type EnsembleExitForecast,
   extractSolanaMintFromInput,
-  floorProbabilitiesInText,
   formatDisplayProbability,
   formatExactProbability,
   formatTicker,
-  interpolateExitSlippagePct,
   isValidSolanaAddress,
-  positionPlan,
-  type AlertCondition,
-  type EnsembleAction,
-  type EnsembleExitForecast,
-  type PositionPlan,
   type RadarTokenItem,
-  type RugCheckSummary,
   SAMPLE_MINTS,
   type SeekerVerifyResponse,
   type TokenAuditResponse,
   type TokenSearchItem,
+  type TrackRecordResponse,
+  type AlertCondition,
 } from '@tapcheck/shared'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -52,6 +46,7 @@ import { WalletSeekerSheet } from '@/src/components/WalletSeekerSheet'
 import { filterPopularCoins } from '@/src/constants/popularCoins'
 import { apiClient, type ApiError, isApiError } from '@/src/services/apiClient'
 import { getCachedTokenAudit, saveCachedTokenAudit } from '@/src/services/auditCache'
+import { evaluateMobileContractSafety } from '@/src/services/contractSafetyAdapter'
 import {
   addCustomCoin,
   loadCustomCoins,
@@ -95,15 +90,11 @@ const DEFAULT_QUICK_COINS: readonly QuickCoinOption[] = [
 
 const DEFAULT_QUICK_MINTS = new Set(DEFAULT_QUICK_COINS.map((c) => c.mint))
 
-type PositionPresetId = 'minus20' | 'even' | 'plus50' | '2x' | 'custom'
-
-const POSITION_PRESETS: readonly { id: PositionPresetId; label: string; testID: string }[] = [
-  { id: 'minus20', label: '-20%', testID: 'pos-preset-minus20' },
-  { id: 'even', label: 'Even', testID: 'pos-preset-even' },
-  { id: 'plus50', label: '+50%', testID: 'pos-preset-plus50' },
-  { id: '2x', label: '2x', testID: 'pos-preset-2x' },
-  { id: 'custom', label: 'Custom', testID: 'pos-preset-custom' },
-]
+type AnalogSummaryWithCounts = EnsembleAnalogSummary & {
+  dropCount?: number
+  upsideCount?: number
+  upsideRatePct?: number
+}
 
 export interface ForecastScreenProps {
   externalSelectedMint?: string | null
@@ -116,99 +107,22 @@ export interface ForecastScreenProps {
     targetPriceUsd: number
     condition?: AlertCondition
   }) => void
-}
-
-function sanitizePlainCopy(text: string): string {
-  return text
-    .replace(/\bdrawdown\b/gi, 'losses')
-    .replace(/\bBrier score\b/gi, 'accuracy')
-    .replace(/\bDiamond Vault\b/gi, 'On-Chain Lock')
-    .replace(/Hindsight #\d+/gi, 'Hindsight')
-    .replace(/\bFake Wallet\b/gi, 'Wallet')
-    .replace(/\bTapCheck\b/gi, 'Hindsight')
-    .replace(/\bNeural Ensemble\b/gi, 'Model')
-    .replace(/\b3-model\b/gi, 'model')
-    .replace(/\b1-Tap\b/gi, 'Quick')
-}
-
-function buildPlainContractWarnings(
-  forecast: EnsembleExitForecast | null,
-  rugCheck: RugCheckSummary | undefined,
-  security?: TokenAuditResponse['security'],
-): string[] {
-  const warnings: string[] = []
-  const reasonText = (forecast?.safetyCapReason ?? '').toLowerCase()
-  const flagsText = (rugCheck?.topRiskFlags ?? []).join(' ').toLowerCase()
-
-  if (
-    rugCheck?.freezeAuthorityActive ||
-    security?.freezeAuthorityActive ||
-    reasonText.includes('freeze') ||
-    flagsText.includes('freeze')
-  ) {
-    warnings.push('Creator can block selling')
-  }
-  if (
-    rugCheck?.mintAuthorityActive ||
-    security?.mintAuthorityActive ||
-    reasonText.includes('mint') ||
-    flagsText.includes('mint')
-  ) {
-    warnings.push('Creator can print more')
-  }
-  const unlockedLp =
-    Boolean(rugCheck?.available) &&
-    !rugCheck?.lpBurned &&
-    rugCheck?.lpLockedPct !== null &&
-    rugCheck?.lpLockedPct !== undefined &&
-    rugCheck.lpLockedPct < 50
-  if (
-    unlockedLp ||
-    reasonText.includes('lp') ||
-    reasonText.includes('liquidity') ||
-    flagsText.includes('unlocked')
-  ) {
-    warnings.push("Liquidity isn't locked")
-  }
-  if (
-    rugCheck?.insiderRiskFlag ||
-    reasonText.includes('top 10') ||
-    reasonText.includes('concentration') ||
-    reasonText.includes('insider') ||
-    flagsText.includes('holder')
-  ) {
-    warnings.push('Top holders control most supply')
-  }
-
-  const hasHazard =
-    Boolean(forecast?.safetyCapApplied) ||
-    Boolean(rugCheck?.criticalRiskFlag) ||
-    Boolean(rugCheck?.freezeAuthorityActive) ||
-    Boolean(rugCheck?.mintAuthorityActive) ||
-    Boolean(security?.freezeAuthorityActive) ||
-    Boolean(security?.mintAuthorityActive) ||
-    Boolean(rugCheck?.insiderRiskFlag) ||
-    unlockedLp
-
-  if (warnings.length === 0 && hasHazard) {
-    warnings.push('High risk detected')
-  }
-
-  return warnings
+  onOpenTrackRecord?: () => void
 }
 
 function formatSignedPctShort(pct: number): string {
   return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`
 }
 
+function formatSignedWholePct(pct: number): string {
+  const rounded = Math.round(pct)
+  return `${rounded >= 0 ? '+' : ''}${rounded}%`
+}
+
 interface ResolvedLiveFlow {
-  buys5m: number | null
-  sells5m: number | null
-  buyShare5mPct: number | null
   buys1h: number | null
   sells1h: number | null
   buyShare1hPct: number | null
-  sourceLabel: string
 }
 
 function computeBuySharePct(buys: number | null, sells: number | null): number | null {
@@ -223,11 +137,6 @@ function resolveLiveFlow(
   dexFlow: TokenAuditResponse['dexFlow'],
   primaryPool: TokenAuditResponse['primaryPool'],
 ): ResolvedLiveFlow {
-  const has5m =
-    Boolean(dexFlow?.available) && (dexFlow?.buys5m !== null || dexFlow?.sells5m !== null)
-  const buys5m = has5m ? (dexFlow?.buys5m ?? 0) : null
-  const sells5m = has5m ? (dexFlow?.sells5m ?? 0) : null
-
   const hasDex1h =
     Boolean(dexFlow?.available) && (dexFlow?.buys1h !== null || dexFlow?.sells1h !== null)
   const hasPool1h =
@@ -242,72 +151,66 @@ function resolveLiveFlow(
       ? (primaryPool?.h1Sells ?? 0)
       : null
 
-  const sourceLabel = hasDex1h
-    ? 'DexScreener + CoinGecko'
-    : hasPool1h
-      ? 'CoinGecko Pro'
-      : 'CoinGecko Pro'
-
   return {
-    buys5m,
-    sells5m,
-    buyShare5mPct: computeBuySharePct(buys5m, sells5m),
     buys1h,
     sells1h,
     buyShare1hPct: computeBuySharePct(buys1h, sells1h),
-    sourceLabel,
   }
 }
 
-function getActionMeta(action: EnsembleAction): {
-  label: string
+interface VerdictPresentation {
+  pillLabel: string
+  verdictText: string
   bg: string
   border: string
   text: string
   tone: GlassPillTone
-} {
-  switch (action) {
-    case 'TAKE_PROFIT':
-      return {
-        label: 'Sell some',
-        bg: SUNLIT_COLORS.safeBg,
-        border: 'rgba(22, 163, 74, 0.30)',
-        text: SUNLIT_COLORS.safeFg,
-        tone: 'safe',
-      }
-    case 'SCALE_OUT':
-      return {
-        label: 'Sell some',
-        bg: SUNLIT_COLORS.warnBg,
-        border: 'rgba(217, 119, 6, 0.32)',
-        text: SUNLIT_COLORS.warnFg,
-        tone: 'warn',
-      }
-    case 'STOP_LOSS_RISK':
-      return {
-        label: 'Sell now',
-        bg: SUNLIT_COLORS.dangerBg,
-        border: 'rgba(220, 38, 38, 0.32)',
-        text: SUNLIT_COLORS.dangerFg,
-        tone: 'danger',
-      }
-    case 'HOLD':
-      return {
-        label: 'Hold',
-        bg: SUNLIT_COLORS.accentBg,
-        border: 'rgba(0, 122, 255, 0.28)',
-        text: SUNLIT_COLORS.accent,
-        tone: 'accent',
-      }
-    case 'WAIT_NO_EDGE':
-    default:
-      return {
-        label: 'Hold',
-        bg: SUNLIT_COLORS.recessedTrack,
-        border: SUNLIT_COLORS.border,
-        text: SUNLIT_COLORS.textSecondary,
-        tone: 'neutral',
-      }
+}
+
+function getVerdictPresentation(
+  action: EnsembleAction,
+  safety: { safetyCapApplied: boolean; isCritical: boolean },
+): VerdictPresentation {
+  if (action === 'STOP_LOSS_RISK' || (safety.safetyCapApplied && safety.isCritical)) {
+    return {
+      pillLabel: 'Sell now',
+      verdictText: 'High drop risk — consider selling now',
+      bg: SUNLIT_COLORS.dangerBg,
+      border: 'rgba(220, 38, 38, 0.32)',
+      text: SUNLIT_COLORS.dangerFg,
+      tone: 'danger',
+    }
+  }
+  if (action === 'TAKE_PROFIT' || action === 'SCALE_OUT' || safety.safetyCapApplied) {
+    const isSafeProfit = action === 'TAKE_PROFIT' && !safety.safetyCapApplied
+    return {
+      pillLabel: 'Sell some',
+      verdictText: safety.safetyCapApplied
+        ? 'Drop risk rising — consider selling some'
+        : 'Good time to take some profit',
+      bg: isSafeProfit ? SUNLIT_COLORS.safeBg : SUNLIT_COLORS.warnBg,
+      border: isSafeProfit ? 'rgba(22, 163, 74, 0.30)' : 'rgba(217, 119, 6, 0.32)',
+      text: isSafeProfit ? SUNLIT_COLORS.safeFg : SUNLIT_COLORS.warnFg,
+      tone: isSafeProfit ? 'safe' : 'warn',
+    }
+  }
+  if (action === 'HOLD') {
+    return {
+      pillLabel: 'Hold',
+      verdictText: 'Keep holding — upside stronger than drop risk',
+      bg: SUNLIT_COLORS.accentBg,
+      border: 'rgba(0, 122, 255, 0.28)',
+      text: SUNLIT_COLORS.accent,
+      tone: 'accent',
+    }
+  }
+  return {
+    pillLabel: 'Wait & watch',
+    verdictText: 'No clear edge right now — wait & watch',
+    bg: SUNLIT_COLORS.recessedTrack,
+    border: SUNLIT_COLORS.border,
+    text: SUNLIT_COLORS.textSecondary,
+    tone: 'neutral',
   }
 }
 
@@ -320,32 +223,6 @@ function formatAgreementTag(forecast: EnsembleExitForecast): string {
     return '2/3'
   }
   return 'Split'
-}
-
-function formatPositionPlanLine(plan: PositionPlan): string {
-  const pnlLabel =
-    Math.abs(plan.unrealizedPnlPct) < 0.5
-      ? 'Even'
-      : `${plan.unrealizedPnlPct > 0 ? '+' : ''}${Math.round(plan.unrealizedPnlPct)}%`
-  const actionLabel =
-    typeof plan.suggestedSellPct === 'number' && plan.suggestedSellPct > 0
-      ? `Sell ${plan.suggestedSellPct}%`
-      : plan.recommendation === 'HOLD'
-        ? 'Hold'
-        : 'Hold'
-  if (plan.tp1Usd !== null && plan.slUsd !== null) {
-    return `P&L ${pnlLabel} · ${actionLabel} · Target ${formatUsd(plan.tp1Usd)} · Stop ${formatUsd(plan.slUsd)}`
-  }
-  return `P&L ${pnlLabel} · ${actionLabel}`
-}
-
-function formatSignalDate(timestampSec: number): string {
-  const ms = timestampSec > 1e12 ? timestampSec : timestampSec * 1000
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) {
-    return '--'
-  }
-  return date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric' })
 }
 
 function extractSpotPrice(audit: TokenAuditResponse | null | undefined): number | null {
@@ -370,12 +247,58 @@ function mapApiErrorKind(err: unknown): 'offline' | 'rate_limited' | 'unknown_mi
   return 'generic'
 }
 
+function buildPastSetupsLine(
+  analog: AnalogSummaryWithCounts | null | undefined,
+  upsideProb24hPct: number | null | undefined,
+): string {
+  if (!analog) {
+    return 'Not enough 48h price history yet to compare against similar past Solana setups.'
+  }
+  const sampleCount = analog.sampleCount
+  const dropCount =
+    typeof analog.dropCount === 'number' && Number.isFinite(analog.dropCount)
+      ? Math.round(analog.dropCount)
+      : Math.round((analog.dropRatePct / 100) * sampleCount)
+  const upsidePct =
+    typeof analog.upsideRatePct === 'number' && Number.isFinite(analog.upsideRatePct)
+      ? analog.upsideRatePct
+      : (upsideProb24hPct ?? null)
+  const upsideCount =
+    typeof analog.upsideCount === 'number' && Number.isFinite(analog.upsideCount)
+      ? Math.round(analog.upsideCount)
+      : upsidePct !== null
+        ? Math.round((upsidePct / 100) * sampleCount)
+        : null
+  const lowVal = Math.min(analog.p25Return24hPct, analog.p75Return24hPct)
+  const highVal = Math.max(analog.p25Return24hPct, analog.p75Return24hPct)
+  const rangeText = `${formatSignedWholePct(lowVal)} to ${formatSignedWholePct(highVal)}`
+
+  if (upsideCount !== null) {
+    return `In ${sampleCount} similar past Solana setups, ${dropCount} dropped 5%+ and ${upsideCount} rose 5%+ within 24h (typical 24h move: ${rangeText}).`
+  }
+  return `In ${sampleCount} similar past Solana setups, ${dropCount} dropped 5%+ within 24h (typical 24h move: ${rangeText}).`
+}
+
+function buildActivitySentence(buyShare1hPct: number | null): string {
+  if (buyShare1hPct === null) {
+    return 'Last hour: quiet trading activity'
+  }
+  if (buyShare1hPct >= 55) {
+    return 'Last hour: more buyers than sellers'
+  }
+  if (buyShare1hPct <= 45) {
+    return 'Last hour: more sellers than buyers'
+  }
+  return 'Last hour: balanced buying and selling'
+}
+
 export function ForecastScreen({
   externalSelectedMint,
   externalMintNonce,
   verification: externalVerification,
   onVerificationChange,
   onSetTpSlAlert,
+  onOpenTrackRecord,
 }: ForecastScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
@@ -398,7 +321,6 @@ export function ForecastScreen({
       if (isValidSolanaAddress(mint)) {
         setSelectedMint(mint)
         setManualTarget(null)
-        setTechnicalExpanded(false)
         setPinNotice(null)
       }
     },
@@ -427,12 +349,9 @@ export function ForecastScreen({
   const [auditObservedAtMs, setAuditObservedAtMs] = useState<number>(() => Date.now())
 
   const [manualTarget, setManualTarget] = useState<{ mint: string; priceUsd: number } | null>(null)
-  const [selectedPositionUsd, setSelectedPositionUsd] = useState<100 | 500 | 1000>(1000)
-  const [positionPreset, setPositionPreset] = useState<PositionPresetId>('even')
-  const [customEntryText, setCustomEntryText] = useState<string>('')
-  const [detailsExpanded, setDetailsExpanded] = useState<boolean>(false)
-  const [technicalExpanded, setTechnicalExpanded] = useState<boolean>(false)
+  const [trackRecord, setTrackRecord] = useState<TrackRecordResponse | null>(null)
 
+  const [aboutProofOpen, setAboutProofOpen] = useState<boolean>(false)
   const [walletSheetOpen, setWalletSheetOpen] = useState<boolean>(false)
   const [anyCoinSheetOpen, setAnyCoinSheetOpen] = useState<boolean>(false)
   const [anyCoinQuery, setAnyCoinQuery] = useState<string>('')
@@ -460,7 +379,6 @@ export function ForecastScreen({
     if (externalSelectedMint && isValidSolanaAddress(externalSelectedMint)) {
       setSelectedMint(externalSelectedMint)
       setManualTarget(null)
-      setTechnicalExpanded(false)
       setPinNotice(null)
     }
   }
@@ -479,14 +397,30 @@ export function ForecastScreen({
     }
   }, [])
 
+  useEffect(() => {
+    if (typeof apiClient.getTrackRecord !== 'function') {
+      return
+    }
+    let cancelled = false
+    void Promise.resolve()
+      .then(() => apiClient.getTrackRecord())
+      .then((res) => {
+        if (!cancelled && res && typeof res === 'object') {
+          setTrackRecord(res)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [reloadNonce])
+
   const selectMint = useCallback(async (mint: string, meta?: { symbol?: string; name?: string }) => {
     if (!isValidSolanaAddress(mint)) {
       return
     }
     setSelectedMint(mint)
     setManualTarget(null)
-    setDetailsExpanded(false)
-    setTechnicalExpanded(false)
     setPinNotice(null)
     if (!DEFAULT_QUICK_MINTS.has(mint)) {
       const symbol = meta?.symbol?.trim() || shortenAddress(mint, 4)
@@ -601,7 +535,6 @@ export function ForecastScreen({
     setReloadNonce((n) => n + 1)
   }
 
-  // Debounced live coin search inside + Any Coin sheet
   useEffect(() => {
     if (!anyCoinSheetOpen) {
       return
@@ -705,65 +638,54 @@ export function ForecastScreen({
   const effectiveTargetPrice =
     manualTarget && manualTarget.mint === selectedMint ? manualTarget.priceUsd : defaultTargetPrice
 
-  const { activeEntryPriceUsd, activeEntryLabel } = useMemo(() => {
-    if (!spotPrice || spotPrice <= 0) {
-      return { activeEntryPriceUsd: null as number | null, activeEntryLabel: 'Even' }
-    }
-    if (positionPreset === 'minus20') {
-      return { activeEntryPriceUsd: spotPrice / 0.8, activeEntryLabel: '-20%' }
-    }
-    if (positionPreset === 'plus50') {
-      return { activeEntryPriceUsd: spotPrice / 1.5, activeEntryLabel: '+50%' }
-    }
-    if (positionPreset === '2x') {
-      return { activeEntryPriceUsd: spotPrice / 2, activeEntryLabel: '2x' }
-    }
-    if (positionPreset === 'custom') {
-      const parsed = Number(customEntryText.trim())
-      return {
-        activeEntryPriceUsd: Number.isFinite(parsed) && parsed > 0 ? parsed : spotPrice,
-        activeEntryLabel: 'Custom',
-      }
-    }
-    return { activeEntryPriceUsd: spotPrice, activeEntryLabel: 'Even' }
-  }, [customEntryText, positionPreset, spotPrice])
+  const tp1Usd = forecast?.takeProfitZone?.tp1Usd ?? null
+  const tp2Usd = forecast?.takeProfitZone?.tp2Usd ?? null
+  const slUsd = forecast?.stopLossZone?.slUsd ?? null
 
-  const resolvedPositionPlan = useMemo(() => {
-    if (!forecast || !spotPrice || spotPrice <= 0 || activeEntryPriceUsd === null) {
-      return null
-    }
-    return positionPlan(forecast, spotPrice, activeEntryPriceUsd, activeEntryLabel)
-  }, [activeEntryLabel, activeEntryPriceUsd, forecast, spotPrice])
+  const contractSafety = useMemo(
+    () =>
+      evaluateMobileContractSafety({
+        mint: selectedMint,
+        liquidityUsd: activeAudit?.primaryPool?.reserveUsd ?? null,
+        rugCheck: activeAudit?.rugCheck ?? null,
+        security: activeAudit?.security ?? null,
+        dexFlow: activeAudit?.dexFlow ?? null,
+        proBoosters: activeAudit?.proBoosters ?? null,
+        safetyCapApplied: forecast?.safetyCapApplied ?? false,
+        safetyCapReason: forecast?.safetyCapReason ?? null,
+      }),
+    [
+      activeAudit?.dexFlow,
+      activeAudit?.primaryPool?.reserveUsd,
+      activeAudit?.proBoosters,
+      activeAudit?.rugCheck,
+      activeAudit?.security,
+      forecast?.safetyCapApplied,
+      forecast?.safetyCapReason,
+      selectedMint,
+    ],
+  )
 
-  const exitLadderPlan = useMemo(() => {
-    if (!forecast || !spotPrice || spotPrice <= 0) {
-      return null
-    }
-    return computeExitLadderPlan({
-      currentPriceUsd: spotPrice,
-      entryPriceUsd: activeEntryPriceUsd ?? spotPrice,
-      positionUsd: selectedPositionUsd,
-      forecast,
-      exitReality: activeAudit?.exitReality ?? null,
-    })
-  }, [activeAudit?.exitReality, activeEntryPriceUsd, forecast, selectedPositionUsd, spotPrice])
+  const verdict = getVerdictPresentation(forecast?.action ?? 'WAIT_NO_EDGE', {
+    safetyCapApplied: Boolean(forecast?.safetyCapApplied),
+    isCritical: contractSafety.isCritical,
+  })
 
-  const handleShareBlink = async () => {
+  const handleShareLink = async () => {
     if (!activeAudit) {
       return
     }
     const shareUrl = `${PUBLIC_WEB_ORIGIN}/?mint=${encodeURIComponent(selectedMint)}`
     const ticker = formatTicker(symbol)
-    const actionLabel = getActionMeta(forecast?.action ?? 'WAIT_NO_EDGE').label
     const dropText =
       forecast?.dropProb24hPct !== null && forecast?.dropProb24hPct !== undefined
         ? ` (${formatDisplayProbability(forecast.dropProb24hPct)} chance of 5%+ dip)`
         : ''
     const levelsLine =
       tp1Usd !== null && slUsd !== null
-        ? `Sell target ${formatUsd(tp1Usd)} · Safety floor ${formatUsd(slUsd)}\n`
+        ? `Profit zone ${formatUsd(tp1Usd)} · Safety floor ${formatUsd(slUsd)}\n`
         : ''
-    const message = `${ticker} — ${actionLabel}${dropText}\n${levelsLine}Check link: ${shareUrl}`
+    const message = `${ticker} — ${verdict.verdictText}${dropText}\n${levelsLine}Check link: ${shareUrl}`
 
     void triggerSelectionHaptic()
     try {
@@ -784,7 +706,7 @@ export function ForecastScreen({
     const blinkUrl = `${BLINK_SELL_BASE_URL}/${encodeURIComponent(selectedMint)}`
     Clipboard.setString(blinkUrl)
     void triggerSelectionHaptic()
-    setPinNotice('Solana Blink link copied')
+    setPinNotice('Shareable action link copied')
   }
 
   const handleSetTpSlAlert = () => {
@@ -824,13 +746,35 @@ export function ForecastScreen({
     return shortenAddress(String(wallet.account.address), 4)
   }, [wallet.account, wallet.connected])
 
-  const actionMeta = getActionMeta(forecast?.action ?? 'WAIT_NO_EDGE')
-  const recentSignals = activeAudit?.historicalProof?.recentSignals?.slice(0, 6) ?? []
-  const analogSampleCount = forecast?.analogSummary?.sampleCount ?? 50
-  const analogDroppedCount = forecast?.analogSummary
-    ? Math.round((forecast.analogSummary.dropRatePct / 100) * analogSampleCount)
-    : null
-  const analogMedian24h = forecast?.analogSummary?.medianReturn24hPct ?? null
+  const cachedFetchedMs = activeAudit?.cached ? Date.parse(activeAudit.fetchedAt) : Number.NaN
+  const cachedAgeOld =
+    Number.isFinite(cachedFetchedMs) && auditObservedAtMs - cachedFetchedMs > 5 * 60_000
+  const isOldData =
+    cachedOfflineNote ||
+    Boolean(activeAudit?.warnings?.some((w) => /stale|fallback/i.test(w))) ||
+    activeAudit?.dataSource === 'geckoterminal_public' ||
+    cachedAgeOld
+
+  const liveFlow = resolveLiveFlow(activeAudit?.dexFlow, activeAudit?.primaryPool ?? null)
+  const analog = (forecast?.analogSummary ?? null) as AnalogSummaryWithCounts | null
+
+  const whyPastSetupsText = buildPastSetupsLine(analog, forecast?.upsideProb24hPct)
+  const whyLevelsText =
+    !isOldData &&
+    tp1Usd !== null &&
+    slUsd !== null &&
+    forecast?.takeProfitZone &&
+    forecast?.stopLossZone
+      ? `Optional levels from recent swings: Profit zone ~${formatUsd(tp1Usd)} (+${Math.round(Math.abs(forecast.takeProfitZone.tp1Pct))}%) · Safety floor ~${formatUsd(slUsd)} (-${Math.round(Math.abs(forecast.stopLossZone.slPct))}%) — reference levels, not a command to sell now.`
+      : isOldData
+        ? 'Optional levels from recent swings: paused while showing old data.'
+        : 'Optional levels from recent swings: waiting for enough recent price swings.'
+  const activityBase = buildActivitySentence(liveFlow.buyShare1hPct)
+  const whyActivityText =
+    contractSafety.warnings.length > 0
+      ? `${activityBase} · ${contractSafety.warnings.join(' · ')}`
+      : activityBase
+
   const evaluatedSignals = activeAudit?.historicalProof?.available
     ? activeAudit.historicalProof.evaluatedSignals
     : 0
@@ -847,128 +791,12 @@ export function ForecastScreen({
     evaluatedSignals >= 5 &&
     tokenHitRate !== null
 
-  const exit1k =
-    activeAudit?.exitReality?.available &&
-    typeof activeAudit.exitReality.exit1kUsd === 'number' &&
-    Number.isFinite(activeAudit.exitReality.exit1kUsd)
-      ? Math.min(1000, Math.max(0, activeAudit.exitReality.exit1kUsd))
-      : null
-  const rawExit1kSlip = activeAudit?.exitReality?.available
-    ? (activeAudit.exitReality.exit1kSlippagePct ?? activeAudit.exitReality.exitSlippagePct)
-    : null
-  const exit1kSlip =
-    typeof rawExit1kSlip === 'number' && Number.isFinite(rawExit1kSlip)
-      ? Math.max(0, rawExit1kSlip)
-      : null
-  const exit5k =
-    activeAudit?.exitReality?.available &&
-    typeof activeAudit.exitReality.exit5kUsd === 'number' &&
-    Number.isFinite(activeAudit.exitReality.exit5kUsd)
-      ? Math.min(5000, Math.max(0, activeAudit.exitReality.exit5kUsd))
-      : null
-  const rawExit5kSlip = activeAudit?.exitReality?.available
-    ? (activeAudit.exitReality.exit5kSlippagePct ?? null)
-    : null
-  const exit5kSlip =
-    typeof rawExit5kSlip === 'number' && Number.isFinite(rawExit5kSlip)
-      ? Math.max(0, rawExit5kSlip)
-      : null
-  const exit25k =
-    activeAudit?.exitReality?.available &&
-    typeof activeAudit.exitReality.exit25kUsd === 'number' &&
-    Number.isFinite(activeAudit.exitReality.exit25kUsd)
-      ? Math.min(25000, Math.max(0, activeAudit.exitReality.exit25kUsd))
-      : null
-  const rawExit25kSlip = activeAudit?.exitReality?.available
-    ? (activeAudit.exitReality.exit25kSlippagePct ?? null)
-    : null
-  const exit25kSlip =
-    typeof rawExit25kSlip === 'number' && Number.isFinite(rawExit25kSlip)
-      ? Math.max(0, rawExit25kSlip)
-      : null
-  const thin1kExit = exit1kSlip !== null && exit1kSlip >= 2
-
-  const selectedCostPct = useMemo(
-    () => interpolateExitSlippagePct(selectedPositionUsd, activeAudit?.exitReality),
-    [activeAudit?.exitReality, selectedPositionUsd],
-  )
-  const estimatedCashOutUsd = useMemo(() => {
-    if (selectedCostPct !== null) {
-      return Math.min(
-        selectedPositionUsd,
-        Math.max(0, selectedPositionUsd * (1 - Math.max(0, selectedCostPct) / 100)),
-      )
-    }
-    if (selectedPositionUsd === 1000 && exit1k !== null) {
-      return Math.min(1000, Math.max(0, exit1k))
-    }
-    return null
-  }, [exit1k, selectedCostPct, selectedPositionUsd])
-  const estimatedCostUsd = useMemo(() => {
-    if (estimatedCashOutUsd === null) return null
-    return Math.max(0, selectedPositionUsd - estimatedCashOutUsd)
-  }, [estimatedCashOutUsd, selectedPositionUsd])
-
-  const cachedFetchedMs = activeAudit?.cached ? Date.parse(activeAudit.fetchedAt) : Number.NaN
-  const cachedAgeOld =
-    Number.isFinite(cachedFetchedMs) && auditObservedAtMs - cachedFetchedMs > 5 * 60_000
-  const isOldData =
-    cachedOfflineNote ||
-    Boolean(activeAudit?.warnings?.some((w) => /stale|fallback/i.test(w))) ||
-    activeAudit?.dataSource === 'geckoterminal_public' ||
-    cachedAgeOld
-  const isUnroutable = Boolean(
-    activeAudit &&
-      (!activeAudit.pooled ||
-        activeAudit.exitReality?.unavailableReason === 'no_route' ||
-        activeAudit.exitReality?.unavailableReason === 'NO_ROUTE' ||
-        activeAudit.exitReality?.unavailableReason === 'NO_JUPITER_EXIT_ROUTE' ||
-        activeAudit.exitReality?.unavailableReason === 'UNPOOLED_MINT'),
-  )
-  const isQuoteMissing = Boolean(
-    activeAudit &&
-      !isUnroutable &&
-      !isOldData &&
-      (!activeAudit.exitReality?.available || estimatedCashOutUsd === null),
-  )
-
-  const rugCheck = activeAudit?.rugCheck
-  const dexFlow = activeAudit?.dexFlow
-  const liveFlow = resolveLiveFlow(dexFlow, activeAudit?.primaryPool ?? null)
-
-  const contractWarnings = useMemo(
-    () => buildPlainContractWarnings(forecast, rugCheck, activeAudit?.security),
-    [activeAudit?.security, forecast, rugCheck],
-  )
-
-  const tp1Usd = forecast?.takeProfitZone?.tp1Usd ?? null
-  const tp2Usd = forecast?.takeProfitZone?.tp2Usd ?? null
-  const slUsd = forecast?.stopLossZone?.slUsd ?? null
-
-  const detailsHealthTone: 'danger' | 'warn' | 'safe' =
-    rugCheck?.criticalRiskFlag ||
-    activeAudit?.security.mintAuthorityActive ||
-    activeAudit?.security.freezeAuthorityActive ||
-    forecast?.safetyCapApplied
-      ? 'danger'
-      : rugCheck?.insiderRiskFlag || thin1kExit || dexFlow?.paidPromotionFlag
-        ? 'warn'
-        : 'safe'
-
-  const detailsHealthLabel =
-    detailsHealthTone === 'danger'
-      ? 'High Risk'
-      : detailsHealthTone === 'warn'
-        ? 'Caution'
-        : 'Safe'
-
-  const detailsSummaryText = [
-    detailsHealthLabel,
-    'Exit plan',
-    liveFlow.buyShare1hPct !== null ? `${liveFlow.buyShare1hPct}% Buys` : null,
-  ]
-    .filter((part): part is string => Boolean(part))
-    .join(' · ')
+  const graded24hCount = trackRecord?.graded24hCount ?? 0
+  const winRate24hPct = trackRecord?.winRate24hPct ?? null
+  const liveProofLabel =
+    graded24hCount >= 10 && winRate24hPct !== null && Number.isFinite(winRate24hPct)
+      ? `Live Proof: ${Math.round(winRate24hPct)}% right across ${graded24hCount} checked 24h calls · View history →`
+      : `Live Proof: ${graded24hCount} checked 24h calls · View history →`
 
   return (
     <AmbientBackdrop>
@@ -993,17 +821,22 @@ export function ForecastScreen({
             </View>
 
             <View style={styles.headerActions}>
-              {activeAudit ? (
-                <GlassPill
-                  testID="forecast-share-blink-btn"
-                  tone="accent"
-                  accessibilityLabel="Share Sell Link"
-                  onPress={() => void handleShareBlink()}
-                  style={styles.shareBlinkIconPill}
-                >
-                  <Ionicons name="share-outline" size={16} color={SUNLIT_COLORS.accent} />
-                </GlassPill>
-              ) : null}
+              <GlassPill
+                testID="forecast-about-proof-btn"
+                tone="neutral"
+                accessibilityLabel="About & Model Proof"
+                onPress={() => {
+                  void triggerSelectionHaptic()
+                  setAboutProofOpen(true)
+                }}
+                style={styles.aboutIconPill}
+              >
+                <Ionicons
+                  name="information-circle-outline"
+                  size={17}
+                  color={SUNLIT_COLORS.textPrimary}
+                />
+              </GlassPill>
 
               <GlassPill
                 testID="forecast-wallet-pill"
@@ -1062,6 +895,7 @@ export function ForecastScreen({
           <ScrollView
             testID="forecast-token-strip"
             horizontal
+            nestedScrollEnabled={true}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.tokenStrip}
           >
@@ -1076,7 +910,9 @@ export function ForecastScreen({
                   onPress={() => void selectMint(coin.mint, coin)}
                   style={styles.tokenChip}
                 >
-                  <Text style={[styles.tokenChipText, active ? styles.tokenChipTextActive : undefined]}>
+                  <Text
+                    style={[styles.tokenChipText, active ? styles.tokenChipTextActive : undefined]}
+                  >
                     {`${coin.name} · ${coin.symbol}`}
                   </Text>
                 </GlassPill>
@@ -1152,13 +988,10 @@ export function ForecastScreen({
               onRetry={triggerReload}
             />
           ) : activeAudit && !activeAudit.pooled ? (
-            <ErrorStateCard
-              kind="unpooled_mint"
-              onRetry={triggerReload}
-            />
+            <ErrorStateCard kind="unpooled_mint" onRetry={triggerReload} />
           ) : activeAudit ? (
             <>
-              {/* Hero Card */}
+              {/* Proof-First Hero Decision Card */}
               <GlassCard variant="hero" testID="forecast-hero-card" style={styles.heroCard}>
                 <View style={styles.heroTopRow}>
                   <View style={styles.heroIdentity}>
@@ -1194,11 +1027,11 @@ export function ForecastScreen({
                       testID="forecast-action-pill"
                       style={[
                         styles.actionPill,
-                        { backgroundColor: actionMeta.bg, borderColor: actionMeta.border },
+                        { backgroundColor: verdict.bg, borderColor: verdict.border },
                       ]}
                     >
-                      <Text style={[styles.actionPillText, { color: actionMeta.text }]}>
-                        {actionMeta.label}
+                      <Text style={[styles.actionPillText, { color: verdict.text }]}>
+                        {verdict.pillLabel}
                       </Text>
                     </View>
                   </View>
@@ -1206,171 +1039,38 @@ export function ForecastScreen({
 
                 {forecast ? (
                   <>
-                    {contractWarnings.length > 0 ? (
+                    <Text
+                      testID="forecast-verdict-text"
+                      style={[styles.verdictText, { color: verdict.text }]}
+                    >
+                      {verdict.verdictText}
+                    </Text>
+
+                    {contractSafety.warnings.length > 0 ? (
                       <View testID="forecast-safety-cap-banner" style={styles.safetyCapBanner}>
                         <View testID="forecast-safety-cap-badge" style={styles.safetyCapBadge}>
                           <Ionicons name="warning" size={12} color={SUNLIT_COLORS.dangerFg} />
                           <Text style={styles.safetyCapBadgeTitle}>Safety warning</Text>
                         </View>
                         <Text testID="forecast-safety-cap-reason" style={styles.safetyCapReasonText}>
-                          {contractWarnings.join(' · ')}
+                          {contractSafety.warnings.join(' · ')}
                         </Text>
                       </View>
                     ) : null}
 
-                    {/* Upfront Dollar Picker */}
-                    <View testID="forecast-amount-picker" style={styles.amountPickerRow}>
-                      <Text style={styles.amountPickerLabel}>Amount to cash out</Text>
-                      <View style={styles.amountChipsGroup}>
-                        {([100, 500, 1000] as const).map((usd) => {
-                          const active = selectedPositionUsd === usd
-                          return (
-                            <SpringPressable
-                              key={usd}
-                              testID={`forecast-amount-${usd}`}
-                              haptic={false}
-                              accessibilityRole="button"
-                              accessibilityState={{ selected: active }}
-                              onPress={() => {
-                                setSelectedPositionUsd(usd)
-                                void triggerSelectionHaptic()
-                              }}
-                              style={[
-                                styles.amountChip,
-                                active ? styles.amountChipActive : undefined,
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.amountChipText,
-                                  active ? styles.amountChipTextActive : undefined,
-                                ]}
-                              >
-                                {`$${usd.toLocaleString('en-US')}`}
-                              </Text>
-                            </SpringPressable>
-                          )
-                        })}
-                      </View>
-                    </View>
-
-                    {/* Clean 3-Slot Money Readout */}
-                    <View testID="forecast-exit-levels-strip" style={styles.keyStatsRow}>
-                      <View style={styles.keyStatCell}>
-                        <Text style={styles.keyStatLabel}>Chance of 5%+ dip (24h)</Text>
-                        <Text style={styles.keyStatValue}>
-                          {formatDisplayProbability(forecast.dropProb24hPct)}
-                        </Text>
-                        <Text style={styles.keyStatSub}>
-                          {forecast.upsideProb24hPct !== null
-                            ? `${formatDisplayProbability(forecast.upsideProb24hPct)} chance of 5%+ rise (24h)`
-                            : '48h history needed'}
-                        </Text>
-                      </View>
-
-                      <View style={styles.keyStatDivider} />
-
-                      <View style={styles.keyStatCell}>
-                        <Text style={styles.keyStatLabel}>Sell target / Safety floor</Text>
-                        <SpringPressable
-                          testID="forecast-level-tp1"
-                          haptic={false}
-                          accessibilityRole="button"
-                          disabled={isOldData || tp1Usd === null}
-                          onPress={() => {
-                            if (tp1Usd !== null) {
-                              setManualTarget({ mint: selectedMint, priceUsd: tp1Usd })
-                              void triggerSelectionHaptic()
-                            }
-                          }}
-                          style={styles.levelSnapBtn}
-                        >
-                          <Text
-                            style={[
-                              styles.keyStatValue,
-                              !isOldData && tp1Usd !== null ? { color: SUNLIT_COLORS.safeFg } : undefined,
-                            ]}
-                          >
-                            {!isOldData && tp1Usd !== null
-                              ? `Target ${formatUsd(tp1Usd)}`
-                              : '--'}
-                          </Text>
-                        </SpringPressable>
-                        <SpringPressable
-                          testID="forecast-level-sl"
-                          haptic={false}
-                          accessibilityRole="button"
-                          disabled={isOldData || slUsd === null}
-                          onPress={() => {
-                            if (slUsd !== null) {
-                              setManualTarget({ mint: selectedMint, priceUsd: slUsd })
-                              void triggerSelectionHaptic()
-                            }
-                          }}
-                          style={styles.levelSnapBtn}
-                        >
-                          <Text
-                            style={[
-                              styles.keyStatSub,
-                              !isOldData && slUsd !== null ? { color: SUNLIT_COLORS.dangerFg } : undefined,
-                            ]}
-                          >
-                            {!isOldData && slUsd !== null
-                              ? `Floor ${formatUsd(slUsd)}`
-                              : '--'}
-                          </Text>
-                        </SpringPressable>
-                      </View>
-
-                      <View style={styles.keyStatDivider} />
-
-                      <View style={styles.keyStatCell}>
-                        <Text style={styles.keyStatLabel}>
-                          {isOldData || isQuoteMissing || isUnroutable
-                            ? 'Cash out'
-                            : `Cash out $${selectedPositionUsd.toLocaleString('en-US')}`}
-                        </Text>
-                        <Text testID="forecast-cash-out-value" style={styles.keyStatValue}>
-                          {isUnroutable
-                            ? '--'
-                            : isOldData || isQuoteMissing
-                              ? CANT_CHECK_RIGHT_NOW
-                              : `~$${Math.round(estimatedCashOutUsd!).toLocaleString('en-US')}`}
-                        </Text>
-                        {isQuoteMissing ? (
-                          <SpringPressable
-                            testID="forecast-quote-retry-btn"
-                            haptic={false}
-                            accessibilityRole="button"
-                            onPress={triggerReload}
-                            style={styles.quoteRetryBtn}
-                          >
-                            <Text style={styles.quoteRetryBtnText}>Retry</Text>
-                          </SpringPressable>
-                        ) : isOldData || isUnroutable ? null : selectedCostPct !== null &&
-                          selectedCostPct >= 2 &&
-                          estimatedCostUsd !== null ? (
-                          <Text
-                            testID="forecast-depth-warning"
-                            style={[styles.keyStatSub, { color: SUNLIT_COLORS.warnFg }]}
-                          >
-                            {`Low market depth (-$${Math.round(estimatedCostUsd).toLocaleString('en-US')} cost)`}
-                          </Text>
-                        ) : (
-                          <Text style={styles.keyStatSub}>Estimated cash</Text>
-                        )}
-                      </View>
-                    </View>
-
-                    {!isOldData ? (
-                      <Text
-                        testID="forecast-plain-summary"
-                        style={styles.plainSummary}
-                        numberOfLines={2}
-                      >
-                        {floorProbabilitiesInText(sanitizePlainCopy(forecast.plainSummary))}
+                    {/* 3-Line "Why this call?" Proof Block */}
+                    <View testID="forecast-why-proof" style={styles.whyProofBox}>
+                      <Text style={styles.whyProofTitle}>Why this call?</Text>
+                      <Text testID="forecast-why-analogs" style={styles.whyProofLine}>
+                        {whyPastSetupsText}
                       </Text>
-                    ) : null}
+                      <Text testID="forecast-why-levels" style={styles.whyProofLine}>
+                        {whyLevelsText}
+                      </Text>
+                      <Text testID="forecast-why-activity" style={styles.whyProofLine}>
+                        {whyActivityText}
+                      </Text>
+                    </View>
                   </>
                 ) : null}
 
@@ -1379,10 +1079,9 @@ export function ForecastScreen({
                   candles={activeAudit.ohlcvHourly.candles}
                   currentPriceUsd={spotPrice}
                   targetPriceUsd={effectiveTargetPrice}
-                  tp1Usd={forecast?.takeProfitZone?.tp1Usd ?? null}
-                  tp2Usd={forecast?.takeProfitZone?.tp2Usd ?? null}
-                  slUsd={forecast?.stopLossZone?.slUsd ?? null}
-                  entryPriceUsd={activeEntryPriceUsd}
+                  tp1Usd={tp1Usd}
+                  tp2Usd={tp2Usd}
+                  slUsd={slUsd}
                   onTargetPriceChange={(nextPrice) =>
                     setManualTarget({ mint: selectedMint, priceUsd: nextPrice })
                   }
@@ -1391,18 +1090,15 @@ export function ForecastScreen({
                 />
               </GlassCard>
 
-              {/* Primary Actions Row (Above the fold) */}
+              {/* Primary Actions Row */}
               <View testID="forecast-actions-row" style={styles.actionsRow}>
                 <SpringPressable
                   testID="forecast-sell-now-btn"
                   haptic
-                  disabled={isUnroutable}
                   onPress={() => setGuardSheetOpen(true)}
-                  style={[styles.sellNowBtn, isUnroutable ? styles.sellNowBtnDisabled : undefined]}
+                  style={styles.sellNowBtn}
                 >
-                  <Text style={styles.sellNowBtnText}>
-                    {isUnroutable ? CANT_SELL_RIGHT_NOW : 'Sell'}
-                  </Text>
+                  <Text style={styles.sellNowBtnText}>Sell</Text>
                 </SpringPressable>
 
                 <SpringPressable
@@ -1411,728 +1107,335 @@ export function ForecastScreen({
                   onPress={handleSetTpSlAlert}
                   style={styles.setAlertBtn}
                 >
-                  <Ionicons name="notifications-outline" size={16} color={SUNLIT_COLORS.textPrimary} />
-                  <Text style={styles.setAlertBtnText}>Set Alert</Text>
+                  <Ionicons
+                    name="notifications-outline"
+                    size={16}
+                    color={SUNLIT_COLORS.textPrimary}
+                  />
+                  <Text style={styles.setAlertBtnText}>Set Price Alert</Text>
                 </SpringPressable>
               </View>
 
-              {/* ONE Collapsed More Details Drawer */}
-              <GlassCard
-                testID="forecast-proof-strip"
-                style={[
-                  styles.marketDataCard,
-                  detailsHealthTone === 'danger'
-                    ? styles.marketDataCardDanger
-                    : detailsHealthTone === 'warn'
-                      ? styles.marketDataCardWarn
-                      : undefined,
-                ]}
+              {/* Quiet 1-Line Live Proof Trust Link */}
+              <SpringPressable
+                testID="forecast-live-proof-link"
+                haptic={false}
+                accessibilityRole="button"
+                onPress={() => onOpenTrackRecord?.()}
+                style={styles.liveProofRow}
               >
-                <SpringPressable
-                  testID="forecast-details-toggle"
-                  haptic={false}
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: detailsExpanded }}
-                  onPress={() => setDetailsExpanded((prev) => !prev)}
-                  style={styles.detailsSummaryBar}
-                >
-                  <View style={styles.detailsSummaryLeft}>
-                    <View
-                      style={[
-                        styles.detailsHealthDot,
-                        {
-                          backgroundColor:
-                            detailsHealthTone === 'danger'
-                              ? SUNLIT_COLORS.danger
-                              : detailsHealthTone === 'warn'
-                                ? SUNLIT_COLORS.warn
-                                : SUNLIT_COLORS.safe,
-                        },
-                      ]}
-                    />
-                    <Text
-                      testID="forecast-details-summary"
-                      style={[
-                        styles.detailsSummaryText,
-                        detailsHealthTone === 'danger'
-                          ? { color: SUNLIT_COLORS.dangerFg }
-                          : detailsHealthTone === 'warn'
-                            ? { color: SUNLIT_COLORS.warnFg }
-                            : undefined,
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {detailsSummaryText}
-                    </Text>
-                  </View>
-
-                  <View style={styles.detailsSummaryRight}>
-                    <Text style={styles.detailsToggleLabel}>More Details</Text>
-                    <Ionicons
-                      name={detailsExpanded ? 'chevron-up' : 'chevron-down'}
-                      size={15}
-                      color={SUNLIT_COLORS.textSecondary}
-                    />
-                  </View>
-                </SpringPressable>
-
-                {detailsExpanded ? (
-                  <View testID="forecast-details-body" style={styles.detailsBody}>
-                    {/* 0. Exit Plan & Entry Calculator */}
-                    {exitLadderPlan && forecast && spotPrice ? (
-                      <>
-                        <View style={styles.sectionDivider} />
-                        <View testID="forecast-exit-ladder" style={styles.marketSection}>
-                          <Text style={styles.marketSectionTitle}>Exit Plan</Text>
-
-                          <View testID="forecast-position-plan" style={styles.positionSection}>
-                            <View style={styles.positionHeaderRow}>
-                              <Text style={styles.positionTitle}>Entry</Text>
-                              <View style={styles.positionChipsRow}>
-                                {POSITION_PRESETS.map((preset) => {
-                                  const active = positionPreset === preset.id
-                                  return (
-                                    <SpringPressable
-                                      key={preset.id}
-                                      testID={preset.testID}
-                                      accessibilityRole="button"
-                                      accessibilityState={{ selected: active }}
-                                      onPress={() => setPositionPreset(preset.id)}
-                                      style={[
-                                        styles.positionChip,
-                                        active ? styles.positionChipActive : undefined,
-                                      ]}
-                                    >
-                                      <Text
-                                        style={[
-                                          styles.positionChipText,
-                                          active ? styles.positionChipTextActive : undefined,
-                                        ]}
-                                      >
-                                        {preset.label}
-                                      </Text>
-                                    </SpringPressable>
-                                  )
-                                })}
-                              </View>
-                            </View>
-
-                            {positionPreset === 'custom' ? (
-                              <TextInput
-                                testID="pos-custom-entry-input"
-                                value={customEntryText}
-                                onChangeText={setCustomEntryText}
-                                keyboardType="decimal-pad"
-                                placeholder={`Entry price (now ${formatUsd(spotPrice)})`}
-                                placeholderTextColor={SUNLIT_COLORS.textMuted}
-                                style={styles.customEntryInput}
-                              />
-                            ) : null}
-
-                            {resolvedPositionPlan ? (
-                              <Text testID="forecast-position-summary" style={styles.positionSummary}>
-                                {formatPositionPlanLine(resolvedPositionPlan)}
-                              </Text>
-                            ) : null}
-                          </View>
-
-                          {exitLadderPlan.initialsRecoverySellPct !== null ? (
-                            <View testID="exit-ladder-starting-cash" style={styles.houseMoneyBanner}>
-                              <Text style={styles.houseMoneyText}>
-                                {`Up +${Math.round(exitLadderPlan.unrealizedPnlPct)}% · Sell ${Math.round(exitLadderPlan.initialsRecoverySellPct)}% to get your starting cash back`}
-                              </Text>
-                            </View>
-                          ) : null}
-
-                          {exitLadderPlan.roundTripWarning ? (
-                            <View
-                              testID="exit-ladder-roundtrip-alert"
-                              style={[
-                                styles.roundTripBanner,
-                                forecast.safetyCapApplied
-                                  ? styles.roundTripBannerDanger
-                                  : styles.roundTripBannerWarn,
-                              ]}
-                            >
-                              <Ionicons
-                                name="alert-circle"
-                                size={14}
-                                color={
-                                  forecast.safetyCapApplied
-                                    ? SUNLIT_COLORS.dangerFg
-                                    : SUNLIT_COLORS.warnFg
-                                }
-                              />
-                              <Text
-                                style={[
-                                  styles.roundTripText,
-                                  {
-                                    color: forecast.safetyCapApplied
-                                      ? SUNLIT_COLORS.dangerFg
-                                      : SUNLIT_COLORS.warnFg,
-                                  },
-                                ]}
-                              >
-                                {floorProbabilitiesInText(exitLadderPlan.roundTripWarning)}
-                              </Text>
-                            </View>
-                          ) : null}
-
-                          <View style={styles.ladderRowsList}>
-                            {exitLadderPlan.tranches.map((tranche) => {
-                              const rowKey =
-                                tranche.id === 'NOW'
-                                  ? 'now'
-                                  : tranche.id === 'TARGET_1'
-                                    ? 'tp1'
-                                    : 'tp2'
-                              const canSnap = tranche.id !== 'NOW'
-                              const netAmount = tranche.netReceiveUsd ?? tranche.grossUsd ?? 0
-                              return (
-                                <SpringPressable
-                                  key={tranche.id}
-                                  testID={`exit-ladder-row-${rowKey}`}
-                                  haptic={false}
-                                  disabled={!canSnap}
-                                  onPress={() => {
-                                    if (canSnap && tranche.targetPriceUsd > 0) {
-                                      setManualTarget({
-                                        mint: selectedMint,
-                                        priceUsd: tranche.targetPriceUsd,
-                                      })
-                                      void triggerSelectionHaptic()
-                                    }
-                                  }}
-                                  style={styles.ladderRow}
-                                >
-                                  <Text style={styles.ladderRowLabel}>{tranche.label}</Text>
-                                  <Text style={styles.ladderRowPrice}>
-                                    {formatUsd(tranche.targetPriceUsd)}
-                                  </Text>
-                                  <View style={styles.ladderPctPill}>
-                                    <Text style={styles.ladderPctText}>{`${tranche.sellPct}%`}</Text>
-                                  </View>
-                                  <Text style={styles.ladderRowNet}>
-                                    {`~$${Math.round(netAmount).toLocaleString('en-US')}`}
-                                  </Text>
-                                </SpringPressable>
-                              )
-                            })}
-
-                            {exitLadderPlan.stopFloorUsd !== null ? (
-                              <SpringPressable
-                                testID="exit-ladder-row-stop"
-                                haptic={false}
-                                onPress={() => {
-                                  if (exitLadderPlan.stopFloorUsd && exitLadderPlan.stopFloorUsd > 0) {
-                                    setManualTarget({
-                                      mint: selectedMint,
-                                      priceUsd: exitLadderPlan.stopFloorUsd,
-                                    })
-                                    void triggerSelectionHaptic()
-                                  }
-                                }}
-                                style={[styles.ladderRow, styles.ladderRowLast]}
-                              >
-                                <Text style={[styles.ladderRowLabel, { color: SUNLIT_COLORS.dangerFg }]}>
-                                  Safety floor
-                                </Text>
-                                <Text style={styles.ladderRowPrice}>
-                                  {formatUsd(exitLadderPlan.stopFloorUsd)}
-                                </Text>
-                                <View style={[styles.ladderPctPill, styles.ladderStopPill]}>
-                                  <Text style={[styles.ladderPctText, { color: SUNLIT_COLORS.dangerFg }]}>
-                                    Floor
-                                  </Text>
-                                </View>
-                                <Text style={styles.ladderRowNet}>
-                                  {spotPrice > 0
-                                    ? `~$${Math.round(
-                                        selectedPositionUsd * (exitLadderPlan.stopFloorUsd / spotPrice),
-                                      ).toLocaleString('en-US')}`
-                                    : '--'}
-                                </Text>
-                              </SpringPressable>
-                            ) : null}
-                          </View>
-
-                          {exitLadderPlan.clipSplit?.clipAdvice ? (
-                            <View testID="exit-ladder-clip-split" style={styles.clipSplitBanner}>
-                              <Ionicons name="layers-outline" size={14} color={SUNLIT_COLORS.warnFg} />
-                              <Text style={styles.clipSplitText}>
-                                {exitLadderPlan.clipSplit.clipAdvice}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      </>
-                    ) : null}
-
-                    <View style={styles.sectionDivider} />
-
-                    {/* 1. Cash Out by Size */}
-                    <View testID="proof-tile-exit" style={styles.marketSection}>
-                      <View style={styles.marketSectionHeader}>
-                        <Text style={styles.marketSectionTitle}>Cash Out by Size</Text>
-                        <Text style={styles.marketSectionMeta}>Estimated net</Text>
-                      </View>
-                      <View style={styles.exitGrid}>
-                        <View style={styles.exitCol}>
-                          <Text style={styles.exitSize}>$1k</Text>
-                          <Text style={styles.exitNet}>{exit1k !== null ? formatUsd(exit1k) : '--'}</Text>
-                          <Text style={styles.exitSlip}>
-                            {exit1kSlip !== null ? `${exit1kSlip.toFixed(2)}% cost` : 'No route'}
-                          </Text>
-                        </View>
-                        <View style={styles.exitCol}>
-                          <Text style={styles.exitSize}>$5k</Text>
-                          <Text style={styles.exitNet}>{exit5k !== null ? formatUsd(exit5k) : '--'}</Text>
-                          <Text style={styles.exitSlip}>
-                            {exit5kSlip !== null ? `${exit5kSlip.toFixed(2)}% cost` : '--'}
-                          </Text>
-                        </View>
-                        <View style={styles.exitCol}>
-                          <Text style={styles.exitSize}>$25k</Text>
-                          <Text style={styles.exitNet}>
-                            {exit25k !== null ? formatCompactUsd(exit25k) : '--'}
-                          </Text>
-                          <Text style={styles.exitSlip}>
-                            {exit25kSlip !== null ? `${exit25kSlip.toFixed(2)}% cost` : '--'}
-                          </Text>
-                        </View>
-                      </View>
-                    </View>
-
-                    <View style={styles.sectionDivider} />
-
-                    {/* 2. Contract & Liquidity Safety */}
-                    <View testID="proof-tile-safety" style={styles.marketSection}>
-                      <View style={styles.marketSectionHeader}>
-                        <Text style={styles.marketSectionTitle}>Safety check</Text>
-                        <View
-                          style={[
-                            styles.safetyBadge,
-                            {
-                              backgroundColor: rugCheck?.criticalRiskFlag
-                                ? SUNLIT_COLORS.dangerBg
-                                : rugCheck?.insiderRiskFlag
-                                  ? SUNLIT_COLORS.warnBg
-                                  : SUNLIT_COLORS.safeBg,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.safetyBadgeText,
-                              {
-                                color: rugCheck?.criticalRiskFlag
-                                  ? SUNLIT_COLORS.dangerFg
-                                  : rugCheck?.insiderRiskFlag
-                                    ? SUNLIT_COLORS.warnFg
-                                    : SUNLIT_COLORS.safeFg,
-                              },
-                            ]}
-                          >
-                            {rugCheck?.available
-                              ? rugCheck.criticalRiskFlag ||
-                                rugCheck.insiderRiskFlag ||
-                                contractWarnings.length > 0
-                                ? 'Fail'
-                                : 'Pass'
-                              : "Can't check right now"}
-                          </Text>
-                        </View>
-                      </View>
-                      <Text style={styles.marketPrimaryLine}>
-                        {`Top 10 holders: ${activeAudit.topHolders.available && activeAudit.topHolders.top10Pct !== null ? `${activeAudit.topHolders.top10Pct.toFixed(1)}%` : '--'}`}
-                      </Text>
-                      <Text style={styles.marketSubLine}>
-                        {`${activeAudit.security.mintAuthorityActive ? 'Creator can print more' : 'Fixed supply'} · ${activeAudit.security.freezeAuthorityActive ? 'Creator can block selling' : 'Selling cannot be blocked'}`}
-                      </Text>
-                    </View>
-
-                    <View style={styles.sectionDivider} />
-
-                    {/* 3. Order Flow */}
-                    <View testID="proof-tile-flow" style={styles.marketSection}>
-                      <View style={styles.marketSectionHeader}>
-                        <Text style={styles.marketSectionTitle}>Recent Trading</Text>
-                        <View style={styles.flowBadgesRow}>
-                          {liveFlow.buyShare1hPct !== null ? (
-                            <View
-                              testID="proof-flow-buy-share"
-                              style={[
-                                styles.flowShareBadge,
-                                {
-                                  backgroundColor:
-                                    liveFlow.buyShare1hPct >= 55
-                                      ? SUNLIT_COLORS.safeBg
-                                      : liveFlow.buyShare1hPct <= 45
-                                        ? SUNLIT_COLORS.dangerBg
-                                        : SUNLIT_COLORS.recessedTrack,
-                                },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.flowShareText,
-                                  {
-                                    color:
-                                      liveFlow.buyShare1hPct >= 55
-                                        ? SUNLIT_COLORS.safeFg
-                                        : liveFlow.buyShare1hPct <= 45
-                                          ? SUNLIT_COLORS.dangerFg
-                                          : SUNLIT_COLORS.textSecondary,
-                                  },
-                                ]}
-                              >
-                                {`${liveFlow.buyShare1hPct}% Buys`}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      </View>
-
-                      <Text testID="proof-flow-primary" style={styles.marketPrimaryLine}>
-                        {liveFlow.buys5m !== null && liveFlow.buys1h !== null
-                          ? `5m: ${liveFlow.buys5m} buys · ${liveFlow.sells5m ?? 0} sells | 1h: ${liveFlow.buys1h} buys · ${liveFlow.sells1h ?? 0} sells`
-                          : liveFlow.buys1h !== null
-                            ? `1h: ${liveFlow.buys1h} buys · ${liveFlow.sells1h ?? 0} sells`
-                            : 'No recent trades'}
-                      </Text>
-                      <Text testID="proof-flow-subline" style={styles.marketSubLine}>
-                        {`${liveFlow.buyShare1hPct !== null ? (liveFlow.buyShare1hPct >= 55 ? 'Buyers leading' : liveFlow.buyShare1hPct <= 45 ? 'Sellers leading' : 'Balanced') : 'Order flow'} · ${liveFlow.sourceLabel}`}
-                      </Text>
-                    </View>
-
-                    <View style={styles.sectionDivider} />
-
-                    {/* 4. Model & History */}
-                    <View testID="proof-tile-analogs" style={styles.marketSection}>
-                      <View style={styles.marketSectionHeader}>
-                        <Text style={styles.marketSectionTitle}>Model &amp; History</Text>
-                        {forecast && !forecast.safetyCapApplied ? (
-                          <View testID="forecast-agreement-badge" style={styles.agreementPill}>
-                            <Text style={styles.agreementPillText}>
-                              {formatAgreementTag(forecast)}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
-
-                      <Text testID="proof-analogs-headline" style={styles.marketPrimaryLine}>
-                        {hasReliableTokenSample
-                          ? `${Math.round(tokenHitRate)}% hit rate (${correctSignals}/${evaluatedSignals}) · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'}`
-                          : forecast?.analogSummary
-                            ? `${analogSampleCount} similar setups · Median 24h ${analogMedian24h !== null ? formatSignedPctShort(analogMedian24h) : '--'} (${analogDroppedCount !== null ? `${analogDroppedCount}/${analogSampleCount}` : `--/${analogSampleCount}`} dropped 5%+)`
-                            : `History building for ${formatTicker(symbol)}`}
-                      </Text>
-                      <Text testID="proof-analogs-subline" style={styles.marketSubLine}>
-                        {hasReliableTokenSample
-                          ? `${analogDroppedCount ?? '--'}/${analogSampleCount} similar setups dropped 5%+`
-                          : evaluatedSignals > 0
-                            ? `${correctSignals}/${evaluatedSignals} coin checks (5+ needed for hit rate)`
-                            : `Based on ${analogSampleCount} historical setups`}
-                      </Text>
-
-                      <View testID="proof-analogs-expanded" style={styles.expandedBlock}>
-                        {forecast?.safetyCapApplied ? (
-                          <Text style={styles.safetyOverrideNote}>Action overridden by safety warning</Text>
-                        ) : null}
-
-                        {recentSignals.length > 0 ? (
-                          <View style={styles.recentSignalsList}>
-                            {recentSignals.map((sig, idx) => {
-                              const isHit = sig.frictionAdjustedHit ?? sig.hit
-                              return (
-                                <View key={`${sig.timestamp}-${idx}`} style={styles.signalRow}>
-                                  <Text style={styles.signalDate}>{formatSignalDate(sig.timestamp)}</Text>
-                                  <Text style={styles.signalAction}>{getActionMeta(sig.action).label}</Text>
-                                  <Text style={styles.signalOutcome}>
-                                    {formatPct(sig.outcome24hPct)}
-                                  </Text>
-                                  <View
-                                    style={[
-                                      styles.hitMissPill,
-                                      {
-                                        backgroundColor: isHit
-                                          ? SUNLIT_COLORS.safeBg
-                                          : SUNLIT_COLORS.dangerBg,
-                                      },
-                                    ]}
-                                  >
-                                    <Text
-                                      style={[
-                                        styles.hitMissText,
-                                        {
-                                          color: isHit
-                                            ? SUNLIT_COLORS.safeFg
-                                            : SUNLIT_COLORS.dangerFg,
-                                        },
-                                      ]}
-                                    >
-                                      {isHit ? 'Right' : 'Missed'}
-                                    </Text>
-                                  </View>
-                                </View>
-                              )
-                            })}
-                          </View>
-                        ) : (
-                          <Text style={styles.marketSubLine}>No graded checks yet.</Text>
-                        )}
-                      </View>
-
-                    </View>
-
-                    <View style={styles.sectionDivider} />
-
-                    <View testID="forecast-technical-section" style={styles.marketSection}>
-                      <SpringPressable
-                        testID="forecast-technical-toggle"
-                        haptic={false}
-                        accessibilityRole="button"
-                        accessibilityState={{ expanded: technicalExpanded }}
-                        onPress={() => setTechnicalExpanded((prev) => !prev)}
-                        style={styles.detailsSummaryBar}
-                      >
-                        <Text style={styles.detailsToggleLabel}>Technical details</Text>
-                        <Ionicons
-                          name={technicalExpanded ? 'chevron-up' : 'chevron-down'}
-                          size={15}
-                          color={SUNLIT_COLORS.textSecondary}
-                        />
-                      </SpringPressable>
-
-                      {technicalExpanded ? (
-                        <View testID="forecast-technical-body" style={styles.expandedBlock}>
-                          {forecast ? (
-                            <>
-                              <View testID="forecast-horizons-row" style={styles.horizonInlineRow}>
-                                <Text style={styles.horizonInlineItem}>
-                                  {`4h 3%+ Dip: ${formatExactProbability(forecast.dropProb4hPct)}`}
-                                </Text>
-                                <Text style={styles.horizonInlineItem}>
-                                  {`12h 4%+ Dip: ${formatExactProbability(forecast.dropProb12hPct)}`}
-                                </Text>
-                                <Text style={styles.horizonInlineItem}>
-                                  {`24h 5%+ Dip: ${formatExactProbability(forecast.dropProb24hPct)}`}
-                                </Text>
-                              </View>
-
-                              <View testID="forecast-upside-row" style={styles.upsideInlineRow}>
-                                <Text style={styles.horizonInlineItem}>
-                                  {`24h 5%+ Rise: ${formatExactProbability(forecast.upsideProb24hPct)}`}
-                                </Text>
-                                {tp2Usd !== null ? (
-                                  <Text style={styles.horizonInlineItem}>
-                                    {`Target 2: ${formatUsd(tp2Usd)}`}
-                                  </Text>
-                                ) : null}
-                              </View>
-                            </>
-                          ) : null}
-
-                          {forecast?.modelBreakdown ? (
-                            <View style={styles.modelBreakdownRow}>
-                              <Text style={styles.modelItem}>
-                                {`1D-CNN: ${formatExactProbability(forecast.modelBreakdown.cnnDrop24hPct)}`}
-                              </Text>
-                              <Text style={styles.modelItem}>
-                                {`LightGBM: ${formatExactProbability(forecast.modelBreakdown.lgbmDrop24hPct)}`}
-                              </Text>
-                              <Text style={styles.modelItem}>
-                                {`Analogs: ${formatExactProbability(forecast.modelBreakdown.analogDrop24hPct)}`}
-                              </Text>
-                            </View>
-                          ) : null}
-
-                          <SpringPressable
-                            testID="forecast-copy-blink-btn"
-                            accessibilityRole="button"
-                            onPress={handleCopySolanaBlink}
-                            style={styles.copyBlinkBtn}
-                          >
-                            <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
-                            <Text style={styles.copyBlinkText}>Copy Solana Blink</Text>
-                          </SpringPressable>
-                        </View>
-                      ) : null}
-                    </View>
-                  </View>
-                ) : null}
-              </GlassCard>
+                <Ionicons name="shield-checkmark-outline" size={14} color={SUNLIT_COLORS.accent} />
+                <Text style={styles.liveProofText} numberOfLines={2}>
+                  {liveProofLabel}
+                </Text>
+              </SpringPressable>
             </>
           ) : null}
 
           <CoinGeckoAttribution />
         </ScrollView>
 
-        {/* Wallet & Seeker Sheet */}
-        <WalletSeekerSheet
-          visible={walletSheetOpen}
-          onClose={() => setWalletSheetOpen(false)}
-          verification={verification}
-          onVerificationChange={handleVerificationChange}
-          onSelectMint={(mint) => {
-            void selectMint(mint)
-          }}
-        />
-
-        {/* + Add Token Sheet */}
-        <InteractiveLiquidSheet
-          visible={anyCoinSheetOpen}
-          onClose={() => setAnyCoinSheetOpen(false)}
-          title="Search Coin"
-          subtitle="Search by name, paste address, or scan QR"
-          testID="forecast-any-coin-sheet"
-        >
-          <ScrollView
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.sheetBody}
+        {/* Quiet About & Model Proof Modal (Judges & Quant Internals) */}
+        {aboutProofOpen ? (
+          <InteractiveLiquidSheet
+            visible={true}
+            onClose={() => setAboutProofOpen(false)}
+            title="About & Model Proof"
+            subtitle="Model internals, quantiles & share tools"
+            testID="forecast-about-proof-modal"
           >
-            <View style={styles.searchRow}>
-              <TextInput
-                testID="forecast-coin-search-input"
-                value={anyCoinQuery}
-                onChangeText={(txt) => {
-                  setAnyCoinQuery(txt)
-                  setAnyCoinError(null)
-                  if (txt.trim().length < 2) {
-                    setRemoteSearchItems([])
-                    setRemoteSearchBusy(false)
-                  }
-                }}
-                onSubmitEditing={handleSubmitAnyCoin}
-                placeholder="Search any coin (Solana, Bonk...) or paste a link"
-                placeholderTextColor={SUNLIT_COLORS.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={[styles.textInput, { flex: 1 }]}
-              />
-              <SpringPressable
-                testID="forecast-scan-qr-btn"
-                onPress={() => {
-                  setAnyCoinSheetOpen(false)
-                  setQrScannerOpen(true)
-                }}
-                style={styles.qrBtn}
-              >
-                <Ionicons name="qr-code-outline" size={18} color={SUNLIT_COLORS.accent} />
-              </SpringPressable>
-            </View>
-
-            <SpringPressable
-              testID="forecast-any-coin-submit"
-              onPress={handleSubmitAnyCoin}
-              style={styles.submitMintBtn}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.sheetBody}
             >
-              <Text style={styles.submitMintText}>Open</Text>
-            </SpringPressable>
+              <GlassCard style={styles.aboutSectionCard}>
+                <Text style={styles.aboutSectionTitle}>Model Architecture</Text>
+                <Text style={styles.aboutBodyText}>
+                  3-model calibrated ensemble combining a 1D-CNN sequence model, LightGBM gradient
+                  boosted trees, and a 100-neighbor cosine analog bank across 94 Solana pools,
+                  calibrated via logistic meta-stacking and isotonic lookup.
+                </Text>
+              </GlassCard>
 
-            {anyCoinError ? (
-              <Text testID="forecast-any-coin-error" style={styles.errorText}>
-                {anyCoinError}
-              </Text>
-            ) : null}
+              {forecast ? (
+                <GlassCard style={styles.aboutSectionCard}>
+                  <View style={styles.aboutHeaderRow}>
+                    <Text style={styles.aboutSectionTitle}>3-Model Breakdown</Text>
+                    {forecast.modelBreakdown ? (
+                      <View style={styles.agreementPill}>
+                        <Text style={styles.agreementPillText}>
+                          {`${formatAgreementTag(forecast)} · ${forecast.modelBreakdown.convictionTier}`}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
 
-            {remoteSearchBusy ? (
-              <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-            ) : null}
+                  <View style={styles.aboutMetricRow}>
+                    <Text style={styles.aboutMetricItem}>
+                      {`4h 3%+ Dip: ${formatExactProbability(forecast.dropProb4hPct)}`}
+                    </Text>
+                    <Text style={styles.aboutMetricItem}>
+                      {`12h 4%+ Dip: ${formatExactProbability(forecast.dropProb12hPct)}`}
+                    </Text>
+                  </View>
+                  <View style={styles.aboutMetricRow}>
+                    <Text style={styles.aboutMetricItem}>
+                      {`24h 5%+ Dip: ${formatExactProbability(forecast.dropProb24hPct)}`}
+                    </Text>
+                    <Text style={styles.aboutMetricItem}>
+                      {`24h 5%+ Rise: ${formatExactProbability(forecast.upsideProb24hPct)}`}
+                    </Text>
+                  </View>
 
-            <View style={styles.coinListGrid}>
-              {anyCoinList.map((coin) => (
+                  {forecast.modelBreakdown ? (
+                    <View style={styles.aboutMetricRow}>
+                      <Text style={styles.aboutModelItem}>
+                        {`1D-CNN: ${formatExactProbability(forecast.modelBreakdown.cnnDrop24hPct)}`}
+                      </Text>
+                      <Text style={styles.aboutModelItem}>
+                        {`LightGBM: ${formatExactProbability(forecast.modelBreakdown.lgbmDrop24hPct)}`}
+                      </Text>
+                      <Text style={styles.aboutModelItem}>
+                        {`Analogs: ${formatExactProbability(forecast.modelBreakdown.analogDrop24hPct)}`}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {tp2Usd !== null ? (
+                    <Text style={styles.aboutSubText}>{`Target 2: ${formatUsd(tp2Usd)}`}</Text>
+                  ) : null}
+                </GlassCard>
+              ) : null}
+
+              {analog ? (
+                <GlassCard style={styles.aboutSectionCard}>
+                  <Text style={styles.aboutSectionTitle}>Analog Quantiles & Backtest</Text>
+                  <Text style={styles.aboutBodyText}>
+                    {`Sample: ${analog.sampleCount} neighbors · Median 24h: ${formatSignedPctShort(analog.medianReturn24hPct)} · Median 4h: ${formatSignedPctShort(analog.medianReturn4hPct)}`}
+                  </Text>
+                  <Text style={styles.aboutSubText}>
+                    {`P25: ${formatSignedPctShort(analog.p25Return24hPct)} · P75: ${formatSignedPctShort(analog.p75Return24hPct)}`}
+                  </Text>
+                  <Text style={styles.aboutSubText}>
+                    {hasReliableTokenSample
+                      ? `Coin backtest (50 bps friction): ${Math.round(tokenHitRate)}% (${correctSignals}/${evaluatedSignals})`
+                      : `${correctSignals}/${evaluatedSignals} coin checks (5+ needed for hit rate)`}
+                  </Text>
+                  {trackRecord ? (
+                    <Text style={styles.aboutSubText}>
+                      {`Live ledger: ${trackRecord.graded24hCount} checked 24h (${trackRecord.hits24h} right) · ${trackRecord.graded4hCount} checked 4h (${trackRecord.hits4h} right)`}
+                    </Text>
+                  ) : null}
+                </GlassCard>
+              ) : null}
+
+              {activeAudit ? (
+                <GlassCard style={styles.aboutSectionCard}>
+                  <Text style={styles.aboutSectionTitle}>Share & Solana Blink</Text>
+                  {forecast?.receiptSha256 ? (
+                    <Text style={styles.aboutSubText} numberOfLines={1}>
+                      {`Receipt SHA-256: ${forecast.receiptSha256.slice(0, 16)}…`}
+                    </Text>
+                  ) : null}
+                  <View style={styles.aboutActionsRow}>
+                    <SpringPressable
+                      testID="about-proof-share-btn"
+                      accessibilityRole="button"
+                      onPress={() => void handleShareLink()}
+                      style={styles.aboutActionBtn}
+                    >
+                      <Ionicons name="share-outline" size={14} color={SUNLIT_COLORS.accent} />
+                      <Text style={styles.aboutActionBtnText}>Share Link</Text>
+                    </SpringPressable>
+
+                    <SpringPressable
+                      testID="about-proof-copy-blink-btn"
+                      accessibilityRole="button"
+                      onPress={handleCopySolanaBlink}
+                      style={styles.aboutActionBtn}
+                    >
+                      <Ionicons name="link-outline" size={14} color={SUNLIT_COLORS.accent} />
+                      <Text style={styles.aboutActionBtnText}>Copy Solana Blink</Text>
+                    </SpringPressable>
+                  </View>
+                </GlassCard>
+              ) : null}
+            </ScrollView>
+          </InteractiveLiquidSheet>
+        ) : null}
+
+        {/* Wallet & Seeker Sheet */}
+        {walletSheetOpen ? (
+          <WalletSeekerSheet
+            visible={true}
+            onClose={() => setWalletSheetOpen(false)}
+            verification={verification}
+            onVerificationChange={handleVerificationChange}
+            onSelectMint={(mint) => {
+              void selectMint(mint)
+            }}
+          />
+        ) : null}
+
+        {/* Search Coin Sheet */}
+        {anyCoinSheetOpen ? (
+          <InteractiveLiquidSheet
+            visible={true}
+            onClose={() => setAnyCoinSheetOpen(false)}
+            title="Search Coin"
+            subtitle="Search by name, paste address, or scan QR"
+            testID="forecast-any-coin-sheet"
+          >
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.sheetBody}
+            >
+              <View style={styles.searchRow}>
+                <TextInput
+                  testID="forecast-coin-search-input"
+                  value={anyCoinQuery}
+                  onChangeText={(txt) => {
+                    setAnyCoinQuery(txt)
+                    setAnyCoinError(null)
+                    if (txt.trim().length < 2) {
+                      setRemoteSearchItems([])
+                      setRemoteSearchBusy(false)
+                    }
+                  }}
+                  onSubmitEditing={handleSubmitAnyCoin}
+                  placeholder="Search any coin (Solana, Bonk...) or paste a link"
+                  placeholderTextColor={SUNLIT_COLORS.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[styles.textInput, { flex: 1 }]}
+                />
                 <SpringPressable
-                  key={coin.mint}
-                  testID={`forecast-search-option-${coin.symbol}`}
+                  testID="forecast-scan-qr-btn"
                   onPress={() => {
                     setAnyCoinSheetOpen(false)
-                    void selectMint(coin.mint, coin)
+                    setQrScannerOpen(true)
                   }}
-                  style={styles.coinListItem}
+                  style={styles.qrBtn}
                 >
-                  <Text style={styles.coinListSymbol}>{formatTicker(coin.symbol)}</Text>
-                  <Text style={styles.coinListName} numberOfLines={1}>
-                    {coin.name}
-                  </Text>
+                  <Ionicons name="qr-code-outline" size={18} color={SUNLIT_COLORS.accent} />
                 </SpringPressable>
-              ))}
-            </View>
-          </ScrollView>
-        </InteractiveLiquidSheet>
+              </View>
+
+              <SpringPressable
+                testID="forecast-any-coin-submit"
+                onPress={handleSubmitAnyCoin}
+                style={styles.submitMintBtn}
+              >
+                <Text style={styles.submitMintText}>Open</Text>
+              </SpringPressable>
+
+              {anyCoinError ? (
+                <Text testID="forecast-any-coin-error" style={styles.errorText}>
+                  {anyCoinError}
+                </Text>
+              ) : null}
+
+              {remoteSearchBusy ? (
+                <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
+              ) : null}
+
+              <View style={styles.coinListGrid}>
+                {anyCoinList.map((coin) => (
+                  <SpringPressable
+                    key={coin.mint}
+                    testID={`forecast-search-option-${coin.symbol}`}
+                    onPress={() => {
+                      setAnyCoinSheetOpen(false)
+                      void selectMint(coin.mint, coin)
+                    }}
+                    style={styles.coinListItem}
+                  >
+                    <Text style={styles.coinListSymbol}>{formatTicker(coin.symbol)}</Text>
+                    <Text style={styles.coinListName} numberOfLines={1}>
+                      {coin.name}
+                    </Text>
+                  </SpringPressable>
+                ))}
+              </View>
+            </ScrollView>
+          </InteractiveLiquidSheet>
+        ) : null}
 
         {/* Solana Markets Sheet */}
-        <InteractiveLiquidSheet
-          visible={radarSheetOpen}
-          onClose={() => setRadarSheetOpen(false)}
-          title="Solana Markets"
-          subtitle="Popular Solana coins"
-          testID="forecast-radar-sheet"
-        >
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.sheetBody}
+        {radarSheetOpen ? (
+          <InteractiveLiquidSheet
+            visible={true}
+            onClose={() => setRadarSheetOpen(false)}
+            title="Solana Markets"
+            subtitle="Popular Solana coins"
+            testID="forecast-radar-sheet"
           >
-            {radarLoading ? (
-              <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-            ) : (
-              radarItems.map((item) => (
-                <SpringPressable
-                  key={item.mint}
-                  testID={`forecast-radar-item-${item.symbol}`}
-                  onPress={() => {
-                    setRadarSheetOpen(false)
-                    void selectMint(item.mint, item)
-                  }}
-                  style={styles.radarRow}
-                >
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={styles.radarSymbol}>{formatTicker(item.symbol)}</Text>
-                    <Text style={styles.radarMeta} numberOfLines={1}>
-                      {`${item.name} · Depth ${formatCompactUsd(item.liquidityUsd)}`}
-                    </Text>
-                  </View>
-                  <View style={{ alignItems: 'flex-end', gap: 2 }}>
-                    <Text style={styles.radarPrice}>{formatUsd(item.priceUsd)}</Text>
-                    <Text
-                      style={[
-                        styles.radarChange,
-                        {
-                          color:
-                            (item.priceChange24hPct ?? 0) >= 0
-                              ? SUNLIT_COLORS.safeFg
-                              : SUNLIT_COLORS.dangerFg,
-                        },
-                      ]}
-                    >
-                      {formatPct(item.priceChange24hPct)}
-                    </Text>
-                  </View>
-                </SpringPressable>
-              ))
-            )}
-          </ScrollView>
-        </InteractiveLiquidSheet>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.sheetBody}
+            >
+              {radarLoading ? (
+                <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
+              ) : (
+                radarItems.map((item) => (
+                  <SpringPressable
+                    key={item.mint}
+                    testID={`forecast-radar-item-${item.symbol}`}
+                    onPress={() => {
+                      setRadarSheetOpen(false)
+                      void selectMint(item.mint, item)
+                    }}
+                    style={styles.radarRow}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={styles.radarSymbol}>{formatTicker(item.symbol)}</Text>
+                      <Text style={styles.radarMeta} numberOfLines={1}>
+                        {`${item.name} · Depth ${formatCompactUsd(item.liquidityUsd)}`}
+                      </Text>
+                    </View>
+                    <View style={{ alignItems: 'flex-end', gap: 2 }}>
+                      <Text style={styles.radarPrice}>{formatUsd(item.priceUsd)}</Text>
+                      <Text
+                        style={[
+                          styles.radarChange,
+                          {
+                            color:
+                              (item.priceChange24hPct ?? 0) >= 0
+                                ? SUNLIT_COLORS.safeFg
+                                : SUNLIT_COLORS.dangerFg,
+                          },
+                        ]}
+                      >
+                        {formatPct(item.priceChange24hPct)}
+                      </Text>
+                    </View>
+                  </SpringPressable>
+                ))
+              )}
+            </ScrollView>
+          </InteractiveLiquidSheet>
+        ) : null}
 
-        <QrScannerModal
-          visible={qrScannerOpen}
-          onClose={() => setQrScannerOpen(false)}
-          onMintDetected={(detectedMint) => {
-            void selectMint(detectedMint)
-          }}
-        />
+        {qrScannerOpen ? (
+          <QrScannerModal
+            visible={true}
+            onClose={() => setQrScannerOpen(false)}
+            onMintDetected={(detectedMint) => {
+              void selectMint(detectedMint)
+            }}
+          />
+        ) : null}
 
-        {activeAudit ? (
+        {activeAudit && guardSheetOpen ? (
           <PreTradeGuardSheet
-            visible={guardSheetOpen}
+            visible={true}
             mint={selectedMint}
             symbol={symbol}
             riskScore={activeAudit.riskScore.totalScore}
             decimals={activeAudit.token?.decimals ?? null}
             priceUsd={spotPrice}
             suggestedTargetUsd={effectiveTargetPrice}
-            initialPositionUsd={selectedPositionUsd}
             onClose={() => setGuardSheetOpen(false)}
           />
         ) : null}
@@ -2190,47 +1493,6 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     color: SUNLIT_COLORS.textMuted,
   },
-  amountPickerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingTop: 4,
-  },
-  amountPickerLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textSecondary,
-  },
-  amountChipsGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  amountChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-  },
-  amountChipActive: {
-    backgroundColor: SUNLIT_COLORS.textPrimary,
-    borderColor: SUNLIT_COLORS.textPrimary,
-  },
-  amountChipText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  amountChipTextActive: {
-    color: '#FFFFFF',
-  },
-  levelSnapBtn: {
-    alignItems: 'center',
-  },
   refreshDot: {
     width: 8,
     height: 8,
@@ -2242,7 +1504,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  shareBlinkIconPill: {
+  aboutIconPill: {
     width: 34,
     height: 34,
     paddingHorizontal: 0,
@@ -2318,11 +1580,6 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textSecondary,
     lineHeight: 15,
   },
-  offlineNote: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.warnFg,
-  },
   oldDataChip: {
     alignSelf: 'flex-start',
     borderRadius: GLASS_RADII.pill,
@@ -2336,20 +1593,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: SUNLIT_COLORS.warnFg,
-  },
-  quoteRetryBtn: {
-    marginTop: 2,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-  },
-  quoteRetryBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
   },
   pinNotice: {
     fontSize: 12,
@@ -2416,6 +1659,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  verdictText: {
+    fontSize: 16,
+    fontWeight: '700',
+    lineHeight: 22,
+  },
   safetyCapBanner: {
     borderRadius: 12,
     borderCurve: 'continuous',
@@ -2442,47 +1690,27 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     color: SUNLIT_COLORS.dangerFg,
   },
-  keyStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    paddingVertical: 8,
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
+  whyProofBox: {
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
     borderColor: SUNLIT_COLORS.hairline,
+    backgroundColor: SUNLIT_COLORS.surface,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
   },
-  keyStatCell: {
-    flex: 1,
-    alignItems: 'center',
-    gap: 2,
-    paddingHorizontal: 2,
-  },
-  keyStatDivider: {
-    width: 1,
-    alignSelf: 'stretch',
-    backgroundColor: SUNLIT_COLORS.hairline,
-  },
-  keyStatLabel: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  keyStatValue: {
-    fontSize: 13,
-    fontWeight: '700',
+  whyProofTitle: {
+    fontSize: 12,
+    fontWeight: '800',
     color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
   },
-  keyStatSub: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  plainSummary: {
+  whyProofLine: {
     fontSize: 12,
     fontWeight: '500',
     lineHeight: 17,
     color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
   },
   actionsRow: {
     flexDirection: 'row',
@@ -2490,46 +1718,22 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   sellNowBtn: {
-    flex: 1.65,
+    flex: 1.4,
     minHeight: 48,
     borderRadius: GLASS_RADII.pill,
     backgroundColor: SUNLIT_COLORS.textPrimary,
-    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    justifyContent: 'center',
     paddingHorizontal: 16,
-    gap: 8,
     boxShadow: SUNLIT_SHADOWS.raised,
-  },
-  sellNowBtnDisabled: {
-    backgroundColor: SUNLIT_COLORS.border,
-    opacity: 0.7,
   },
   sellNowBtnText: {
     fontSize: 15,
     fontWeight: '700',
     color: '#FFFFFF',
   },
-  sellNetKeepPill: {
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: 'rgba(255, 255, 255, 0.14)',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  sellNetKeepPillWarn: {
-    backgroundColor: SUNLIT_COLORS.warnBg,
-  },
-  sellNetKeepText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#FFFFFF',
-    ...TABULAR_NUMS_STYLE,
-  },
-  sellNetKeepTextWarn: {
-    color: SUNLIT_COLORS.warnFg,
-  },
   setAlertBtn: {
-    flex: 1,
+    flex: 1.1,
     minHeight: 48,
     borderRadius: GLASS_RADII.pill,
     borderWidth: 1,
@@ -2539,6 +1743,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+    paddingHorizontal: 12,
     boxShadow: SUNLIT_SHADOWS.pill,
   },
   setAlertBtnText: {
@@ -2546,293 +1751,66 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
   },
-  positionSection: {
-    gap: 8,
-    paddingBottom: 6,
-    borderBottomWidth: 1,
-    borderBottomColor: SUNLIT_COLORS.hairline,
-  },
-  sizeSelectorRow: {
+  liveProofRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  positionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    flexWrap: 'wrap',
-  },
-  positionTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  positionChipsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+    justifyContent: 'center',
     gap: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
   },
-  positionChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-  },
-  positionChipActive: {
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    borderColor: 'rgba(0, 122, 255, 0.36)',
-  },
-  positionChipText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  positionChipTextActive: {
-    color: SUNLIT_COLORS.accent,
-  },
-  customEntryInput: {
-    minHeight: 38,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.elevated,
-    paddingHorizontal: 10,
-    fontSize: 13,
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  positionSummary: {
+  liveProofText: {
     fontSize: 12,
     fontWeight: '600',
+    color: SUNLIT_COLORS.accent,
+    textAlign: 'center',
+    ...TABULAR_NUMS_STYLE,
+  },
+  aboutSectionCard: {
+    gap: 8,
+  },
+  aboutHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  aboutSectionTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  aboutBodyText: {
+    fontSize: 12,
+    fontWeight: '500',
     lineHeight: 17,
     color: SUNLIT_COLORS.textSecondary,
     ...TABULAR_NUMS_STYLE,
   },
-  ladderCard: {
-    gap: 10,
-  },
-  collapsibleHeaderBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  collapsibleHeaderTextCol: {
-    flex: 1,
-    gap: 2,
-  },
-  collapsibleTeaser: {
-    fontSize: 12,
-    fontWeight: '600',
-    ...TABULAR_NUMS_STYLE,
-  },
-  ladderTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  ladderSizeGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  ladderSizeChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-  },
-  ladderSizeChipActive: {
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    borderColor: 'rgba(0, 122, 255, 0.36)',
-  },
-  ladderSizeText: {
+  aboutSubText: {
     fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  ladderSizeTextActive: {
-    color: SUNLIT_COLORS.accent,
-  },
-  ladderBody: {
-    gap: 8,
-  },
-  houseMoneyBanner: {
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    borderWidth: 1,
-    borderColor: 'rgba(22, 163, 74, 0.28)',
-    backgroundColor: SUNLIT_COLORS.safeBg,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  houseMoneyText: {
-    fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     lineHeight: 16,
-    color: SUNLIT_COLORS.safeFg,
+    color: SUNLIT_COLORS.textMuted,
     ...TABULAR_NUMS_STYLE,
   },
-  roundTripBanner: {
+  aboutMetricRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  roundTripBannerWarn: {
-    backgroundColor: SUNLIT_COLORS.warnBg,
-    borderColor: 'rgba(217, 119, 6, 0.30)',
-  },
-  roundTripBannerDanger: {
-    backgroundColor: SUNLIT_COLORS.dangerBg,
-    borderColor: 'rgba(220, 38, 38, 0.30)',
-  },
-  roundTripText: {
-    flex: 1,
-    fontSize: 11,
-    fontWeight: '600',
-    lineHeight: 15,
-    ...TABULAR_NUMS_STYLE,
-  },
-  ladderRowsList: {
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-    overflow: 'hidden',
-  },
-  ladderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: SUNLIT_COLORS.hairline,
-  },
-  ladderRowLast: {
-    borderBottomWidth: 0,
-  },
-  ladderRowLabel: {
-    width: 58,
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  ladderRowPrice: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  ladderPctPill: {
-    minWidth: 44,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.accentBg,
-    alignItems: 'center',
-  },
-  ladderStopPill: {
-    backgroundColor: SUNLIT_COLORS.dangerBg,
-  },
-  ladderPctText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.accent,
-    ...TABULAR_NUMS_STYLE,
-  },
-  ladderRowNet: {
-    minWidth: 74,
-    textAlign: 'right',
-    fontSize: 12,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  clipSplitBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    borderWidth: 1,
-    borderColor: 'rgba(217, 119, 6, 0.28)',
-    backgroundColor: SUNLIT_COLORS.warnBg,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  clipSplitText: {
-    flex: 1,
-    fontSize: 11,
-    fontWeight: '600',
-    lineHeight: 15,
-    color: SUNLIT_COLORS.warnFg,
-    ...TABULAR_NUMS_STYLE,
-  },
-  marketDataCard: {
-    gap: 0,
-    paddingVertical: 10,
-  },
-  marketDataCardWarn: {
-    borderColor: 'rgba(217, 119, 6, 0.34)',
-  },
-  marketDataCardDanger: {
-    borderColor: 'rgba(220, 38, 38, 0.36)',
-  },
-  detailsSummaryBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
-    paddingVertical: 2,
-  },
-  detailsSummaryLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
     gap: 8,
+    flexWrap: 'wrap',
   },
-  detailsHealthDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+  aboutMetricItem: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textSecondary,
+    ...TABULAR_NUMS_STYLE,
   },
-  detailsSummaryText: {
-    flex: 1,
-    fontSize: 13,
+  aboutModelItem: {
+    fontSize: 11,
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
     ...TABULAR_NUMS_STYLE,
-  },
-  detailsSummaryRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  detailsToggleLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-  },
-  detailsBody: {
-    marginTop: 10,
-  },
-  marketSection: {
-    paddingVertical: 10,
-    gap: 6,
   },
   agreementPill: {
     paddingHorizontal: 8,
@@ -2846,193 +1824,28 @@ const styles = StyleSheet.create({
     color: SUNLIT_COLORS.textSecondary,
     ...TABULAR_NUMS_STYLE,
   },
-  upsideInlineRow: {
+  aboutActionsRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     gap: 8,
-  },
-  sectionDivider: {
-    height: 1,
-    backgroundColor: SUNLIT_COLORS.hairline,
-  },
-  marketSectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  marketSectionTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-  },
-  marketSectionMeta: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  marketPrimaryLine: {
-    fontSize: 12,
-    fontWeight: '600',
-    lineHeight: 17,
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  marketSubLine: {
-    fontSize: 11,
-    fontWeight: '500',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  expandedBlock: {
-    gap: 8,
-    paddingTop: 8,
     marginTop: 4,
-    borderTopWidth: 1,
-    borderTopColor: SUNLIT_COLORS.hairline,
   },
-  horizonInlineRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  horizonInlineItem: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  modelBreakdownRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  modelItem: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  recentSignalsList: {
-    gap: 6,
-  },
-  signalRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-  },
-  signalDate: {
-    fontSize: 11,
-    color: SUNLIT_COLORS.textMuted,
-    width: 78,
-  },
-  signalAction: {
+  aboutActionBtn: {
     flex: 1,
-    fontSize: 11,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-  },
-  signalOutcome: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  hitMissPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  hitMissText: {
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  exitGrid: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  exitCol: {
-    flex: 1,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: SUNLIT_COLORS.border,
-    backgroundColor: SUNLIT_COLORS.surface,
-    padding: 8,
-    gap: 2,
-  },
-  exitSize: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  exitNet: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.textPrimary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  exitSlip: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textSecondary,
-    ...TABULAR_NUMS_STYLE,
-  },
-  safetyBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: GLASS_RADII.pill,
-  },
-  safetyBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  safetyOverrideNote: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: SUNLIT_COLORS.textMuted,
-  },
-  copyBlinkBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    minHeight: 36,
+    minHeight: 38,
     borderRadius: GLASS_RADII.pill,
     borderWidth: 1,
     borderColor: SUNLIT_COLORS.border,
     backgroundColor: SUNLIT_COLORS.surface,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
   },
-  copyBlinkText: {
+  aboutActionBtnText: {
     fontSize: 12,
     fontWeight: '700',
     color: SUNLIT_COLORS.accent,
-  },
-  flowBadgesRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  flowShareBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: GLASS_RADII.pill,
-  },
-  flowShareText: {
-    fontSize: 10,
-    fontWeight: '700',
-    ...TABULAR_NUMS_STYLE,
-  },
-  paidBoostBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: GLASS_RADII.pill,
-    backgroundColor: SUNLIT_COLORS.warnBg,
-  },
-  paidBoostText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.warnFg,
   },
   sheetBody: {
     gap: 12,

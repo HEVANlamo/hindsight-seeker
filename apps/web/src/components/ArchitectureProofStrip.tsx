@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowRight,
   BarChart3,
   Check,
@@ -10,9 +11,16 @@ import {
   RefreshCw,
   Server,
   Terminal,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ModelMetricsResponse } from '../lib/exitSignal';
+import { formatExactProbability } from '@tapcheck/shared/src/probabilityDisplay';
+import {
+  buildExitBlinkUrl,
+  buildShareMintUrl,
+  type ModelMetricsResponse,
+  type TokenAuditResponse,
+} from '../lib/exitSignal';
 
 interface ProofItem {
   readonly title: string;
@@ -207,10 +215,24 @@ function ProofIcon({ kind }: { kind: ProofItem['icon'] }) {
   }
 }
 
-export function ArchitectureProofStrip() {
+export interface ArchitectureProofStripProps {
+  defaultOpen?: boolean;
+  inModal?: boolean;
+  onClose?: () => void;
+  inspectedAudit?: TokenAuditResponse | null;
+  selectedMint?: string;
+}
+
+export function ArchitectureProofStrip({
+  defaultOpen = false,
+  inModal = false,
+  onClose,
+  inspectedAudit = null,
+  selectedMint,
+}: ArchitectureProofStripProps = {}) {
   const [modelMetrics, setModelMetrics] = useState<ModelMetricsResponse>(FALLBACK_MODEL_METRICS);
   const [metricsSyncedLive, setMetricsSyncedLive] = useState<boolean>(false);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(() => Boolean(defaultOpen || inModal));
 
   const [selectedEndpoint, setSelectedEndpoint] = useState<EndpointOption | null>(null);
   const [loading, setLoading] = useState(false);
@@ -219,10 +241,14 @@ export function ArchitectureProofStrip() {
   const [jsonText, setJsonText] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [blinkCopyStatus, setBlinkCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [shareCopyStatus, setShareCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   const abortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
+  const blinkTimerRef = useRef<number | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -257,6 +283,12 @@ export function ArchitectureProofStrip() {
       abortRef.current?.abort();
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (blinkTimerRef.current !== null) {
+        window.clearTimeout(blinkTimerRef.current);
+      }
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
       }
     };
   }, []);
@@ -403,32 +435,294 @@ export function ArchitectureProofStrip() {
     }
   };
 
-  return (
-    <section id="architecture" className="scroll-mt-16 border-t border-[#E2E8F0] py-10 sm:py-12">
-      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            data-testid="judge-proof-drawer-toggle"
-            aria-expanded={drawerOpen}
-            aria-controls="judge-proof-drawer-content"
-            onClick={() => setDrawerOpen((prev) => !prev)}
-            className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-4 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
-          >
-            <span>Verify Data &amp; Model (For Judges)</span>
-            <ChevronDown
-              className={`h-4 w-4 transition-transform ${drawerOpen ? 'rotate-180' : ''}`}
-              aria-hidden="true"
-            />
-          </button>
-        </div>
+  const activeMint = selectedMint ?? inspectedAudit?.mint ?? null;
+  const activeForecast = inspectedAudit?.ensembleForecast?.available
+    ? inspectedAudit.ensembleForecast
+    : null;
+  const activeAnalog = activeForecast?.analogSummary ?? null;
+  const activeExit = inspectedAudit?.exitReality?.available ? inspectedAudit.exitReality : null;
 
-        {drawerOpen && (
+  const handleCopySolanaBlink = async () => {
+    if (!activeMint || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setBlinkCopyStatus('failed');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(buildExitBlinkUrl(activeMint));
+      setBlinkCopyStatus('copied');
+    } catch {
+      setBlinkCopyStatus('failed');
+    }
+    if (blinkTimerRef.current !== null) {
+      window.clearTimeout(blinkTimerRef.current);
+    }
+    blinkTimerRef.current = window.setTimeout(() => setBlinkCopyStatus('idle'), 2000);
+  };
+
+  const handleCopyShare = async () => {
+    if (!activeMint || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setShareCopyStatus('failed');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(buildShareMintUrl(activeMint));
+      setShareCopyStatus('copied');
+    } catch {
+      setShareCopyStatus('failed');
+    }
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+    }
+    shareTimerRef.current = window.setTimeout(() => setShareCopyStatus('idle'), 2000);
+  };
+
+  return (
+    <section
+      id="architecture"
+      className={inModal ? 'bg-white p-5 sm:p-7' : 'scroll-mt-16 border-t border-[#E2E8F0] py-10 sm:py-12'}
+    >
+      <div className={inModal ? 'mx-auto max-w-5xl' : 'mx-auto max-w-6xl px-4 sm:px-6 lg:px-8'}>
+        {inModal ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] pb-4">
+            <div>
+              <h2 className="font-[family-name:var(--font-display)] text-[22px] font-extrabold tracking-[-0.03em] text-[#0B1220]">
+                Model &amp; Proof (Judges)
+              </h2>
+              <p className="mt-1 text-xs text-[#64748B]">
+                Out-of-sample ROC-AUC, calibration, 3-model breakdown, quantile bands, Blink URL, and live JSON inspector.
+              </p>
+            </div>
+            {onClose && (
+              <button
+                type="button"
+                data-testid="judges-proof-modal-close"
+                aria-label="Close judges proof"
+                onClick={onClose}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] transition-colors hover:text-[#0B1220]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              data-testid="judge-proof-drawer-toggle"
+              aria-expanded={drawerOpen}
+              aria-controls="judge-proof-drawer-content"
+              onClick={() => setDrawerOpen((prev) => !prev)}
+              className="inline-flex items-center gap-2 rounded-full border border-[#DCE5F2] bg-white px-4 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF]"
+            >
+              <span>Verify Data &amp; Model (For Judges)</span>
+              <ChevronDown
+                className={`h-4 w-4 transition-transform ${drawerOpen ? 'rotate-180' : ''}`}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        )}
+
+        {(inModal || drawerOpen) && (
           <div
             id="judge-proof-drawer-content"
             data-testid="judge-proof-drawer-content"
             className="mt-6 space-y-6"
           >
+            {(activeForecast || activeMint) && (
+              <div
+                data-testid="judges-coin-internals"
+                className="sunlit-glass rounded-2xl p-4 sm:p-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6ECF5] pb-3">
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wide text-[#0062CC]">
+                      Inspected Coin Quant Internals
+                    </div>
+                    <div className="mt-0.5 text-sm font-bold text-[#0B1220]">
+                      {inspectedAudit?.token?.symbol ?? 'Token'}{' '}
+                      {activeMint && (
+                        <span className="font-mono text-[11px] font-normal text-[#64748B]">
+                          ({activeMint})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {activeMint && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="judges-copy-share-btn"
+                        onClick={() => void handleCopyShare()}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#0B1220] hover:border-[#007AFF]/40"
+                      >
+                        {shareCopyStatus === 'copied' ? (
+                          <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
+                        ) : shareCopyStatus === 'failed' ? (
+                          <AlertCircle className="h-3 w-3 text-[#B91C1C]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>
+                          {shareCopyStatus === 'copied'
+                            ? 'Copied Share Link'
+                            : shareCopyStatus === 'failed'
+                              ? 'Copy failed'
+                              : 'Copy Share Link'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="copy-solana-blink-btn"
+                        onClick={() => void handleCopySolanaBlink()}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE5F2] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#0B1220] hover:border-[#007AFF]/40"
+                      >
+                        {blinkCopyStatus === 'copied' ? (
+                          <Check className="h-3 w-3 text-[#16A34A]" aria-hidden="true" />
+                        ) : blinkCopyStatus === 'failed' ? (
+                          <AlertCircle className="h-3 w-3 text-[#B91C1C]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>
+                          {blinkCopyStatus === 'copied'
+                            ? 'Copied Solana Blink'
+                            : blinkCopyStatus === 'failed'
+                              ? 'Copy failed'
+                              : 'Copy Solana Blink'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {activeForecast && (
+                  <div className="mt-3 space-y-2.5 text-xs tabular-nums text-[#475569]">
+                    <div data-testid="model-breakdown" className="flex flex-wrap gap-x-5 gap-y-1.5">
+                      <span>
+                        4h 3%+ Dip:{' '}
+                        <strong className="text-[#0B1220]">
+                          {formatExactProbability(activeForecast.dropProb4hPct)}
+                        </strong>
+                      </span>
+                      <span>
+                        12h 4%+ Dip:{' '}
+                        <strong className="text-[#0B1220]">
+                          {formatExactProbability(activeForecast.dropProb12hPct)}
+                        </strong>
+                      </span>
+                      <span>
+                        24h 5%+ Dip:{' '}
+                        <strong className="text-[#0B1220]">
+                          {formatExactProbability(activeForecast.dropProb24hPct)}
+                        </strong>
+                      </span>
+                      <span>
+                        24h 5%+ Rise:{' '}
+                        <strong className="text-[#15803D]">
+                          {formatExactProbability(activeForecast.upsideProb24hPct)}
+                        </strong>
+                      </span>
+                      {activeForecast.modelBreakdown && (
+                        <>
+                          <span>
+                            1D-CNN:{' '}
+                            <strong className="text-[#0B1220]">
+                              {activeForecast.modelBreakdown.cnnDrop24hPct.toFixed(1)}%
+                            </strong>
+                          </span>
+                          <span>
+                            LightGBM:{' '}
+                            <strong className="text-[#0B1220]">
+                              {activeForecast.modelBreakdown.lgbmDrop24hPct.toFixed(1)}%
+                            </strong>
+                          </span>
+                          <span>
+                            Analogs:{' '}
+                            <strong className="text-[#0B1220]">
+                              {activeForecast.modelBreakdown.analogDrop24hPct.toFixed(1)}%
+                            </strong>
+                          </span>
+                          <span className="font-semibold text-[#0062CC]">
+                            {activeForecast.modelBreakdown.agreementCount}/3 agree (
+                            {activeForecast.modelBreakdown.convictionTier})
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {activeAnalog && (
+                      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-[#E6ECF5] pt-2">
+                        <span>
+                          Analogs N=<strong>{activeAnalog.sampleCount}</strong>
+                        </span>
+                        <span>
+                          Median 24h:{' '}
+                          <strong>
+                            {activeAnalog.medianReturn24hPct >= 0 ? '+' : ''}
+                            {activeAnalog.medianReturn24hPct.toFixed(1)}%
+                          </strong>
+                        </span>
+                        <span>
+                          P25:{' '}
+                          <strong>
+                            {activeAnalog.p25Return24hPct >= 0 ? '+' : ''}
+                            {activeAnalog.p25Return24hPct.toFixed(1)}%
+                          </strong>
+                        </span>
+                        <span>
+                          P75:{' '}
+                          <strong>
+                            {activeAnalog.p75Return24hPct >= 0 ? '+' : ''}
+                            {activeAnalog.p75Return24hPct.toFixed(1)}%
+                          </strong>
+                        </span>
+                        <span>
+                          Drop rate: <strong>{activeAnalog.dropRatePct.toFixed(1)}%</strong>
+                          {typeof activeAnalog.dropCount === 'number'
+                            ? ` (${activeAnalog.dropCount}/${activeAnalog.sampleCount})`
+                            : ''}
+                        </span>
+                        {typeof activeAnalog.upsideRatePct === 'number' && (
+                          <span>
+                            Upside rate: <strong>{activeAnalog.upsideRatePct.toFixed(1)}%</strong>
+                            {typeof activeAnalog.upsideCount === 'number'
+                              ? ` (${activeAnalog.upsideCount}/${activeAnalog.sampleCount})`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {activeExit && (
+                      <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-[#E6ECF5] pt-2">
+                        <span>
+                          $1k exit slippage:{' '}
+                          <strong>
+                            {(activeExit.exit1kSlippagePct ?? activeExit.exitSlippagePct ?? 0).toFixed(2)}%
+                          </strong>
+                        </span>
+                        {activeExit.exit5kSlippagePct != null && (
+                          <span>
+                            $5k exit slippage: <strong>{activeExit.exit5kSlippagePct.toFixed(2)}%</strong>
+                          </span>
+                        )}
+                        {activeExit.exit25kSlippagePct != null && (
+                          <span>
+                            $25k exit slippage: <strong>{activeExit.exit25kSlippagePct.toFixed(2)}%</strong>
+                          </span>
+                        )}
+                        {activeMint && (
+                          <span className="font-mono text-[11px] text-[#64748B]">
+                            Blink: {buildExitBlinkUrl(activeMint)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="max-w-[66ch]">
               <h2 className="font-[family-name:var(--font-display)] text-[24px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[28px]">
                 Verified Out-of-Sample Backtest

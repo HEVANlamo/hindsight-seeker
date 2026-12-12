@@ -1,5 +1,5 @@
 import rawArtifacts from './model/ensembleArtifacts.json';
-import { SAMPLE_MINTS } from './constants';
+import { evaluateContractSafety } from './contractSafety';
 import { sha256Hex } from './receiptHash';
 import type {
   ConvictionTier,
@@ -1108,6 +1108,9 @@ function runAnalogEngine(feats: readonly number[], analog: AnalogArtifacts): Ana
         p25Return24hPct: 0,
         p75Return24hPct: 0,
         dropRatePct: 50,
+        upsideRatePct: 50,
+        dropCount: 0,
+        upsideCount: 0,
         medianReturn4hPct: 0,
       },
     };
@@ -1171,6 +1174,8 @@ function runAnalogEngine(feats: readonly number[], analog: AnalogArtifacts): Ana
   let drop12h = 0;
   let drop24h = 0;
   let upside24h = 0;
+  let dropCount = 0;
+  let upsideCount = 0;
   let tpSum = 0;
   let slSum = 0;
   const r24List = new Array<number>(kCount);
@@ -1184,8 +1189,14 @@ function runAnalogEngine(feats: readonly number[], analog: AnalogArtifacts): Ana
     const stMd24 = bank.md24[idx];
     if (stR4 <= -30) drop4h += w;
     if (stMd24 <= -40) drop12h += w;
-    if (stMd24 <= -50) drop24h += w;
-    if (stMg24 >= 50) upside24h += w;
+    if (stMd24 <= -50) {
+      drop24h += w;
+      dropCount += 1;
+    }
+    if (stMg24 >= 50) {
+      upside24h += w;
+      upsideCount += 1;
+    }
     tpSum += w * Math.max(stMg24, 0);
     slSum += w * Math.max(-stMd24, 0);
     r24List[i] = bank.r24[idx] / 10;
@@ -1215,6 +1226,9 @@ function runAnalogEngine(feats: readonly number[], analog: AnalogArtifacts): Ana
       p25Return24hPct: round1(percentileSorted(r24List, 0.25)),
       p75Return24hPct: round1(percentileSorted(r24List, 0.75)),
       dropRatePct: round1(drop24h * 100),
+      upsideRatePct: round1(upside24h * 100),
+      dropCount,
+      upsideCount,
       medianReturn4hPct: round1(percentileSorted(r4List, 0.5)),
     },
   };
@@ -1550,70 +1564,40 @@ export function runEnsembleExitForecast(input: EnsembleForecastInput): EnsembleE
   }
 
   // RugCheck Hard Safety Cap
-  let safetyCapApplied = false;
-  let safetyCapReason: string | undefined;
   const rc = input.rugCheck;
-  if (rc?.available) {
-    const liqCandidates = [
-      input.liquidityUsd,
-      input.dexFlow?.crossPoolLiquidityUsd,
-      input.proBoosters?.birdeye?.liquidityUsd,
-    ];
-    let effectiveLiquidityUsd: number | null = null;
-    for (const candidate of liqCandidates) {
-      if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
-        effectiveLiquidityUsd = candidate;
-        break;
-      }
+  const liqCandidates = [
+    input.liquidityUsd,
+    input.dexFlow?.crossPoolLiquidityUsd,
+    input.proBoosters?.birdeye?.liquidityUsd,
+  ];
+  let effectiveLiquidityUsd: number | null = null;
+  for (const candidate of liqCandidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+      effectiveLiquidityUsd = candidate;
+      break;
     }
-    const rcRugScore =
-      typeof rc.rugScore === 'number' && Number.isFinite(rc.rugScore) ? rc.rugScore : null;
-    const rcRugScoreNorm =
-      typeof rc.rugScoreNormalized === 'number' && Number.isFinite(rc.rugScoreNormalized)
-        ? rc.rugScoreNormalized
-        : null;
-    const rcLpLockedPct =
-      typeof rc.lpLockedPct === 'number' && Number.isFinite(rc.lpLockedPct)
-        ? rc.lpLockedPct
-        : null;
-
-    const isWrappedSol = input.mint === SAMPLE_MINTS.SOL;
-    const isDeepLiquidClean =
-      effectiveLiquidityUsd !== null &&
-      effectiveLiquidityUsd >= 2_000_000 &&
-      (rcRugScore === null || rcRugScore < 1000) &&
-      !rc.criticalRiskFlag;
-    const highRugScore =
-      (rcRugScoreNorm !== null && rcRugScoreNorm >= 0.25) ||
-      (rcRugScore !== null && rcRugScore >= 1000);
-    const unlockedLpRisk =
-      !isWrappedSol &&
-      !isDeepLiquidClean &&
-      rcLpLockedPct !== null &&
-      rcLpLockedPct < 10 &&
-      rc.lpBurned !== true &&
-      (highRugScore || effectiveLiquidityUsd === null || effectiveLiquidityUsd < 500_000);
-    const reasons: string[] = [];
-    if (rc.criticalRiskFlag) reasons.push('critical contract risk');
-    if (rc.insiderRiskFlag) reasons.push('insider supply risk');
-    if (unlockedLpRisk) reasons.push('unlocked LP (<10% locked)');
-
-    if (reasons.length > 0) {
-      safetyCapApplied = true;
-      safetyCapReason = reasons.join(' + ');
-      if (rc.criticalRiskFlag) {
-        action = 'STOP_LOSS_RISK';
-      } else if (action === 'HOLD' || action === 'WAIT_NO_EDGE') {
-        action = 'SCALE_OUT';
-      }
-      agreementCount = votes.filter((p) => p >= 50).length;
-      agreementLabel = 'Safety override';
-      convictionTier = rc.criticalRiskFlag
+  }
+  const contractSafety = evaluateContractSafety({
+    mint: input.mint,
+    rugCheck: rc,
+    liquidityUsd: effectiveLiquidityUsd,
+  });
+  const safetyCapApplied = contractSafety.safetyCapApplied;
+  const safetyCapReason = contractSafety.safetyCapReason ?? undefined;
+  if (safetyCapApplied) {
+    if (rc?.available && rc.criticalRiskFlag) {
+      action = 'STOP_LOSS_RISK';
+    } else if (action === 'HOLD' || action === 'WAIT_NO_EDGE') {
+      action = 'SCALE_OUT';
+    }
+    agreementCount = votes.filter((p) => p >= 50).length;
+    agreementLabel = 'Safety override';
+    convictionTier =
+      rc?.available && rc.criticalRiskFlag
         ? 'HIGH'
         : convictionTier === 'LOW_NO_EDGE'
           ? 'MEDIUM'
           : convictionTier;
-    }
   }
 
   const tp1Pct = clamp(round1(raw.tpPct), 2, 35);

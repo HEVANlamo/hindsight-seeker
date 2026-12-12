@@ -308,6 +308,7 @@ export function decodeBase64TransactionBytes(swapTransactionBase64: string): Uin
 export const ALLOWED_TOP_LEVEL_PROGRAM_IDS: ReadonlySet<string> = new Set([
   'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4', // Jupiter v6 Swap
   'j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X', // Jupiter Trigger
+  'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95', // Lighthouse
   'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', // SPL Token
   'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022
   'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL', // Associated Token Account
@@ -346,12 +347,88 @@ function parsePositiveAtomicBigInt(raw: unknown): bigint | null {
   return null
 }
 
-function extractMinOutAtomicBigInt(guard?: TradeGuardResponse | null): bigint | null {
+export function extractOutAmountAtomicBigInt(guard?: TradeGuardResponse | null): bigint | null {
   const quoteObj =
     guard?.quote && typeof guard.quote === 'object'
       ? (guard.quote as Record<string, unknown>)
       : null
-  return parsePositiveAtomicBigInt(quoteObj?.otherAmountThreshold)
+  return parsePositiveAtomicBigInt(quoteObj?.outAmount)
+}
+
+function serializeSimValue(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (value instanceof Error) {
+    return [value.name, value.message, serializeSimValue(value.cause)].filter(Boolean).join(' ')
+  }
+  try {
+    return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
+  } catch {
+    return String(value)
+  }
+}
+
+function extractCustomInstructionErrorCode(err: unknown): number | null {
+  if (!err || typeof err !== 'object') return null
+  const ie = (err as { InstructionError?: unknown }).InstructionError
+  if (!Array.isArray(ie) || ie.length < 2) return null
+  const inner = ie[1]
+  if (inner && typeof inner === 'object' && 'Custom' in inner) {
+    const code = (inner as { Custom?: unknown }).Custom
+    if (typeof code === 'number' && Number.isFinite(code)) {
+      return code
+    }
+  }
+  return null
+}
+
+/**
+ * Decodes Solana simulation errors and transient RPC failures into plain-English causes and fixes.
+ */
+export function decodeSimulationError(
+  err: unknown,
+  logs?: readonly string[] | null,
+  inputSymbol?: string,
+): string {
+  const customCode = extractCustomInstructionErrorCode(err)
+  const errText = serializeSimValue(err)
+  const logsText = Array.isArray(logs) ? logs.join(' ') : ''
+  const combined = `${errText} ${logsText}`.trim()
+
+  if (
+    customCode === 6001 ||
+    /0x1771\b|custom program error:\s*0x1771|\b6001\b|SlippageToleranceExceeded|ExceededSlippage|slippage/i.test(
+      combined,
+    )
+  ) {
+    return 'Price moved fast — tap Retry with wider price buffer (2%)'
+  }
+
+  if (
+    /InsufficientFundsForFee|InsufficientFundsForRent|AccountNotFound|Attempt to debit an account|insufficient lamports|not enough sol|rent/i.test(
+      combined,
+    )
+  ) {
+    return 'Need ~0.003 SOL in your wallet for network fees'
+  }
+
+  if (
+    customCode === 1 ||
+    /InsufficientFunds|insufficient funds|custom program error:\s*0x1\b|\b0x1\b/i.test(combined)
+  ) {
+    const sym = inputSymbol?.trim() || 'tokens'
+    return `Wallet holds 0 (or not enough) ${sym}`
+  }
+
+  if (
+    /\b429\b|rate.?limit|too many requests|timeout|timed out|AbortError|fetch failed|network|ECONNRESET|ETIMEDOUT|\b502\b|\b503\b|\b504\b|unavailable|blockhash/i.test(
+      combined,
+    )
+  ) {
+    return 'Solana network busy — tap Retry or open in Jupiter'
+  }
+
+  return 'Transaction simulation failed — tap Retry or open in Jupiter.'
 }
 
 export async function verifyAndSimulateTransactionBytes(params: {
@@ -359,6 +436,7 @@ export async function verifyAndSimulateTransactionBytes(params: {
   expectedFeePayer: string
   rpc: SimulateRpc
   txBase64?: string
+  inputSymbol?: string
 }): Promise<void> {
   const expectedPayer = params.expectedFeePayer.trim()
   if (!expectedPayer || params.txBytes.length === 0) {
@@ -413,7 +491,7 @@ export async function verifyAndSimulateTransactionBytes(params: {
     const programId = String(staticAccounts[idx]).trim()
     if (!ALLOWED_TOP_LEVEL_PROGRAM_IDS.has(programId)) {
       throw new Error(
-        'Transaction safety check failed: unexpected program in transaction. Signing was blocked.',
+        `Transaction safety check failed: unexpected program (${programId}) in transaction. Signing was blocked.`,
       )
     }
 
@@ -430,7 +508,7 @@ export async function verifyAndSimulateTransactionBytes(params: {
   const base64Tx = (params.txBase64?.trim() ||
     getBase64Decoder().decode(params.txBytes)) as Base64EncodedWireTransaction
 
-  let simResult: { value?: { err?: unknown } | null } | null | undefined
+  let simResult: { value?: { err?: unknown; logs?: readonly string[] | null } | null } | null | undefined
   try {
     simResult = await params.rpc
       .simulateTransaction(base64Tx, {
@@ -439,12 +517,18 @@ export async function verifyAndSimulateTransactionBytes(params: {
         replaceRecentBlockhash: true,
       })
       .send()
-  } catch {
-    throw new Error('Transaction simulation failed — signing was blocked to protect your funds.')
+  } catch (simErr) {
+    throw new Error(decodeSimulationError(simErr, null, params.inputSymbol))
   }
 
-  if (!simResult?.value || (simResult.value.err !== null && simResult.value.err !== undefined)) {
-    throw new Error('Transaction simulation failed — signing was blocked to protect your funds.')
+  if (!simResult?.value) {
+    throw new Error('Solana network busy — tap Retry or open in Jupiter')
+  }
+
+  if (simResult.value.err !== null && simResult.value.err !== undefined) {
+    throw new Error(
+      decodeSimulationError(simResult.value.err, simResult.value.logs, params.inputSymbol),
+    )
   }
 }
 
@@ -508,6 +592,7 @@ export interface ExecuteMainnetSafeSwapParams {
   inputMint: string
   outputMint: string
   amountAtomic: string
+  inputSymbol?: string
   slippageBps?: number
   overrideWarn?: boolean
   pinnedMinOutAmountAtomic?: string | null
@@ -546,6 +631,7 @@ export async function executeMainnetSafeSwap({
   inputMint,
   outputMint,
   amountAtomic,
+  inputSymbol,
   slippageBps,
   overrideWarn,
   pinnedMinOutAmountAtomic,
@@ -557,29 +643,7 @@ export async function executeMainnetSafeSwap({
 }: ExecuteMainnetSafeSwapParams): Promise<MainnetSafeSwapResult> {
   const pinnedMinOut = parsePositiveAtomicBigInt(pinnedMinOutAmountAtomic)
 
-  // Step 1: Explicit Pre-Trade Guard check against CoinGecko spot vs Jupiter quote
-  const guard = await api.checkTradeGuard({
-    inputMint,
-    outputMint,
-    amountAtomic,
-    slippageBps,
-  })
-
-  if (!guard.available || guard.severity === 'BLOCK' || !guard.allowed) {
-    throw new Error(guard.reasons[0] ?? 'Trade blocked by Hindsight Pre-Trade Price Guard.')
-  }
-
-  if (pinnedMinOut !== null) {
-    const freshMinOut = extractMinOutAtomicBigInt(guard)
-    if (freshMinOut === null || freshMinOut < pinnedMinOut) {
-      throw new QuoteWorsenedError(
-        'Price moved lower than the quote you reviewed. Review the updated quote and tap sell again.',
-        guard,
-      )
-    }
-  }
-
-  // Step 2: Request guarded Jupiter swap transaction (enforces 422 on BLOCK, 409 on WARN unless overrideWarn)
+  // Step 1: Request guarded Jupiter swap transaction (enforces 422 on BLOCK, 409 on WARN unless overrideWarn server-side)
   const swap: TradeSwapResponse = await api.buildTradeSwap({
     userPublicKey,
     inputMint,
@@ -589,9 +653,13 @@ export async function executeMainnetSafeSwap({
     overrideWarn,
   })
 
+  if (!swap.guard.available || swap.guard.severity === 'BLOCK' || !swap.guard.allowed) {
+    throw new Error(swap.guard.reasons[0] ?? 'Trade blocked by Hindsight Pre-Trade Price Guard.')
+  }
+
   if (pinnedMinOut !== null) {
-    const swapMinOut = extractMinOutAtomicBigInt(swap.guard)
-    if (swapMinOut === null || swapMinOut < pinnedMinOut) {
+    const swapOutAmount = extractOutAmountAtomicBigInt(swap.guard)
+    if (swapOutAmount === null || swapOutAmount < pinnedMinOut) {
       throw new QuoteWorsenedError(
         'Price moved lower than the quote you reviewed. Review the updated quote and tap sell again.',
         swap.guard,
@@ -599,19 +667,20 @@ export async function executeMainnetSafeSwap({
     }
   }
 
-  // Step 3: Decode serialized transaction, verify fee payer + simulate, then submit via active wallet adapter
+  // Step 2: Decode serialized transaction, verify fee payer + static safety + simulate, then submit via active wallet adapter
   const txBytes = decodeBase64TransactionBytes(swap.swapTransactionBase64)
   await verifyAndSimulateTransactionBytes({
     txBytes,
     expectedFeePayer: userPublicKey,
     rpc,
     txBase64: swap.swapTransactionBase64,
+    inputSymbol,
   })
   const signature = await signAndSendTransactionBytes(txBytes, {
     targetCluster,
   })
 
-  // Step 4: Confirm signature on Mainnet against Jupiter's lastValidBlockHeight (or latest blockhash fallback)
+  // Step 3: Confirm signature on Mainnet against Jupiter's lastValidBlockHeight (or latest blockhash fallback)
   let lastValidBlockHeight = BigInt(swap.lastValidBlockHeight)
   if (lastValidBlockHeight <= 0n) {
     const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()

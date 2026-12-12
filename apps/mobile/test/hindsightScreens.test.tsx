@@ -737,13 +737,13 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(WebBrowser.openBrowserAsync).toHaveBeenCalledWith(SOLANA_FAUCET_URL)
   })
 
-  it('renders v5.0.0 AnimatedTabIcon (forecast horizon, track record shield check, bell ring) inside FloatingTabBar cleanly', async () => {
+  it('renders v5.0.0 AnimatedTabIcon (forecast horizon, track record shield check, bell ring) inside 2-tab FloatingTabBar cleanly', async () => {
     const screen = await wrapSafe(
       <>
         <AnimatedTabIcon testID="anim-forecast" kind="forecast" focused color="#007AFF" />
         <AnimatedTabIcon testID="anim-track" kind="track_record" focused color="#007AFF" />
         <AnimatedTabIcon testID="anim-alerts" kind="alerts" focused color="#007AFF" />
-        <FloatingTabBar activeIndex={1} />
+        <FloatingTabBar activeIndex={0} />
       </>,
     )
 
@@ -752,22 +752,23 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(trackJson).toContain('#FFFFFF')
 
     expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
-    expect(screen.getByTestId('tab-icon-shield')).toBeTruthy()
+    expect(screen.queryByTestId('tab-icon-shield')).toBeNull()
     expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
     expect(screen.getByText('Check')).toBeTruthy()
-    expect(screen.getByText('Track Record')).toBeTruthy()
+    expect(screen.queryByText('Track Record')).toBeNull()
     expect(screen.getByText('Alerts')).toBeTruthy()
 
     await screen.rerender(
       <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
         <>
           <AnimatedTabIcon testID="anim-track" kind="track_record" focused={false} color="#5B6475" />
-          <FloatingTabBar activeIndex={2} />
+          <FloatingTabBar activeIndex={1} />
         </>
       </SafeAreaProvider>,
     )
     const unfocusedTrackJson = JSON.stringify(screen.getByTestId('anim-track').toJSON())
     expect(unfocusedTrackJson).not.toContain('#FFFFFF')
+    expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
   })
 
   it('DailyChallengeScreen supports Endless Arena mode with SELL NOW / HOLD, post-reveal timeframeLabel, Set Price Alarm, hides Tilt toggle and 1x combo badge, and shows 2x+ streak badge', async () => {

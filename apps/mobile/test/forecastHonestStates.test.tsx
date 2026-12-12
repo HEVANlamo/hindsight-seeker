@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ForecastScreen } from '@/src/screens/ForecastScreen'
 import { saveCachedTokenAudit } from '@/src/services/auditCache'
+import { evaluateFallbackContractSafety } from '@/src/services/contractSafetyAdapter'
 
 const safeAreaInitialMetrics = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   getSolanaRadar: vi.fn(),
   getWalletShield: vi.fn(),
   searchTokens: vi.fn(),
+  getTrackRecord: vi.fn(),
   walletState: {
     cluster: 'mainnet-beta' as 'devnet' | 'mainnet-beta',
     chainId: 'solana:mainnet' as 'solana:devnet' | 'solana:mainnet',
@@ -50,7 +52,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       getSolanaRadar: mocks.getSolanaRadar,
       getWalletShield: mocks.getWalletShield,
       searchTokens: mocks.searchTokens,
-      getTrackRecord: vi.fn(),
+      getTrackRecord: mocks.getTrackRecord,
       recordPrediction: vi.fn(),
       registerPushToken: vi.fn(),
       checkTradeGuard: vi.fn(),
@@ -101,7 +103,7 @@ vi.mock('@/src/services/walletAdapter', () => ({
 }))
 
 function buildAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResponse {
-  const mint = SAMPLE_MINTS.SOL
+  const mint = overrides.mint ?? SAMPLE_MINTS.SOL
   return {
     mint,
     found: true,
@@ -211,7 +213,7 @@ function buildAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResp
         convictionTier: 'HIGH',
       },
       analogSummary: {
-        sampleCount: 50,
+        sampleCount: 100,
         medianReturn24hPct: -6.4,
         p25Return24hPct: -12.1,
         p75Return24hPct: 1.8,
@@ -246,21 +248,33 @@ function buildAudit(overrides: Partial<TokenAuditResponse> = {}): TokenAuditResp
   }
 }
 
-function renderForecast() {
+function renderForecast(externalSelectedMint?: string) {
   return render(
     <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
-      <ForecastScreen />
+      <ForecastScreen externalSelectedMint={externalSelectedMint} />
     </SafeAreaProvider>,
   )
 }
 
-describe('Step 4 mobile ForecastScreen honest states', () => {
+describe('ForecastScreen honest states & contract safety', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     await AsyncStorage.clear()
+    mocks.getTrackRecord.mockResolvedValue({
+      totalLocked: 26,
+      graded4hCount: 26,
+      graded24hCount: 26,
+      hits4h: 17,
+      hits24h: 18,
+      winRate4hPct: 65.4,
+      winRate24hPct: 69.2,
+      overallWinRatePct: 69.2,
+      recentEntries: [],
+      updatedAt: '2026-12-10T06:00:00.000Z',
+    })
   })
 
-  it('missing quote: shows "Can\'t check right now" + Retry, no Pending/number, keeps Sell openable', async () => {
+  it('missing quote: renders proof-first layout with zero Amount to cash out / More Details and keeps Sell openable', async () => {
     const missingQuote = buildAudit({
       exitReality: {
         available: false,
@@ -272,28 +286,20 @@ describe('Step 4 mobile ForecastScreen honest states', () => {
         unavailableReason: 'quote_pending',
       },
     })
-    mocks.getTokenAudit.mockResolvedValueOnce(missingQuote).mockResolvedValueOnce(buildAudit())
+    mocks.getTokenAudit.mockResolvedValueOnce(missingQuote)
 
     const screen = await renderForecast()
-    await waitFor(() =>
-      expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe(
-        "Can't check right now",
-      ),
-    )
+    expect(await screen.findByTestId('forecast-why-proof')).toBeTruthy()
+    expect(screen.queryByTestId('forecast-amount-picker')).toBeNull()
+    expect(screen.queryByTestId('forecast-details-toggle')).toBeNull()
+    expect(screen.queryByText(/Amount to cash out|More Details|Pending|Quote pending|\$1k sell cost/i)).toBeNull()
 
-    expect(screen.queryByText(/Pending|Quote pending/i)).toBeNull()
-    const retryBtn = screen.getByTestId('forecast-quote-retry-btn')
-    expect(retryBtn).toBeTruthy()
-    expect(screen.getByTestId('forecast-sell-now-btn').props.accessibilityState?.disabled).not.toBe(true)
-
-    await fireEvent.press(retryBtn)
-    await waitFor(() =>
-      expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe('~$994'),
-    )
-    expect(mocks.getTokenAudit).toHaveBeenCalledTimes(2)
+    const sellBtn = screen.getByTestId('forecast-sell-now-btn')
+    expect(sellBtn.props.accessibilityState?.disabled).not.toBe(true)
+    expect(within(sellBtn).getByText('Sell')).toBeTruthy()
   })
 
-  it('old/offline cached data: shows bare "Old data" chip, hides confident dollars, no timestamps, keeps Sell openable', async () => {
+  it('old/offline cached data: shows bare "Old data" chip, hides spot price, pauses reference levels, no timestamps, keeps Sell openable', async () => {
     await saveCachedTokenAudit(buildAudit())
     mocks.getTokenAudit.mockRejectedValueOnce(new Error('Network offline'))
 
@@ -302,11 +308,8 @@ describe('Step 4 mobile ForecastScreen honest states', () => {
     expect(within(chip).getByText('Old data')).toBeTruthy()
     expect(screen.queryByText(/Cached price/i)).toBeNull()
     expect(screen.queryByTestId('forecast-spot-price')).toBeNull()
-    expect(screen.queryByTestId('forecast-plain-summary')).toBeNull()
-    expect(within(screen.getByTestId('forecast-level-tp1')).getByText('--')).toBeTruthy()
-    expect(within(screen.getByTestId('forecast-level-sl')).getByText('--')).toBeTruthy()
-    expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe(
-      "Can't check right now",
+    expect(screen.getByTestId('forecast-why-levels').props.children).toBe(
+      'Optional levels from recent swings: paused while showing old data.',
     )
     expect(screen.getByTestId('forecast-sell-now-btn').props.accessibilityState?.disabled).not.toBe(true)
 
@@ -314,7 +317,7 @@ describe('Step 4 mobile ForecastScreen honest states', () => {
     expect(treeText).not.toMatch(/\b\d{1,2}:\d{2}\b|\bago\b|\bupdated\b|don't act on this/i)
   })
 
-  it('stale/fallback warning on audit also triggers bare "Old data" chip and hides confident dollars', async () => {
+  it('stale/fallback warning on audit also triggers bare "Old data" chip and keeps Sell openable', async () => {
     mocks.getTokenAudit.mockResolvedValueOnce(
       buildAudit({
         cached: true,
@@ -327,13 +330,10 @@ describe('Step 4 mobile ForecastScreen honest states', () => {
     const chip = await waitFor(() => screen.getByTestId('old-data-chip'))
     expect(within(chip).getByText('Old data')).toBeTruthy()
     expect(screen.queryByTestId('forecast-spot-price')).toBeNull()
-    expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe(
-      "Can't check right now",
-    )
     expect(screen.getByTestId('forecast-sell-now-btn').props.accessibilityState?.disabled).not.toBe(true)
   })
 
-  it('unroutable: disables sell action as "Can\'t sell right now" with no cash-out dollar figure', async () => {
+  it('unroutable (no_route / NO_JUPITER_EXIT_ROUTE): keeps Sell enabled so user can open Sell sheet or Jupiter fallback', async () => {
     mocks.getTokenAudit.mockResolvedValueOnce(
       buildAudit({
         pooled: true,
@@ -344,16 +344,124 @@ describe('Step 4 mobile ForecastScreen honest states', () => {
           exitSlippagePct: null,
           exitLossUsd: null,
           priceImpactPct: null,
-          unavailableReason: 'no_route',
+          unavailableReason: 'NO_JUPITER_EXIT_ROUTE',
         },
       }),
     )
 
     const screen = await renderForecast()
     const sellBtn = await waitFor(() => screen.getByTestId('forecast-sell-now-btn'))
-    expect(sellBtn.props.accessibilityState?.disabled).toBe(true)
-    expect(within(sellBtn).getByText("Can't sell right now")).toBeTruthy()
-    expect(screen.getByTestId('forecast-cash-out-value').props.children).toBe('--')
-    expect(String(screen.getByTestId('forecast-cash-out-value').props.children)).not.toMatch(/\$\d/)
+    expect(sellBtn.props.accessibilityState?.disabled).not.toBe(true)
+    expect(within(sellBtn).getByText('Sell')).toBeTruthy()
+    expect(screen.queryByText(/Can't sell right now/i)).toBeNull()
+
+    await fireEvent.press(sellBtn)
+    expect(screen.getByTestId('swap-amount-input')).toBeTruthy()
+  })
+
+  it('clean SOL and deep-liquid majors stay silent on LP lock; genuine low-liquidity unlocked LP emits plain warning without "Liquidity isn\'t locked"', async () => {
+    // 1. Clean Wrapped SOL with lpLockedPct: 0, lpBurned: false -> silent
+    mocks.getTokenAudit.mockResolvedValueOnce(
+      buildAudit({
+        mint: SAMPLE_MINTS.SOL,
+        rugCheck: {
+          available: true,
+          mint: SAMPLE_MINTS.SOL,
+          rugScore: 1,
+          rugScoreNormalized: 0.01,
+          lpLockedPct: 0,
+          lpBurned: false,
+          mintAuthorityActive: false,
+          freezeAuthorityActive: false,
+          insiderRiskFlag: false,
+          criticalRiskFlag: false,
+          topRiskFlags: [],
+        },
+      }),
+    )
+    const solScreen = await renderForecast(SAMPLE_MINTS.SOL)
+    await solScreen.findByTestId('forecast-why-proof')
+    expect(solScreen.queryByTestId('forecast-safety-cap-banner')).toBeNull()
+    expect(JSON.stringify(solScreen.toJSON())).not.toMatch(/Liquidity isn't locked/i)
+
+    // 2. Deep-liquid clean token (>= $2M, rugScore < 1000, !criticalRiskFlag) -> silent
+    const deepClean = evaluateFallbackContractSafety({
+      mint: SAMPLE_MINTS.JUP,
+      liquidityUsd: 3_500_000,
+      rugCheck: {
+        available: true,
+        mint: SAMPLE_MINTS.JUP,
+        rugScore: 120,
+        rugScoreNormalized: 0.12,
+        lpLockedPct: 0,
+        lpBurned: false,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        insiderRiskFlag: false,
+        criticalRiskFlag: false,
+        topRiskFlags: [],
+      },
+    })
+    expect(deepClean.isDeepLiquidClean).toBe(true)
+    expect(deepClean.unlockedLpRisk).toBe(false)
+    expect(deepClean.warnings).toEqual([])
+
+    // 3. Low-liquidity unlocked LP token ($40k, lpLockedPct: 0) -> plain-English warning
+    mocks.getTokenAudit.mockResolvedValueOnce(
+      buildAudit({
+        mint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+        primaryPool: {
+          address: SAMPLE_MINTS.USDC,
+          name: 'MEME / USDC',
+          dexId: 'raydium',
+          reserveUsd: 40_000,
+          volume24hUsd: 80_000,
+          priceUsd: 0.02,
+          priceChange24hPct: -12,
+          createdAt: '2026-12-01T00:00:00Z',
+          poolAgeHours: 48,
+          h1Buys: 20,
+          h1Sells: 80,
+          baseTokenAddress: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+          quoteTokenAddress: SAMPLE_MINTS.USDC,
+        },
+        dexFlow: {
+          available: true,
+          crossPoolLiquidityUsd: 40_000,
+          buys5m: 2,
+          sells5m: 12,
+          buys1h: 20,
+          sells1h: 80,
+          buys6h: 100,
+          sells6h: 200,
+          buys24h: 300,
+          sells24h: 500,
+          buySellRatio5m: 0.17,
+          buySellRatio1h: 0.25,
+          buySellRatio6h: 0.5,
+          buySellRatio24h: 0.6,
+          sellAccel5mVs1h: 1.5,
+          paidBoostCount: 0,
+          paidPromotionFlag: false,
+        },
+        rugCheck: {
+          available: true,
+          mint: SAMPLE_MINTS.LONG_TAIL_SAMPLE,
+          rugScore: 1500,
+          rugScoreNormalized: 0.45,
+          lpLockedPct: 0,
+          lpBurned: false,
+          mintAuthorityActive: false,
+          freezeAuthorityActive: false,
+          insiderRiskFlag: false,
+          criticalRiskFlag: false,
+          topRiskFlags: ['Low Liquidity'],
+        },
+      }),
+    )
+    const riskyScreen = await renderForecast(SAMPLE_MINTS.LONG_TAIL_SAMPLE)
+    const banner = await riskyScreen.findByTestId('forecast-safety-cap-banner')
+    expect(within(banner).getByText('Warning: Creator can pull out pool funds')).toBeTruthy()
+    expect(JSON.stringify(riskyScreen.toJSON())).not.toMatch(/Liquidity isn't locked/i)
   })
 })

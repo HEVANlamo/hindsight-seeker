@@ -290,6 +290,9 @@ export interface EnsembleAnalogSummary {
   p25Return24hPct: number;
   p75Return24hPct: number;
   dropRatePct: number;
+  upsideRatePct?: number;
+  dropCount?: number;
+  upsideCount?: number;
   medianReturn4hPct: number;
 }
 
@@ -553,18 +556,30 @@ export function formatEnsembleActionLabel(action: EnsembleAction): string {
   }
 }
 
-export function formatPlainVerdictLabel(action: EnsembleAction): string {
-  switch (action) {
-    case 'STOP_LOSS_RISK':
-      return 'Sell now';
-    case 'TAKE_PROFIT':
-    case 'SCALE_OUT':
-      return 'Sell some';
-    case 'HOLD':
-    case 'WAIT_NO_EDGE':
-    default:
-      return 'Hold';
+export interface PlainVerdictOptions {
+  safetyCapApplied?: boolean;
+  criticalRiskFlag?: boolean;
+}
+
+export function formatPlainVerdictLabel(
+  action: EnsembleAction,
+  options?: PlainVerdictOptions,
+): string {
+  if (action === 'STOP_LOSS_RISK' || Boolean(options?.criticalRiskFlag)) {
+    return 'High drop risk — consider selling now';
   }
+  if (action === 'TAKE_PROFIT' || action === 'SCALE_OUT') {
+    return options?.safetyCapApplied
+      ? 'Drop risk rising — consider selling some'
+      : 'Good time to take some profit';
+  }
+  if (options?.safetyCapApplied) {
+    return 'Drop risk rising — consider selling some';
+  }
+  if (action === 'HOLD') {
+    return 'Keep holding — upside stronger than drop risk';
+  }
+  return 'No clear edge right now — wait & watch';
 }
 
 /**

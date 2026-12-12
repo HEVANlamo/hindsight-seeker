@@ -2,6 +2,7 @@ import type { AlertCondition, SeekerVerifyResponse } from '@tapcheck/shared'
 import { useGlobalSearchParams, usePathname } from 'expo-router'
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   StyleSheet,
@@ -29,6 +30,10 @@ import { SUNLIT_COLORS } from '@/src/theme/tokens'
 
 const PagerGestureContext = createContext<React.RefObject<GestureType | undefined> | null>(null)
 
+const ForecastScreenWithHistory = ForecastScreen as React.ComponentType<
+  React.ComponentProps<typeof ForecastScreen> & { onOpenTrackRecord?: () => void }
+>
+
 export function useOuterSwipeRef(): React.RefObject<GestureType | undefined> | null {
   return useContext(PagerGestureContext)
 }
@@ -45,15 +50,13 @@ export function routeIndexFromPathname(pathname: string): number | null {
     pathname === '/' ||
     pathname === '/index' ||
     pathname === '/(tabs)' ||
-    pathname === '/xray'
+    pathname === '/xray' ||
+    pathname === '/shield'
   ) {
     return 0
   }
-  if (pathname === '/shield') {
-    return 1
-  }
   if (pathname === '/alerts') {
-    return 2
+    return 1
   }
   return null
 }
@@ -80,7 +83,7 @@ export function MainPagerContainer() {
   const initialXrayNonce =
     initialRouteIndex === 0 && mintParam ? (nonceParam ?? deepLinkKey) : null
   const initialWatchPrefill: WatchPrefillAlert | null =
-    initialRouteIndex === 2 && mintParam
+    initialRouteIndex === 1 && mintParam
       ? {
           mint: mintParam,
           symbol: symbolParam ?? '',
@@ -94,17 +97,25 @@ export function MainPagerContainer() {
   const [watchPrefill, setWatchPrefill] = useState<WatchPrefillAlert | null>(initialWatchPrefill)
   const [verification, setVerification] = useState<SeekerVerifyResponse | null>(null)
   const [watchAlertsCount, setWatchAlertsCount] = useState(0)
+  const [trackRecordModalVisible, setTrackRecordModalVisible] = useState<boolean>(
+    pathname === '/shield',
+  )
   const [prevDeepLinkKey, setPrevDeepLinkKey] = useState<string>(deepLinkKey)
 
   if (deepLinkKey !== prevDeepLinkKey) {
     setPrevDeepLinkKey(deepLinkKey)
+    if (pathname === '/shield') {
+      setTrackRecordModalVisible(true)
+    } else {
+      setTrackRecordModalVisible(false)
+    }
     const targetIndex = routeIndexFromPathname(pathname)
     if (targetIndex !== null) {
       setActiveIndex(targetIndex)
       if (targetIndex === 0 && mintParam) {
         setXrayMint(mintParam)
         setXrayNonce(nonceParam ?? deepLinkKey)
-      } else if (targetIndex === 2 && mintParam) {
+      } else if (targetIndex === 1 && mintParam) {
         setWatchPrefill({
           mint: mintParam,
           symbol: symbolParam ?? '',
@@ -135,7 +146,7 @@ export function MainPagerContainer() {
 
   const scrollToPage = useCallback(
     (index: number) => {
-      const clampedIndex = Math.max(0, Math.min(2, Math.round(index)))
+      const clampedIndex = Math.max(0, Math.min(1, Math.round(index)))
       setActiveIndex(clampedIndex)
       if (reducedMotion) {
         pagerProgress.set(clampedIndex)
@@ -178,7 +189,7 @@ export function MainPagerContainer() {
   })
 
   useAnimatedReaction(
-    () => Math.max(0, Math.min(2, Math.round(pagerProgress.get()))),
+    () => Math.max(0, Math.min(1, Math.round(pagerProgress.get()))),
     (nextIndex, prevIndex) => {
       if (prevIndex !== null && nextIndex !== prevIndex) {
         scheduleOnRN(setActiveIndex, nextIndex)
@@ -190,7 +201,7 @@ export function MainPagerContainer() {
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const nextIndex = Math.max(
         0,
-        Math.min(2, Math.round(event.nativeEvent.contentOffset.x / pageWidth)),
+        Math.min(1, Math.round(event.nativeEvent.contentOffset.x / pageWidth)),
       )
       pagerProgress.set(nextIndex)
       setActiveIndex(nextIndex)
@@ -225,7 +236,7 @@ export function MainPagerContainer() {
         condition: prefill.condition,
         nonce: Date.now(),
       })
-      scrollToPage(2)
+      scrollToPage(1)
     },
     [scrollToPage],
   )
@@ -239,6 +250,14 @@ export function MainPagerContainer() {
     [scrollToPage],
   )
 
+  const handleOpenTrackRecord = useCallback(() => {
+    setTrackRecordModalVisible(true)
+  }, [])
+
+  const handleCloseTrackRecord = useCallback(() => {
+    setTrackRecordModalVisible(false)
+  }, [])
+
   return (
     <View testID="main-pager-container" style={styles.root}>
       <PagerGestureContext.Provider value={pagerNativeRef}>
@@ -247,6 +266,7 @@ export function MainPagerContainer() {
             ref={scrollViewRef}
             testID="main-pager-scroll"
             horizontal
+            scrollEnabled={false}
             pagingEnabled
             bounces={false}
             decelerationRate="fast"
@@ -260,19 +280,14 @@ export function MainPagerContainer() {
           >
             <View style={[styles.page, { width: pageWidth }]}>
               <ScreenErrorBoundary screenName="Forecast">
-                <ForecastScreen
+                <ForecastScreenWithHistory
                   externalSelectedMint={xrayMint}
                   externalMintNonce={xrayNonce}
                   verification={verification}
                   onVerificationChange={setVerification}
                   onSetTpSlAlert={handleNavigateToWatch}
+                  onOpenTrackRecord={handleOpenTrackRecord}
                 />
-              </ScreenErrorBoundary>
-            </View>
-
-            <View style={[styles.page, { width: pageWidth }]}>
-              <ScreenErrorBoundary screenName="Track Record">
-                <TrackRecordScreen onSelectMint={handleSelectMintFromTrackRecord} />
               </ScreenErrorBoundary>
             </View>
 
@@ -296,6 +311,25 @@ export function MainPagerContainer() {
           alerts: watchAlertsCount,
         }}
       />
+
+      <Modal
+        testID="track-record-modal"
+        visible={trackRecordModalVisible}
+        animationType="slide"
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={handleCloseTrackRecord}
+      >
+        <ScreenErrorBoundary screenName="Track Record">
+          <TrackRecordScreen
+            onClose={handleCloseTrackRecord}
+            onSelectMint={(mint) => {
+              setTrackRecordModalVisible(false)
+              handleSelectMintFromTrackRecord(mint)
+            }}
+          />
+        </ScreenErrorBoundary>
+      </Modal>
     </View>
   )
 }

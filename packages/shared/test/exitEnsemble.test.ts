@@ -1190,4 +1190,57 @@ describe('exitEnsemble pure TS engine', () => {
     expect(negSlipFeats!.tab[20]).toBe(zeroSlipFeats!.tab[20]);
     expect(negSlipFeats!.tab[21]).toBe(zeroSlipFeats!.tab[21]);
   });
+
+  it('computes unweighted analog dropCount, upsideCount, and upsideRatePct without forcing mutually exclusive sums', () => {
+    const candles = makeHourlySeries(80, 1.5, 0.002);
+    const fixture = makeFixtureArtifacts();
+    // 4 analog states: 2 dual-hit (both md24 <= -50 and mg24 >= 50), 1 drop-only, 1 neither-hit
+    fixture.analog.topK = 4;
+    fixture.analog.states = [
+      { v: Array(16).fill(10), r4: -35, r24: -20, mg24: 80, md24: -70 },
+      { v: Array(16).fill(8), r4: -25, r24: 15, mg24: 65, md24: -55 },
+      { v: Array(16).fill(4), r4: -40, r24: -50, mg24: 15, md24: -60 },
+      { v: Array(16).fill(-6), r4: 5, r24: 10, mg24: 25, md24: -25 },
+    ];
+
+    const dualHitForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: fixture,
+    });
+    expect(dualHitForecast.available).toBe(true);
+    expect(dualHitForecast.analogSummary).not.toBeNull();
+    const s = dualHitForecast.analogSummary!;
+    expect(s.sampleCount).toBe(4);
+    expect(Number.isInteger(s.dropCount)).toBe(true);
+    expect(Number.isInteger(s.upsideCount)).toBe(true);
+    expect(s.dropCount).toBe(3);
+    expect(s.upsideCount).toBe(2);
+    expect(s.dropCount! + s.upsideCount!).toBeGreaterThan(s.sampleCount);
+    expect(s.upsideRatePct).toBeGreaterThanOrEqual(0);
+    expect(s.upsideRatePct).toBeLessThanOrEqual(100);
+    expect(EnsembleExitForecastSchema.parse(dualHitForecast)).toBeTruthy();
+
+    // Default artifacts bank check (sampleCount = 100)
+    const defaultForecast = runEnsembleExitForecast({
+      mint: SAMPLE_MINTS.JUP,
+      currentPriceUsd: candles[candles.length - 1].close,
+      candlesHourly: candles,
+      artifacts: getDefaultEnsembleArtifacts(),
+    });
+    expect(defaultForecast.available).toBe(true);
+    const ds = defaultForecast.analogSummary!;
+    expect(ds.sampleCount).toBe(100);
+    expect(Number.isInteger(ds.dropCount)).toBe(true);
+    expect(Number.isInteger(ds.upsideCount)).toBe(true);
+    expect(ds.dropCount!).toBeGreaterThanOrEqual(0);
+    expect(ds.dropCount!).toBeLessThanOrEqual(ds.sampleCount);
+    expect(ds.upsideCount!).toBeGreaterThanOrEqual(0);
+    expect(ds.upsideCount!).toBeLessThanOrEqual(ds.sampleCount);
+    expect(ds.upsideRatePct).toBeTypeOf('number');
+    expect(ds.upsideRatePct!).toBeGreaterThanOrEqual(0);
+    expect(ds.upsideRatePct!).toBeLessThanOrEqual(100);
+    expect(EnsembleExitForecastSchema.parse(defaultForecast)).toBeTruthy();
+  });
 });

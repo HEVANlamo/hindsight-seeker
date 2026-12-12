@@ -1,12 +1,10 @@
 import { Ionicons } from '@expo/vector-icons'
-import { getAddMemoInstruction } from '@solana-program/memo'
 import {
   buildPredictionReceiptHash,
   type EnsembleAction,
   formatDisplayProbability,
   formatTicker,
   type PredictionHorizonGrade,
-  type PredictionLedgerEntry,
   type TrackRecordResponse,
 } from '@tapcheck/shared'
 import * as WebBrowser from 'expo-web-browser'
@@ -24,9 +22,6 @@ import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import { SpringPressable } from '@/src/components/SpringPressable'
 import { apiClient } from '@/src/services/apiClient'
-import { triggerSuccessHaptic } from '@/src/services/haptics'
-import { buildPredictionLockMemoText } from '@/src/services/solanaTx'
-import { isWalletCancelledError, useTapCheckWallet } from '@/src/services/walletAdapter'
 import {
   formatUsd,
   GLASS_RADII,
@@ -46,6 +41,7 @@ const BEARISH_ACTIONS = new Set<EnsembleAction>([
 
 export interface TrackRecordScreenProps {
   onSelectMint?: (mint: string) => void
+  onClose?: () => void
 }
 
 function formatEntryDate(iso: string): string {
@@ -69,29 +65,34 @@ function buildSolscanReceiptUrl(
   return memoCluster === 'devnet' ? `${base}?cluster=devnet` : base
 }
 
-function formatPlainOutcome(
-  action: EnsembleAction,
-  grade: PredictionHorizonGrade['grade'],
-  realizedPct: number,
-): string {
-  if (grade === 'NEUTRAL') {
-    return 'Flat move (Neutral)'
+function getGradeBadgeLabel(grade: PredictionHorizonGrade | null | undefined): string {
+  if (!grade) {
+    return 'Checking in 24h'
   }
-  const absMove = Math.abs(realizedPct).toFixed(1)
-  const movePhrase =
-    realizedPct < 0
-      ? `fell ${absMove}%`
-      : realizedPct > 0
-        ? `rose ${absMove}%`
-        : 'stayed flat'
-  const verdictWord = grade === 'HIT' ? 'Right' : 'Missed'
+  if (grade.grade === 'HIT') {
+    return 'Checked: Right ✓'
+  }
+  if (grade.grade === 'MISS') {
+    return 'Checked: Missed ✗'
+  }
+  return 'Checked: Neutral'
+}
+
+function formatPredictedVsActual(
+  action: EnsembleAction,
+  dropProb24hPct: number,
+  upsideProb24hPct: number,
+  realizedPct: number,
+  horizon: '4h' | '24h',
+): string {
+  const signedActual = `${realizedPct > 0 ? '+' : ''}${realizedPct.toFixed(1)}%`
   if (BEARISH_ACTIONS.has(action)) {
-    return `Warned of drop → ${movePhrase} (${verdictWord})`
+    return `Predicted: Drop (${formatDisplayProbability(dropProb24hPct)}) · Actual (${horizon}): ${signedActual}`
   }
   if (action === 'HOLD') {
-    return `Expected rise → ${movePhrase} (${verdictWord})`
+    return `Predicted: Rise (${formatDisplayProbability(upsideProb24hPct)}) · Actual (${horizon}): ${signedActual}`
   }
-  return `Flat move (${verdictWord})`
+  return `Predicted: Wait · Actual (${horizon}): ${signedActual}`
 }
 
 function getActionBadgeMeta(action: EnsembleAction): {
@@ -132,7 +133,7 @@ function getActionBadgeMeta(action: EnsembleAction): {
     case 'WAIT_NO_EDGE':
     default:
       return {
-        label: 'Hold',
+        label: 'Wait',
         bg: SUNLIT_COLORS.recessedTrack,
         border: SUNLIT_COLORS.border,
         fg: SUNLIT_COLORS.textSecondary,
@@ -140,9 +141,8 @@ function getActionBadgeMeta(action: EnsembleAction): {
   }
 }
 
-export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
+export function TrackRecordScreen({ onSelectMint, onClose }: TrackRecordScreenProps) {
   const insets = useSafeAreaInsets()
-  const wallet = useTapCheckWallet()
 
   const [trackRecord, setTrackRecord] = useState<TrackRecordResponse | null>(null)
   const [loading, setLoading] = useState<boolean>(true)
@@ -150,8 +150,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<TrackRecordFilter>('all')
   const [showAll, setShowAll] = useState(false)
-  const [lockingId, setLockingId] = useState<string | null>(null)
-  const [memoError, setMemoError] = useState<string | null>(null)
   const [expandedReceipts, setExpandedReceipts] = useState<Record<string, boolean>>({})
   const requestSeqRef = useRef(0)
 
@@ -217,49 +215,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
     const pendingInList = entries.filter((e) => e.status === 'LOCKED').length
     return Math.max(pendingInList, trackRecord.totalLocked - trackRecord.graded24hCount)
   }, [entries, trackRecord])
-
-  const handleLockOnChain = async (entry: PredictionLedgerEntry) => {
-    if (lockingId) return
-    setLockingId(entry.id)
-    setMemoError(null)
-    try {
-      const acc = wallet.account ?? (await wallet.connect())
-      const walletAddr = String(acc.address)
-      const memoText = buildPredictionLockMemoText(
-        entry.mint,
-        entry.action,
-        entry.dropProb24hPct,
-        entry.receiptSha256,
-      )
-      const sig = await wallet.sendInstructions([getAddMemoInstruction({ memo: memoText })])
-      const updated = await apiClient.recordPrediction({
-        entryId: entry.id,
-        mint: entry.mint,
-        symbol: entry.symbol,
-        walletAddress: walletAddr,
-        entryPriceUsd: entry.entryPriceUsd,
-        action: entry.action,
-        dropProb4hPct: entry.dropProb4hPct,
-        dropProb24hPct: entry.dropProb24hPct,
-        upsideProb24hPct: entry.upsideProb24hPct,
-        agreementCount: entry.agreementCount,
-        convictionTier: entry.convictionTier,
-        tp1Usd: entry.tp1Usd,
-        slUsd: entry.slUsd,
-        receiptSha256: entry.receiptSha256,
-        memoTxSignature: sig,
-        memoCluster: wallet.cluster,
-      })
-      setTrackRecord(updated.trackRecord)
-      void triggerSuccessHaptic()
-    } catch (err) {
-      if (!isWalletCancelledError(err)) {
-        setMemoError(err instanceof Error ? err.message : 'Unable to lock prediction on-chain.')
-      }
-    } finally {
-      setLockingId(null)
-    }
-  }
 
   const handleOpenSolscan = (
     sig: string,
@@ -327,14 +282,32 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
         >
           <View style={styles.headerRow}>
             <Text style={styles.titleText}>Track Record</Text>
-            <GlassPill
-              testID="track-record-refresh-btn"
-              onPress={() => void loadTrackRecord(true)}
-              style={styles.refreshBtn}
-            >
-              <Ionicons name="refresh" size={16} color={SUNLIT_COLORS.accent} />
-            </GlassPill>
+            <View style={styles.headerActions}>
+              <GlassPill
+                testID="track-record-refresh-btn"
+                onPress={() => void loadTrackRecord(true)}
+                style={styles.refreshBtn}
+              >
+                <Ionicons name="refresh" size={16} color={SUNLIT_COLORS.accent} />
+              </GlassPill>
+              {onClose ? (
+                <GlassPill
+                  testID="track-record-close-btn"
+                  accessibilityLabel="Close Track Record"
+                  onPress={onClose}
+                  style={styles.refreshBtn}
+                >
+                  <Ionicons name="close" size={18} color={SUNLIT_COLORS.textPrimary} />
+                </GlassPill>
+              ) : null}
+            </View>
           </View>
+
+          <Text testID="track-record-explainer" style={styles.explainerText}>
+            {
+              "Every hour we lock predictions before price moves, then check actual prices 4h & 24h later. Neutral 'Wait' calls are shown for transparency and not counted as wins."
+            }
+          </Text>
 
           {/* Summary Strip */}
           <GlassCard variant="elevated" testID="track-record-header" style={styles.trustCard}>
@@ -358,13 +331,13 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
 
             <View style={styles.statsGrid}>
               <View style={styles.statBox}>
-                <Text style={styles.statLabel}>Graded</Text>
+                <Text style={styles.statLabel}>Checked</Text>
                 <Text testID="track-record-graded-count" style={styles.statValue}>
                   {String(gradedDisplayCount)}
                 </Text>
               </View>
               <View style={styles.statBox}>
-                <Text style={styles.statLabel}>Pending</Text>
+                <Text style={styles.statLabel}>Checking in 24h</Text>
                 <Text testID="track-record-active-count" style={styles.statValue}>
                   {String(activeTrackedCount)}
                 </Text>
@@ -383,8 +356,8 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
             {(
               [
                 { id: 'all', label: 'All', testID: 'track-filter-all' },
-                { id: 'graded', label: 'Graded', testID: 'track-filter-graded' },
-                { id: 'pending', label: 'Pending', testID: 'track-filter-pending' },
+                { id: 'graded', label: 'Checked', testID: 'track-filter-graded' },
+                { id: 'pending', label: 'Checking in 24h', testID: 'track-filter-pending' },
               ] as const
             ).map((item) => {
               const active = filter === item.id
@@ -412,12 +385,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
               )
             })}
           </View>
-
-          {memoError ? (
-            <Text testID="track-record-memo-error" style={styles.errorText}>
-              {memoError}
-            </Text>
-          ) : null}
 
           {loading && !trackRecord ? (
             <GlassCard style={styles.centerBox}>
@@ -511,12 +478,22 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           style={[styles.gradeBadge, { backgroundColor: badgeBg }]}
                         >
                           <Text style={[styles.gradeBadgeText, { color: badgeFg }]}>
-                            {grade
-                              ? formatPlainOutcome(entry.action, grade.grade, grade.realizedPct)
-                              : 'Tracking'}
+                            {getGradeBadgeLabel(grade)}
                           </Text>
                         </View>
                       </View>
+
+                      {grade ? (
+                        <Text testID={`track-outcome-detail-${entry.id}`} style={styles.outcomeDetailText}>
+                          {formatPredictedVsActual(
+                            entry.action,
+                            entry.dropProb24hPct,
+                            entry.upsideProb24hPct,
+                            grade.realizedPct,
+                            entry.grade24h ? '24h' : '4h',
+                          )}
+                        </Text>
+                      ) : null}
 
                       <View style={styles.metaLine}>
                         <Text style={styles.metaText} numberOfLines={1}>
@@ -544,7 +521,7 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                           size={13}
                           color={SUNLIT_COLORS.accent}
                         />
-                        <Text style={styles.verifyToggleText}>Verify receipt</Text>
+                        <Text style={styles.verifyToggleText}>Verify timestamp</Text>
                         <Ionicons
                           name={receiptExpanded ? 'chevron-up' : 'chevron-down'}
                           size={13}
@@ -580,8 +557,8 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                             ]}
                           >
                             {receiptMatches
-                              ? 'Receipt verified (SHA-256 match)'
-                              : 'Receipt mismatch'}
+                              ? 'Timestamp verified (SHA-256 match)'
+                              : 'Timestamp mismatch'}
                           </Text>
                           <View testID={`track-agree-${entry.id}`}>
                             <Text
@@ -597,21 +574,6 @@ export function TrackRecordScreen({ onSelectMint }: TrackRecordScreenProps) {
                         <Text testID={`track-sha-${entry.id}`} style={styles.shaText}>
                           {`SHA-256 · ${entry.receiptSha256.slice(0, 12)}`}
                         </Text>
-                        {!entry.memoTxSignature ? (
-                          <SpringPressable
-                            testID={`track-lock-memo-${entry.id}`}
-                            disabled={lockingId === entry.id}
-                            onPress={() => void handleLockOnChain(entry)}
-                            style={styles.lockMemoBtn}
-                          >
-                            {lockingId === entry.id ? (
-                              <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-                            ) : (
-                              <Ionicons name="lock-closed-outline" size={12} color={SUNLIT_COLORS.accent} />
-                            )}
-                            <Text style={styles.lockMemoText}>Sign this call</Text>
-                          </SpringPressable>
-                        ) : null}
                       </View>
                     ) : null}
                   </GlassCard>
@@ -654,6 +616,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  explainerText: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '500',
+    color: SUNLIT_COLORS.textSecondary,
   },
   titleText: {
     fontSize: 24,
@@ -811,6 +784,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  outcomeDetailText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textPrimary,
+    ...TABULAR_NUMS_STYLE,
+  },
   metaText: {
     flexShrink: 1,
     fontSize: 12,
@@ -868,24 +847,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: SUNLIT_COLORS.safeFg,
-  },
-  lockMemoBtn: {
-    alignSelf: 'flex-start',
-    marginTop: 4,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: GLASS_RADII.pill,
-    borderWidth: 1,
-    borderColor: 'rgba(0, 122, 255, 0.28)',
-    backgroundColor: SUNLIT_COLORS.accentBg,
-  },
-  lockMemoText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: SUNLIT_COLORS.accent,
   },
   verifyToggleBtn: {
     flexDirection: 'row',

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArchitectureProofStrip } from './components/ArchitectureProofStrip';
-import { DemoVideoTheater } from './components/DemoVideoTheater';
 import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
-import { LiveSellCheckHero } from './components/LiveSellCheckHero';
+import { LiveSellCheckHero, type TrackRecordSummary } from './components/LiveSellCheckHero';
 import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from './components/PortfolioTriageSection';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
-import { isValidSolanaMint } from './lib/exitSignal';
+import {
+  isValidSolanaMint,
+  type TokenAuditResponse,
+  type TrackRecordResponse,
+} from './lib/exitSignal';
 import { FEATURED_SOLANA_COINS } from './lib/tokens';
 
 function normalizeRoute(pathname: string): '/' | '/privacy' | '/terms' {
@@ -34,10 +37,60 @@ export function App() {
     return FEATURED_SOLANA_COINS[0].mint;
   });
   const [inspectedPositionUsd, setInspectedPositionUsd] = useState<number | null>(null);
+  const [inspectedAudit, setInspectedAudit] = useState<TokenAuditResponse | null>(null);
+  const [trackRecordSummary, setTrackRecordSummary] = useState<TrackRecordSummary | null>(null);
+  const [trackRecordOpen, setTrackRecordOpen] = useState<boolean>(false);
+  const [judgesProofOpen, setJudgesProofOpen] = useState<boolean>(false);
   const [navNonce, setNavNonce] = useState(0);
   const pendingHashRef = useRef<string | null>(
     typeof window !== 'undefined' && window.location.hash ? window.location.hash : null,
   );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    async function loadSummary() {
+      try {
+        const res = await fetch('/api/predictions/track-record', {
+          signal: controller.signal,
+          headers: { accept: 'application/json' },
+        });
+        if (!res.ok) return;
+        const payload = (await res.json()) as Partial<TrackRecordResponse>;
+        if (!active) return;
+        if (typeof payload.graded24hCount === 'number' && Number.isFinite(payload.graded24hCount)) {
+          setTrackRecordSummary({
+            graded24hCount: payload.graded24hCount,
+            winRate24hPct:
+              typeof payload.winRate24hPct === 'number' && Number.isFinite(payload.winRate24hPct)
+                ? payload.winRate24hPct
+                : null,
+          });
+        }
+      } catch {
+        // Non-blocking inline trust summary; modal handles explicit fetch + retry.
+      }
+    }
+
+    void loadSummary();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!trackRecordOpen && !judgesProofOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setTrackRecordOpen(false);
+        setJudgesProofOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [trackRecordOpen, judgesProofOpen]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -129,6 +182,7 @@ export function App() {
 
   const handleTrackRecordSelectMint = useCallback(
     (mint: string) => {
+      setTrackRecordOpen(false);
       setSelectedMint(mint);
       setInspectedPositionUsd(null);
       syncMintUrl(mint);
@@ -152,16 +206,71 @@ export function App() {
               selectedMint={selectedMint}
               onSelectMint={handleHeroSelectMint}
               initialPositionUsd={inspectedPositionUsd}
+              trackRecordSummary={trackRecordSummary}
+              onOpenTrackRecord={() => setTrackRecordOpen(true)}
+              onAuditLoaded={setInspectedAudit}
             />
             <PortfolioTriageSection onSelectMint={handleWalletSelectMint} />
-            <LiveTrackRecordSection onSelectMint={handleTrackRecordSelectMint} />
-            <DemoVideoTheater />
-            <ArchitectureProofStrip />
           </main>
         )}
       </div>
 
-      <SiteFooter onNavigate={(path) => navigate(path)} />
+      <SiteFooter
+        onNavigate={(path) => navigate(path)}
+        onOpenJudgesProof={() => setJudgesProofOpen(true)}
+      />
+
+      {trackRecordOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#0B1220]/50 p-4 backdrop-blur-xs sm:p-6"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setTrackRecordOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Live Prediction History"
+            data-testid="track-record-modal"
+            className="my-4 w-full max-w-4xl overflow-hidden rounded-3xl border border-[#DCE5F2] bg-white shadow-2xl"
+          >
+            <LiveTrackRecordSection
+              inModal
+              onClose={() => setTrackRecordOpen(false)}
+              onSelectMint={handleTrackRecordSelectMint}
+            />
+          </div>
+        </div>
+      )}
+
+      {judgesProofOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#0B1220]/50 p-4 backdrop-blur-xs sm:p-6"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setJudgesProofOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Model and Proof for Judges"
+            data-testid="judges-proof-modal"
+            className="my-4 w-full max-w-5xl overflow-hidden rounded-3xl border border-[#DCE5F2] bg-white shadow-2xl"
+          >
+            <ArchitectureProofStrip
+              inModal
+              defaultOpen
+              onClose={() => setJudgesProofOpen(false)}
+              inspectedAudit={inspectedAudit}
+              selectedMint={selectedMint}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

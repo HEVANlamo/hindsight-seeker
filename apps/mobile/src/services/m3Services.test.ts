@@ -56,6 +56,7 @@ import {
   buildPredictionLockMemoText,
   buildRiskAttestationMemoText,
   confirmSignature,
+  decodeSimulationError,
   executeMainnetSafeSwap,
   QuoteWorsenedError,
   sendDevnetRiskAttestationMemo,
@@ -1247,7 +1248,7 @@ describe('solanaTx', () => {
     expect(res.explorerUrl).toContain('?cluster=devnet')
   })
 
-  it('executes Mainnet Safe Swap through guard -> swap -> verifyAndSimulate -> signAndSend -> confirmSignature', async () => {
+  it('executes Mainnet Safe Swap directly through buildTradeSwap -> verifyAndSimulate -> signAndSend -> confirmSignature (without redundant checkTradeGuard)', async () => {
     const sig = '3'.repeat(88)
     const txBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.SOL)
     const validTxB64 = Buffer.from(txBytes).toString('base64')
@@ -1294,13 +1295,14 @@ describe('solanaTx', () => {
       inputMint: SAMPLE_MINTS.SOL,
       outputMint: SAMPLE_MINTS.JUP,
       amountAtomic: '1000000',
+      inputSymbol: 'SOL',
       signAndSendTransactionBytes,
       api: mockApi as never,
       rpc: rpc as never,
       pollIntervalMs: 1,
     })
 
-    expect(mockApi.checkTradeGuard).toHaveBeenCalledOnce()
+    expect(mockApi.checkTradeGuard).not.toHaveBeenCalled()
     expect(mockApi.buildTradeSwap).toHaveBeenCalledOnce()
     expect(simulateTransaction).toHaveBeenCalledWith(validTxB64, {
       encoding: 'base64',
@@ -1395,7 +1397,7 @@ describe('solanaTx', () => {
     ).rejects.toThrow(/Transaction simulation failed/i)
     expect(signAndSend).not.toHaveBeenCalled()
 
-    // 4. executeMainnetSafeSwap blocks signing when simulateTransaction rejects
+    // 4. executeMainnetSafeSwap decodes transient RPC 503/429 failures instead of generic "protect your funds" copy
     await expect(
       executeMainnetSafeSwap({
         userPublicKey: SAMPLE_MINTS.SOL,
@@ -1420,8 +1422,46 @@ describe('solanaTx', () => {
         } as never,
         pollIntervalMs: 1,
       }),
-    ).rejects.toThrow(/Transaction simulation failed/i)
+    ).rejects.toThrow(/Solana network busy — tap Retry or open in Jupiter/i)
     expect(signAndSend).not.toHaveBeenCalled()
+  })
+
+  it('decodeSimulationError maps fee, token balance, Jupiter slippage (6001/0x1771), and RPC 429/timeout into plain English', () => {
+    expect(
+      decodeSimulationError(
+        { InstructionError: [0, 'AccountNotFound'] },
+        ['Transfer: insufficient lamports 1000, need 2039280'],
+        'JUP',
+      ),
+    ).toBe('Need ~0.003 SOL in your wallet for network fees')
+
+    expect(
+      decodeSimulationError(
+        { InstructionError: [1, { Custom: 1 }] },
+        ['Program log: Error: insufficient funds'],
+        'BONK',
+      ),
+    ).toBe('Wallet holds 0 (or not enough) BONK')
+
+    expect(
+      decodeSimulationError(
+        { InstructionError: [2, { Custom: 6001 }] },
+        ['Program log: AnchorError occurred. Error Code: SlippageToleranceExceeded. Error Number: 6001'],
+        'JUP',
+      ),
+    ).toBe('Price moved fast — tap Retry with wider price buffer (2%)')
+
+    expect(
+      decodeSimulationError(
+        'custom program error: 0x1771',
+        null,
+        'JUP',
+      ),
+    ).toBe('Price moved fast — tap Retry with wider price buffer (2%)')
+
+    expect(
+      decodeSimulationError(new Error('HTTP 429 Too Many Requests: rate limit exceeded'), null, 'JUP'),
+    ).toBe('Solana network busy — tap Retry or open in Jupiter')
   })
 
   it('verifyAndSimulateTransactionBytes enforces top-level program allowlist on decoded v0 & legacy fixtures and blocks unknown/malformed/permission-changing instructions', async () => {
@@ -1449,7 +1489,7 @@ describe('solanaTx', () => {
 
     const simOk = vi.fn(() => ({ send: async () => ({ value: { err: null } }) }))
 
-    // 1. v0 Jupiter v6 Swap fixture passes (ComputeBudget + JUP6 + ATA + SPL Token Transfer opcode 3)
+    // 1. v0 Jupiter v6 Swap + Lighthouse fixture passes (ComputeBudget + JUP6 + Lighthouse + ATA + SPL Token Transfer opcode 3)
     const v0JupSwapTx = buildTxWithInstructions(0, [
       {
         programAddress: 'ComputeBudget111111111111111111111111111111' as Address,
@@ -1462,6 +1502,10 @@ describe('solanaTx', () => {
       {
         programAddress: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4' as Address,
         data: new Uint8Array([229, 23, 203, 151, 122, 227, 173, 42]),
+      },
+      {
+        programAddress: 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95' as Address,
+        data: new Uint8Array([1, 2, 3, 4]),
       },
       {
         programAddress: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' as Address,
@@ -1517,7 +1561,7 @@ describe('solanaTx', () => {
     ).rejects.toThrow(/invalid program reference/i)
     expect(simOk).not.toHaveBeenCalled()
 
-    // 4. Rejects unknown top-level program ID before simulation
+    // 4. Rejects unknown top-level program ID before simulation and includes offending program ID
     const unknownProgramTx = buildTxWithInstructions(0, [
       {
         programAddress: SAMPLE_MINTS.BONK as Address,
@@ -1530,7 +1574,7 @@ describe('solanaTx', () => {
         expectedFeePayer: SAMPLE_MINTS.SOL,
         rpc: { simulateTransaction: simOk } as never,
       }),
-    ).rejects.toThrow(/unexpected program/i)
+    ).rejects.toThrow(new RegExp(`unexpected program \\(${SAMPLE_MINTS.BONK}\\)`, 'i'))
     expect(simOk).not.toHaveBeenCalled()
 
     // 5. Rejects top-level SPL Token / Token-2022 Approve (4), SetAuthority (6), ApproveChecked (13)
@@ -1556,11 +1600,11 @@ describe('solanaTx', () => {
     }
   })
 
-  it('executeMainnetSafeSwap pins reviewed minOutAmountAtomic and aborts before signing if fresh quote worsens', async () => {
+  it('executeMainnetSafeSwap compares fresh quote outAmount >= pinnedMinOutAmountAtomic (fixing 0-bps tolerance bug)', async () => {
     const sig = '3'.repeat(88)
     const txBytes = buildDummyCompiledTxBytes(SAMPLE_MINTS.SOL)
     const validTxB64 = Buffer.from(txBytes).toString('base64')
-    const makeGuard = (minOutAtomic: string) => ({
+    const makeGuard = (outAtomic: string, minOutAtomic: string = outAtomic) => ({
       available: true,
       allowed: true,
       severity: 'SAFE' as const,
@@ -1569,7 +1613,7 @@ describe('solanaTx', () => {
       priceImpactPct: 0.2,
       coingeckoPriceUsd: 1.5,
       jupiterImpliedPriceUsd: 1.501,
-      quote: { outAmount: minOutAtomic, otherAmountThreshold: minOutAtomic },
+      quote: { outAmount: outAtomic, otherAmountThreshold: minOutAtomic },
       reasons: [],
       checkedAt: new Date().toISOString(),
     })
@@ -1586,9 +1630,8 @@ describe('solanaTx', () => {
       getBlockHeight: vi.fn(() => ({ send: async () => 850n })),
     }
 
-    // 1. Fresh quote worsens on checkTradeGuard -> aborts before buildTradeSwap & sign
-    const worsenedGuard = makeGuard('140000000')
-    const buildTradeSwapMock = vi.fn()
+    // 1. Fresh outAmount worsens below pinnedMinOut on buildTradeSwap -> aborts before sign
+    const checkTradeGuardSpy = vi.fn()
     await expect(
       executeMainnetSafeSwap({
         userPublicKey: SAMPLE_MINTS.SOL,
@@ -1598,40 +1641,21 @@ describe('solanaTx', () => {
         pinnedMinOutAmountAtomic: '145000000',
         signAndSendTransactionBytes: signAndSend,
         api: {
-          checkTradeGuard: vi.fn(async () => worsenedGuard),
-          buildTradeSwap: buildTradeSwapMock,
-        } as never,
-        rpc: rpc as never,
-        pollIntervalMs: 1,
-      }),
-    ).rejects.toBeInstanceOf(QuoteWorsenedError)
-    expect(buildTradeSwapMock).not.toHaveBeenCalled()
-    expect(signAndSend).not.toHaveBeenCalled()
-
-    // 2. Fresh quote worsens on buildTradeSwap -> aborts before sign
-    await expect(
-      executeMainnetSafeSwap({
-        userPublicKey: SAMPLE_MINTS.SOL,
-        inputMint: SAMPLE_MINTS.JUP,
-        outputMint: SAMPLE_MINTS.USDC,
-        amountAtomic: '100000000',
-        pinnedMinOutAmountAtomic: '145000000',
-        signAndSendTransactionBytes: signAndSend,
-        api: {
-          checkTradeGuard: vi.fn(async () => makeGuard('146000000')),
+          checkTradeGuard: checkTradeGuardSpy,
           buildTradeSwap: vi.fn(async () => ({
             swapTransactionBase64: validTxB64,
             lastValidBlockHeight: 900,
-            guard: makeGuard('142000000'),
+            guard: makeGuard('142000000', '140580000'),
           })),
         } as never,
         rpc: rpc as never,
         pollIntervalMs: 1,
       }),
     ).rejects.toBeInstanceOf(QuoteWorsenedError)
+    expect(checkTradeGuardSpy).not.toHaveBeenCalled()
     expect(signAndSend).not.toHaveBeenCalled()
 
-    // 3. Equal or improved quote proceeds normally
+    // 2. Fresh outAmount >= pinnedMinOut proceeds even when fresh otherAmountThreshold < pinnedMinOut
     const okRes = await executeMainnetSafeSwap({
       userPublicKey: SAMPLE_MINTS.SOL,
       inputMint: SAMPLE_MINTS.JUP,
@@ -1640,16 +1664,17 @@ describe('solanaTx', () => {
       pinnedMinOutAmountAtomic: '145000000',
       signAndSendTransactionBytes: signAndSend,
       api: {
-        checkTradeGuard: vi.fn(async () => makeGuard('145000000')),
+        checkTradeGuard: checkTradeGuardSpy,
         buildTradeSwap: vi.fn(async () => ({
           swapTransactionBase64: validTxB64,
           lastValidBlockHeight: 900,
-          guard: makeGuard('145500000'),
+          guard: makeGuard('145500000', '144045000'),
         })),
       } as never,
       rpc: rpc as never,
       pollIntervalMs: 1,
     })
+    expect(checkTradeGuardSpy).not.toHaveBeenCalled()
     expect(okRes.signature).toBe(sig)
     expect(signAndSend).toHaveBeenCalledTimes(1)
   })

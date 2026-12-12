@@ -8,6 +8,7 @@ import {
   ExternalLink,
   RefreshCw,
   ShieldCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -21,6 +22,8 @@ import { COINGECKO_API_URL, formatUpdatedTime, formatUsd } from '../lib/tokens';
 
 export interface LiveTrackRecordSectionProps {
   onSelectMint?: (mint: string) => void;
+  inModal?: boolean;
+  onClose?: () => void;
 }
 
 type TrackFilter = 'all' | 'graded' | 'pending';
@@ -50,24 +53,19 @@ function formatPlainOutcome(
   grade: 'HIT' | 'MISS' | 'NEUTRAL',
   realizedPct: number,
 ): string {
+  const signedActual = `${realizedPct >= 0 ? '+' : ''}${realizedPct.toFixed(1)}%`;
+  const predicted = BEARISH_ACTIONS.has(action)
+    ? 'Predicted drop'
+    : action === 'HOLD'
+      ? 'Predicted rise'
+      : 'Wait';
   if (grade === 'NEUTRAL') {
-    return 'Flat move (Neutral)';
+    return `Neutral · Wait vs Actual ${signedActual}`;
   }
-  const absMove = Math.abs(realizedPct).toFixed(1);
-  const movePhrase =
-    realizedPct < 0
-      ? `fell ${absMove}%`
-      : realizedPct > 0
-        ? `rose ${absMove}%`
-        : 'stayed flat';
-  const verdictWord = grade === 'HIT' ? 'Right' : 'Missed';
-  if (BEARISH_ACTIONS.has(action)) {
-    return `Warned of drop → ${movePhrase} (${verdictWord})`;
+  if (grade === 'HIT') {
+    return `Checked: Right ✓ · ${predicted} vs Actual ${signedActual}`;
   }
-  if (action === 'HOLD') {
-    return `Expected rise → ${movePhrase} (${verdictWord})`;
-  }
-  return `Flat move (${verdictWord})`;
+  return `Checked: Missed ✗ · ${predicted} vs Actual ${signedActual}`;
 }
 
 function isEntryGraded(entry: PredictionLedgerEntry): boolean {
@@ -177,7 +175,11 @@ function AccuracyStatBlock({
   );
 }
 
-export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionProps = {}) {
+export function LiveTrackRecordSection({
+  onSelectMint,
+  inModal = false,
+  onClose,
+}: LiveTrackRecordSectionProps = {}) {
   const [data, setData] = useState<TrackRecordResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -274,32 +276,45 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
   return (
     <section
       id="track-record"
-      className="scroll-mt-16 border-b border-[#E2E8F0] bg-white py-14 sm:py-16"
+      className={inModal ? 'bg-white p-5 sm:p-7' : 'scroll-mt-16 border-b border-[#E2E8F0] bg-white py-14 sm:py-16'}
     >
-      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="max-w-[58ch]">
-            <h2 className="font-[family-name:var(--font-display)] text-[26px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[32px]">
-              Live Track Record
+      <div className={inModal ? 'mx-auto max-w-4xl' : 'mx-auto max-w-6xl px-4 sm:px-6 lg:px-8'}>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-[60ch]">
+            <h2 className="font-[family-name:var(--font-display)] text-[24px] font-extrabold leading-[1.15] tracking-[-0.03em] text-[#0B1220] sm:text-[28px]">
+              Live Prediction History
             </h2>
-            <p className="mt-2 text-[15px] leading-[1.55] text-[#475569]">
-              Every past call is checked against real prices every 5 minutes.
+            <p className="mt-2 text-[14px] leading-[1.55] text-[#475569]">
+              Every hour we lock predictions before price moves, then check actual prices 4h &amp; 24h later. Neutral &apos;Wait&apos; calls are shown for transparency and not counted as wins.
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setReloadNonce((n) => n + 1)}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-3.5 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#007AFF]' : ''}`}
-              aria-hidden="true"
-            />
-            <span className="tabular-nums">
-              {loading ? 'Syncing' : `Updated ${formatUpdatedTime(data?.updatedAt)}`}
-            </span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F7F9FC] px-3.5 py-2 text-xs font-semibold text-[#0B1220] transition-colors hover:border-[#CBD5E1]"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#007AFF]' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="tabular-nums">
+                {loading ? 'Syncing' : `Updated ${formatUpdatedTime(data?.updatedAt)}`}
+              </span>
+            </button>
+            {inModal && onClose && (
+              <button
+                type="button"
+                data-testid="track-record-modal-close"
+                aria-label="Close history"
+                onClick={onClose}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#E2E8F0] bg-[#F7F9FC] text-[#475569] transition-colors hover:text-[#0B1220]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Calm 1-row inline KPI strip (24h and 4h live accuracy separated, never pooled) */}
@@ -325,7 +340,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             />
 
             <div>
-              <div className="text-[11px] font-semibold text-[#64748B]">Graded</div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Checked</div>
               <div
                 data-testid="track-record-graded-count"
                 className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#0B1220]"
@@ -335,7 +350,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             </div>
 
             <div>
-              <div className="text-[11px] font-semibold text-[#64748B]">Pending</div>
+              <div className="text-[11px] font-semibold text-[#64748B]">Checking in 24h</div>
               <div
                 data-testid="track-record-active-count"
                 className="tabular-nums font-[family-name:var(--font-display)] text-xl font-extrabold text-[#007AFF]"
@@ -366,8 +381,8 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
             {(
               [
                 { id: 'all', label: 'All' },
-                { id: 'graded', label: 'Graded' },
-                { id: 'pending', label: 'Pending' },
+                { id: 'graded', label: 'Checked' },
+                { id: 'pending', label: 'Checking in 24h' },
               ] as const
             ).map((pill) => {
               const active = filter === pill.id;
@@ -514,7 +529,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                                 className="inline-flex items-center gap-1 font-semibold text-[#0062CC] hover:text-[#007AFF]"
                               >
                                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                                <span>Verify receipt</span>
+                                <span>Verify timestamp</span>
                                 <ChevronDown
                                   className={`h-3 w-3 transition-transform ${receiptOpen ? 'rotate-180' : ''}`}
                                   aria-hidden="true"
@@ -543,7 +558,7 @@ export function LiveTrackRecordSection({ onSelectMint }: LiveTrackRecordSectionP
                             {!graded && (
                               <span className="inline-flex items-center gap-1 rounded-full border border-[#0EA5E9]/30 bg-[#E0F2FE] px-2.5 py-0.5 text-[11px] font-bold text-[#0369A1]">
                                 <Clock className="h-3 w-3" aria-hidden="true" />
-                                Tracking…
+                                Checking in 24h
                               </span>
                             )}
                           </div>

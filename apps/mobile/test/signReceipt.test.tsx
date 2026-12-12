@@ -174,4 +174,50 @@ describe('sell receipt (card first, receipt after)', () => {
     expect(screen.queryByTestId('mainnet-swap-success')).toBeNull()
     expect(screen.queryByTestId('mainnet-solscan-link')).toBeNull()
   })
+
+  it('stale (>30s) quote auto-refreshes and proceeds straight to signing when freshOutAmount >= reviewedMinOutAtomic', async () => {
+    vi.useFakeTimers()
+    try {
+      const { act } = await import('@testing-library/react-native')
+      mocks.walletState.activeTransport = 'seeker'
+      mocks.executeMainnetSafeSwap.mockImplementationOnce(
+        async (params: { signAndSendTransactionBytes: (tx: Uint8Array) => Promise<string> }) => {
+          const signature = await params.signAndSendTransactionBytes(new Uint8Array([1]))
+          return {
+            signature,
+            explorerUrl: `https://solscan.io/tx/${signature}`,
+            guard: freshGuard(),
+            cluster: 'mainnet-beta',
+          }
+        },
+      )
+
+      const screen = await renderSheet()
+      await fireEvent.changeText(screen.getByTestId('swap-amount-input'), '100')
+      await fireEvent.press(screen.getByTestId('run-trade-guard-button'))
+      await vi.waitFor(() => expect(screen.getByTestId('sell-confirmation-summary')).toBeTruthy())
+
+      // Advance past 30s staleness window
+      await act(async () => {
+        vi.advanceTimersByTime(31_000)
+      })
+      expect(screen.getByTestId('old-data-chip')).toBeTruthy()
+
+      // Fresh quote has outAmount (142000000) >= reviewed otherAmountThreshold (141250000),
+      // even though fresh otherAmountThreshold (140580000) < reviewed (141250000).
+      mocks.checkTradeGuard.mockResolvedValueOnce({
+        ...freshGuard(),
+        quote: { outAmount: '142000000', otherAmountThreshold: '140580000' },
+      })
+
+      await fireEvent.press(screen.getByTestId('execute-mainnet-swap-button'))
+      await vi.waitFor(() => expect(screen.getByTestId('mainnet-swap-success')).toBeTruthy())
+
+      expect(mocks.executeMainnetSafeSwap).toHaveBeenCalledTimes(1)
+      expect(mocks.walletState.signAndSendTransactionBytes).toHaveBeenCalledTimes(1)
+      expect(within(screen.getByTestId('mainnet-swap-success')).getByText('Done')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

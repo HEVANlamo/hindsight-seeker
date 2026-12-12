@@ -1649,4 +1649,175 @@ describe('Cycle #3 Track Record Hardening (Batched Cron, Canonical Receipts, ent
     expect(reuseRes.status).toBe(409);
     expect(((await reuseRes.json()) as { error: string }).error).toBe('MEMO_SIGNATURE_ALREADY_USED');
   });
+
+  it('lockPrediction ignores externally supplied receiptSha256 and always computes canonical hash', async () => {
+    const kv = createMockKv();
+    const env: Env = { TAPCHECK_KV: kv };
+    const t0 = Date.parse('2026-12-11T08:00:00.000Z');
+    const lockedAt = new Date(t0).toISOString();
+
+    const entry = await lockPrediction(
+      {
+        mint: SAMPLE_MINTS.JUP,
+        symbol: 'JUP',
+        lockedAt,
+        entryPriceUsd: 0.91,
+        action: 'SCALE_OUT',
+        dropProb4hPct: 55,
+        dropProb24hPct: 62,
+        upsideProb24hPct: 28,
+        agreementCount: 2,
+        convictionTier: 'MEDIUM',
+        receiptSha256: 'deadbeef'.repeat(8),
+      },
+      env,
+      { nowFn: () => t0 },
+    );
+
+    const expected = buildPredictionReceiptHash({
+      mint: SAMPLE_MINTS.JUP,
+      lockedAt,
+      entryPriceUsd: 0.91,
+      action: 'SCALE_OUT',
+      dropProb4hPct: 55,
+      dropProb24hPct: 62,
+      upsideProb24hPct: 28,
+    });
+    expect(entry.receiptSha256).toBe(expected);
+    expect(entry.receiptSha256).not.toBe('deadbeef'.repeat(8));
+  });
+
+  it('canonicalizes unsigned legacy KV receipts once (idempotent), never mutates signed entries, and preserves graded 24h outcomes', async () => {
+    const baseKv = createMockKv();
+    let ledgerPuts = 0;
+    const trackedKv: KVNamespace = {
+      ...baseKv,
+      async put(key: string, value: any, opts?: any) {
+        if (key === 'predictions:ledger:v1') {
+          ledgerPuts += 1;
+        }
+        return baseKv.put(key, value, opts);
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = { TAPCHECK_KV: trackedKv };
+    const t1 = '2026-12-01T01:00:00.000Z';
+    const t2 = '2026-12-01T02:00:00.000Z';
+    const t3 = '2026-12-01T03:00:00.000Z';
+
+    const legacyGradedHit = {
+      id: 'legacy-hit-1',
+      mint: SAMPLE_MINTS.SOL,
+      symbol: 'SOL',
+      lockedAt: t1,
+      entryPriceUsd: 140,
+      action: 'HOLD',
+      dropProb4hPct: 22,
+      dropProb24hPct: 26,
+      upsideProb24hPct: 68,
+      agreementCount: 3,
+      convictionTier: 'HIGH',
+      tp1Usd: 155,
+      slUsd: 132,
+      receiptSha256: 'a'.repeat(64), // mismatched legacy receipt
+      memoTxSignature: null,
+      memoCluster: null,
+      walletAddress: null,
+      status: 'GRADED',
+      grade4h: { grade: 'HIT', realizedPct: 2.5, resolvedPriceUsd: 143.5, gradedAt: '2026-12-01T05:00:00.000Z' },
+      grade24h: { grade: 'HIT', realizedPct: 5.0, resolvedPriceUsd: 147, gradedAt: '2026-12-02T01:00:00.000Z' },
+    };
+
+    const legacyGradedMiss = {
+      id: 'legacy-miss-2',
+      mint: SAMPLE_MINTS.JUP,
+      symbol: 'JUP',
+      lockedAt: t2,
+      entryPriceUsd: 0.8,
+      action: 'TAKE_PROFIT',
+      dropProb4hPct: 64,
+      dropProb24hPct: 70,
+      upsideProb24hPct: 24,
+      agreementCount: 3,
+      convictionTier: 'HIGH',
+      tp1Usd: 0.88,
+      slUsd: 0.74,
+      receiptSha256: 'b'.repeat(64), // mismatched legacy receipt
+      memoTxSignature: null,
+      memoCluster: null,
+      walletAddress: null,
+      status: 'GRADED',
+      grade4h: { grade: 'MISS', realizedPct: 1.25, resolvedPriceUsd: 0.81, gradedAt: '2026-12-01T06:00:00.000Z' },
+      grade24h: { grade: 'MISS', realizedPct: 3.75, resolvedPriceUsd: 0.83, gradedAt: '2026-12-02T02:00:00.000Z' },
+    };
+
+    const signedEntry = {
+      id: 'signed-3',
+      mint: SAMPLE_MINTS.BONK,
+      symbol: 'BONK',
+      lockedAt: t3,
+      entryPriceUsd: 0.00002,
+      action: 'HOLD',
+      dropProb4hPct: 30,
+      dropProb24hPct: 32,
+      upsideProb24hPct: 60,
+      agreementCount: 2,
+      convictionTier: 'MEDIUM',
+      tp1Usd: 0.000022,
+      slUsd: 0.000018,
+      receiptSha256: 'f'.repeat(64), // signed entry must NEVER be mutated
+      memoTxSignature: MOCK_MEMO_SIG,
+      memoCluster: 'devnet',
+      walletAddress: WALLET_A,
+      status: 'LOCKED',
+      grade4h: null,
+      grade24h: null,
+    };
+
+    await trackedKv.put(
+      'predictions:ledger:v1',
+      JSON.stringify([legacyGradedHit, legacyGradedMiss, signedEntry]),
+    );
+    ledgerPuts = 0; // reset after seed
+
+    const firstRead = await getTrackRecord(env, { autoSeedIfEmpty: false });
+    expect(ledgerPuts).toBe(1);
+    expect(firstRead.totalLocked).toBe(3);
+    expect(firstRead.graded4hCount).toBe(2);
+    expect(firstRead.graded24hCount).toBe(2);
+    expect(firstRead.hits4h).toBe(1);
+    expect(firstRead.hits24h).toBe(1);
+    expect(firstRead.winRate4hPct).toBe(50);
+    expect(firstRead.winRate24hPct).toBe(50);
+
+    const unsignedEntries = firstRead.recentEntries.filter((e) => !e.memoTxSignature);
+    expect(unsignedEntries).toHaveLength(2);
+    let mismatches = 0;
+    for (const entry of unsignedEntries) {
+      const canonical = buildPredictionReceiptHash({
+        mint: entry.mint,
+        lockedAt: entry.lockedAt,
+        entryPriceUsd: entry.entryPriceUsd,
+        action: entry.action,
+        dropProb4hPct: entry.dropProb4hPct,
+        dropProb24hPct: entry.dropProb24hPct,
+        upsideProb24hPct: entry.upsideProb24hPct,
+      });
+      if (entry.receiptSha256 !== canonical) mismatches += 1;
+    }
+    expect(mismatches).toBe(0);
+
+    const repairedHit = firstRead.recentEntries.find((e) => e.id === 'legacy-hit-1');
+    expect(repairedHit?.status).toBe('GRADED');
+    expect(repairedHit?.grade24h).toEqual(legacyGradedHit.grade24h);
+
+    const untouchedSigned = firstRead.recentEntries.find((e) => e.id === 'signed-3');
+    expect(untouchedSigned?.receiptSha256).toBe('f'.repeat(64));
+    expect(untouchedSigned?.memoTxSignature).toBe(MOCK_MEMO_SIG);
+
+    // Second read must be idempotent with zero additional KV writes
+    const secondRead = await getTrackRecord(env, { autoSeedIfEmpty: false });
+    expect(ledgerPuts).toBe(1);
+    expect(secondRead.recentEntries).toEqual(firstRead.recentEntries);
+  });
 });

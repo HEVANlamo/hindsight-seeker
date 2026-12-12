@@ -1,11 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LiveSellCheckHero } from '../components/LiveSellCheckHero';
+import { SOL_MINT, USDC_MINT } from '../lib/exitSignal';
 import { buildMockAudit } from './auditFixture';
 
 const TIMESTAMP_RE =
   /\b\d{1,2}:\d{2}\b|\bago\b|\bupdated\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}\b|\b\d{4}-\d{2}-\d{2}\b/i;
-const DOLLAR_RE = /\$\s?\d[\d,]*(?:\.\d+)?/g;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -14,64 +14,13 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-function textWithoutAmountChips(root: HTMLElement): string {
-  const clone = root.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('[data-testid="hero-amount-selector"]').forEach((n) => n.remove());
-  return clone.textContent ?? '';
-}
-
-describe('Step 4 web honest states (LiveSellCheckHero)', () => {
+describe('Proof-first web honest states (LiveSellCheckHero)', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
   });
 
-  it('missing quote: shows "Can\'t check right now" + Retry, no Pending/number/range, and keeps Sell ↗ openable', async () => {
-    const missingQuoteAudit = buildMockAudit({
-      exitReality: {
-        available: false,
-        tradeSizeUsd: 1000,
-        exit1kUsd: null,
-        exitSlippagePct: null,
-        exitLossUsd: null,
-        priceImpactPct: null,
-        unavailableReason: 'quote_pending',
-      },
-    });
-    const freshAudit = buildMockAudit();
-
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(json(missingQuoteAudit))
-      .mockResolvedValueOnce(json(freshAudit));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { container } = render(<LiveSellCheckHero />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent("Can't check right now");
-    });
-
-    const retryBtn = screen.getByTestId('quote-retry-btn');
-    expect(retryBtn).toHaveTextContent('Retry');
-    expect(container.textContent ?? '').not.toMatch(/\bPending\b|Quote pending|Live exit quote pending/i);
-    expect(screen.getByTestId('hero-receive-1k').textContent ?? '').not.toMatch(/→|~\s?\$/);
-
-    const sellCta = screen.getByTestId('cash-out-cta');
-    expect(sellCta).toHaveTextContent('Sell ↗');
-    expect(sellCta).not.toHaveAttribute('disabled');
-    expect(sellCta).not.toHaveAttribute('aria-disabled', 'true');
-
-    fireEvent.click(retryBtn);
-
-    await waitFor(() => {
-      expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$994');
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(screen.queryByTestId('quote-retry-btn')).not.toBeInTheDocument();
-  });
-
-  it('old/fallback data: shows bare "Old data" chip, hides confident dollars & timestamps, keeps Sell ↗ openable', async () => {
+  it('old/fallback data: shows bare "Old data" chip, hides live spot & timestamps, keeps Sell button working', async () => {
     const oldAudit = buildMockAudit({
       cached: true,
       dataSource: 'geckoterminal_public',
@@ -92,16 +41,17 @@ describe('Step 4 web honest states (LiveSellCheckHero)', () => {
 
     const allText = container.textContent ?? '';
     expect(allText).not.toMatch(TIMESTAMP_RE);
-    expect(allText).not.toMatch(/don't act on this|only you can approve|never hold your funds/i);
-    expect(textWithoutAmountChips(container).match(DOLLAR_RE) ?? []).toEqual([]);
+    expect(screen.queryByTestId('live-spot-price')).not.toBeInTheDocument();
+    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(
+      'Optional reference levels are paused while refreshing live prices.',
+    );
 
     const sellCta = screen.getByTestId('cash-out-cta');
-    expect(sellCta).toHaveTextContent('Sell ↗');
+    expect(sellCta).toHaveTextContent('Sell');
     expect(sellCta).not.toHaveAttribute('disabled');
-    expect(sellCta).not.toHaveAttribute('aria-disabled', 'true');
   });
 
-  it('stale warning alone also triggers the bare "Old data" chip and hides confident dollars', async () => {
+  it('stale warning alone also triggers the bare "Old data" chip and pauses reference levels', async () => {
     const staleWarnAudit = buildMockAudit({
       cached: true,
       dataSource: 'coingecko_pro',
@@ -110,15 +60,17 @@ describe('Step 4 web honest states (LiveSellCheckHero)', () => {
     });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(staleWarnAudit)));
 
-    const { container } = render(<LiveSellCheckHero />);
+    render(<LiveSellCheckHero />);
 
     await waitFor(() => {
       expect(screen.getByTestId('old-data-chip')).toBeInTheDocument();
     });
-    expect(textWithoutAmountChips(container).match(DOLLAR_RE) ?? []).toEqual([]);
+    expect(screen.getByTestId('why-line-levels')).toHaveTextContent(
+      'Optional reference levels are paused while refreshing live prices.',
+    );
   });
 
-  it('unroutable: disables action as "Can\'t sell right now" with no Sell ↗ and no cash-out dollar figure', async () => {
+  it('never renders a disabled unroutable-cant-sell-btn dead-end; Sell always opens the Web Sell modal', async () => {
     const unroutableAudit = buildMockAudit({
       pooled: false,
       primaryPool: null,
@@ -134,28 +86,34 @@ describe('Step 4 web honest states (LiveSellCheckHero)', () => {
     });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(unroutableAudit)));
 
-    const { container } = render(<LiveSellCheckHero />);
+    render(<LiveSellCheckHero />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('unroutable-cant-sell-btn')).toBeInTheDocument();
+      expect(screen.getByTestId('cash-out-cta')).toBeInTheDocument();
     });
 
-    const btn = screen.getByTestId('unroutable-cant-sell-btn');
-    expect(btn).toBeDisabled();
-    expect(btn).toHaveTextContent("Can't sell right now");
-    expect(screen.queryByTestId('cash-out-cta')).not.toBeInTheDocument();
-    expect(container.textContent ?? '').not.toMatch(/Sell ↗|Cash Out|→|~\s?\$|\$0/);
+    expect(screen.queryByTestId('unroutable-cant-sell-btn')).not.toBeInTheDocument();
+    const sellBtn = screen.getByTestId('cash-out-cta');
+    expect(sellBtn).not.toBeDisabled();
+
+    fireEvent.click(sellBtn);
+    expect(screen.getByTestId('web-sell-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('sell-modal-jupiter-link')).toHaveAttribute(
+      'href',
+      `https://jup.ag/swap/${SOL_MINT}-${USDC_MINT}`,
+    );
   });
 
-  it('fresh default: omits "Old data" chip, shows dollar figure, and enables Sell ↗', async () => {
+  it('fresh default: omits "Old data" chip, shows 3-line "Why this call?" proof, and opens Sell modal cleanly', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(buildMockAudit())));
 
     render(<LiveSellCheckHero />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('hero-receive-1k')).toHaveTextContent('→ ~$994');
+      expect(screen.getByTestId('live-spot-price')).toHaveTextContent('$118.40');
     });
     expect(screen.queryByTestId('old-data-chip')).not.toBeInTheDocument();
-    expect(screen.getByTestId('cash-out-cta')).toHaveTextContent('Sell ↗');
+    expect(screen.getByTestId('why-this-call')).toBeInTheDocument();
+    expect(screen.getByTestId('cash-out-cta')).toHaveTextContent('Sell');
   });
 });

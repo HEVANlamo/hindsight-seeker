@@ -1028,7 +1028,7 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(capturedSwaps[1]).toBe(`${SAMPLE_MINTS.SOL}:3000000`);
     });
 
-    it('rejects WARN quotes by default (409), accepts only with ?confirmWarn=1, and never bypasses >300 bps BLOCK (422)', async () => {
+    it('rejects WARN quotes by default (409), accepts with ?confirmWarn=1 (including lagged CoinGecko spread on sells), and never bypasses extreme >5% pool impact BLOCK (422)', async () => {
       const buildBlinkGuardFetch = (impliedPriceUsd: number, priceImpactPct = '0.005'): typeof fetch => {
         return async (input) => {
           const url = typeof input === 'string' ? input : input.toString();
@@ -1113,11 +1113,45 @@ describe('Portfolio Exit Triage, Solana Actions/Blinks & Model-Risk Push Alerts'
       expect(confirmedWarnBody.message).toContain('min received 98.50 USDC');
       expect(confirmedWarnBody.message).not.toMatch(/\bbps\b/i);
 
-      // BLOCK quote: spot=$2.00, implied=$1.90 (500 bps > 300 bps BLOCK) — unbypassable even with ?confirmWarn=1
+      // Lagged CoinGecko deviation (500 bps > 300 bps, low 0.5% pool impact) on a sell -> WARN (409 default, 200 with ?confirmWarn=1)
+      const laggedSpotSellApp = createApp({
+        blinksOpts: {
+          getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
+          fetchFn: buildBlinkGuardFetch(1.90, '0.005'),
+        },
+      });
+
+      const laggedDefaultRes = await laggedSpotSellApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(laggedDefaultRes.status).toBe(409);
+      expect(((await laggedDefaultRes.json()) as { error: string }).error).toBe(
+        'TRADE_GUARD_WARN_CONFIRM_REQUIRED',
+      );
+
+      const laggedConfirmRes = await laggedSpotSellApp.request(
+        `http://localhost/api/actions/sell/${MINT_WIF}?pct=50&output=USDC&confirmWarn=1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: WALLET_A }),
+        },
+        {},
+      );
+      expect(laggedConfirmRes.status).toBe(200);
+      expect(((await laggedConfirmRes.json()) as { type: string }).type).toBe('transaction');
+
+      // BLOCK quote: extreme DEX pool impact (0.08 = 8% > 5% max) — unbypassable even with ?confirmWarn=1
       const blockApp = createApp({
         blinksOpts: {
           getWalletSplHoldingsFn: async () => [{ mint: MINT_WIF, amount: 100, decimals: 6 }],
-          fetchFn: buildBlinkGuardFetch(1.90),
+          fetchFn: buildBlinkGuardFetch(1.90, '0.08'),
         },
       });
 

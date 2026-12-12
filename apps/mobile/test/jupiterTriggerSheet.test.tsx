@@ -601,6 +601,9 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     )
 
     await fireEvent.press(screen.getByTestId('tab-auto-tp'))
+    await waitFor(() => {
+      expect(screen.getByTestId('auto-tp-amount-input').props.value).toBe('100')
+    })
     await fireEvent.press(screen.getByTestId('create-auto-tp-button'))
 
     const banner = await screen.findByTestId('pretrade-error-banner')
@@ -980,6 +983,12 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
       )
 
       await fireEvent.press(screen.getByTestId('tab-auto-tp'))
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(screen.getByTestId('auto-tp-amount-input').props.value).toBe('100')
       await fireEvent.press(screen.getByTestId('create-auto-tp-button'))
 
       for (let i = 0; i < 16; i += 1) {
@@ -998,10 +1007,10 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
     }
   })
 
-  it('PreTradeGuardSheet auto-quotes after 300ms debounce, ignores offline/zero/stale responses, shows Refresh after >15s, and aborts if stale refresh worsens', async () => {
+  it('PreTradeGuardSheet auto-quotes after 300ms debounce, ignores offline/zero/stale responses, shows Refresh after >30s, and aborts if stale refresh worsens', async () => {
     vi.useFakeTimers()
     try {
-      const safeGuard = (minOut: string): TradeGuardResponse => ({
+      const safeGuard = (outAtomic: string, minOutAtomic: string = outAtomic): TradeGuardResponse => ({
         available: true,
         allowed: true,
         severity: 'SAFE',
@@ -1010,7 +1019,7 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         priceImpactPct: 0.2,
         coingeckoPriceUsd: 1.5,
         jupiterImpliedPriceUsd: 1.502,
-        quote: { outAmount: minOut, otherAmountThreshold: minOut },
+        quote: { outAmount: outAtomic, otherAmountThreshold: minOutAtomic },
         reasons: [],
         checkedAt: '2026-12-10T06:00:00.000Z',
       })
@@ -1091,9 +1100,14 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
         within(offlineScreen.getByTestId('sign-card-worst')).getByText('$295.00'),
       ).toBeTruthy()
 
-      // 3. >15s stale quote surfaces compact Refresh button and aborts before signing if refreshed quote worsens
+      // 3. Stays fresh at 20s, then >30s stale quote surfaces compact Refresh button and aborts before signing if fresh outAmount < reviewedMinOutAtomic
       await act(async () => {
-        vi.advanceTimersByTime(16_000)
+        vi.advanceTimersByTime(20_000)
+      })
+      expect(offlineScreen.queryByTestId('run-trade-guard-button')).toBeNull()
+
+      await act(async () => {
+        vi.advanceTimersByTime(11_000)
       })
       const refreshBtn = offlineScreen.getByTestId('run-trade-guard-button')
       expect(within(refreshBtn).getByText('Refresh')).toBeTruthy()
@@ -1111,6 +1125,8 @@ describe('PreTradeGuardSheet Auto TP & WalletSeekerSheet regressions', () => {
           /Price moved lower than the quote you reviewed/i,
         ),
       ).toBeTruthy()
+      expect(offlineScreen.getByTestId('retry-wider-buffer-btn')).toBeTruthy()
+      expect(offlineScreen.getByTestId('pretrade-open-jupiter-btn')).toBeTruthy()
       expect(JSON.stringify(offlineScreen.toJSON())).not.toMatch(/bps/i)
     } finally {
       vi.useRealTimers()

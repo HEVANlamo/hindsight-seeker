@@ -3,9 +3,10 @@ import { COINGECKO_API_URL } from '../lib/tokens';
 
 export interface SiteFooterProps {
   onNavigate: (path: string) => void;
+  onOpenJudgesProof?: () => void;
 }
 
-export function SiteFooter({ onNavigate }: SiteFooterProps) {
+export function SiteFooter({ onNavigate, onOpenJudgesProof }: SiteFooterProps) {
   const githubRepoUrl = mediaManifest.githubRepoUrl.trim();
 
   return (
@@ -47,6 +48,16 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
         </div>
 
         <nav aria-label="Footer" className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#475569]">
+          {onOpenJudgesProof && (
+            <button
+              type="button"
+              data-testid="footer-judges-proof-btn"
+              onClick={onOpenJudgesProof}
+              className="transition-colors hover:text-[#0B1220]"
+            >
+              Model &amp; Proof (Judges)
+            </button>
+          )}
           {githubRepoUrl && (
             <a
               href={githubRepoUrl}

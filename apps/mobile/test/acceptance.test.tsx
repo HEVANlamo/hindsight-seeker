@@ -909,6 +909,7 @@ describe('Black-Box Cross-Package Acceptance Tests (@tapcheck/shared + apps/mobi
       )
 
       await fireEvent.press(await guardScreen.findByTestId('tab-auto-tp'))
+      await fireEvent.changeText(guardScreen.getByTestId('auto-tp-amount-input'), '100')
       await waitFor(() => {
         expect(guardScreen.getByTestId('create-auto-tp-button')).toBeTruthy()
       })
