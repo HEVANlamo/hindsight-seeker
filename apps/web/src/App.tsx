@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArchitectureProofStrip } from './components/ArchitectureProofStrip';
 import { PrivacyPolicyPage, TermsOfUsePage } from './components/LegalPages';
+import { LiveProofStrip } from './components/LiveProofStrip';
 import { LiveSellCheckHero, type TrackRecordSummary } from './components/LiveSellCheckHero';
 import { LiveTrackRecordSection } from './components/LiveTrackRecordSection';
 import { PortfolioTriageSection } from './components/PortfolioTriageSection';
+import { SeekerMobileSection } from './components/SeekerMobileSection';
 import { SiteFooter } from './components/SiteFooter';
 import { TopNav } from './components/TopNav';
 import {
@@ -38,7 +40,7 @@ export function App() {
   });
   const [inspectedPositionUsd, setInspectedPositionUsd] = useState<number | null>(null);
   const [inspectedAudit, setInspectedAudit] = useState<TokenAuditResponse | null>(null);
-  const [trackRecordSummary, setTrackRecordSummary] = useState<TrackRecordSummary | null>(null);
+  const [trackRecordData, setTrackRecordData] = useState<TrackRecordResponse | null>(null);
   const [trackRecordOpen, setTrackRecordOpen] = useState<boolean>(false);
   const [judgesProofOpen, setJudgesProofOpen] = useState<boolean>(false);
   const [navNonce, setNavNonce] = useState(0);
@@ -60,12 +62,26 @@ export function App() {
         const payload = (await res.json()) as Partial<TrackRecordResponse>;
         if (!active) return;
         if (typeof payload.graded24hCount === 'number' && Number.isFinite(payload.graded24hCount)) {
-          setTrackRecordSummary({
+          setTrackRecordData({
+            totalLocked: typeof payload.totalLocked === 'number' ? payload.totalLocked : 0,
+            graded4hCount: typeof payload.graded4hCount === 'number' ? payload.graded4hCount : 0,
             graded24hCount: payload.graded24hCount,
+            hits4h: typeof payload.hits4h === 'number' ? payload.hits4h : 0,
+            hits24h: typeof payload.hits24h === 'number' ? payload.hits24h : 0,
+            winRate4hPct:
+              typeof payload.winRate4hPct === 'number' && Number.isFinite(payload.winRate4hPct)
+                ? payload.winRate4hPct
+                : null,
             winRate24hPct:
               typeof payload.winRate24hPct === 'number' && Number.isFinite(payload.winRate24hPct)
                 ? payload.winRate24hPct
                 : null,
+            overallWinRatePct:
+              typeof payload.overallWinRatePct === 'number' && Number.isFinite(payload.overallWinRatePct)
+                ? payload.overallWinRatePct
+                : null,
+            updatedAt: typeof payload.updatedAt === 'string' ? payload.updatedAt : '',
+            recentEntries: Array.isArray(payload.recentEntries) ? payload.recentEntries : [],
           });
         }
       } catch {
@@ -191,6 +207,14 @@ export function App() {
     [scrollToHero, syncMintUrl],
   );
 
+  const trackRecordSummary: TrackRecordSummary | null =
+    trackRecordData && Number.isFinite(trackRecordData.graded24hCount)
+      ? {
+          graded24hCount: trackRecordData.graded24hCount,
+          winRate24hPct: trackRecordData.winRate24hPct,
+        }
+      : null;
+
   return (
     <div className="flex min-h-screen flex-col bg-[#F7F9FC] text-[#0B1220]">
       <TopNav currentPath={route} onNavigate={navigate} />
@@ -211,6 +235,13 @@ export function App() {
               onAuditLoaded={setInspectedAudit}
             />
             <PortfolioTriageSection onSelectMint={handleWalletSelectMint} />
+            <LiveProofStrip
+              trackRecord={trackRecordData}
+              onSelectMint={handleTrackRecordSelectMint}
+              onOpenFullHistory={() => setTrackRecordOpen(true)}
+              onOpenJudgesProof={() => setJudgesProofOpen(true)}
+            />
+            <SeekerMobileSection inspectedAudit={inspectedAudit} />
           </main>
         )}
       </div>

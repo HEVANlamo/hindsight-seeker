@@ -360,18 +360,22 @@ describe('DemoVideoTheater & mediaManifest v5.0.0', () => {
   });
 });
 
-describe('Plain TopNav (Check, Check a Wallet & gated Download APK)', () => {
-  it('renders 2 plain-English nav links (no Track Record) and hides broken Download APK button in desktop and mobile menus', () => {
+describe('Plain TopNav (Check, Check a Wallet, Live Proof, Seeker App & gated Download APK)', () => {
+  it('renders 4 plain-English nav links (no Track Record) and hides broken Download APK button in desktop and mobile menus', () => {
     render(<TopNav currentPath="/" onNavigate={vi.fn()} />);
     const primaryNav = screen.getByRole('navigation', { name: 'Primary' });
     const links = within(primaryNav).getAllByRole('link');
     expect(links.map((a) => a.textContent)).toEqual([
       'Check',
       'Check a Wallet',
+      'Live Proof',
+      'Seeker App',
     ]);
     expect(links.map((a) => a.getAttribute('href'))).toEqual([
       '/#live-sell-check',
       '/#portfolio-triage',
+      '/#live-proof',
+      '/#seeker-app',
     ]);
     expect(screen.queryByRole('link', { name: 'Track Record' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
@@ -381,6 +385,8 @@ describe('Plain TopNav (Check, Check a Wallet & gated Download APK)', () => {
     expect(within(mobileNav).getAllByRole('link').map((a) => a.textContent)).toEqual([
       'Check',
       'Check a Wallet',
+      'Live Proof',
+      'Seeker App',
     ]);
     expect(screen.queryByRole('link', { name: /Download APK/i })).not.toBeInTheDocument();
   });

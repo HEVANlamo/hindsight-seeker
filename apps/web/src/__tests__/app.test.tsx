@@ -1112,6 +1112,19 @@ describe('App routing, Check a Wallet holding pass-through, click-to-load track 
     // Verify zero banned AI-slop phrases across the entire rendered landing page
     expect(document.body.textContent ?? '').not.toMatch(BANNED_AI_SLOP_RE);
 
+    // Below-the-fold Live Proof Strip & Seeker Mobile Showcase render cleanly on scroll
+    const liveProofStrip = screen.getByTestId('live-proof-strip');
+    await waitFor(() => {
+      expect(within(liveProofStrip).getByRole('button', { name: 'JUP' })).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('seeker-mobile-section')).toHaveTextContent('Built for Solana Seeker.');
+    expect(screen.getByTestId('seeker-mobile-section')).toHaveTextContent('Android Home Screen Widget');
+
+    fireEvent.click(screen.getByTestId('live-proof-open-judges'));
+    expect(screen.getByTestId('judges-proof-modal')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('judges-proof-modal-close'));
+    expect(screen.queryByTestId('judges-proof-modal')).not.toBeInTheDocument();
+
     // Inline Live Proof link opens History modal -> selecting JUP closes modal and loads JUP into Hero
     await waitFor(() => {
       expect(screen.getByTestId('hero-live-proof-link')).toHaveTextContent(
