@@ -5,6 +5,7 @@ import {
   Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  Platform,
   StyleSheet,
   useWindowDimensions,
   View,
@@ -25,6 +26,7 @@ import { FloatingTabBar } from '@/src/components/FloatingTabBar'
 import { ScreenErrorBoundary } from '@/src/components/ScreenErrorBoundary'
 import { ForecastScreen } from '@/src/screens/ForecastScreen'
 import { TrackRecordScreen } from '@/src/screens/TrackRecordScreen'
+import { TrainScreen } from '@/src/screens/TrainScreen'
 import { WatchScreen, type WatchPrefillAlert } from '@/src/screens/WatchScreen'
 import { SUNLIT_COLORS } from '@/src/theme/tokens'
 
@@ -55,8 +57,11 @@ export function routeIndexFromPathname(pathname: string): number | null {
   ) {
     return 0
   }
-  if (pathname === '/alerts') {
+  if (pathname === '/train') {
     return 1
+  }
+  if (pathname === '/alerts') {
+    return 2
   }
   return null
 }
@@ -83,7 +88,7 @@ export function MainPagerContainer() {
   const initialXrayNonce =
     initialRouteIndex === 0 && mintParam ? (nonceParam ?? deepLinkKey) : null
   const initialWatchPrefill: WatchPrefillAlert | null =
-    initialRouteIndex === 1 && mintParam
+    initialRouteIndex === 2 && mintParam
       ? {
           mint: mintParam,
           symbol: symbolParam ?? '',
@@ -115,7 +120,7 @@ export function MainPagerContainer() {
       if (targetIndex === 0 && mintParam) {
         setXrayMint(mintParam)
         setXrayNonce(nonceParam ?? deepLinkKey)
-      } else if (targetIndex === 1 && mintParam) {
+      } else if (targetIndex === 2 && mintParam) {
         setWatchPrefill({
           mint: mintParam,
           symbol: symbolParam ?? '',
@@ -146,9 +151,9 @@ export function MainPagerContainer() {
 
   const scrollToPage = useCallback(
     (index: number) => {
-      const clampedIndex = Math.max(0, Math.min(1, Math.round(index)))
+      const clampedIndex = Math.max(0, Math.min(2, Math.round(index)))
       setActiveIndex(clampedIndex)
-      if (reducedMotion) {
+      if (reducedMotion || Platform.OS === 'web') {
         pagerProgress.set(clampedIndex)
       }
       scrollViewRef.current?.scrollTo({
@@ -168,7 +173,7 @@ export function MainPagerContainer() {
 
     const targetIndex = routeIndexFromPathname(pathname)
     if (targetIndex !== null) {
-      if (reducedMotion) {
+      if (reducedMotion || Platform.OS === 'web') {
         pagerProgress.set(targetIndex)
       }
       scrollViewRef.current?.scrollTo({
@@ -189,7 +194,7 @@ export function MainPagerContainer() {
   })
 
   useAnimatedReaction(
-    () => Math.max(0, Math.min(1, Math.round(pagerProgress.get()))),
+    () => Math.max(0, Math.min(2, Math.round(pagerProgress.get()))),
     (nextIndex, prevIndex) => {
       if (prevIndex !== null && nextIndex !== prevIndex) {
         scheduleOnRN(setActiveIndex, nextIndex)
@@ -201,7 +206,7 @@ export function MainPagerContainer() {
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const nextIndex = Math.max(
         0,
-        Math.min(1, Math.round(event.nativeEvent.contentOffset.x / pageWidth)),
+        Math.min(2, Math.round(event.nativeEvent.contentOffset.x / pageWidth)),
       )
       pagerProgress.set(nextIndex)
       setActiveIndex(nextIndex)
@@ -236,7 +241,7 @@ export function MainPagerContainer() {
         condition: prefill.condition,
         nonce: Date.now(),
       })
-      scrollToPage(1)
+      scrollToPage(2)
     },
     [scrollToPage],
   )
@@ -288,6 +293,12 @@ export function MainPagerContainer() {
                   onSetTpSlAlert={handleNavigateToWatch}
                   onOpenTrackRecord={handleOpenTrackRecord}
                 />
+              </ScreenErrorBoundary>
+            </View>
+
+            <View style={[styles.page, { width: pageWidth }]}>
+              <ScreenErrorBoundary screenName="Train">
+                <TrainScreen isActive={activeIndex === 1} />
               </ScreenErrorBoundary>
             </View>
 

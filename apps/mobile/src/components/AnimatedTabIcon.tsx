@@ -10,10 +10,11 @@ import Animated, {
   withSequence,
   withTiming,
 } from 'react-native-reanimated'
-import Svg, { Circle, Line, Path } from 'react-native-svg'
+import Svg, { Circle, Line, Path, Rect } from 'react-native-svg'
 
 export type AnimatedTabIconKind =
   | 'forecast'
+  | 'train'
   | 'track_record'
   | 'alerts'
   | 'mirror'
@@ -64,11 +65,40 @@ export function AnimatedTabIcon({
   // Alarms (watch): single gentle bell ring
   const bellRotate = useSharedValue(0)
 
+  // Train (dumbbell): subtle lift + spring pulse
+  const dumbbellLift = useSharedValue(0)
+  const dumbbellScale = useSharedValue(1)
+  const dumbbellRotate = useSharedValue(0)
+
   useEffect(() => {
     const justFocused = focused && !wasFocusedRef.current
     wasFocusedRef.current = focused
 
     if (!justFocused || reducedMotion) {
+      return
+    }
+
+    if (kind === 'train') {
+      dumbbellLift.set(
+        withSequence(
+          withTiming(-2.2, { duration: 150, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(0.6, { duration: 140, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(0, { duration: 160, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        ),
+      )
+      dumbbellScale.set(
+        withSequence(
+          withTiming(1.12, { duration: 150, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(1, { duration: 300, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        ),
+      )
+      dumbbellRotate.set(
+        withSequence(
+          withTiming(-6, { duration: 120, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(4, { duration: 150, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+          withTiming(0, { duration: 180, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        ),
+      )
       return
     }
 
@@ -209,6 +239,9 @@ export function AnimatedTabIcon({
     )
   }, [
     bellRotate,
+    dumbbellLift,
+    dumbbellRotate,
+    dumbbellScale,
     flameScaleY,
     flameSkewX,
     focused,
@@ -227,6 +260,14 @@ export function AnimatedTabIcon({
     spark3X,
     spark3Y,
   ])
+
+  const dumbbellStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateY: dumbbellLift.get() },
+      { scale: dumbbellScale.get() },
+      { rotateZ: `${dumbbellRotate.get().toFixed(1)}deg` },
+    ],
+  }))
 
   const horizonStyle = useAnimatedStyle(() => ({
     transform: [{ scale: horizonScale.get() }],
@@ -301,6 +342,93 @@ export function AnimatedTabIcon({
         >
           <Svg width={size} height={size} viewBox="0 0 24 24">
             <Circle cx={18.2} cy={6.4} r={3.4} fill="none" stroke={color} strokeWidth={1.3} />
+          </Svg>
+        </Animated.View>
+      </View>
+    )
+  }
+
+  if (kind === 'train') {
+    const plateFill = focused ? color : 'none'
+    return (
+      <View testID={testID} style={[styles.box, { width: size, height: size }]}>
+        <Animated.View style={[StyleSheet.absoluteFill, styles.center, dumbbellStyle]}>
+          <Svg width={size} height={size} viewBox="0 0 24 24">
+            {/* Outer end caps */}
+            <Line
+              x1={2.6}
+              y1={12}
+              x2={4.1}
+              y2={12}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinecap="round"
+            />
+            <Line
+              x1={19.9}
+              y1={12}
+              x2={21.4}
+              y2={12}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinecap="round"
+            />
+            {/* Center handle bar */}
+            <Line
+              x1={8.6}
+              y1={12}
+              x2={15.4}
+              y2={12}
+              stroke={color}
+              strokeWidth={1.85}
+              strokeLinecap="round"
+            />
+            {/* Left weight plates */}
+            <Rect
+              x={4.1}
+              y={8.2}
+              width={2.1}
+              height={7.6}
+              rx={1.05}
+              fill={plateFill}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinejoin="round"
+            />
+            <Rect
+              x={6.4}
+              y={6.3}
+              width={2.3}
+              height={11.4}
+              rx={1.15}
+              fill={plateFill}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinejoin="round"
+            />
+            {/* Right weight plates */}
+            <Rect
+              x={15.3}
+              y={6.3}
+              width={2.3}
+              height={11.4}
+              rx={1.15}
+              fill={plateFill}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinejoin="round"
+            />
+            <Rect
+              x={17.8}
+              y={8.2}
+              width={2.1}
+              height={7.6}
+              rx={1.05}
+              fill={plateFill}
+              stroke={color}
+              strokeWidth={1.75}
+              strokeLinejoin="round"
+            />
           </Svg>
         </Animated.View>
       </View>

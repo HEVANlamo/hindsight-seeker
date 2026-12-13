@@ -1,10 +1,14 @@
 import { Hono } from 'hono';
 import {
+  CreateWidgetPinRequestSchema,
   RecordPredictionRequestSchema,
   RegisterPushTokenRequestSchema,
   SeekerVerifyRequestSchema,
   TradeGuardRequestSchema,
   TradeSwapRequestSchema,
+  TrainPredictRequestSchema,
+  TrainSessionEndRequestSchema,
+  TrainSessionStartRequestSchema,
   getDefaultEnsembleArtifacts,
   isValidSolanaAddress,
   type HealthResponse,
@@ -48,13 +52,25 @@ import {
   type RpcCluster,
   type RpcRelayOptions,
 } from '../services/rpc';
-import { enforceKvIpRateLimit } from '../services/cache';
+import { enforceKvIpRateLimit, CACHE_TTLS } from '../services/cache';
 import {
   getHindsightDailyChallenge,
   getHindsightEndlessDeck,
   getHindsightMirror,
   type HindsightServiceOptions,
 } from '../services/hindsight';
+import {
+  endTrainSession,
+  getTrainUserStats,
+  startTrainSession,
+  submitTrainPrediction,
+  type TrainServiceOptions,
+} from '../services/train';
+import {
+  listWidgetPins,
+  pinWidgetCoin,
+  unpinWidgetCoin,
+} from '../services/widgetPins';
 import { getWalletTriage, type TriageServiceOptions } from '../services/triage';
 import {
   SOLANA_ACTION_HEADERS,
@@ -78,6 +94,7 @@ export interface RouteDependencies {
   triageOpts?: TriageServiceOptions;
   blinksOpts?: BlinksServiceOptions;
   opportunitiesOpts?: OpportunitiesServiceOptions;
+  trainOpts?: TrainServiceOptions;
 }
 
 interface ValidationIssue {
@@ -377,6 +394,96 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     return c.json(endless, 200);
   });
 
+  api.post('/api/train/session/start', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = TrainSessionStartRequestSchema.safeParse(raw ?? {});
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session start payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await startTrainSession(parsed.data, env, {
+      ...deps.coingeckoOpts,
+      ...deps.trainOpts,
+    });
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 201);
+  });
+
+  api.post('/api/train/session/predict', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = TrainPredictRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train prediction payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await submitTrainPrediction(parsed.data, env, {
+      ...deps.coingeckoOpts,
+      ...deps.trainOpts,
+    });
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.post('/api/train/session/end', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = TrainSessionEndRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session end payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await endTrainSession(parsed.data, env, {
+      ...deps.coingeckoOpts,
+      ...deps.trainOpts,
+    });
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.get('/api/train/stats', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const ownerId = c.req.query('ownerId');
+    const result = await getTrainUserStats(ownerId, env, {
+      ...deps.coingeckoOpts,
+      ...deps.trainOpts,
+    });
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
   api.get('/api/token/:mint/audit', async (c) => {
     const mint = c.req.param('mint').trim();
     const audit = await getTokenAudit(mint, c.env ?? ({} as Env), {
@@ -553,6 +660,40 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       c.env ?? ({} as Env),
       authToken,
     );
+    return c.json(result, 200);
+  });
+
+  api.get('/api/widget/pins', async (c) => {
+    const wallet = c.req.query('wallet')?.trim() ?? '';
+    if (!wallet) {
+      throw new AppError(400, 'MISSING_WALLET', 'Query parameter "wallet" is required');
+    }
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const result = await listWidgetPins(wallet, c.env ?? ({} as Env), authToken);
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.post('/api/widget/pins', async (c) => {
+    const raw = await parseJsonBody(c.req.raw);
+    const parsed = CreateWidgetPinRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid widget pin payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const result = await pinWidgetCoin(parsed.data, c.env ?? ({} as Env), authToken);
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, result.alreadyPinned ? 200 : 201);
+  });
+
+  api.delete('/api/widget/pins/:mint', async (c) => {
+    const mint = c.req.param('mint').trim();
+    const wallet = c.req.query('wallet');
+    const authToken = extractAlertAuthToken((name) => c.req.header(name));
+    const result = await unpinWidgetCoin(mint, wallet, c.env ?? ({} as Env), authToken);
+    c.header('Cache-Control', 'no-store');
     return c.json(result, 200);
   });
 

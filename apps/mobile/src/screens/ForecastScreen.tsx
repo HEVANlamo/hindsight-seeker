@@ -73,7 +73,16 @@ import {
   SUNLIT_SHADOWS,
   TABULAR_NUMS_STYLE,
 } from '@/src/theme/tokens'
-import { savePinnedWidgetSnapshot, snapshotFromTokenAudit } from '@/src/widget/widgetStorage'
+import {
+  loadUserPinnedCoins,
+  pinCoinToWidget,
+  resolveWidgetPinOwner,
+  savePinnedWidgetSnapshot,
+  setActivePinnedCoin,
+  snapshotFromTokenAudit,
+  type StoredWidgetPin,
+  unpinCoinFromWidget,
+} from '@/src/widget/widgetStorage'
 
 const PUBLIC_WEB_ORIGIN = (
   process.env.EXPO_PUBLIC_WEB_ORIGIN?.trim() || 'https://hindsight.tapcheck-proxy.workers.dev'
@@ -256,6 +265,10 @@ export function ForecastScreen({
   const [guardSheetOpen, setGuardSheetOpen] = useState<boolean>(false)
   const [guardInitialSide, setGuardInitialSide] = useState<PreTradeSide>('sell')
   const [pinNotice, setPinNotice] = useState<string | null>(null)
+  const [pinNoticeError, setPinNoticeError] = useState<boolean>(false)
+  const [pinnedCoins, setPinnedCoins] = useState<StoredWidgetPin[]>([])
+  const [activePinnedAddress, setActivePinnedAddress] = useState<string | null>(null)
+  const [pinBusy, setPinBusy] = useState<boolean>(false)
   const [reloadNonce, setReloadNonce] = useState<number>(0)
 
   const auditRequestIdRef = useRef(0)
@@ -286,6 +299,34 @@ export function ForecastScreen({
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    if (typeof loadUserPinnedCoins !== 'function' || typeof resolveWidgetPinOwner !== 'function') {
+      return
+    }
+    let cancelled = false
+    const syncPins = async () => {
+      try {
+        const walletAddr =
+          wallet.connected && wallet.account?.address ? String(wallet.account.address) : null
+        const owner = await resolveWidgetPinOwner(walletAddr)
+        const { state, error } = await loadUserPinnedCoins(owner)
+        if (cancelled) return
+        setPinnedCoins(state.pins)
+        setActivePinnedAddress(state.activeMint)
+        if (error) {
+          setPinNotice(error)
+          setPinNoticeError(true)
+        }
+      } catch {
+        // Ignore non-fatal pin hydration errors
+      }
+    }
+    void syncPins()
+    return () => {
+      cancelled = true
+    }
+  }, [wallet.account?.address, wallet.connected, reloadNonce])
 
   useEffect(() => {
     if (typeof apiClient.getTrackRecord !== 'function') {
@@ -667,6 +708,96 @@ export function ForecastScreen({
     return g
   }, [outerSwipeRef])
 
+  const handlePinToWidget = useCallback(async () => {
+    if (!activeAudit || pinBusy) {
+      return
+    }
+    if (typeof pinCoinToWidget !== 'function' || typeof resolveWidgetPinOwner !== 'function') {
+      return
+    }
+    void triggerSelectionHaptic()
+    setPinBusy(true)
+    setPinNoticeError(false)
+    try {
+      const walletAddr =
+        wallet.connected && wallet.account?.address ? String(wallet.account.address) : null
+      const owner = await resolveWidgetPinOwner(walletAddr)
+      const baseSnapshot = snapshotFromTokenAudit(activeAudit)
+      const condition: AlertCondition | undefined =
+        spotPrice && effectiveTargetPrice
+          ? effectiveTargetPrice >= spotPrice
+            ? 'above'
+            : 'below'
+          : undefined
+      const result = await pinCoinToWidget({
+        ...owner,
+        audit: activeAudit,
+        snapshot:
+          effectiveTargetPrice && condition
+            ? {
+                ...baseSnapshot,
+                activeTargetPriceUsd: effectiveTargetPrice,
+                activeTargetCondition: condition,
+              }
+            : baseSnapshot,
+        setActive: true,
+      })
+      setPinnedCoins(result.pins)
+      setActivePinnedAddress(result.activeMint)
+      setPinNotice(result.message)
+      setPinNoticeError(!result.ok)
+    } catch (err) {
+      setPinNotice(err instanceof Error ? err.message : 'Unable to pin coin to widget.')
+      setPinNoticeError(true)
+    } finally {
+      setPinBusy(false)
+    }
+  }, [
+    activeAudit,
+    effectiveTargetPrice,
+    pinBusy,
+    spotPrice,
+    wallet.account?.address,
+    wallet.connected,
+  ])
+
+  const handleSelectPinnedWidgetCoin = useCallback(
+    async (coinAddress: string) => {
+      if (typeof setActivePinnedCoin !== 'function' || typeof resolveWidgetPinOwner !== 'function') {
+        return
+      }
+      void triggerSelectionHaptic()
+      const walletAddr =
+        wallet.connected && wallet.account?.address ? String(wallet.account.address) : null
+      const owner = await resolveWidgetPinOwner(walletAddr)
+      const result = await setActivePinnedCoin({ ...owner, mint: coinAddress })
+      setPinnedCoins(result.pins)
+      setActivePinnedAddress(result.activeMint)
+      setPinNotice(result.message)
+      setPinNoticeError(!result.ok)
+      void selectMint(coinAddress)
+    },
+    [selectMint, wallet.account?.address, wallet.connected],
+  )
+
+  const handleUnpinWidgetCoin = useCallback(
+    async (coinAddress: string) => {
+      if (typeof unpinCoinFromWidget !== 'function' || typeof resolveWidgetPinOwner !== 'function') {
+        return
+      }
+      void triggerSelectionHaptic()
+      const walletAddr =
+        wallet.connected && wallet.account?.address ? String(wallet.account.address) : null
+      const owner = await resolveWidgetPinOwner(walletAddr)
+      const result = await unpinCoinFromWidget({ ...owner, mint: coinAddress })
+      setPinnedCoins(result.pins)
+      setActivePinnedAddress(result.activeMint)
+      setPinNotice(result.message)
+      setPinNoticeError(!result.ok)
+    },
+    [wallet.account?.address, wallet.connected],
+  )
+
   const handleSetTpSlAlert = () => {
     if (!activeAudit || !spotPrice || !effectiveTargetPrice) {
       return
@@ -685,6 +816,7 @@ export function ForecastScreen({
       activeTargetCondition: condition,
     }).catch(() => undefined)
     setPinNotice(`Alert set at ${formatUsd(effectiveTargetPrice)}`)
+    setPinNoticeError(false)
     onSetTpSlAlert?.({
       mint: selectedMint,
       symbol,
@@ -934,7 +1066,10 @@ export function ForecastScreen({
           ) : null}
 
           {pinNotice ? (
-            <Text testID="forecast-pin-notice" style={styles.pinNotice}>
+            <Text
+              testID="forecast-pin-notice"
+              style={[styles.pinNotice, pinNoticeError ? styles.pinNoticeError : undefined]}
+            >
               {pinNotice}
             </Text>
           ) : null}
@@ -1154,6 +1289,102 @@ export function ForecastScreen({
                   />
                   <Text style={styles.setAlertBtnText}>Set Price Alert</Text>
                 </SpringPressable>
+              </View>
+
+              {/* Pin to Widget Action & Pinned Coins Bar */}
+              <View style={styles.widgetPinSection}>
+                <SpringPressable
+                  testID="forecast-pin-widget-btn"
+                  haptic
+                  disabled={pinBusy || !activeAudit}
+                  accessibilityRole="button"
+                  accessibilityLabel="Pin coin to widget"
+                  onPress={() => void handlePinToWidget()}
+                  style={[
+                    styles.pinWidgetBtn,
+                    pinnedCoins.some((p) => p.mint === selectedMint)
+                      ? styles.pinWidgetBtnActive
+                      : undefined,
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      pinnedCoins.some((p) => p.mint === selectedMint) ? 'pin' : 'pin-outline'
+                    }
+                    size={15}
+                    color={
+                      pinnedCoins.some((p) => p.mint === selectedMint)
+                        ? SUNLIT_COLORS.accent
+                        : SUNLIT_COLORS.textPrimary
+                    }
+                  />
+                  <Text
+                    style={[
+                      styles.pinWidgetBtnText,
+                      pinnedCoins.some((p) => p.mint === selectedMint)
+                        ? styles.pinWidgetBtnTextActive
+                        : undefined,
+                    ]}
+                  >
+                    {pinBusy
+                      ? 'Pinning...'
+                      : activePinnedAddress === selectedMint
+                        ? 'Pinned on Widget'
+                        : pinnedCoins.some((p) => p.mint === selectedMint)
+                          ? 'Pinned · Set Active'
+                          : 'Pin to Widget'}
+                  </Text>
+                </SpringPressable>
+
+                {pinnedCoins.length > 0 ? (
+                  <ScrollView
+                    testID="forecast-pinned-coins-bar"
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.pinnedCoinsStrip}
+                  >
+                    {pinnedCoins.map((pin) => {
+                      const isActivePin = activePinnedAddress === pin.mint
+                      return (
+                        <View key={pin.mint} style={styles.pinnedChipWrap}>
+                          <GlassPill
+                            testID={`forecast-pin-chip-${pin.symbol}`}
+                            tone={isActivePin ? 'accent' : 'neutral'}
+                            active={isActivePin}
+                            onPress={() => void handleSelectPinnedWidgetCoin(pin.mint)}
+                            style={styles.pinnedChipPill}
+                          >
+                            <Ionicons
+                              name={isActivePin ? 'pin' : 'pin-outline'}
+                              size={12}
+                              color={
+                                isActivePin ? SUNLIT_COLORS.accent : SUNLIT_COLORS.textSecondary
+                              }
+                            />
+                            <Text
+                              style={[
+                                styles.pinnedChipText,
+                                isActivePin ? styles.pinnedChipTextActive : undefined,
+                              ]}
+                            >
+                              {formatTicker(pin.symbol)}
+                            </Text>
+                            <SpringPressable
+                              testID={`forecast-unpin-chip-${pin.symbol}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Unpin ${pin.symbol}`}
+                              hitSlop={6}
+                              onPress={() => void handleUnpinWidgetCoin(pin.mint)}
+                              style={styles.removeChipBtn}
+                            >
+                              <Text style={styles.removeChipText}>×</Text>
+                            </SpringPressable>
+                          </GlassPill>
+                        </View>
+                      )
+                    })}
+                  </ScrollView>
+                ) : null}
               </View>
 
               {/* 3-Pillar Breakdown Card */}
@@ -1715,6 +1946,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: SUNLIT_COLORS.safeFg,
   },
+  pinNoticeError: {
+    color: SUNLIT_COLORS.dangerFg,
+  },
   loadingCard: {
     minHeight: 180,
     alignItems: 'center',
@@ -1928,6 +2162,58 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: SUNLIT_COLORS.textPrimary,
+  },
+  widgetPinSection: {
+    gap: 8,
+  },
+  pinWidgetBtn: {
+    minHeight: 40,
+    borderRadius: GLASS_RADII.pill,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.elevated,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    boxShadow: SUNLIT_SHADOWS.pill,
+  },
+  pinWidgetBtnActive: {
+    backgroundColor: SUNLIT_COLORS.accentBg,
+    borderColor: 'rgba(0, 122, 255, 0.36)',
+  },
+  pinWidgetBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  pinWidgetBtnTextActive: {
+    color: SUNLIT_COLORS.accent,
+  },
+  pinnedCoinsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  pinnedChipWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  pinnedChipPill: {
+    minHeight: 30,
+    paddingLeft: 10,
+    paddingRight: 6,
+    paddingVertical: 4,
+    gap: 5,
+  },
+  pinnedChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  pinnedChipTextActive: {
+    color: SUNLIT_COLORS.accent,
   },
   pillarsCard: {
     gap: 10,

@@ -169,7 +169,7 @@ const MIN_TRAIN_MOVE_PCT = 1.5;
 const MAX_TRAIN_MOVE_PCT = 180;
 const MAX_CANDLE_WICK_RATIO = 4.0;
 
-const CURATED_TRAIN_TOKENS: readonly PresetBaselineToken[] = [
+export const CURATED_TRAIN_TOKENS: readonly PresetBaselineToken[] = [
   { mint: SAMPLE_MINTS.SOL, symbol: 'SOL', name: 'Solana' },
   { mint: SAMPLE_MINTS.JUP, symbol: 'JUP', name: 'Jupiter' },
   {
@@ -247,7 +247,7 @@ interface LiveTokenInfo {
   topPoolAgeHours: number | null;
 }
 
-interface DailyPoolCandidate {
+export interface DailyPoolCandidate {
   mint: string;
   symbol: string;
   name: string;
@@ -448,7 +448,7 @@ async function fetchMultiTokensLive(
   return result;
 }
 
-async function fetchPoolOhlcv(
+export async function fetchPoolOhlcv(
   poolAddress: string,
   timeframe: 'day' | 'hour',
   limit: number,
@@ -1274,7 +1274,7 @@ function sortTrainCandidates(
     });
 }
 
-async function fetchCuratedPoolCandidates(
+export async function fetchCuratedPoolCandidates(
   cfg: ReturnType<typeof getRequestConfig>,
   nowMs: number,
   httpOpts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>,
@@ -1326,7 +1326,7 @@ async function fetchCuratedPoolCandidates(
   return out;
 }
 
-function extractPoolCandidates(
+export function extractPoolCandidates(
   rawPayload: any,
   nowMs: number,
   seenMints: Set<string>,

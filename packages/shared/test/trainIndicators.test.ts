@@ -1,0 +1,206 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyRvol,
+  classifyVolumeTrend,
+  computeAtrSeries,
+  computeBollingerBands,
+  computeEmaSeries,
+  computeMacdSeries,
+  computeMultiEmaSeries,
+  computeRsiSeries,
+  computeSmaSeries,
+  computeStochRsiSeries,
+  computeVolumeAnalytics,
+  computeVwapSeries,
+  type OhlcvCandle,
+} from '../src/index';
+
+function buildCandles(count: number, opts: { zeroVolume?: boolean; spikeAt?: number } = {}): OhlcvCandle[] {
+  const out: OhlcvCandle[] = [];
+  let price = 100;
+  for (let i = 0; i < count; i += 1) {
+    const wave = Math.sin(i * 0.45) * 2.5 + (i % 5 === 0 ? 1.2 : -0.4);
+    const open = price;
+    const close = Math.max(1, Number((open + wave).toFixed(4)));
+    const high = Number((Math.max(open, close) + 1.5).toFixed(4));
+    const low = Number((Math.max(0.5, Math.min(open, close) - 1.2)).toFixed(4));
+    let volume = opts.zeroVolume ? 0 : 1000 + (i % 4) * 150;
+    if (!opts.zeroVolume && opts.spikeAt === i) {
+      volume = 4500;
+    }
+    out.push({
+      timestamp: 1_700_000_000 + i * 3600,
+      open,
+      high,
+      low,
+      close,
+      volume,
+    });
+    price = close;
+  }
+  return out;
+}
+
+describe('trainIndicators — strictly causal technical analysis & volume analytics', () => {
+  it('computes EMA (9, 20, 50, 200) and SMA with honest null padding for insufficient history', () => {
+    const candles = buildCandles(60);
+    const multi = computeMultiEmaSeries(candles, [9, 20, 50, 200]);
+
+    expect(multi[9].slice(0, 8).every((v) => v === null)).toBe(true);
+    expect(multi[9][8]).toBeTypeOf('number');
+
+    expect(multi[20].slice(0, 19).every((v) => v === null)).toBe(true);
+    expect(multi[20][19]).toBeTypeOf('number');
+
+    expect(multi[50].slice(0, 49).every((v) => v === null)).toBe(true);
+    expect(multi[50][49]).toBeTypeOf('number');
+
+    // 200-period EMA with only 60 candles must return all null
+    expect(multi[200].every((v) => v === null)).toBe(true);
+
+    const sma5 = computeSmaSeries(candles, 5);
+    expect(sma5.slice(0, 4).every((v) => v === null)).toBe(true);
+    const expectedMean =
+      (candles[0].close + candles[1].close + candles[2].close + candles[3].close + candles[4].close) / 5;
+    expect(sma5[4]).toBeCloseTo(expectedMean, 8);
+  });
+
+  it('computes VWAP when volume > 0 and returns available: false with all nulls when volume is zero', () => {
+    const withVol = buildCandles(25);
+    const vwapRes = computeVwapSeries(withVol);
+    expect(vwapRes.available).toBe(true);
+    expect(vwapRes.latest).toBeTypeOf('number');
+    expect(vwapRes.values.every((v) => typeof v === 'number')).toBe(true);
+
+    const noVol = buildCandles(25, { zeroVolume: true });
+    const noVolRes = computeVwapSeries(noVol);
+    expect(noVolRes.available).toBe(false);
+    expect(noVolRes.latest).toBeNull();
+    expect(noVolRes.values.every((v) => v === null)).toBe(true);
+  });
+
+  it('computes Wilder RSI(14), MACD(12,26,9), StochRSI, Bollinger Bands, and ATR(14)', () => {
+    const candles = buildCandles(80);
+
+    const shortRsi = computeRsiSeries(candles.slice(0, 14), 14);
+    expect(shortRsi.every((v) => v === null)).toBe(true);
+
+    const rsi = computeRsiSeries(candles, 14);
+    expect(rsi.slice(0, 14).every((v) => v === null)).toBe(true);
+    for (let i = 14; i < rsi.length; i += 1) {
+      expect(rsi[i]).toBeGreaterThanOrEqual(0);
+      expect(rsi[i]).toBeLessThanOrEqual(100);
+    }
+
+    const macd = computeMacdSeries(candles, 12, 26, 9);
+    expect(macd.macd.slice(0, 25).every((v) => v === null)).toBe(true);
+    expect(macd.macd[25]).toBeTypeOf('number');
+    expect(macd.signal.slice(0, 33).every((v) => v === null)).toBe(true);
+    expect(macd.signal[33]).toBeTypeOf('number');
+    expect(macd.histogram[33]).toBeCloseTo(
+      (macd.macd[33] as number) - (macd.signal[33] as number),
+      10,
+    );
+
+    const stoch = computeStochRsiSeries(candles, 14, 14, 3, 3);
+    const lastK = stoch.k[stoch.k.length - 1];
+    const lastD = stoch.d[stoch.d.length - 1];
+    expect(lastK).toBeGreaterThanOrEqual(0);
+    expect(lastK).toBeLessThanOrEqual(100);
+    expect(lastD).toBeGreaterThanOrEqual(0);
+    expect(lastD).toBeLessThanOrEqual(100);
+
+    const bb = computeBollingerBands(candles, 20, 2);
+    expect(bb.middle.slice(0, 19).every((v) => v === null)).toBe(true);
+    for (let i = 19; i < candles.length; i += 1) {
+      expect((bb.upper[i] as number) >= (bb.middle[i] as number)).toBe(true);
+      expect((bb.lower[i] as number) <= (bb.middle[i] as number)).toBe(true);
+    }
+
+    const atr = computeAtrSeries(candles, 14);
+    expect(atr.slice(0, 14).every((v) => v === null)).toBe(true);
+    for (let i = 14; i < atr.length; i += 1) {
+      expect(atr[i]).toBeGreaterThan(0);
+    }
+  });
+
+  it('computes Volume MA, RVOL 5-tier classification, volume trend, and spike detection', () => {
+    expect(classifyRvol(null)).toBe('Insufficient Data');
+    expect(classifyRvol(0.3)).toBe('Very Low Volume');
+    expect(classifyRvol(0.65)).toBe('Low Volume');
+    expect(classifyRvol(1.0)).toBe('Normal Volume');
+    expect(classifyRvol(1.6)).toBe('High Volume');
+    expect(classifyRvol(2.4)).toBe('Very High Volume');
+
+    expect(classifyVolumeTrend(null)).toBe('Insufficient Data');
+    expect(classifyVolumeTrend(1.3)).toBe('Above Average');
+    expect(classifyVolumeTrend(1.0)).toBe('Near Average');
+    expect(classifyVolumeTrend(0.7)).toBe('Below Average');
+
+    const candlesWithSpike = buildCandles(30, { spikeAt: 29 });
+    const volRes = computeVolumeAnalytics(candlesWithSpike, 20);
+    expect(volRes.hasVolumeData).toBe(true);
+    expect(volRes.volumeMa.slice(0, 19).every((v) => v === null)).toBe(true);
+    expect(volRes.spikeIndices).toContain(29);
+    expect(volRes.latestRvol).toBeGreaterThan(2.0);
+    expect(volRes.rvolClassification).toBe('Very High Volume');
+    expect(volRes.volumeTrend).toBe('Above Average');
+
+    const zeroVol = computeVolumeAnalytics(buildCandles(30, { zeroVolume: true }), 20);
+    expect(zeroVol.hasVolumeData).toBe(false);
+    expect(zeroVol.latestVolume).toBeNull();
+    expect(zeroVol.latestRvol).toBeNull();
+    expect(zeroVol.rvolClassification).toBe('Insufficient Data');
+    expect(zeroVol.volumeTrend).toBe('Insufficient Data');
+    expect(zeroVol.spikeIndices).toEqual([]);
+  });
+
+  it('enforces strict zero-lookahead invariance across every indicator when future candles change', () => {
+    const base = buildCandles(70);
+    const cutoff = 49; // candles[0..49]
+    const prefix = base.slice(0, cutoff + 1);
+
+    const mutated = base.map((c, idx) =>
+      idx > cutoff
+        ? {
+            ...c,
+            open: c.open * 4,
+            high: c.high * 5,
+            low: c.low * 0.2,
+            close: c.close * 3.5,
+            volume: c.volume * 20,
+          }
+        : c,
+    );
+
+    expect(computeEmaSeries(prefix, 9)).toEqual(computeEmaSeries(mutated, 9).slice(0, cutoff + 1));
+    expect(computeEmaSeries(prefix, 20)).toEqual(computeEmaSeries(mutated, 20).slice(0, cutoff + 1));
+    expect(computeSmaSeries(prefix, 20)).toEqual(computeSmaSeries(mutated, 20).slice(0, cutoff + 1));
+    expect(computeVwapSeries(prefix).values).toEqual(
+      computeVwapSeries(mutated).values.slice(0, cutoff + 1),
+    );
+    expect(computeRsiSeries(prefix, 14)).toEqual(computeRsiSeries(mutated, 14).slice(0, cutoff + 1));
+    expect(computeMacdSeries(prefix, 12, 26, 9).macd).toEqual(
+      computeMacdSeries(mutated, 12, 26, 9).macd.slice(0, cutoff + 1),
+    );
+    expect(computeMacdSeries(prefix, 12, 26, 9).signal).toEqual(
+      computeMacdSeries(mutated, 12, 26, 9).signal.slice(0, cutoff + 1),
+    );
+    expect(computeStochRsiSeries(prefix).k).toEqual(
+      computeStochRsiSeries(mutated).k.slice(0, cutoff + 1),
+    );
+    expect(computeStochRsiSeries(prefix).d).toEqual(
+      computeStochRsiSeries(mutated).d.slice(0, cutoff + 1),
+    );
+    expect(computeBollingerBands(prefix, 20, 2).upper).toEqual(
+      computeBollingerBands(mutated, 20, 2).upper.slice(0, cutoff + 1),
+    );
+    expect(computeAtrSeries(prefix, 14)).toEqual(computeAtrSeries(mutated, 14).slice(0, cutoff + 1));
+    expect(computeVolumeAnalytics(prefix, 20).volumeMa).toEqual(
+      computeVolumeAnalytics(mutated, 20).volumeMa.slice(0, cutoff + 1),
+    );
+    expect(computeVolumeAnalytics(prefix, 20).rvolSeries).toEqual(
+      computeVolumeAnalytics(mutated, 20).rvolSeries.slice(0, cutoff + 1),
+    );
+  });
+});

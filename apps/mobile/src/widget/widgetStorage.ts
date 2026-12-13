@@ -5,11 +5,15 @@ import {
   type EnsembleAction,
   type ExitTimingShortBadge,
   type InstinctRankTier,
+  isValidSolanaAddress,
   type MissedTradeItem,
   type TokenAuditResponse,
 } from '@tapcheck/shared'
 import React from 'react'
 import { requestWidgetUpdate } from 'react-native-android-widget'
+import { apiClient, isApiError } from '@/src/services/apiClient'
+import { getOrCreateGuestAlertCredentials } from '@/src/services/guestIdentity'
+import type { WidgetPinItem } from '@/src/services/trainTypes'
 import {
   type PinnedWidgetSnapshot,
   TapCheckWidget,
@@ -21,6 +25,33 @@ export type { PinnedWidgetSnapshot, TapCheckWidgetSnapshot }
 export const TAPCHECK_WIDGET_NAME = 'TapCheckWidget'
 export const WIDGET_SNAPSHOT_STORAGE_KEY = 'tapcheck:widget:pinned_snapshot:v1'
 export const WIDGET_ALERTS_CACHE_KEY = 'tapcheck:widget:cached_alerts:v1'
+export const WIDGET_PINS_STORAGE_KEY_PREFIX = 'hindsight:widget:user_pins:v2:'
+
+export interface StoredWidgetPin {
+  mint: string
+  symbol: string
+  name: string | null
+  pinnedAt: string
+  snapshot?: TapCheckWidgetSnapshot
+}
+
+export interface UserWidgetPinsState {
+  ownerId: string
+  activeMint: string | null
+  pins: StoredWidgetPin[]
+  updatedAt: string
+}
+
+export interface PinCoinResult {
+  ok: boolean
+  alreadyPinned: boolean
+  activeMint: string | null
+  pins: StoredWidgetPin[]
+  syncedRemote: boolean
+  widgetRefreshed: boolean
+  message: string
+  error?: string
+}
 
 async function readCachedWidgetAlerts(): Promise<{ hasCache: boolean; rules: AlertRule[] }> {
   try {
@@ -493,7 +524,7 @@ export async function clearPinnedWidgetSnapshot(): Promise<void> {
 
 export async function refreshTapCheckWidget(
   snapshotOverride?: TapCheckWidgetSnapshot | null,
-): Promise<void> {
+): Promise<boolean> {
   const snapshot =
     snapshotOverride !== undefined ? snapshotOverride : await getPinnedWidgetSnapshot()
 
@@ -502,7 +533,426 @@ export async function refreshTapCheckWidget(
       widgetName: TAPCHECK_WIDGET_NAME,
       renderWidget: () => React.createElement(TapCheckWidget, { snapshot }),
     })
+    return true
   } catch {
-    // Ignore when no widget is pinned or outside Android runtime (e.g. unit tests)
+    // Ignore when no widget is pinned or outside Android runtime
+    return false
+  }
+}
+
+export async function resolveWidgetPinOwner(
+  walletAddress?: string | null,
+): Promise<{ ownerId: string; alertToken?: string }> {
+  const trimmed = walletAddress?.trim()
+  if (trimmed && isValidSolanaAddress(trimmed)) {
+    return { ownerId: trimmed }
+  }
+  const creds = await getOrCreateGuestAlertCredentials()
+  return { ownerId: creds.ownerId, alertToken: creds.alertToken }
+}
+
+function getUserPinsKey(ownerId: string): string {
+  return `${WIDGET_PINS_STORAGE_KEY_PREFIX}${ownerId}`
+}
+
+async function readLocalUserPins(ownerId: string): Promise<UserWidgetPinsState> {
+  try {
+    const raw = await AsyncStorage.getItem(getUserPinsKey(ownerId))
+    if (!raw) {
+      return {
+        ownerId,
+        activeMint: null,
+        pins: [],
+        updatedAt: new Date(0).toISOString(),
+      }
+    }
+    const parsed = JSON.parse(raw) as Partial<UserWidgetPinsState> | null
+    const pins = Array.isArray(parsed?.pins)
+      ? parsed.pins.filter(
+          (p): p is StoredWidgetPin =>
+            Boolean(p && typeof p.mint === 'string' && isValidSolanaAddress(p.mint)),
+        )
+      : []
+    const activeMint =
+      typeof parsed?.activeMint === 'string' &&
+      pins.some((p) => p.mint === parsed.activeMint)
+        ? parsed.activeMint
+        : (pins[0]?.mint ?? null)
+    return {
+      ownerId,
+      activeMint,
+      pins,
+      updatedAt:
+        typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    }
+  } catch {
+    return {
+      ownerId,
+      activeMint: null,
+      pins: [],
+      updatedAt: new Date(0).toISOString(),
+    }
+  }
+}
+
+async function writeLocalUserPins(state: UserWidgetPinsState): Promise<void> {
+  await AsyncStorage.setItem(getUserPinsKey(state.ownerId), JSON.stringify(state))
+}
+
+function mergeRemotePinsWithLocal(
+  remotePins: readonly WidgetPinItem[],
+  localPins: readonly StoredWidgetPin[],
+): StoredWidgetPin[] {
+  const localMap = new Map<string, StoredWidgetPin>()
+  for (const item of localPins) {
+    localMap.set(item.mint, item)
+  }
+
+  const merged: StoredWidgetPin[] = []
+  for (const remote of remotePins) {
+    if (!isValidSolanaAddress(remote.mint)) {
+      continue
+    }
+    const existing = localMap.get(remote.mint)
+    merged.push({
+      mint: remote.mint,
+      symbol: remote.symbol,
+      name: remote.name ?? existing?.name ?? null,
+      pinnedAt: remote.pinnedAt || existing?.pinnedAt || new Date().toISOString(),
+      snapshot: remote.snapshot ?? existing?.snapshot,
+    })
+  }
+  return merged
+}
+
+export async function loadUserPinnedCoins(params: {
+  ownerId: string
+  alertToken?: string
+}): Promise<{ state: UserWidgetPinsState; syncedRemote: boolean; error?: string }> {
+  const localState = await readLocalUserPins(params.ownerId)
+  if (typeof apiClient.listWidgetPins !== 'function') {
+    return { state: localState, syncedRemote: false }
+  }
+
+  try {
+    const remote = await apiClient.listWidgetPins(params.ownerId, {
+      alertToken: params.alertToken,
+    })
+    const mergedPins = mergeRemotePinsWithLocal(remote.pins, localState.pins)
+    const activeMint =
+      remote.activeMint && mergedPins.some((p) => p.mint === remote.activeMint)
+        ? remote.activeMint
+        : (mergedPins[0]?.mint ?? null)
+    const nextState: UserWidgetPinsState = {
+      ownerId: params.ownerId,
+      activeMint,
+      pins: mergedPins,
+      updatedAt: remote.updatedAt || new Date().toISOString(),
+    }
+    await writeLocalUserPins(nextState)
+
+    const activePin = activeMint ? mergedPins.find((p) => p.mint === activeMint) : undefined
+    if (activePin?.snapshot) {
+      await savePinnedWidgetSnapshot(activePin.snapshot)
+    } else if (mergedPins.length === 0) {
+      await clearPinnedWidgetSnapshot()
+    }
+    return { state: nextState, syncedRemote: true }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to sync pinned coins.'
+    return {
+      state: localState,
+      syncedRemote: false,
+      error: isApiError(err) && err.kind === 'UNAUTHORIZED' ? message : undefined,
+    }
+  }
+}
+
+export async function pinCoinToWidget(params: {
+  ownerId: string
+  alertToken?: string
+  audit: TokenAuditResponse
+  snapshot?: TapCheckWidgetSnapshot
+  setActive?: boolean
+}): Promise<PinCoinResult> {
+  const mint = params.audit.mint?.trim()
+  if (!mint || !isValidSolanaAddress(mint)) {
+    return {
+      ok: false,
+      alreadyPinned: false,
+      activeMint: null,
+      pins: [],
+      syncedRemote: false,
+      widgetRefreshed: false,
+      message: 'Cannot pin coin: missing valid coin address.',
+      error: 'Invalid coin identifier.',
+    }
+  }
+
+  const resolvedSnapshot = params.snapshot ?? snapshotFromTokenAudit(params.audit)
+  const symbol = resolvedSnapshot.symbol || params.audit.token?.symbol || mint.slice(0, 6)
+  const name = resolvedSnapshot.name ?? params.audit.token?.name ?? null
+  const setActive = params.setActive !== false
+
+  const existing = await readLocalUserPins(params.ownerId)
+  const alreadyPinnedLocally = existing.pins.some((p) => p.mint === mint)
+  const nowIso = new Date().toISOString()
+
+  const nextPin: StoredWidgetPin = {
+    mint,
+    symbol,
+    name,
+    pinnedAt:
+      existing.pins.find((p) => p.mint === mint)?.pinnedAt ?? nowIso,
+    snapshot: resolvedSnapshot,
+  }
+
+  const nextPins: StoredWidgetPin[] = alreadyPinnedLocally
+    ? existing.pins.map((p) => (p.mint === mint ? nextPin : p))
+    : [...existing.pins, nextPin]
+
+  const nextActiveMint = setActive ? mint : (existing.activeMint ?? mint)
+
+  if (typeof apiClient.pinCoinToWidgetApi === 'function') {
+    try {
+      const remoteRes = await apiClient.pinCoinToWidgetApi(
+        {
+          walletAddress: params.ownerId,
+          mint,
+          symbol,
+          name: name ?? undefined,
+          setActive,
+          snapshot: resolvedSnapshot,
+        },
+        { alertToken: params.alertToken },
+      )
+      const mergedPins = mergeRemotePinsWithLocal(remoteRes.pins, nextPins)
+      const resolvedActive =
+        remoteRes.activeMint && mergedPins.some((p) => p.mint === remoteRes.activeMint)
+          ? remoteRes.activeMint
+          : nextActiveMint
+      await writeLocalUserPins({
+        ownerId: params.ownerId,
+        activeMint: resolvedActive,
+        pins: mergedPins,
+        updatedAt: remoteRes.updatedAt || nowIso,
+      })
+
+      if (resolvedActive === mint || setActive) {
+        await savePinnedWidgetSnapshot(resolvedSnapshot)
+      } else {
+        await refreshTapCheckWidget()
+      }
+      const alreadyPinned = Boolean(remoteRes.alreadyPinned || alreadyPinnedLocally)
+      return {
+        ok: true,
+        alreadyPinned,
+        activeMint: resolvedActive,
+        pins: mergedPins,
+        syncedRemote: true,
+        widgetRefreshed: true,
+        message: alreadyPinned
+          ? `$${symbol.replace(/^\$/, '')} is already pinned — widget refreshed`
+          : `$${symbol.replace(/^\$/, '')} pinned to widget`,
+      }
+    } catch (err) {
+      if (isApiError(err) && (err.kind === 'UNAUTHORIZED' || err.kind === 'VALIDATION_ERROR')) {
+        return {
+          ok: false,
+          alreadyPinned: alreadyPinnedLocally,
+          activeMint: existing.activeMint,
+          pins: existing.pins,
+          syncedRemote: false,
+          widgetRefreshed: false,
+          message: err.message,
+          error: err.message,
+        }
+      }
+      // Offline / transient server failure: persist locally so widget updates immediately
+      await writeLocalUserPins({
+        ownerId: params.ownerId,
+        activeMint: nextActiveMint,
+        pins: nextPins,
+        updatedAt: nowIso,
+      })
+      await savePinnedWidgetSnapshot(resolvedSnapshot)
+      return {
+        ok: true,
+        alreadyPinned: alreadyPinnedLocally,
+        activeMint: nextActiveMint,
+        pins: nextPins,
+        syncedRemote: false,
+        widgetRefreshed: true,
+        message: alreadyPinnedLocally
+          ? `$${symbol.replace(/^\$/, '')} refreshed on device (sync pending)`
+          : `$${symbol.replace(/^\$/, '')} pinned on device (sync pending)`,
+      }
+    }
+  }
+
+  await writeLocalUserPins({
+    ownerId: params.ownerId,
+    activeMint: nextActiveMint,
+    pins: nextPins,
+    updatedAt: nowIso,
+  })
+  await savePinnedWidgetSnapshot(resolvedSnapshot)
+  return {
+    ok: true,
+    alreadyPinned: alreadyPinnedLocally,
+    activeMint: nextActiveMint,
+    pins: nextPins,
+    syncedRemote: false,
+    widgetRefreshed: true,
+    message: alreadyPinnedLocally
+      ? `$${symbol.replace(/^\$/, '')} is already pinned — widget refreshed`
+      : `$${symbol.replace(/^\$/, '')} pinned to widget`,
+  }
+}
+
+export async function unpinCoinFromWidget(params: {
+  ownerId: string
+  alertToken?: string
+  mint: string
+}): Promise<PinCoinResult> {
+  const existing = await readLocalUserPins(params.ownerId)
+  const target = existing.pins.find((p) => p.mint === params.mint)
+  const nextPins = existing.pins.filter((p) => p.mint !== params.mint)
+  const nextActive =
+    existing.activeMint === params.mint ? (nextPins[0]?.mint ?? null) : existing.activeMint
+  const nowIso = new Date().toISOString()
+
+  if (typeof apiClient.unpinCoinFromWidgetApi === 'function') {
+    try {
+      const remoteRes = await apiClient.unpinCoinFromWidgetApi(params.mint, params.ownerId, {
+        alertToken: params.alertToken,
+      })
+      const mergedPins = mergeRemotePinsWithLocal(remoteRes.pins, nextPins)
+      const resolvedActive =
+        remoteRes.activeMint && mergedPins.some((p) => p.mint === remoteRes.activeMint)
+          ? remoteRes.activeMint
+          : (mergedPins[0]?.mint ?? null)
+      await writeLocalUserPins({
+        ownerId: params.ownerId,
+        activeMint: resolvedActive,
+        pins: mergedPins,
+        updatedAt: remoteRes.updatedAt || nowIso,
+      })
+
+      const activePin = resolvedActive
+        ? mergedPins.find((p) => p.mint === resolvedActive)
+        : undefined
+      if (activePin?.snapshot) {
+        await savePinnedWidgetSnapshot(activePin.snapshot)
+      } else {
+        await clearPinnedWidgetSnapshot()
+      }
+      return {
+        ok: true,
+        alreadyPinned: false,
+        activeMint: resolvedActive,
+        pins: mergedPins,
+        syncedRemote: true,
+        widgetRefreshed: true,
+        message: target ? `Removed $${target.symbol.replace(/^\$/, '')} from widget` : 'Coin unpinned',
+      }
+    } catch (err) {
+      if (isApiError(err) && err.kind === 'UNAUTHORIZED') {
+        return {
+          ok: false,
+          alreadyPinned: false,
+          activeMint: existing.activeMint,
+          pins: existing.pins,
+          syncedRemote: false,
+          widgetRefreshed: false,
+          message: err.message,
+          error: err.message,
+        }
+      }
+    }
+  }
+
+  await writeLocalUserPins({
+    ownerId: params.ownerId,
+    activeMint: nextActive,
+    pins: nextPins,
+    updatedAt: nowIso,
+  })
+  const activePin = nextActive ? nextPins.find((p) => p.mint === nextActive) : undefined
+  if (activePin?.snapshot) {
+    await savePinnedWidgetSnapshot(activePin.snapshot)
+  } else {
+    await clearPinnedWidgetSnapshot()
+  }
+  return {
+    ok: true,
+    alreadyPinned: false,
+    activeMint: nextActive,
+    pins: nextPins,
+    syncedRemote: false,
+    widgetRefreshed: true,
+    message: target ? `Removed $${target.symbol.replace(/^\$/, '')} from widget` : 'Coin unpinned',
+  }
+}
+
+export async function setActivePinnedCoin(params: {
+  ownerId: string
+  alertToken?: string
+  mint: string
+}): Promise<PinCoinResult> {
+  const existing = await readLocalUserPins(params.ownerId)
+  const target = existing.pins.find((p) => p.mint === params.mint)
+  if (!target) {
+    return {
+      ok: false,
+      alreadyPinned: false,
+      activeMint: existing.activeMint,
+      pins: existing.pins,
+      syncedRemote: false,
+      widgetRefreshed: false,
+      message: 'Pinned coin not found.',
+      error: 'Pinned coin not found.',
+    }
+  }
+
+  const nowIso = new Date().toISOString()
+  await writeLocalUserPins({
+    ownerId: params.ownerId,
+    activeMint: target.mint,
+    pins: existing.pins,
+    updatedAt: nowIso,
+  })
+  if (target.snapshot) {
+    await savePinnedWidgetSnapshot(target.snapshot)
+  }
+
+  let syncedRemote = false
+  if (typeof apiClient.pinCoinToWidgetApi === 'function') {
+    try {
+      await apiClient.pinCoinToWidgetApi(
+        {
+          walletAddress: params.ownerId,
+          mint: target.mint,
+          symbol: target.symbol,
+          name: target.name ?? undefined,
+          setActive: true,
+          snapshot: target.snapshot,
+        },
+        { alertToken: params.alertToken },
+      )
+      syncedRemote = true
+    } catch {
+      syncedRemote = false
+    }
+  }
+
+  return {
+    ok: true,
+    alreadyPinned: true,
+    activeMint: target.mint,
+    pins: existing.pins,
+    syncedRemote,
+    widgetRefreshed: true,
+    message: `Widget switched to $${target.symbol.replace(/^\$/, '')}`,
   }
 }

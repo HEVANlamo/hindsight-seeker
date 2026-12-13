@@ -23,6 +23,19 @@ import type {
   WalletShieldResponse,
 } from '@tapcheck/shared'
 import type { OpportunitiesResponse } from '@/src/services/tradingIntelligenceAdapter'
+import type {
+  TrainEndRequest,
+  TrainEndResponse,
+  TrainPredictRequest,
+  TrainPredictResponse,
+  TrainStartRequest,
+  TrainStartResponse,
+  TrainStatsResponse,
+  WidgetPinDeleteResponse,
+  WidgetPinsListResponse,
+  WidgetPinUpsertRequest,
+  WidgetPinUpsertResponse,
+} from '@/src/services/trainTypes'
 
 export type ApiErrorKind =
   | 'OFFLINE'
@@ -413,6 +426,65 @@ export function createApiClient(options: ApiClientOptions = {}) {
         headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
+    },
+    startTrainSession(payload: TrainStartRequest = {}): Promise<TrainStartResponse> {
+      return request<TrainStartResponse>('/api/train/session/start', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    submitTrainPrediction(payload: TrainPredictRequest): Promise<TrainPredictResponse> {
+      return request<TrainPredictResponse>('/api/train/session/predict', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    endTrainSession(payload: TrainEndRequest): Promise<TrainEndResponse> {
+      return request<TrainEndResponse>('/api/train/session/end', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
+    getTrainStats(ownerId: string): Promise<TrainStatsResponse> {
+      return request<TrainStatsResponse>(
+        `/api/train/stats?ownerId=${encodeURIComponent(ownerId.trim())}`,
+        { method: 'GET' },
+      )
+    },
+    listWidgetPins(
+      walletAddress: string,
+      opts?: AlertAuthOptions,
+    ): Promise<WidgetPinsListResponse> {
+      return request<WidgetPinsListResponse>(
+        `/api/widget/pins?wallet=${encodeURIComponent(walletAddress.trim())}`,
+        {
+          method: 'GET',
+          headers: buildAlertHeaders(opts),
+        },
+      )
+    },
+    pinCoinToWidgetApi(
+      payload: WidgetPinUpsertRequest,
+      opts?: AlertAuthOptions,
+    ): Promise<WidgetPinUpsertResponse> {
+      return request<WidgetPinUpsertResponse>('/api/widget/pins', {
+        method: 'POST',
+        headers: buildAlertHeaders(opts),
+        body: JSON.stringify(payload),
+      })
+    },
+    unpinCoinFromWidgetApi(
+      mint: string,
+      walletAddress: string,
+      opts?: AlertAuthOptions,
+    ): Promise<WidgetPinDeleteResponse> {
+      return request<WidgetPinDeleteResponse>(
+        `/api/widget/pins/${encodeURIComponent(mint.trim())}?wallet=${encodeURIComponent(walletAddress.trim())}`,
+        {
+          method: 'DELETE',
+          headers: buildAlertHeaders(opts),
+        },
+      )
     },
   }
 }

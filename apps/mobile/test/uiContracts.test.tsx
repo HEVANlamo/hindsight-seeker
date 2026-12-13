@@ -2081,15 +2081,17 @@ describe('Gate 4 UI & Contract Tests', () => {
       }
     })
 
-    it('renders FloatingTabBar with animated vector SVG icons, zero Unicode glyphs, gliding capsule, and 2 single-line labels (Check + Alerts)', async () => {
+    it('renders FloatingTabBar with animated vector SVG icons, zero Unicode glyphs, gliding capsule, and 3 single-line labels (Check + Train + Alerts)', async () => {
       const navigateMock = vi.fn()
       const emitMock = vi.fn(() => ({ defaultPrevented: false }))
       const routes = [
         { key: 'index-key', name: 'index' },
+        { key: 'train-key', name: 'train' },
         { key: 'alerts-key', name: 'alerts' },
       ]
       const descriptors = {
         'index-key': { options: { title: 'Check', tabBarButtonTestID: 'tab-bar-index' } },
+        'train-key': { options: { title: 'Train', tabBarButtonTestID: 'tab-bar-train' } },
         'alerts-key': { options: { title: 'Alerts', tabBarButtonTestID: 'tab-bar-alerts' } },
       }
 
@@ -2103,36 +2105,44 @@ describe('Gate 4 UI & Contract Tests', () => {
 
       expect(screen.getByTestId('floating-tab-bar')).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
-      // Both equal-width slots render single-line labels simultaneously
+      // All 3 equal-width slots render single-line labels simultaneously with Train centered
       const checkLabel = screen.getByText('Check')
+      const trainLabel = screen.getByText('Train')
       const alertsLabel = screen.getByText('Alerts')
       expect(checkLabel.props.numberOfLines).toBe(1)
+      expect(trainLabel.props.numberOfLines).toBe(1)
       expect(alertsLabel.props.numberOfLines).toBe(1)
       expect(screen.queryByText('Track Record')).toBeNull()
 
       // Verify animated SVG tab icons and zero Unicode glyphs in rendered tree
       expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
+      expect(screen.getByTestId('tab-icon-train')).toBeTruthy()
       expect(screen.queryByTestId('tab-icon-shield')).toBeNull()
       expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
       const treeJson = JSON.stringify(screen.toJSON())
       expect(treeJson).toContain('"type":"Svg"')
       expect(treeJson).not.toMatch(/[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u)
 
-      // Pressing inactive tab navigates
+      // Pressing inactive center tab navigates
+      await fireEvent.press(screen.getByTestId('tab-bar-train'))
+      expect(navigateMock).toHaveBeenCalledWith('train', undefined)
+
+      // Pressing inactive alerts tab navigates
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
       expect(navigateMock).toHaveBeenCalledWith('alerts', undefined)
 
-      // Rerender with index=1 -> Alerts active
+      // Rerender with index=2 -> Alerts active
       await screen.rerender(
         <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
           <FloatingTabBar
-            state={{ index: 1, routes }}
+            state={{ index: 2, routes }}
             descriptors={descriptors}
             navigation={{ emit: emitMock, navigate: navigateMock }}
           />
         </SafeAreaProvider>,
       )
       expect(screen.getByText('Check')).toBeTruthy()
+      expect(screen.getByText('Train')).toBeTruthy()
       expect(screen.getByText('Alerts')).toBeTruthy()
       expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
     })

@@ -737,10 +737,11 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     expect(WebBrowser.openBrowserAsync).toHaveBeenCalledWith(SOLANA_FAUCET_URL)
   })
 
-  it('renders v5.0.0 AnimatedTabIcon (forecast horizon, track record shield check, bell ring) inside 2-tab FloatingTabBar cleanly', async () => {
+  it('renders AnimatedTabIcon (forecast horizon, center train dumbbell, track record shield check, bell ring) inside 3-tab FloatingTabBar cleanly', async () => {
     const screen = await wrapSafe(
       <>
         <AnimatedTabIcon testID="anim-forecast" kind="forecast" focused color="#007AFF" />
+        <AnimatedTabIcon testID="anim-train" kind="train" focused color="#007AFF" />
         <AnimatedTabIcon testID="anim-track" kind="track_record" focused color="#007AFF" />
         <AnimatedTabIcon testID="anim-alerts" kind="alerts" focused color="#007AFF" />
         <FloatingTabBar activeIndex={0} />
@@ -750,11 +751,15 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
     const trackJson = JSON.stringify(screen.getByTestId('anim-track').toJSON())
     expect(trackJson).not.toContain('#F59E0B')
     expect(trackJson).toContain('#FFFFFF')
+    const trainJson = JSON.stringify(screen.getByTestId('anim-train').toJSON())
+    expect(trainJson).toContain('"type":"Rect"')
 
     expect(screen.getByTestId('tab-icon-index')).toBeTruthy()
+    expect(screen.getByTestId('tab-icon-train')).toBeTruthy()
     expect(screen.queryByTestId('tab-icon-shield')).toBeNull()
     expect(screen.getByTestId('tab-icon-alerts')).toBeTruthy()
     expect(screen.getByText('Check')).toBeTruthy()
+    expect(screen.getByText('Train')).toBeTruthy()
     expect(screen.queryByText('Track Record')).toBeNull()
     expect(screen.getByText('Alerts')).toBeTruthy()
 
@@ -762,13 +767,20 @@ describe('HINDSIGHT v4.0.0 Know When to Sell Screens', () => {
       <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
         <>
           <AnimatedTabIcon testID="anim-track" kind="track_record" focused={false} color="#5B6475" />
-          <FloatingTabBar activeIndex={1} />
+          <FloatingTabBar activeIndex={2} />
         </>
       </SafeAreaProvider>,
     )
     const unfocusedTrackJson = JSON.stringify(screen.getByTestId('anim-track').toJSON())
     expect(unfocusedTrackJson).not.toContain('#FFFFFF')
     expect(screen.getByTestId('tab-bar-alerts').props.accessibilityState?.selected).toBe(true)
+
+    await screen.rerender(
+      <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+        <FloatingTabBar activeIndex={1} />
+      </SafeAreaProvider>,
+    )
+    expect(screen.getByTestId('tab-bar-train').props.accessibilityState?.selected).toBe(true)
   })
 
   it('DailyChallengeScreen supports Endless Arena mode with SELL NOW / HOLD, post-reveal timeframeLabel, Set Price Alarm, hides Tilt toggle and 1x combo badge, and shows 2x+ streak badge', async () => {

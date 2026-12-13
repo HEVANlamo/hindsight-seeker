@@ -151,13 +151,16 @@ async function isKnownConnectedWalletBucket(walletAddress: string, env: Env): Pr
   return existingRules.length > 0 || existingPushToken !== null;
 }
 
-async function verifyOrBindAlertBucketAuth(
+export async function verifyOrBindAlertBucketAuth(
   walletAddress: string,
   authToken: string | undefined,
   env: Env,
   mode: 'read_or_delete' | 'write',
+  opts: { invalidTokenStatus?: 401 | 403 } = {},
 ): Promise<void> {
   const trimmedToken = typeof authToken === 'string' ? authToken.trim() : '';
+  const invalidStatus = opts.invalidTokenStatus ?? 403;
+  const invalidCode = invalidStatus === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN';
 
   // 1. SIWS-verified wallet buckets require a valid SIWS session token (never anonymous X-Alert-Token TOFU)
   const siwsSession = await readWalletSiwsSession(walletAddress, env.TAPCHECK_KV);
@@ -172,8 +175,8 @@ async function verifyOrBindAlertBucketAuth(
     const validSession = await verifyWalletSiwsSession(walletAddress, trimmedToken, env);
     if (!validSession) {
       throw new AppError(
-        403,
-        'FORBIDDEN',
+        invalidStatus,
+        invalidCode,
         'Invalid or expired SIWS session token for wallet alert bucket',
       );
     }
@@ -188,7 +191,7 @@ async function verifyOrBindAlertBucketAuth(
     }
     const providedHash = sha256Hex(trimmedToken);
     if (!constantTimeEqualHex(providedHash, storedHash)) {
-      throw new AppError(403, 'FORBIDDEN', 'Invalid X-Alert-Token for alert bucket');
+      throw new AppError(invalidStatus, invalidCode, 'Invalid X-Alert-Token for alert bucket');
     }
     return;
   }

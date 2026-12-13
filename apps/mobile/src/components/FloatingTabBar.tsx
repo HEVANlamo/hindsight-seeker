@@ -28,6 +28,10 @@ const TAB_META: Record<
     label: 'Check',
     iconKind: 'forecast',
   },
+  train: {
+    label: 'Train',
+    iconKind: 'train',
+  },
   shield: {
     label: 'Track Record',
     iconKind: 'track_record',
@@ -46,6 +50,7 @@ export interface FloatingTabRoute {
 
 const DEFAULT_ROUTES: FloatingTabRoute[] = [
   { key: 'index', name: 'index' },
+  { key: 'train', name: 'train' },
   { key: 'alerts', name: 'alerts' },
 ]
 

@@ -546,18 +546,19 @@ describe('TapCheck v2.1.0 Core Components', () => {
   })
 
   describe('MainPagerContainer & FloatingTabBar', () => {
-    it('enables outer horizontal scrollEnabled on main-pager-scroll for 2-tab swipe navigation', async () => {
+    it('enables outer horizontal scrollEnabled on main-pager-scroll for 3-tab swipe navigation', async () => {
       const screen = await wrapSafe(<MainPagerContainer />)
       const pagerScroll = screen.getByTestId('main-pager-scroll')
       expect(pagerScroll.props.scrollEnabled).toBe(true)
     })
 
-    it('maps Expo Router pathnames accurately and hosts 2 side-by-side screens with Check & Alerts dock and /shield Proof History modal', async () => {
+    it('maps Expo Router pathnames accurately and hosts 3 side-by-side screens with Check, Train & Alerts dock and /shield Proof History modal', async () => {
       expect(routeIndexFromPathname('/')).toBe(0)
       expect(routeIndexFromPathname('/index')).toBe(0)
       expect(routeIndexFromPathname('/(tabs)')).toBe(0)
       expect(routeIndexFromPathname('/shield')).toBe(0)
-      expect(routeIndexFromPathname('/alerts')).toBe(1)
+      expect(routeIndexFromPathname('/train')).toBe(1)
+      expect(routeIndexFromPathname('/alerts')).toBe(2)
       expect(routeIndexFromPathname('/xray')).toBe(0)
 
       const nativeSpy = vi.spyOn(Gesture, 'Native')
@@ -574,19 +575,28 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(pagerScroll.props.scrollEventThrottle).toBe(16)
       expect(nativeSpy).toHaveBeenCalled()
 
-      // 2 Hindsight screens mounted side-by-side (Check + Alerts); Track Record is modal-only
+      // 3 Hindsight screens mounted side-by-side (Check + Train + Alerts); Track Record is modal-only
       expect(screen.getByTestId('forecast-screen')).toBeTruthy()
+      expect(screen.getByTestId('train-screen')).toBeTruthy()
       expect(screen.getByTestId('watch-screen')).toBeTruthy()
       expect(screen.queryByTestId('track-record-screen')).toBeNull()
 
-      // FloatingTabBar renders bottom fade scrim, gliding capsule, and 2 single-line labels
+      // FloatingTabBar renders bottom fade scrim, gliding capsule, and 3 single-line labels with Train centered
       const dock = screen.getByTestId('floating-tab-bar')
       expect(dock).toBeTruthy()
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
       expect(within(dock).getByText('Check').props.numberOfLines).toBe(1)
+      expect(within(dock).getByText('Train').props.numberOfLines).toBe(1)
       expect(within(dock).getByText('Alerts').props.numberOfLines).toBe(1)
       expect(within(dock).queryByText('Track Record')).toBeNull()
       expect(screen.queryByTestId('tab-bar-shield')).toBeNull()
+
+      // Tapping Train tab updates selected tab state to center slot
+      await fireEvent.press(screen.getByTestId('tab-bar-train'))
+      await waitFor(() => {
+        expect(screen.getByTestId('tab-bar-train').props.accessibilityState?.selected).toBe(true)
+      })
+      expect(screen.getByTestId('tab-bar-index').props.accessibilityState?.selected).toBe(false)
 
       // Tapping Alerts tab updates selected tab state
       await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
@@ -619,8 +629,11 @@ describe('TapCheck v2.1.0 Core Components', () => {
       expect(screen.getByTestId('floating-tab-active-capsule')).toBeTruthy()
       expect(screen.queryByTestId('tab-bar-shield')).toBeNull()
 
-      await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
+      await fireEvent.press(screen.getByTestId('tab-bar-train'))
       expect(onSelectTab).toHaveBeenCalledWith(1)
+
+      await fireEvent.press(screen.getByTestId('tab-bar-alerts'))
+      expect(onSelectTab).toHaveBeenCalledWith(2)
 
       // Tapping active tab (index 0) does not fire redundant onSelectTab
       onSelectTab.mockClear()
