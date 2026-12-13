@@ -254,7 +254,7 @@ async function runTrainSmokeChecks() {
   const invalidTf = await fetchJson('/api/train/session/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ timeframe: '5m' }),
+    body: JSON.stringify({ timeframe: '2m' }),
   });
   assert.equal(invalidTf.status, 400, 'Invalid timeframe must return 400');
   assert.equal(invalidTf.json?.error, 'INVALID_TIMEFRAME');
@@ -298,18 +298,20 @@ async function runTrainSmokeChecks() {
   assert.equal(trainPoolStatus.json?.ok, true);
   assert.ok(
     Array.isArray(trainPoolStatus.json?.supportedTimeframes) &&
-      trainPoolStatus.json.supportedTimeframes.includes('1h') &&
-      trainPoolStatus.json.supportedTimeframes.includes('1d'),
-    'Pool status must list 1h and 1d supportedTimeframes',
+      ['5m', '15m', '1h', '1d'].every((tf) =>
+        trainPoolStatus.json.supportedTimeframes.includes(tf),
+      ),
+    'Pool status must list 5m, 15m, 1h, and 1d supportedTimeframes',
   );
   assert.ok(
-    (trainPoolStatus.json?.pools?.['1h']?.segmentCount ?? 0) > 0 &&
-      (trainPoolStatus.json?.pools?.['1d']?.segmentCount ?? 0) > 0,
-    'Pool status must show populated 1h and 1d segments',
+    ['5m', '15m', '1h', '1d'].every(
+      (tf) => (trainPoolStatus.json?.pools?.[tf]?.segmentCount ?? 0) > 0,
+    ),
+    'Pool status must show populated 5m, 15m, 1h, and 1d segments',
   );
   assert.equal('candles' in trainPoolStatus.json, false, 'Pool status must never expose candles');
   console.log(
-    `  [PASS] /api/train/* lifecycle -> asset=${trainStart.json.asset.symbol}, steps=${directions.length}, score=${lastPredictStats?.score}, 1h_segments=${trainPoolStatus.json.pools['1h'].segmentCount}, 1d_segments=${trainPoolStatus.json.pools['1d'].segmentCount}, duplicate_409=verified`,
+    `  [PASS] /api/train/* lifecycle -> asset=${trainStart.json.asset.symbol}, steps=${directions.length}, score=${lastPredictStats?.score}, 5m=${trainPoolStatus.json.pools['5m'].segmentCount}, 15m=${trainPoolStatus.json.pools['15m'].segmentCount}, 1h=${trainPoolStatus.json.pools['1h'].segmentCount}, 1d=${trainPoolStatus.json.pools['1d'].segmentCount}, duplicate_409=verified`,
   );
 }
 
