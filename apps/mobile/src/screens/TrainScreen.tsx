@@ -104,6 +104,7 @@ const SKELETON_CANDLE_BARS: readonly { wickTop: number; wickH: number; bodyTop: 
 
 interface MappedTrainError {
   kind: ErrorStateKind
+  title?: string
   message: string
   retryAfterSeconds?: number
 }
@@ -130,14 +131,17 @@ function mapApiErrorToTrainError(err: unknown, fallbackMessage: string): MappedT
     case 'ROUTE_NOT_FOUND':
       return { kind: 'route_not_found', message }
     case 'UNAUTHORIZED':
+      return { kind: 'unauthorized', title: 'Authentication required', message }
     case 'FORBIDDEN':
-      return { kind: 'unauthorized', message }
+      return { kind: 'unauthorized', title: 'Authorization failed', message }
     case 'VALIDATION_ERROR':
       return { kind: 'validation_error', message }
     case 'NO_ELIGIBLE_DATA':
       return { kind: 'no_data', message }
     case 'UPSTREAM_API_ERROR':
-      return { kind: 'upstream_error', message }
+      return err.code === 'COINGECKO_UPSTREAM_ERROR'
+        ? { kind: 'upstream_error', message }
+        : { kind: 'upstream_error', title: 'Service temporarily unavailable', message }
     case 'SERVER_ERROR':
       return { kind: 'server_error', message }
     case 'SESSION_EXPIRED':
@@ -179,6 +183,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const [session, setSession] = useState<TrainStartResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [errorTitle, setErrorTitle] = useState<string | undefined>(undefined)
   const [errorKind, setErrorKind] = useState<ErrorStateKind>('server_error')
   const [errorRetryAfterSeconds, setErrorRetryAfterSeconds] = useState<number | undefined>(
     undefined,
@@ -301,6 +306,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       }
       setLoading(true)
       setErrorMessage(null)
+      setErrorTitle(undefined)
       setErrorRetryAfterSeconds(undefined)
       setMidSessionRecovery(null)
       setFeedback(null)
@@ -334,6 +340,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         if (startSeqRef.current !== seq) return
         const mapped = mapApiErrorToTrainError(err, 'Unable to start Train session.')
         setErrorKind(mapped.kind)
+        setErrorTitle(mapped.title)
         setErrorRetryAfterSeconds(mapped.retryAfterSeconds)
         setErrorMessage(mapped.message)
       } finally {
@@ -892,6 +899,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           ) : errorMessage && !session ? (
             <ErrorStateCard
               kind={errorKind}
+              title={errorTitle}
               message={errorMessage}
               retryAfterSeconds={errorRetryAfterSeconds}
               retryLabel={errorKind === 'session_expired' ? 'Start Fresh Session' : undefined}

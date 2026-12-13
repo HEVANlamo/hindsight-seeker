@@ -314,6 +314,78 @@ describe('Cloudflare Web Worker /actions.json & /sell/* proxy', () => {
       'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/actions/sell/So11111111111111111111111111111111111111112?pct=50',
     );
   });
+
+  it('proxies /api/train/* routes via UPSTREAM_API without prefix duplication or stripping', async () => {
+    expect(shouldProxyPath('/api/train/session/start')).toBe(true);
+    expect(shouldProxyPath('/api/train/session/predict')).toBe(true);
+    expect(shouldProxyPath('/api/train/session/end')).toBe(true);
+    expect(shouldProxyPath('/api/train/stats')).toBe(true);
+    expect(shouldProxyPath('/api/train/pool/status')).toBe(true);
+
+    let capturedUrl = '';
+    let capturedMethod = '';
+    let capturedContentType = '';
+    let capturedAuthorization = '';
+    let capturedAlertToken = '';
+    let capturedBody = '';
+
+    const serviceFetch = vi.fn().mockImplementation(async (req: Request) => {
+      capturedUrl = req.url;
+      capturedMethod = req.method;
+      capturedContentType = req.headers.get('content-type') ?? '';
+      capturedAuthorization = req.headers.get('authorization') ?? '';
+      capturedAlertToken = req.headers.get('x-alert-token') ?? '';
+      capturedBody = await req.text();
+      return new Response(
+        JSON.stringify({ sessionId: 'sess-123', stepToken: 'step-1', timeframe: '1h' }),
+        {
+          status: 201,
+          headers: {
+            'content-type': 'application/json',
+            'access-control-allow-origin': '*',
+          },
+        },
+      );
+    });
+
+    const assetsFetch = vi.fn().mockResolvedValue(new Response('<html>SPA</html>', { status: 200 }));
+    const env = {
+      ASSETS: { fetch: assetsFetch },
+      UPSTREAM_API: { fetch: serviceFetch },
+      UPSTREAM_API_URL: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
+    };
+
+    const payload = JSON.stringify({ ownerId: 'trader_alpha', timeframe: '1h' });
+    const res = await workerEntry.fetch(
+      new Request('https://hindsight.tapcheck-proxy.workers.dev/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer siws-token-abc',
+          'x-alert-token': 'alert-token-xyz',
+        },
+        body: payload,
+      }),
+      env,
+    );
+
+    expect(res.status).toBe(201);
+    expect(res.headers.get('x-hindsight-proxy')).toBe('same-origin');
+    expect(assetsFetch).not.toHaveBeenCalled();
+    expect(capturedUrl).toBe(
+      'https://tapcheck-proxy.tapcheck-proxy.workers.dev/api/train/session/start',
+    );
+    expect(capturedMethod).toBe('POST');
+    expect(capturedContentType).toBe('application/json');
+    expect(capturedAuthorization).toBe('Bearer siws-token-abc');
+    expect(capturedAlertToken).toBe('alert-token-xyz');
+    expect(capturedBody).toBe(payload);
+    expect(await res.json()).toEqual({
+      sessionId: 'sess-123',
+      stepToken: 'step-1',
+      timeframe: '1h',
+    });
+  });
 });
 
 describe('DemoVideoTheater & mediaManifest v5.0.0', () => {

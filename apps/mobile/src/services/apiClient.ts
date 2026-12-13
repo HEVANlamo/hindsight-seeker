@@ -137,6 +137,45 @@ function parseRetryAfterSeconds(res: Response, body: Record<string, unknown> | n
   return 5
 }
 
+function sanitizeEndpointForLog(baseUrl: string, path: string): string {
+  const raw = `${baseUrl}${path}`
+  try {
+    const parsed = new URL(raw)
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return raw.split('?')[0] ?? raw
+  }
+}
+
+function extractRequestId(res?: Response): string | null {
+  if (!res) return null
+  for (const headerName of ['cf-ray', 'x-request-id', 'x-correlation-id']) {
+    const val = res.headers.get(headerName)?.trim()
+    if (val) return val
+  }
+  return null
+}
+
+function logApiErrorDiagnostic(params: {
+  method: string
+  baseUrl: string
+  path: string
+  error: ApiError
+  response?: Response
+}): void {
+  if (params.error.code === 'REQUEST_CANCELLED') {
+    return
+  }
+  console.warn('[apiClient] request failed', {
+    method: params.method.toUpperCase(),
+    endpoint: sanitizeEndpointForLog(params.baseUrl, params.path),
+    status: params.error.status ?? null,
+    code: params.error.code,
+    kind: params.error.kind,
+    requestId: extractRequestId(params.response),
+  })
+}
+
 function classifyHttpError(
   status: number,
   path: string,
@@ -202,7 +241,10 @@ function classifyHttpError(
     })
   }
 
-  if (status === 404 && (code === 'NOT_FOUND' || /Route .+ not found/i.test(message))) {
+  if (
+    status === 404 &&
+    (code === 'NOT_FOUND' || /Route .+ not found/i.test(message) || path.startsWith('/api/train/'))
+  ) {
     return new ApiError({
       kind: 'ROUTE_NOT_FOUND',
       code,
@@ -233,7 +275,7 @@ function classifyHttpError(
     })
   }
 
-  if (status === 422 || code === 'TRADE_GUARD_BLOCKED') {
+  if (code === 'TRADE_GUARD_BLOCKED' || (status === 422 && body?.guard !== undefined)) {
     return new ApiError({
       kind: 'GUARD_BLOCKED',
       code,
@@ -321,9 +363,12 @@ function classifyHttpError(
 
   if (
     status === 400 ||
+    status === 422 ||
     code === 'VALIDATION_ERROR' ||
     code === 'INVALID_TIMEFRAME' ||
-    code === 'INVALID_ASSET'
+    code === 'INVALID_ASSET' ||
+    code === 'INVALID_OWNER_ID' ||
+    code === 'INVALID_JSON'
   ) {
     return new ApiError({
       kind: 'VALIDATION_ERROR',
@@ -349,6 +394,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
   const timeoutMs = options.timeoutMs ?? 15_000
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const method = (init.method ?? 'GET').toUpperCase()
     const externalSignal = init.signal ?? undefined
     if (externalSignal?.aborted) {
       throw new ApiError({
@@ -394,7 +440,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
         })
       }
       const isTimeout = timedOut || (err instanceof Error && err.name === 'AbortError')
-      throw new ApiError({
+      const apiErr = new ApiError({
         kind: 'OFFLINE',
         code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_OFFLINE',
         message: isTimeout
@@ -402,6 +448,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
           : 'Unable to reach Hindsight server. Check your internet connection.',
         cause: err,
       })
+      logApiErrorDiagnostic({ method, baseUrl, path, error: apiErr })
+      throw apiErr
     } finally {
       clearTimeout(timer)
       externalSignal?.removeEventListener('abort', onExternalAbort)
@@ -419,7 +467,15 @@ export function createApiClient(options: ApiClientOptions = {}) {
 
     if (!response.ok) {
       const record = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : null
-      throw classifyHttpError(response.status, path, response, record, body === null ? text : undefined)
+      const apiErr = classifyHttpError(
+        response.status,
+        path,
+        response,
+        record,
+        body === null ? text : undefined,
+      )
+      logApiErrorDiagnostic({ method, baseUrl, path, error: apiErr, response })
+      throw apiErr
     }
 
     return body as T

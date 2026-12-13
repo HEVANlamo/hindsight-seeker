@@ -62,11 +62,12 @@ export async function proxyApiRequest(
   forwardHeaders.set('accept', request.headers.get('accept') || 'application/json');
 
   const method = request.method.toUpperCase();
-  const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
-  const init: RequestInit = {
+  const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && request.body !== null;
+  const init: RequestInit & { duplex?: 'half' } = {
     method,
     headers: forwardHeaders,
     body: hasBody ? request.body : undefined,
+    ...(hasBody ? { duplex: 'half' } : {}),
     redirect: 'follow',
   };
 

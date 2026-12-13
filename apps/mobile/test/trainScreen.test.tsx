@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { act, fireEvent, render, renderHook, waitFor, within } from '@testing-library/react-native'
 import { type OhlcvCandle, SAMPLE_MINTS } from '@tapcheck/shared'
@@ -7,10 +9,17 @@ import { Platform } from 'react-native'
 import { Gesture } from 'react-native-gesture-handler'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppConfig } from '@/constants/app-config'
 import { AnimatedTabIcon } from '@/src/components/AnimatedTabIcon'
+import { ErrorStateCard } from '@/src/components/ErrorStateCard'
 import { FloatingTabBar } from '@/src/components/FloatingTabBar'
 import { TrainScreen } from '@/src/screens/TrainScreen'
-import { ApiError, createApiClient, type ApiErrorKind } from '@/src/services/apiClient'
+import {
+  ApiError,
+  createApiClient,
+  getDefaultProxyUrl,
+  type ApiErrorKind,
+} from '@/src/services/apiClient'
 import { resetGuestIdentityCacheForTests } from '@/src/services/guestIdentity'
 import { useTiltPredict } from '@/src/services/tiltSensor'
 import {
@@ -630,6 +639,49 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         expectedKind: 'ROUTE_NOT_FOUND',
       },
       {
+        name: '404 generic gateway plain-text on /api/train/session/start',
+        status: 404,
+        body: 'Not Found',
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'ROUTE_NOT_FOUND',
+      },
+      {
+        name: '404 generic HTML gateway error on /api/train/session/predict',
+        status: 404,
+        body: '<html><body><h1>404 Not Found</h1></body></html>',
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'ROUTE_NOT_FOUND',
+      },
+      {
+        name: '422 VALIDATION_ERROR on Train start stays VALIDATION_ERROR (not GUARD_BLOCKED)',
+        status: 422,
+        body: { error: 'VALIDATION_ERROR', message: 'Unprocessable timeframe parameter' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'VALIDATION_ERROR',
+      },
+      {
+        name: '422 TRADE_GUARD_BLOCKED stays GUARD_BLOCKED',
+        status: 422,
+        body: {
+          error: 'TRADE_GUARD_BLOCKED',
+          message: 'Trade blocked',
+          guard: { available: true, allowed: false, severity: 'BLOCK', deviationBps: 500 },
+        },
+        call: (c) =>
+          c.buildTradeSwap({
+            userPublicKey: SAMPLE_MINTS.SOL,
+            inputMint: SAMPLE_MINTS.SOL,
+            outputMint: SAMPLE_MINTS.JUP,
+            amountAtomic: '1000000',
+          }),
+        expectedKind: 'GUARD_BLOCKED',
+      },
+      {
         name: '401 UNAUTHORIZED',
         status: 401,
         body: { error: 'UNAUTHORIZED', message: 'Invalid alert token' },
@@ -691,6 +743,27 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         body: { error: 'UPSTREAM_UNAVAILABLE', message: 'Upstream market provider down' },
         call: (c) => c.startTrainSession({ timeframe: '1h' }),
         expectedKind: 'UPSTREAM_API_ERROR',
+      },
+      {
+        name: '503 generic gateway on Train stays UPSTREAM_API_ERROR',
+        status: 503,
+        body: 'Service Unavailable',
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'UPSTREAM_API_ERROR',
+      },
+      {
+        name: '504 gateway timeout on Train maps to UPSTREAM_API_ERROR',
+        status: 504,
+        body: 'Gateway Time-out',
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'UPSTREAM_API_ERROR',
+      },
+      {
+        name: '429 RATE_LIMITED',
+        status: 429,
+        body: { error: 'RATE_LIMITED', message: 'Rate limit exceeded', retryAfterSeconds: 7 },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'RATE_LIMITED',
       },
       {
         name: '500 INTERNAL_ERROR',
@@ -775,40 +848,74 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       },
     ]
 
-    for (const c of cases) {
-      const client = createApiClient({
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      for (const c of cases) {
+        const client = createApiClient({
+          baseUrl: 'https://example.workers.dev',
+          fetchFn: vi.fn(async () => {
+            const payload = typeof c.body === 'string' ? c.body : JSON.stringify(c.body)
+            const contentType = typeof c.body === 'string' ? 'text/plain' : 'application/json'
+            return new Response(payload, {
+              status: c.status,
+              headers: { 'Content-Type': contentType, 'cf-ray': 'ray-test-123' },
+            })
+          }),
+        })
+
+        let caught: unknown
+        try {
+          await c.call(client)
+        } catch (err) {
+          caught = err
+        }
+        expect(caught, c.name).toBeInstanceOf(ApiError)
+        expect((caught as ApiError).kind, c.name).toBe(c.expectedKind)
+      }
+
+      // Network throw -> OFFLINE
+      const offlineClient = createApiClient({
         baseUrl: 'https://example.workers.dev',
         fetchFn: vi.fn(async () => {
-          const payload = typeof c.body === 'string' ? c.body : JSON.stringify(c.body)
-          const contentType = typeof c.body === 'string' ? 'text/plain' : 'application/json'
-          return new Response(payload, {
-            status: c.status,
-            headers: { 'Content-Type': contentType },
-          })
+          throw new TypeError('Network request failed')
         }),
       })
+      await expect(offlineClient.startTrainSession({ timeframe: '1h' })).rejects.toMatchObject({
+        kind: 'OFFLINE',
+        code: 'NETWORK_OFFLINE',
+      })
 
-      let caught: unknown
-      try {
-        await c.call(client)
-      } catch (err) {
-        caught = err
-      }
-      expect(caught, c.name).toBeInstanceOf(ApiError)
-      expect((caught as ApiError).kind, c.name).toBe(c.expectedKind)
+      // Sanitized diagnostic logs exclude query params and secret auth tokens
+      warnSpy.mockClear()
+      const diagClient = createApiClient({
+        baseUrl: 'https://example.workers.dev',
+        fetchFn: vi.fn(async () =>
+          new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Bad token' }), {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/json',
+              'x-request-id': 'req-diag-456',
+            },
+          }),
+        ),
+      })
+      await expect(
+        diagClient.getTrainStats('owner-secret-query', { alertToken: 'super-secret-alert-token-value' }),
+      ).rejects.toMatchObject({ kind: 'UNAUTHORIZED' })
+
+      expect(warnSpy).toHaveBeenCalledWith('[apiClient] request failed', {
+        method: 'GET',
+        endpoint: 'https://example.workers.dev/api/train/stats',
+        status: 401,
+        code: 'UNAUTHORIZED',
+        kind: 'UNAUTHORIZED',
+        requestId: 'req-diag-456',
+      })
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('super-secret-alert-token-value')
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('owner-secret-query')
+    } finally {
+      warnSpy.mockRestore()
     }
-
-    // Network throw -> OFFLINE
-    const offlineClient = createApiClient({
-      baseUrl: 'https://example.workers.dev',
-      fetchFn: vi.fn(async () => {
-        throw new TypeError('Network request failed')
-      }),
-    })
-    await expect(offlineClient.startTrainSession({ timeframe: '1h' })).rejects.toMatchObject({
-      kind: 'OFFLINE',
-      code: 'NETWORK_OFFLINE',
-    })
   })
 
   it('forwards X-Alert-Token headers on Train endpoints and from guest TrainScreen sessions', async () => {
@@ -909,12 +1016,13 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     await screen.unmount()
   })
 
-  it('renders distinct honest error cards for backend failures and reserves Network temporarily unavailable for offline/rate-limit', async () => {
+  it('renders distinct honest error cards for backend failures and reserves Network temporarily unavailable strictly for offline failures', async () => {
     const errorCases: {
       apiError: ApiError
       expectedCardTestId: string
       expectedTitle: string
       expectNetworkUnavailable: boolean
+      expectedRetryLabel?: string
     }[] = [
       {
         apiError: new ApiError({
@@ -940,10 +1048,32 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       },
       {
         apiError: new ApiError({
+          kind: 'FORBIDDEN',
+          code: 'FORBIDDEN',
+          status: 403,
+          message: 'Access denied for Train owner bucket',
+        }),
+        expectedCardTestId: 'error-card-unauthorized',
+        expectedTitle: 'Authorization failed',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
           kind: 'VALIDATION_ERROR',
           code: 'INVALID_TIMEFRAME',
           status: 400,
           message: 'Timeframe 5m is not supported',
+        }),
+        expectedCardTestId: 'error-card-validation_error',
+        expectedTitle: 'Invalid request',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'VALIDATION_ERROR',
+          code: 'HTTP_422',
+          status: 422,
+          message: 'Invalid Train request entity',
         }),
         expectedCardTestId: 'error-card-validation_error',
         expectedTitle: 'Invalid request',
@@ -973,6 +1103,17 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       },
       {
         apiError: new ApiError({
+          kind: 'UPSTREAM_API_ERROR',
+          code: 'HTTP_503',
+          status: 503,
+          message: 'Gateway service temporarily unavailable',
+        }),
+        expectedCardTestId: 'error-card-upstream_error',
+        expectedTitle: 'Service temporarily unavailable',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
           kind: 'SERVER_ERROR',
           code: 'INTERNAL_ERROR',
           status: 500,
@@ -981,6 +1122,18 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         expectedCardTestId: 'error-card-server_error',
         expectedTitle: 'Server error',
         expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'SESSION_EXPIRED',
+          code: 'TRAIN_SESSION_EXPIRED',
+          status: 410,
+          message: 'Train session expired',
+        }),
+        expectedCardTestId: 'error-card-session_expired',
+        expectedTitle: 'Session expired',
+        expectNetworkUnavailable: false,
+        expectedRetryLabel: 'Start Fresh Session',
       },
       {
         apiError: new ApiError({
@@ -1001,8 +1154,8 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
           message: 'Too many requests',
         }),
         expectedCardTestId: 'error-card-rate_limited',
-        expectedTitle: 'Network temporarily unavailable',
-        expectNetworkUnavailable: true,
+        expectedTitle: 'Rate limit exceeded',
+        expectNetworkUnavailable: false,
       },
     ]
 
@@ -1021,7 +1174,12 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
           expect(screen.queryByText('Network temporarily unavailable')).toBeNull()
         }
 
-        if (item.apiError.kind !== 'RATE_LIMITED') {
+        if (item.apiError.kind === 'RATE_LIMITED') {
+          expect(screen.getByTestId('rate-limit-countdown').props.children).toBe('Retry in 8s')
+        } else {
+          if (item.expectedRetryLabel) {
+            expect(screen.getByText(item.expectedRetryLabel)).toBeTruthy()
+          }
           await fireEvent.press(screen.getByTestId('error-retry-button'))
           expect(await screen.findByTestId('train-candlestick-chart')).toBeTruthy()
         }
@@ -1029,6 +1187,11 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         await screen.unmount()
       }
     }
+
+    const genericCard = await wrapSafe(<ErrorStateCard kind="generic" />)
+    expect(genericCard.getByText('Request failed')).toBeTruthy()
+    expect(genericCard.queryByText('Network temporarily unavailable')).toBeNull()
+    await genericCard.unmount()
   })
 
   it('shows HUD and candlestick skeleton immediately while loading, then renders chart', async () => {
@@ -1154,5 +1317,237 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     expect(loaded).toHaveLength(48)
     expect(loaded[0]).toBe('seg-13')
     expect(loaded[47]).toBe('seg-60')
+  })
+
+  it('plays a complete consecutive UP/DOWN gameplay lifecycle with hidden next candle, chart advancement, combo scaling, and exit summary', async () => {
+    const allCandles = makeCandles(56)
+    const initial50 = allCandles.slice(0, 50)
+    const stepCandles = allCandles.slice(50, 55)
+
+    mocks.startTrainSession.mockResolvedValueOnce(
+      makeStartResponse({
+        sessionId: 'train-lifecycle-1',
+        stepToken: 'step-0',
+        visibleCandles: initial50,
+        remainingInSegment: 25,
+      }),
+    )
+
+    const steps: {
+      dir: 'UP' | 'DOWN'
+      actual: 'UP' | 'DOWN'
+      correct: boolean
+      points: number
+      score: number
+      combo: number
+      mult: 1 | 2 | 3 | 4 | 5
+      bestCombo: number
+      total: number
+      correctCount: number
+      wrongCount: number
+      accuracy: number
+    }[] = [
+      {
+        dir: 'UP',
+        actual: 'UP',
+        correct: true,
+        points: 100,
+        score: 100,
+        combo: 1,
+        mult: 1,
+        bestCombo: 1,
+        total: 1,
+        correctCount: 1,
+        wrongCount: 0,
+        accuracy: 100,
+      },
+      {
+        dir: 'DOWN',
+        actual: 'DOWN',
+        correct: true,
+        points: 100,
+        score: 200,
+        combo: 2,
+        mult: 1,
+        bestCombo: 2,
+        total: 2,
+        correctCount: 2,
+        wrongCount: 0,
+        accuracy: 100,
+      },
+      {
+        dir: 'UP',
+        actual: 'UP',
+        correct: true,
+        points: 200,
+        score: 400,
+        combo: 3,
+        mult: 2,
+        bestCombo: 3,
+        total: 3,
+        correctCount: 3,
+        wrongCount: 0,
+        accuracy: 100,
+      },
+      {
+        dir: 'DOWN',
+        actual: 'UP',
+        correct: false,
+        points: 0,
+        score: 400,
+        combo: 0,
+        mult: 1,
+        bestCombo: 3,
+        total: 4,
+        correctCount: 3,
+        wrongCount: 1,
+        accuracy: 75,
+      },
+    ]
+
+    steps.forEach((step, idx) => {
+      const visibleWindow = allCandles.slice(idx + 1, idx + 51)
+      mocks.submitTrainPrediction.mockResolvedValueOnce({
+        sessionId: 'train-lifecycle-1',
+        nextStepToken: `step-${idx + 1}`,
+        prediction: step.dir,
+        actualDirection: step.actual,
+        correct: step.correct,
+        pointsAwarded: step.points,
+        revealedCandle: stepCandles[idx],
+        movePct: step.actual === 'UP' ? 1.8 : -1.4,
+        milestoneReached: null,
+        segmentTransition: false,
+        segmentId: 'seg-sol-1h-01',
+        asset: SOL_ASSET,
+        timeframe: '1h',
+        visibleCandles: visibleWindow,
+        remainingInSegment: 24 - idx,
+        stats: {
+          score: step.score,
+          combo: step.combo,
+          multiplier: step.mult,
+          bestCombo: step.bestCombo,
+          totalPredictions: step.total,
+          correctPredictions: step.correctCount,
+          incorrectPredictions: step.wrongCount,
+          accuracyPct: step.accuracy,
+          personalBestScore: Math.max(450, step.score),
+          personalBestCombo: 6,
+        },
+        dataStatus: 'ready',
+        updatedAt: `2026-12-13T05:0${idx + 1}:00.000Z`,
+      } satisfies TrainPredictResponse)
+    })
+
+    mocks.endTrainSession.mockResolvedValueOnce({
+      sessionId: 'train-lifecycle-1',
+      totalPredictions: 4,
+      correctPredictions: 3,
+      incorrectPredictions: 1,
+      accuracyPct: 75,
+      highestCombo: 3,
+      totalScore: 400,
+      personalBestScore: 450,
+      personalBestCombo: 6,
+      isNewPersonalBest: false,
+      previousPersonalBestScore: 450,
+      endedAt: '2026-12-13T05:06:00.000Z',
+    })
+
+    const screen = await wrapSafe(<TrainScreen isActive />)
+    await screen.findByTestId('train-candlestick-chart')
+
+    // Initial 50 candles shown; future candle #51 remains hidden until predicted
+    const initialRendered = screen.getByTestId('train-chart-candlesticks').props.children as {
+      key?: string
+    }[]
+    expect(initialRendered).toHaveLength(50)
+    expect(initialRendered.some((node) => String(node?.key).includes(String(stepCandles[0].timestamp)))).toBe(false)
+
+    // Step 1: UP (correct) -> score 100, combo 1, chart advances to reveal stepCandles[0]
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('100')
+    })
+    expect(screen.getByTestId('train-hud-combo').props.children).toBe('1')
+    expect(mocks.submitTrainPrediction).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ sessionId: 'train-lifecycle-1', stepToken: 'step-0', direction: 'UP' }),
+      expect.objectContaining({ alertToken: expect.any(String) }),
+    )
+    const afterStep1 = screen.getByTestId('train-chart-candlesticks').props.children as { key?: string }[]
+    expect(afterStep1.some((node) => String(node?.key).includes(String(stepCandles[0].timestamp)))).toBe(true)
+    expect(afterStep1.some((node) => String(node?.key).includes(String(stepCandles[1].timestamp)))).toBe(false)
+
+    // Step 2: DOWN (correct) -> score 200, combo 2
+    await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('200')
+    })
+    expect(screen.getByTestId('train-hud-combo').props.children).toBe('2')
+
+    // Step 3: UP (correct) -> score 400, combo 3, 2x multiplier
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('400')
+    })
+    expect(screen.getByTestId('train-hud-combo').props.children).toBe('3')
+    expect(screen.getByTestId('train-hud-multiplier')).toBeTruthy()
+
+    // Step 4: DOWN (wrong) -> combo resets to 0, best remains 3, accuracy 75%, controls stay playable
+    await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-accuracy').props.children).toBe('75%')
+    })
+    expect(screen.getByTestId('train-hud-combo').props.children).toBe('0')
+    expect(screen.getByTestId('train-hud-best-combo').props.children).toBe('3')
+    expect(screen.getByTestId('train-predict-up-btn').props.accessibilityState?.disabled).not.toBe(true)
+
+    // Exit session -> summary matches final stats
+    await fireEvent.press(screen.getByTestId('train-exit-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-summary-sheet')).toBeTruthy()
+    })
+    expect(screen.getByTestId('train-summary-score').props.children).toBe('400')
+    expect(screen.getByTestId('train-summary-split').props.children).toBe('3 / 1')
+  })
+
+  it('configures Android and EAS profiles with the HTTPS Workers proxy URL and no localhost or cleartext release traffic', () => {
+    const prev = process.env.EXPO_PUBLIC_PROXY_URL
+    delete process.env.EXPO_PUBLIC_PROXY_URL
+    try {
+      expect(getDefaultProxyUrl()).toBe('https://tapcheck-proxy.tapcheck-proxy.workers.dev')
+    } finally {
+      if (prev !== undefined) {
+        process.env.EXPO_PUBLIC_PROXY_URL = prev
+      }
+    }
+
+    expect(AppConfig.proxyUrl).toBe('https://tapcheck-proxy.tapcheck-proxy.workers.dev')
+    expect(AppConfig.proxyUrl.startsWith('https://')).toBe(true)
+    expect(AppConfig.proxyUrl).not.toContain('localhost')
+    expect(AppConfig.proxyUrl).not.toContain('10.0.2.2')
+
+    const mobileRoot = path.resolve(__dirname, '..')
+    const easRaw = fs.readFileSync(path.join(mobileRoot, 'eas.json'), 'utf8')
+    const easJson = JSON.parse(easRaw) as {
+      build: Record<string, { env?: Record<string, string> }>
+    }
+    for (const profile of ['development', 'preview', 'dapp-store', 'production']) {
+      expect(easJson.build[profile]?.env?.EXPO_PUBLIC_PROXY_URL).toBe(
+        'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
+      )
+    }
+
+    const envExample = fs.readFileSync(path.join(mobileRoot, '.env.example'), 'utf8')
+    expect(envExample).toContain('EXPO_PUBLIC_PROXY_URL=https://tapcheck-proxy.tapcheck-proxy.workers.dev')
+
+    const mainManifest = fs.readFileSync(
+      path.join(mobileRoot, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
+      'utf8',
+    )
+    expect(mainManifest).toContain('android.permission.INTERNET')
+    expect(mainManifest).not.toContain('usesCleartextTraffic="true"')
   })
 })

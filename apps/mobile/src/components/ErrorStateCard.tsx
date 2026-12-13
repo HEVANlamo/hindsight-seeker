@@ -43,8 +43,8 @@ const DEFAULT_COPY: Record<
   },
   rate_limited: {
     badge: 'RATE LIMIT',
-    title: 'Network temporarily unavailable',
-    message: 'Wait for the timer to retry.',
+    title: 'Rate limit exceeded',
+    message: 'Too many requests right now. Wait for the timer to retry.',
     tone: 'warn',
   },
   unknown_mint: {
@@ -72,9 +72,9 @@ const DEFAULT_COPY: Record<
     tone: 'warn',
   },
   rpc_unavailable: {
-    badge: 'NETWORK',
-    title: 'Network temporarily unavailable',
-    message: 'Try again shortly.',
+    badge: 'RPC',
+    title: 'RPC service unavailable',
+    message: 'Solana RPC is temporarily unreachable. Try again shortly.',
     tone: 'warn',
   },
   route_not_found: {
@@ -121,8 +121,8 @@ const DEFAULT_COPY: Record<
   },
   generic: {
     badge: 'ERROR',
-    title: 'Network temporarily unavailable',
-    message: 'Try again shortly.',
+    title: 'Request failed',
+    message: 'An unexpected error occurred. Try again shortly.',
     tone: 'danger',
   },
 }

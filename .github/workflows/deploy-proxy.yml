@@ -1,0 +1,69 @@
+name: Deploy Cloudflare Proxy Worker
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/proxy/**'
+      - 'packages/shared/**'
+      - '.github/workflows/deploy-proxy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-tapcheck-proxy
+  cancel-in-progress: false
+
+jobs:
+  deploy-proxy:
+    name: Test, Deploy tapcheck-proxy & Verify Live Endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build @tapcheck/shared
+        run: npm run build:shared
+
+      - name: Typecheck @tapcheck/proxy
+        run: npm run typecheck --workspace=@tapcheck/proxy
+
+      - name: Run @tapcheck/proxy tests
+        run: npm test --workspace=@tapcheck/proxy
+
+      - name: Verify no leaked keys
+        run: node scripts/verify_no_leaked_keys.mjs
+
+      - name: Validate Cloudflare deployment secrets
+        env:
+          CF_TOKEN_PRESENT: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          CF_ACCOUNT_PRESENT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          if [ "${CF_TOKEN_PRESENT}" != "true" ] || [ "${CF_ACCOUNT_PRESENT}" != "true" ]; then
+            echo "ERROR: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets must be configured to deploy tapcheck-proxy."
+            exit 1
+          fi
+
+      - name: Deploy tapcheck-proxy Worker via Wrangler
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: apps/proxy
+
+      - name: Verify live Worker endpoints post-deploy
+        run: node apps/proxy/scripts/smoke_live.mjs

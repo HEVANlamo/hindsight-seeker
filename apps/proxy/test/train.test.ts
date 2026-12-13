@@ -1356,4 +1356,177 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     const second1h = TrainSessionStartResponseSchema.parse(await second1hRes.json());
     expect(second1h.segmentId).not.toBe(start1h.segmentId);
   });
+
+  it('handles CORS preflight, per-IP rate limiting (429), internal errors (500), malformed/empty JSON, expired session end (410), and empty pool (503)', async () => {
+    const kv = createMockKv();
+    let currentNowMs = 1_700_400_000_000;
+    const defaultApp = createApp({
+      trainOpts: {
+        nowFn: () => currentNowMs,
+      },
+    });
+
+    // 1. CORS preflight on /api/train/session/start
+    const preflightRes = await defaultApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://hindsight.tapcheck-proxy.workers.dev',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Alert-Token',
+        },
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect([200, 204]).toContain(preflightRes.status);
+    expect(preflightRes.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(preflightRes.headers.get('Access-Control-Allow-Methods')).toContain('POST');
+    const allowHeaders = (preflightRes.headers.get('Access-Control-Allow-Headers') ?? '').toLowerCase();
+    expect(allowHeaders).toContain('content-type');
+    expect(allowHeaders).toContain('authorization');
+    expect(allowHeaders).toContain('x-alert-token');
+
+    // 2. Empty {} JSON body starts a guest 1h session (201), malformed JSON returns 400 INVALID_JSON
+    const emptyObjRes = await defaultApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(emptyObjRes.status).toBe(201);
+    const guestSession = TrainSessionStartResponseSchema.parse(await emptyObjRes.json());
+    expect(guestSession.timeframe).toBe('1h');
+
+    const badJsonRes = await defaultApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid-json',
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(badJsonRes.status).toBe(400);
+    expect(((await badJsonRes.json()) as { error: string }).error).toBe('INVALID_JSON');
+
+    // 3. POST /api/train/session/end on expired session returns 410 TRAIN_SESSION_EXPIRED
+    currentNowMs += (CACHE_TTLS.TRAIN_SESSION_TTL_SEC + 60) * 1000;
+    const expiredEndRes = await defaultApp.fetch(
+      new Request('https://proxy.test/api/train/session/end', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: guestSession.sessionId }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(expiredEndRes.status).toBe(410);
+    expect(((await expiredEndRes.json()) as { error: string }).error).toBe('TRAIN_SESSION_EXPIRED');
+
+    // 4. Per-IP rate limiting returns 429 RATE_LIMITED with Retry-After header
+    clearMemoryCache();
+    const rateLimitedApp = createApp({
+      trainOpts: {
+        nowFn: () => currentNowMs,
+        rateLimitMax: 2,
+        rateLimitWindowSec: 60,
+      },
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const okRes = await rateLimitedApp.fetch(
+        new Request('https://proxy.test/api/train/session/start', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': '198.51.100.42',
+          },
+          body: '{}',
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(okRes.status).toBe(201);
+    }
+    const throttledRes = await rateLimitedApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.42',
+        },
+        body: '{}',
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(throttledRes.status).toBe(429);
+    expect(Number(throttledRes.headers.get('Retry-After'))).toBeGreaterThan(0);
+    const throttledJson = (await throttledRes.json()) as {
+      error: string;
+      retryAfterSeconds: number;
+    };
+    expect(throttledJson.error).toBe('RATE_LIMITED');
+    expect(throttledJson.retryAfterSeconds).toBeGreaterThan(0);
+
+    // 5. Unexpected internal error inside poolProvider.loadPool returns sanitized 500 INTERNAL_ERROR
+    const errorSpy = console.error;
+    console.error = () => undefined;
+    try {
+      const crashApp = createApp({
+        trainOpts: {
+          poolProvider: {
+            async loadPool() {
+              throw new Error('sensitive-internal-secret-token-leak');
+            },
+          },
+        },
+      });
+      const crashRes = await crashApp.fetch(
+        new Request('https://proxy.test/api/train/session/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+        { TAPCHECK_KV: createMockKv() },
+      );
+      expect(crashRes.status).toBe(500);
+      const crashText = await crashRes.text();
+      expect(crashText).not.toContain('sensitive-internal-secret-token-leak');
+      const crashJson = JSON.parse(crashText) as { error: string; message: string };
+      expect(crashJson.error).toBe('INTERNAL_ERROR');
+      expect(crashJson.message).toBe('Unexpected proxy error');
+    } finally {
+      console.error = errorSpy;
+    }
+
+    // 6. Empty dataset pool (provider returns segments: [] and upstream returns empty OHLCV) -> 503 NO_ELIGIBLE_DATA
+    clearMemoryCache();
+    const emptyPoolApp = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({}, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: {
+        poolProvider: {
+          async loadPool(timeframe) {
+            return {
+              timeframe,
+              segments: [],
+              updatedAt: new Date(currentNowMs).toISOString(),
+              source: 'provider',
+            };
+          },
+        },
+      },
+    });
+    const emptyPoolRes = await emptyPoolApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: createMockKv() },
+    );
+    expect(emptyPoolRes.status).toBe(503);
+    expect(((await emptyPoolRes.json()) as { error: string }).error).toBe('NO_ELIGIBLE_DATA');
+  });
 });
