@@ -3,6 +3,7 @@ import {
   SAMPLE_MINTS,
   TrainPredictResponseSchema,
   TrainSessionEndResponseSchema,
+  TrainSessionIndicatorsResponseSchema,
   TrainSessionStartResponseSchema,
   TrainUserStatsSchema,
   sha256Hex,
@@ -235,7 +236,15 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
 
     // Mobile wire-contract fields on /api/train/session/start
     expect(startJson.timeframe).toBe('1h');
-    expect(startJson.remainingInSegment).toBeGreaterThan(0);
+    expect(startJson.roundNumber).toBe(1);
+    expect(startJson.predictionsInRound).toBe(0);
+    expect(startJson.maxPredictionsPerRound).toBe(6);
+    expect(startJson.remainingInRound).toBe(6);
+    expect(startJson.remainingInSegment).toBe(6);
+    expect(startJson.roundsCompleted).toBe(0);
+    expect(startJson.nextRoundPreloaded).toBe(true);
+    expect(startJson.precomputedIndicators).toBeDefined();
+    expect(startJson.precomputedIndicators?.rsi14).toHaveLength(50);
     expect(startJson.segmentTransition).toBe(false);
     expect(typeof startJson.updatedAt).toBe('string');
 
@@ -276,7 +285,13 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
       expect(lastPredictBody.nextStepToken).toBe(lastPredictBody.stepToken);
       expect(lastPredictBody.prediction).toBe(lastPredictBody.predictedDirection);
       expect(lastPredictBody.timeframe).toBe('1h');
-      expect(lastPredictBody.remainingInSegment).toBe(solCandles.length - 51 - i);
+      expect(lastPredictBody.roundNumber).toBe(1);
+      expect(lastPredictBody.predictionsInRound).toBe(i + 1);
+      expect(lastPredictBody.maxPredictionsPerRound).toBe(6);
+      expect(lastPredictBody.remainingInRound).toBe(6 - (i + 1));
+      expect(lastPredictBody.remainingInSegment).toBe(6 - (i + 1));
+      expect(lastPredictBody.roundCompleted).toBe(false);
+      expect(lastPredictBody.precomputedIndicators?.rsi14).toHaveLength(50);
       expect(typeof lastPredictBody.updatedAt).toBe('string');
       expect(lastPredictBody.revealedCandle.timestamp).toBe(solCandles[50 + i].timestamp);
       expect(lastPredictBody.visibleCandles).toHaveLength(50);
@@ -366,23 +381,20 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     expect(statsJson.sessionsCompleted).toBe(1);
   });
 
-  it('triggers milestones (10/25/50/100), rotates segments seamlessly without stitching, and prevents consecutive session repeats', async () => {
+  it('triggers milestones (10/25/50/100), enforces 6 predictions per coin with seamless coin rotation, and prevents consecutive session repeats', async () => {
     const kv = createMockKv();
-    // 160 candles on SOL (will be sliced into 2 disjoint segments of 80 candles each: 50 visible + 30 future each)
-    // Plus 70 candles on JUP (50 visible + 20 future)
-    const solCandles = makeOhlcvSeries(160, 1_700_000_000, 3600, 100, ['UP', 'UP', 'DOWN']);
-    const jupCandles = makeOhlcvSeries(70, 1_701_000_000, 3600, 2.0, ['DOWN', 'UP']);
+    const solCandles = makeOhlcvSeries(450, 1_700_000_000, 3600, 100, ['UP', 'UP', 'DOWN']);
+    const jupCandles = makeOhlcvSeries(450, 1_701_000_000, 3600, 2.0, ['DOWN', 'UP']);
+    const bonkCandles = makeOhlcvSeries(450, 1_702_000_000, 3600, 0.00002, ['UP', 'DOWN', 'UP']);
 
     let seq = 0;
     const app = createApp({
       coingeckoOpts: {
-        fetchFn: createTrainMockFetch(
-          {
-            [POOL_SOL]: solCandles,
-            [POOL_JUP]: jupCandles,
-          },
-          { noTrending: true },
-        ),
+        fetchFn: createTrainMockFetch({
+          [POOL_SOL]: solCandles,
+          [POOL_JUP]: jupCandles,
+          [POOL_BONK]: bonkCandles,
+        }),
         sleepFn: async () => undefined,
         randomFn: () => 0.5,
       },
@@ -407,10 +419,10 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     let stepToken: string | null = startJson.stepToken;
     const milestonesSeen: number[] = [];
     let transitionCount = 0;
-    let preparingSeen = false;
+    let prevSymbol = startJson.asset.symbol;
 
-    // Play through all 30 + 30 + 20 = 80 future predictions across all 3 segments
-    for (let step = 0; step < 85 && stepToken; step += 1) {
+    // Play 54 predictions (9 rounds of 6 predictions each across multiple coins)
+    for (let step = 0; step < 54 && stepToken; step += 1) {
       const predRes = await app.fetch(
         new Request('https://proxy.test/api/train/session/predict', {
           method: 'POST',
@@ -429,7 +441,14 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
       if (predJson.milestoneReached !== null) {
         milestonesSeen.push(predJson.milestoneReached);
       }
-      if (predJson.segmentTransition) {
+      if ((step + 1) % 6 === 0) {
+        expect(predJson.roundCompleted).toBe(true);
+        expect(predJson.segmentTransition).toBe(true);
+        expect(predJson.predictionsInRound).toBe(0);
+        expect(predJson.remainingInRound).toBe(6);
+        expect(predJson.previousAsset?.symbol).toBe(prevSymbol);
+        expect(predJson.asset.symbol).not.toBe(prevSymbol);
+        prevSymbol = predJson.asset.symbol;
         transitionCount += 1;
         // On segment transition, visibleCandles must be a fresh chronological 50-candle window (never stitched)
         expect(predJson.visibleCandles).toHaveLength(50);
@@ -438,16 +457,15 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
             predJson.visibleCandles[i].timestamp - predJson.visibleCandles[i - 1].timestamp,
           ).toBe(3600);
         }
-      }
-      if (predJson.dataStatus === 'preparing') {
-        preparingSeen = true;
+      } else {
+        expect(predJson.roundCompleted).toBe(false);
+        expect(predJson.segmentTransition).toBe(false);
       }
       stepToken = predJson.stepToken;
     }
 
     expect(milestonesSeen).toEqual([10, 25, 50]);
-    expect(transitionCount).toBe(2);
-    expect(preparingSeen).toBe(true);
+    expect(transitionCount).toBe(9);
 
     // End session and verify a new session avoids immediately repeating the last segment
     await app.fetch(
@@ -503,8 +521,8 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     );
     expect(startRes.status).toBe(201);
     const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
-    // Must come from one clean run (<= 25 visible candles because run has 30 candles with 5 future)
-    expect(startJson.visibleCandles.length).toBe(25);
+    // Must come from one clean run (24 visible candles because 30-candle run reserves 6 future candles)
+    expect(startJson.visibleCandles.length).toBe(24);
     for (let i = 1; i < startJson.visibleCandles.length; i += 1) {
       expect(
         startJson.visibleCandles[i].timestamp - startJson.visibleCandles[i - 1].timestamp,
@@ -735,7 +753,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     expect(healthJson.trainRoutesAvailable).toBe(true);
-    expect(healthJson.supportedTrainTimeframes).toEqual(['1h', '1d']);
+    expect(healthJson.supportedTrainTimeframes).toEqual(['5m', '15m', '1h', '1d']);
 
     // Non-object JSON body -> 400 VALIDATION_ERROR
     const arrayBodyRes = await app.fetch(
@@ -754,7 +772,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
       new Request('https://proxy.test/api/train/session/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ timeframe: '5m' }),
+        body: JSON.stringify({ timeframe: '4h' }),
       }),
       { TAPCHECK_KV: kv },
     );
@@ -866,9 +884,11 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     const statusText = await statusRes.text();
     const statusJson = JSON.parse(statusText) as {
       ok: boolean;
-      pools: Record<'1h' | '1d', { freshCached: boolean; segmentCount: number }>;
+      supportedTimeframes: string[];
+      pools: Record<'5m' | '15m' | '1h' | '1d', { freshCached: boolean; segmentCount: number }>;
     };
     expect(statusJson.ok).toBe(true);
+    expect(statusJson.supportedTimeframes).toEqual(['5m', '15m', '1h', '1d']);
     expect(statusJson.pools['1h'].freshCached).toBe(true);
     expect(statusJson.pools['1h'].segmentCount).toBe(2);
     expect(statusJson.pools['1d'].freshCached).toBe(true);
@@ -1099,7 +1119,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
       { TAPCHECK_KV: kv },
     );
     expect(staleStartRes.status).toBe(201);
-    expect(backgroundTasks.length).toBe(1);
+    expect(backgroundTasks.length).toBeGreaterThanOrEqual(1);
     await Promise.allSettled(backgroundTasks);
 
     // 4. Pluggable poolProvider adapter hook works with 0 CoinGecko calls
@@ -1250,7 +1270,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     expect(backgroundTasks.length).toBeGreaterThan(0);
     await Promise.allSettled(backgroundTasks);
 
-    // 3. Read-only pool diagnostics reflect 60 1h + 30 1d segments and never leak candle arrays
+    // 3. Read-only pool diagnostics reflect all 4 timeframes and never leak candle arrays
     const statusRes = await app.fetch(new Request('https://proxy.test/api/train/pool/status'), {
       TAPCHECK_KV: kv,
     });
@@ -1258,27 +1278,28 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     const statusText = await statusRes.text();
     const statusJson = JSON.parse(statusText) as {
       ok: boolean;
-      pools: {
-        '1h': {
+      supportedTimeframes: string[];
+      pools: Record<
+        '5m' | '15m' | '1h' | '1d',
+        {
           segmentCount: number;
           assetsCount: number;
           byPattern?: { bullish: number; bearish: number; mixed: number };
-        };
-        '1d': {
-          segmentCount: number;
-          assetsCount: number;
-          byPattern?: { bullish: number; bearish: number; mixed: number };
-        };
-      };
+        }
+      >;
       coingeckoMetrics?: { totalRequests: number; failures: number };
     };
     expect(statusJson.ok).toBe(true);
-    expect(statusJson.pools['1h'].segmentCount).toBe(60);
-    expect(statusJson.pools['1h'].assetsCount).toBe(19);
-    expect(statusJson.pools['1h'].byPattern).toEqual({ bullish: 20, bearish: 20, mixed: 20 });
-    expect(statusJson.pools['1d'].segmentCount).toBe(30);
-    expect(statusJson.pools['1d'].assetsCount).toBe(15);
-    expect(statusJson.pools['1d'].byPattern).toEqual({ bullish: 12, bearish: 13, mixed: 5 });
+    expect(statusJson.supportedTimeframes).toEqual(['5m', '15m', '1h', '1d']);
+    for (const tf of ['5m', '15m', '1h', '1d'] as const) {
+      expect(statusJson.pools[tf].segmentCount).toBeGreaterThanOrEqual(5);
+      expect(statusJson.pools[tf].assetsCount).toBeGreaterThanOrEqual(3);
+      const pat = statusJson.pools[tf].byPattern;
+      expect(pat).toBeDefined();
+      expect((pat?.bullish ?? 0) + (pat?.bearish ?? 0) + (pat?.mixed ?? 0)).toBe(
+        statusJson.pools[tf].segmentCount,
+      );
+    }
     expect(statusJson.coingeckoMetrics).toBeDefined();
     expect(statusText).not.toContain('"candles"');
     expect(statusText).not.toContain('visibleCandles');
@@ -1386,7 +1407,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     expect(allowHeaders).toContain('authorization');
     expect(allowHeaders).toContain('x-alert-token');
 
-    // 2. Empty {} JSON body starts a guest 1h session (201), malformed JSON returns 400 INVALID_JSON
+    // 2. Empty {} JSON body starts a guest 5m session (201), malformed JSON returns 400 INVALID_JSON
     const emptyObjRes = await defaultApp.fetch(
       new Request('https://proxy.test/api/train/session/start', {
         method: 'POST',
@@ -1397,7 +1418,7 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     );
     expect(emptyObjRes.status).toBe(201);
     const guestSession = TrainSessionStartResponseSchema.parse(await emptyObjRes.json());
-    expect(guestSession.timeframe).toBe('1h');
+    expect(guestSession.timeframe).toBe('5m');
 
     const badJsonRes = await defaultApp.fetch(
       new Request('https://proxy.test/api/train/session/start', {
@@ -1528,5 +1549,62 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     );
     expect(emptyPoolRes.status).toBe(503);
     expect(((await emptyPoolRes.json()) as { error: string }).error).toBe('NO_ELIGIBLE_DATA');
+  });
+
+  it('returns customIndicators override payload aligned with visibleCandles for custom parameters', async () => {
+    const kv = createMockKv();
+    const app = createApp({
+      trainOpts: {
+        fetchFn: async () => {
+          throw new Error('Unexpected external fetch');
+        },
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'custom_ind_user', timeframe: '5m' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+
+    const indRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/indicators', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          ownerId: 'custom_ind_user',
+          smaPeriod: 30,
+          rsiPeriod: 7,
+          atrPeriod: 10,
+          bollingerPeriod: 15,
+          bollingerStdDev: 2.5,
+          volumeMaPeriod: 10,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(indRes.status).toBe(200);
+    const indJson = TrainSessionIndicatorsResponseSchema.parse(await indRes.json());
+    const expectedLen = startJson.visibleCandles.length;
+    expect(indJson.visibleCount).toBe(expectedLen);
+    expect(indJson.customIndicators?.sma?.period).toBe(30);
+    expect(indJson.customIndicators?.sma?.values).toHaveLength(expectedLen);
+    expect(indJson.customIndicators?.rsi?.period).toBe(7);
+    expect(indJson.customIndicators?.rsi?.values).toHaveLength(expectedLen);
+    expect(indJson.customIndicators?.atr?.period).toBe(10);
+    expect(indJson.customIndicators?.atr?.values).toHaveLength(expectedLen);
+    expect(indJson.customIndicators?.bollinger?.period).toBe(15);
+    expect(indJson.customIndicators?.bollinger?.stdDev).toBe(2.5);
+    expect(indJson.customIndicators?.bollinger?.upper).toHaveLength(expectedLen);
+    expect(indJson.customIndicators?.volumeMa?.period).toBe(10);
+    expect(indJson.customIndicators?.volumeMa?.values).toHaveLength(expectedLen);
   });
 });

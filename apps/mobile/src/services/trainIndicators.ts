@@ -1,5 +1,10 @@
 import type { OhlcvCandle } from '@tapcheck/shared'
-import type { TrainAssetInfo, TrainIndicatorConfig } from '@/src/services/trainTypes'
+import type {
+  TrainAssetInfo,
+  TrainCustomIndicatorOverrides,
+  TrainIndicatorConfig,
+  TrainPrecomputedIndicators,
+} from '@/src/services/trainTypes'
 
 export type RvolTier =
   | 'Very Low Volume'
@@ -38,6 +43,8 @@ export interface MarketActivityReadout {
 }
 
 export interface TrainIndicatorSnapshot {
+  source?: 'precomputed_cache' | 'computed_full_series' | 'client_fallback'
+  warmupCandlesUsed?: number
   emaSeries: Record<number, (number | null)[]>
   smaSeries: (number | null)[]
   vwap: { available: boolean; values: (number | null)[] }
@@ -59,6 +66,15 @@ export interface TrainIndicatorSnapshot {
   atrSeries: (number | null)[]
   volume: VolumeAnalyticsResult
   marketActivity: MarketActivityReadout
+}
+
+export interface ResolveTrainIndicatorSnapshotParams {
+  candles: readonly OhlcvCandle[]
+  config: TrainIndicatorConfig
+  asset?: Pick<TrainAssetInfo, 'poolLiquidityUsd'> | null
+  precomputedIndicators?: TrainPrecomputedIndicators | null
+  customOverrides?: TrainCustomIndicatorOverrides | null
+  cacheKey?: string
 }
 
 export function lastFinite(series: readonly (number | null)[]): number | null {
@@ -520,6 +536,348 @@ export function buildMarketActivityReadout(
   }
 }
 
+export const indicatorCalculators = {
+  computeSmaSeries,
+  computeEmaSeries,
+  computeVwapSeries,
+  computeRsiSeries,
+  computeMacdSeries,
+  computeStochRsiSeries,
+  computeBollingerSeries,
+  computeAtrSeries,
+  computeVolumeAnalytics,
+}
+
+const PRECOMPUTED_EMA_PERIODS = new Set([9, 20, 50, 200])
+const PRECOMPUTED_SMA_PERIODS = new Set([20, 50, 200])
+const MAX_FALLBACK_CACHE_ENTRIES = 64
+
+const fallbackSeriesCache = new Map<string, unknown>()
+const emptyNullSeriesCache = new Map<number, (number | null)[]>()
+let indicatorRecalculationCount = 0
+
+export function getIndicatorRecalculationCount(): number {
+  return indicatorRecalculationCount
+}
+
+export function resetIndicatorRecalculationCount(): void {
+  indicatorRecalculationCount = 0
+}
+
+export function clearIndicatorFallbackCache(): void {
+  fallbackSeriesCache.clear()
+}
+
+function getEmptyNullSeries(length: number): (number | null)[] {
+  let cached = emptyNullSeriesCache.get(length)
+  if (!cached) {
+    cached = new Array<number | null>(length).fill(null)
+    if (emptyNullSeriesCache.size >= 16) {
+      const oldest = emptyNullSeriesCache.keys().next().value
+      if (oldest !== undefined) emptyNullSeriesCache.delete(oldest)
+    }
+    emptyNullSeriesCache.set(length, cached)
+  }
+  return cached
+}
+
+function getOrComputeFallback<T>(key: string, compute: () => T): T {
+  if (fallbackSeriesCache.has(key)) {
+    const hit = fallbackSeriesCache.get(key) as T
+    fallbackSeriesCache.delete(key)
+    fallbackSeriesCache.set(key, hit)
+    return hit
+  }
+  indicatorRecalculationCount += 1
+  const val = compute()
+  if (fallbackSeriesCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
+    const oldest = fallbackSeriesCache.keys().next().value
+    if (oldest !== undefined) {
+      fallbackSeriesCache.delete(oldest)
+    }
+  }
+  fallbackSeriesCache.set(key, val)
+  return val
+}
+
+function buildFallbackCacheKey(candles: readonly OhlcvCandle[], cacheKey?: string): string {
+  const len = candles.length
+  const firstTs = len > 0 ? candles[0].timestamp : 0
+  const lastTs = len > 0 ? candles[len - 1].timestamp : 0
+  const lastClose = len > 0 ? candles[len - 1].close : 0
+  return `${cacheKey ?? 'anon'}:${len}:${firstTs}:${lastTs}:${lastClose}`
+}
+
+/**
+ * Returns true if any enabled indicator uses non-default parameters not contained in the
+ * backend's standard precomputed indicator bundle.
+ */
+export function hasCustomIndicatorParams(config: TrainIndicatorConfig): boolean {
+  if (config.emaPeriods.some((p) => !PRECOMPUTED_EMA_PERIODS.has(p))) return true
+  if (config.smaEnabled && !PRECOMPUTED_SMA_PERIODS.has(config.smaPeriod)) return true
+  if (config.rsiEnabled && config.rsiPeriod !== 14) return true
+  if (config.atrEnabled && config.atrPeriod !== 14) return true
+  if (
+    config.bollingerEnabled &&
+    (config.bollingerPeriod !== 20 || config.bollingerStdDev !== 2)
+  ) {
+    return true
+  }
+  if (config.volumeMaEnabled && config.volumeMaPeriod !== 20) return true
+  return false
+}
+
+/**
+ * Resolves visible indicator series without full-series recalculation during normal gameplay.
+ * When `precomputedIndicators` is present from the backend, series are read directly in O(1);
+ * toggling overlays ON/OFF changes visibility only. Non-default custom parameters prefer
+ * backend `customOverrides` and otherwise fall back to a bounded LRU cache.
+ */
+export function resolveTrainIndicatorSnapshot({
+  candles,
+  config,
+  asset,
+  precomputedIndicators,
+  customOverrides,
+  cacheKey,
+}: ResolveTrainIndicatorSnapshotParams): TrainIndicatorSnapshot {
+  const len = candles.length
+  const emptyNulls = getEmptyNullSeries(len)
+  const emptyMacd = { macd: emptyNulls, signal: emptyNulls, histogram: emptyNulls }
+  const emptyStoch = { k: emptyNulls, d: emptyNulls }
+  const emptyBb = { upper: emptyNulls, middle: emptyNulls, lower: emptyNulls }
+
+  const hasAlignedPrecomputed =
+    Boolean(precomputedIndicators) &&
+    (len === 0 || precomputedIndicators?.rsi14.length === len)
+
+  const baseKey = buildFallbackCacheKey(candles, cacheKey)
+  let closesCache: number[] | null = null
+  const getCloses = (): number[] => {
+    if (!closesCache) {
+      closesCache = candles.map((c) => c.close)
+    }
+    return closesCache
+  }
+
+  if (hasAlignedPrecomputed && precomputedIndicators) {
+    const emaSeries: Record<number, (number | null)[]> = {}
+    for (const period of config.emaPeriods) {
+      if (period === 9 || period === 20 || period === 50 || period === 200) {
+        const key = String(period) as '9' | '20' | '50' | '200'
+        emaSeries[period] = precomputedIndicators.ema[key]
+      } else if (customOverrides?.ema?.[String(period)]?.length === len) {
+        emaSeries[period] = customOverrides.ema[String(period)]
+      } else {
+        emaSeries[period] = getOrComputeFallback(`${baseKey}:ema:${period}`, () =>
+          indicatorCalculators.computeEmaSeries(getCloses(), period),
+        )
+      }
+    }
+
+    let smaSeries: (number | null)[] = emptyNulls
+    if (config.smaEnabled) {
+      if (config.smaPeriod === 20 || config.smaPeriod === 50 || config.smaPeriod === 200) {
+        const key = String(config.smaPeriod) as '20' | '50' | '200'
+        smaSeries = precomputedIndicators.sma[key]
+      } else if (
+        customOverrides?.sma?.period === config.smaPeriod &&
+        customOverrides.sma.values.length === len
+      ) {
+        smaSeries = customOverrides.sma.values
+      } else {
+        smaSeries = getOrComputeFallback(`${baseKey}:sma:${config.smaPeriod}`, () =>
+          indicatorCalculators.computeSmaSeries(getCloses(), config.smaPeriod),
+        )
+      }
+    }
+
+    const vwap = config.vwapEnabled
+      ? precomputedIndicators.vwap
+      : { available: false, values: emptyNulls }
+
+    let rsiSeries: (number | null)[] = emptyNulls
+    if (config.rsiEnabled) {
+      if (config.rsiPeriod === 14) {
+        rsiSeries = precomputedIndicators.rsi14
+      } else if (
+        customOverrides?.rsi?.period === config.rsiPeriod &&
+        customOverrides.rsi.values.length === len
+      ) {
+        rsiSeries = customOverrides.rsi.values
+      } else {
+        rsiSeries = getOrComputeFallback(`${baseKey}:rsi:${config.rsiPeriod}`, () =>
+          indicatorCalculators.computeRsiSeries(getCloses(), config.rsiPeriod),
+        )
+      }
+    }
+
+    const macd = config.macdEnabled ? precomputedIndicators.macd : emptyMacd
+    const stochRsi = config.stochRsiEnabled ? precomputedIndicators.stochRsi : emptyStoch
+
+    let bollinger = emptyBb
+    if (config.bollingerEnabled) {
+      if (config.bollingerPeriod === 20 && config.bollingerStdDev === 2) {
+        bollinger = precomputedIndicators.bollinger
+      } else if (
+        customOverrides?.bollinger?.period === config.bollingerPeriod &&
+        customOverrides.bollinger.stdDev === config.bollingerStdDev &&
+        customOverrides.bollinger.upper.length === len
+      ) {
+        bollinger = customOverrides.bollinger
+      } else {
+        bollinger = getOrComputeFallback(
+          `${baseKey}:bb:${config.bollingerPeriod}:${config.bollingerStdDev}`,
+          () =>
+            indicatorCalculators.computeBollingerSeries(
+              getCloses(),
+              config.bollingerPeriod,
+              config.bollingerStdDev,
+            ),
+        )
+      }
+    }
+
+    let atrSeries: (number | null)[] = emptyNulls
+    if (config.atrEnabled) {
+      if (config.atrPeriod === 14) {
+        atrSeries = precomputedIndicators.atr14
+      } else if (
+        customOverrides?.atr?.period === config.atrPeriod &&
+        customOverrides.atr.values.length === len
+      ) {
+        atrSeries = customOverrides.atr.values
+      } else {
+        atrSeries = getOrComputeFallback(`${baseKey}:atr:${config.atrPeriod}`, () =>
+          indicatorCalculators.computeAtrSeries(candles, config.atrPeriod),
+        )
+      }
+    }
+
+    let volumeMaSeries = precomputedIndicators.volume.volumeMa20
+    let latestVolumeMa = precomputedIndicators.volume.latestVolumeMa
+    if (config.volumeMaEnabled && config.volumeMaPeriod !== 20) {
+      if (
+        customOverrides?.volumeMa?.period === config.volumeMaPeriod &&
+        customOverrides.volumeMa.values.length === len
+      ) {
+        volumeMaSeries = customOverrides.volumeMa.values
+      } else {
+        const customVol = getOrComputeFallback(`${baseKey}:vol:${config.volumeMaPeriod}`, () =>
+          indicatorCalculators.computeVolumeAnalytics(candles, config.volumeMaPeriod),
+        )
+        volumeMaSeries = customVol.volumeMaSeries
+      }
+      latestVolumeMa = lastFinite(volumeMaSeries)
+    }
+
+    const volume: VolumeAnalyticsResult = {
+      hasVolume: precomputedIndicators.volume.hasVolume,
+      latestVolume: precomputedIndicators.volume.latestVolume,
+      volumeMaSeries,
+      latestVolumeMa,
+      spikeFlags: precomputedIndicators.volume.spikeFlags,
+      rvol: precomputedIndicators.volume.latestRvol,
+      rvolLabel: precomputedIndicators.volume.rvolClassification,
+      volumeTrend:
+        precomputedIndicators.volume.volumeTrend === 'Insufficient Data'
+          ? 'Unavailable'
+          : precomputedIndicators.volume.volumeTrend,
+    }
+
+    return {
+      source: precomputedIndicators.source,
+      warmupCandlesUsed: precomputedIndicators.warmupCandlesUsed,
+      emaSeries,
+      smaSeries,
+      vwap,
+      rsiSeries,
+      macd,
+      stochRsi,
+      bollinger,
+      atrSeries,
+      volume,
+      marketActivity: buildMarketActivityReadout(asset, volume),
+    }
+  }
+
+  // Client fallback (older mocks / offline): memoize each series individually in bounded LRU cache
+  const emaSeries: Record<number, (number | null)[]> = {}
+  for (const period of config.emaPeriods) {
+    emaSeries[period] = getOrComputeFallback(`${baseKey}:ema:${period}`, () =>
+      indicatorCalculators.computeEmaSeries(getCloses(), period),
+    )
+  }
+
+  const smaSeries = config.smaEnabled
+    ? getOrComputeFallback(`${baseKey}:sma:${config.smaPeriod}`, () =>
+        indicatorCalculators.computeSmaSeries(getCloses(), config.smaPeriod),
+      )
+    : emptyNulls
+
+  const vwap = config.vwapEnabled
+    ? getOrComputeFallback(`${baseKey}:vwap`, () =>
+        indicatorCalculators.computeVwapSeries(candles),
+      )
+    : { available: false, values: emptyNulls }
+
+  const rsiSeries = config.rsiEnabled
+    ? getOrComputeFallback(`${baseKey}:rsi:${config.rsiPeriod}`, () =>
+        indicatorCalculators.computeRsiSeries(getCloses(), config.rsiPeriod),
+      )
+    : emptyNulls
+
+  const macd = config.macdEnabled
+    ? getOrComputeFallback(`${baseKey}:macd:12:26:9`, () =>
+        indicatorCalculators.computeMacdSeries(getCloses(), 12, 26, 9),
+      )
+    : emptyMacd
+
+  const stochRsi = config.stochRsiEnabled
+    ? getOrComputeFallback(`${baseKey}:stoch:14:14:3:3`, () =>
+        indicatorCalculators.computeStochRsiSeries(getCloses(), 14, 14, 3, 3),
+      )
+    : emptyStoch
+
+  const bollinger = config.bollingerEnabled
+    ? getOrComputeFallback(
+        `${baseKey}:bb:${config.bollingerPeriod}:${config.bollingerStdDev}`,
+        () =>
+          indicatorCalculators.computeBollingerSeries(
+            getCloses(),
+            config.bollingerPeriod,
+            config.bollingerStdDev,
+          ),
+      )
+    : emptyBb
+
+  const atrSeries = config.atrEnabled
+    ? getOrComputeFallback(`${baseKey}:atr:${config.atrPeriod}`, () =>
+        indicatorCalculators.computeAtrSeries(candles, config.atrPeriod),
+      )
+    : emptyNulls
+
+  const volume = getOrComputeFallback(`${baseKey}:vol:${config.volumeMaPeriod}`, () =>
+    indicatorCalculators.computeVolumeAnalytics(candles, config.volumeMaPeriod),
+  )
+  const marketActivity = buildMarketActivityReadout(asset, volume)
+
+  return {
+    source: 'client_fallback',
+    warmupCandlesUsed: len,
+    emaSeries,
+    smaSeries,
+    vwap,
+    rsiSeries,
+    macd,
+    stochRsi,
+    bollinger,
+    atrSeries,
+    volume,
+    marketActivity,
+  }
+}
+
 export function computeTrainIndicatorSnapshot(
   candles: readonly OhlcvCandle[],
   config: TrainIndicatorConfig,
@@ -574,6 +932,8 @@ export function computeTrainIndicatorSnapshot(
   const marketActivity = buildMarketActivityReadout(asset, volume)
 
   return {
+    source: 'computed_full_series',
+    warmupCandlesUsed: candles.length,
     emaSeries,
     smaSeries,
     vwap,

@@ -3,6 +3,8 @@ import { OhlcvCandleSchema, isValidSolanaAddress } from './schemas';
 
 export const TRAIN_BASE_POINTS = 100;
 export const TRAIN_MILESTONES = [10, 25, 50, 100] as const;
+export const TRAIN_PREDICTIONS_PER_ROUND = 6;
+export const SUPPORTED_TRAIN_TIMEFRAMES = ['5m', '15m', '1h', '1d'] as const;
 
 export type TrainMilestone = (typeof TRAIN_MILESTONES)[number];
 export type TrainComboMultiplier = 1 | 2 | 3 | 4 | 5;
@@ -12,6 +14,15 @@ const SolanaAddressSchema = z
   .trim()
   .refine((v) => isValidSolanaAddress(v), {
     message: 'Invalid Solana Base58 public key (expected 32 bytes)',
+  });
+
+const CANONICAL_COIN_ID_REGEX = /^[a-z0-9]+:[a-z0-9._-]{2,48}$/i;
+
+const TrainAssetMintSchema = z
+  .string()
+  .trim()
+  .refine((v) => isValidSolanaAddress(v) || CANONICAL_COIN_ID_REGEX.test(v), {
+    message: 'Invalid Solana address or canonical coin identifier',
   });
 
 /**
@@ -57,14 +68,15 @@ export function getTrainMilestoneReached(totalPredictions: number): TrainMilesto
 export const TrainDirectionSchema = z.enum(['UP', 'DOWN']);
 export type TrainDirection = z.infer<typeof TrainDirectionSchema>;
 
-export const TrainTimeframeSchema = z.enum(['1h', '1d']);
+export const TrainTimeframeSchema = z.enum(['5m', '15m', '1h', '1d']);
 export type TrainTimeframe = z.infer<typeof TrainTimeframeSchema>;
 
 export const TrainDataStatusSchema = z.enum(['ready', 'preparing']);
 export type TrainDataStatus = z.infer<typeof TrainDataStatusSchema>;
 
 export const TrainAssetInfoSchema = z.object({
-  mint: SolanaAddressSchema,
+  coinId: z.string().min(1).optional(),
+  mint: TrainAssetMintSchema,
   symbol: z.string().min(1),
   name: z.string().min(1),
   poolAddress: z.string().min(1),
@@ -72,6 +84,68 @@ export const TrainAssetInfoSchema = z.object({
   timeframe: TrainTimeframeSchema,
 });
 export type TrainAssetInfo = z.infer<typeof TrainAssetInfoSchema>;
+
+const NullableFiniteNumberArraySchema = z.array(z.number().finite().nullable());
+
+export const TrainPrecomputedIndicatorsSchema = z.object({
+  version: z.string().min(1),
+  source: z.enum(['precomputed_cache', 'computed_full_series']),
+  warmupCandlesUsed: z.number().int().nonnegative(),
+  ema: z.object({
+    '9': NullableFiniteNumberArraySchema,
+    '20': NullableFiniteNumberArraySchema,
+    '50': NullableFiniteNumberArraySchema,
+    '200': NullableFiniteNumberArraySchema,
+  }),
+  sma: z.object({
+    '20': NullableFiniteNumberArraySchema,
+    '50': NullableFiniteNumberArraySchema,
+    '200': NullableFiniteNumberArraySchema,
+  }),
+  vwap: z.object({
+    available: z.boolean(),
+    values: NullableFiniteNumberArraySchema,
+  }),
+  rsi14: NullableFiniteNumberArraySchema,
+  macd: z.object({
+    macd: NullableFiniteNumberArraySchema,
+    signal: NullableFiniteNumberArraySchema,
+    histogram: NullableFiniteNumberArraySchema,
+  }),
+  stochRsi: z.object({
+    k: NullableFiniteNumberArraySchema,
+    d: NullableFiniteNumberArraySchema,
+  }),
+  bollinger: z.object({
+    upper: NullableFiniteNumberArraySchema,
+    middle: NullableFiniteNumberArraySchema,
+    lower: NullableFiniteNumberArraySchema,
+  }),
+  atr14: NullableFiniteNumberArraySchema,
+  volume: z.object({
+    hasVolume: z.boolean(),
+    volumeMa20: NullableFiniteNumberArraySchema,
+    rvol: NullableFiniteNumberArraySchema,
+    spikeFlags: z.array(z.boolean()),
+    latestVolume: z.number().finite().nullable(),
+    latestVolumeMa: z.number().finite().nullable(),
+    latestRvol: z.number().finite().nullable(),
+    rvolClassification: z.enum([
+      'Very Low Volume',
+      'Low Volume',
+      'Normal Volume',
+      'High Volume',
+      'Very High Volume',
+      'Insufficient Data',
+    ]),
+    volumeTrend: z.enum([
+      'Above Average',
+      'Near Average',
+      'Below Average',
+      'Insufficient Data',
+    ]),
+  }),
+});
 
 export const TrainHudStatsSchema = z.object({
   score: z.number().int().nonnegative(),
@@ -97,13 +171,14 @@ export const TrainUserStatsSchema = z.object({
   lifetimeAccuracyPct: z.number().min(0).max(100),
   sessionsCompleted: z.number().int().nonnegative(),
   recentSegmentIds: z.array(z.string()),
+  recentCoinIds: z.array(z.string()).optional(),
   updatedAt: z.string(),
 });
 export type TrainUserStats = z.infer<typeof TrainUserStatsSchema>;
 
 export const TrainSessionStartRequestSchema = z.object({
   ownerId: z.string().trim().min(1).max(64).optional(),
-  timeframe: TrainTimeframeSchema.default('1h'),
+  timeframe: TrainTimeframeSchema.default('5m'),
   excludeSegmentIds: z.array(z.string().min(1)).max(50).optional(),
   asset: z.string().trim().min(1).max(64).optional(),
   symbol: z.string().trim().min(1).max(64).optional(),
@@ -119,6 +194,13 @@ export const TrainSessionStartResponseSchema = z.object({
   timeframe: TrainTimeframeSchema,
   visibleCandles: z.array(OhlcvCandleSchema).min(1),
   remainingInSegment: z.number().int().nonnegative(),
+  roundNumber: z.number().int().positive(),
+  predictionsInRound: z.number().int().nonnegative(),
+  maxPredictionsPerRound: z.number().int().positive(),
+  remainingInRound: z.number().int().nonnegative(),
+  roundsCompleted: z.number().int().nonnegative(),
+  nextRoundPreloaded: z.boolean(),
+  precomputedIndicators: TrainPrecomputedIndicatorsSchema.optional(),
   stats: TrainHudStatsSchema,
   segmentTransition: z.boolean(),
   dataStatus: TrainDataStatusSchema,
@@ -154,6 +236,15 @@ export const TrainPredictResponseSchema = z.object({
   revealedCandle: OhlcvCandleSchema,
   visibleCandles: z.array(OhlcvCandleSchema).min(1),
   remainingInSegment: z.number().int().nonnegative(),
+  roundNumber: z.number().int().positive(),
+  predictionsInRound: z.number().int().nonnegative(),
+  maxPredictionsPerRound: z.number().int().positive(),
+  remainingInRound: z.number().int().nonnegative(),
+  roundCompleted: z.boolean(),
+  roundsCompleted: z.number().int().nonnegative(),
+  previousAsset: TrainAssetInfoSchema.optional(),
+  nextRoundPreloaded: z.boolean(),
+  precomputedIndicators: TrainPrecomputedIndicatorsSchema.optional(),
   segmentTransition: z.boolean(),
   milestoneReached: z.union([
     z.literal(10),
@@ -189,9 +280,79 @@ export const TrainSessionEndResponseSchema = z.object({
   isNewPersonalBest: z.boolean(),
   personalBestCombo: z.number().int().nonnegative(),
   segmentsPlayed: z.number().int().nonnegative(),
+  roundsCompleted: z.number().int().nonnegative().optional(),
+  coinsPlayed: z.number().int().nonnegative().optional(),
   endedAt: z.string(),
 });
 export type TrainSessionEndResponse = z.infer<typeof TrainSessionEndResponseSchema>;
+
+export const TrainSessionIndicatorsRequestSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  ownerId: z.string().trim().min(1).max(64).optional(),
+  smaPeriod: z.number().int().min(2).max(200).optional(),
+  rsiPeriod: z.number().int().min(2).max(50).optional(),
+  atrPeriod: z.number().int().min(2).max(50).optional(),
+  bollingerPeriod: z.number().int().min(5).max(100).optional(),
+  bollingerStdDev: z.number().finite().min(0.5).max(5).optional(),
+  volumeMaPeriod: z.number().int().min(3).max(100).optional(),
+});
+export type TrainSessionIndicatorsRequest = z.infer<typeof TrainSessionIndicatorsRequestSchema>;
+
+export const TrainSessionIndicatorsResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  segmentId: z.string().min(1),
+  timeframe: TrainTimeframeSchema,
+  visibleCount: z.number().int().nonnegative(),
+  params: z.object({
+    smaPeriod: z.number().int().positive(),
+    rsiPeriod: z.number().int().positive(),
+    atrPeriod: z.number().int().positive(),
+    bollingerPeriod: z.number().int().positive(),
+    bollingerStdDev: z.number().finite().positive(),
+    volumeMaPeriod: z.number().int().positive(),
+  }),
+  precomputedIndicators: TrainPrecomputedIndicatorsSchema,
+  customSma: NullableFiniteNumberArraySchema.optional(),
+  customIndicators: z
+    .object({
+      sma: z
+        .object({
+          period: z.number().int().positive(),
+          values: NullableFiniteNumberArraySchema,
+        })
+        .optional(),
+      rsi: z
+        .object({
+          period: z.number().int().positive(),
+          values: NullableFiniteNumberArraySchema,
+        })
+        .optional(),
+      atr: z
+        .object({
+          period: z.number().int().positive(),
+          values: NullableFiniteNumberArraySchema,
+        })
+        .optional(),
+      bollinger: z
+        .object({
+          period: z.number().int().positive(),
+          stdDev: z.number().finite().positive(),
+          upper: NullableFiniteNumberArraySchema,
+          middle: NullableFiniteNumberArraySchema,
+          lower: NullableFiniteNumberArraySchema,
+        })
+        .optional(),
+      volumeMa: z
+        .object({
+          period: z.number().int().positive(),
+          values: NullableFiniteNumberArraySchema,
+        })
+        .optional(),
+    })
+    .optional(),
+  updatedAt: z.string(),
+});
+export type TrainSessionIndicatorsResponse = z.infer<typeof TrainSessionIndicatorsResponseSchema>;
 
 export const WidgetPinSnapshotSchema = z
   .object({

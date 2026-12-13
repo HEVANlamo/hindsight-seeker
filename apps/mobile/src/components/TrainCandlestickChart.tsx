@@ -14,11 +14,17 @@ import Animated, {
 import Svg, { Circle, G, Line, Path, Rect } from 'react-native-svg'
 import { SpringPressable } from '@/src/components/SpringPressable'
 import {
-  computeTrainIndicatorSnapshot,
   countActiveIndicators,
   lastFinite,
+  resolveTrainIndicatorSnapshot,
+  type TrainIndicatorSnapshot,
 } from '@/src/services/trainIndicators'
-import type { TrainAssetInfo, TrainIndicatorConfig, TrainTimeframe } from '@/src/services/trainTypes'
+import type {
+  TrainAssetInfo,
+  TrainIndicatorConfig,
+  TrainPrecomputedIndicators,
+  TrainTimeframe,
+} from '@/src/services/trainTypes'
 import {
   formatCompactUsd,
   formatPct,
@@ -45,6 +51,11 @@ export interface TrainCandlestickChartProps {
   indicatorConfig: TrainIndicatorConfig
   feedback: TrainPredictionFeedback | null
   revealedTimestamp?: number | null
+  precomputedIndicators?: TrainPrecomputedIndicators | null
+  indicatorSnapshot?: TrainIndicatorSnapshot | null
+  roundNumber?: number
+  predictionsInRound?: number
+  maxPredictionsPerRound?: number
   onOpenAdvanced: () => void
   testID?: string
 }
@@ -115,16 +126,16 @@ function buildBandFillPath(
   return `${upperCmds} ${lowerCmds} Z`
 }
 
-function TrainCandlestickChartImpl({
-  asset,
-  timeframe,
-  candles,
-  indicatorConfig,
+interface TrainFeedbackOverlayProps {
+  feedback: TrainPredictionFeedback | null
+}
+
+/**
+ * Isolated animated feedback border + result pill so feedback flashes never re-render the SVG tree.
+ */
+const TrainFeedbackOverlay = React.memo(function TrainFeedbackOverlay({
   feedback,
-  revealedTimestamp = null,
-  onOpenAdvanced,
-  testID = 'train-candlestick-chart',
-}: TrainCandlestickChartProps) {
+}: TrainFeedbackOverlayProps) {
   const reducedMotion = useReducedMotion()
   const flashProgress = useSharedValue(0)
   const badgeOpacity = useSharedValue(0)
@@ -142,15 +153,15 @@ function TrainCandlestickChartImpl({
     }
     flashProgress.set(
       withSequence(
-        withTiming(1, { duration: 110, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
-        withTiming(0, { duration: 420, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        withTiming(1, { duration: 100, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        withTiming(0, { duration: 360, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
       ),
     )
     badgeOpacity.set(
       withSequence(
-        withTiming(1, { duration: 90, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
-        withTiming(1, { duration: 360, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
-        withTiming(0, { duration: 220, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        withTiming(1, { duration: 80, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        withTiming(1, { duration: 320, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+        withTiming(0, { duration: 200, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
       ),
     )
   }, [badgeOpacity, feedbackId, flashProgress, reducedMotion])
@@ -163,97 +174,183 @@ function TrainCandlestickChartImpl({
     opacity: badgeOpacity.get(),
   }))
 
-  const snapshot = useMemo(
-    () => computeTrainIndicatorSnapshot(candles, indicatorConfig, asset),
-    [asset, candles, indicatorConfig],
+  return (
+    <>
+      <Animated.View
+        pointerEvents="none"
+        testID="train-chart-flash-border"
+        style={[
+          StyleSheet.absoluteFill,
+          styles.flashBorderOverlay,
+          { borderColor: feedback?.correct ? SUNLIT_COLORS.safe : SUNLIT_COLORS.danger },
+          flashBorderStyle,
+        ]}
+      />
+      {feedback ? (
+        <Animated.View
+          pointerEvents="none"
+          testID="train-feedback-pill"
+          style={[
+            styles.feedbackPill,
+            feedback.correct ? styles.feedbackCorrect : styles.feedbackWrong,
+            badgeAnimStyle,
+          ]}
+        >
+          <Text
+            style={[
+              styles.feedbackPillText,
+              { color: feedback.correct ? SUNLIT_COLORS.safeFg : SUNLIT_COLORS.dangerFg },
+            ]}
+          >
+            {feedback.correct
+              ? `+${feedback.pointsAwarded}${feedback.multiplier > 1 ? ` · ${feedback.multiplier}x` : ''} (${formatPct(feedback.movePct)})`
+              : `Miss · ${formatPct(feedback.movePct)}`}
+          </Text>
+        </Animated.View>
+      ) : null}
+    </>
   )
+})
 
+interface TrainCandlestickSvgProps {
+  candles: readonly OhlcvCandle[]
+  indicatorConfig: TrainIndicatorConfig
+  snapshot: TrainIndicatorSnapshot
+  revealedTimestamp: number | null
+}
+
+type OscPaneRendered =
+  | { key: 'rsi'; top: number; y70: number; y30: number; rsiPath: string }
+  | {
+      key: 'macd'
+      top: number
+      midY: number
+      macdPath: string
+      sigPath: string
+      bars: { x: number; y: number; width: number; height: number; positive: boolean }[]
+    }
+  | { key: 'stoch'; top: number; y80: number; y20: number; kPath: string; dPath: string }
+  | { key: 'atr'; top: number; atrPath: string }
+
+/**
+ * Memoized SVG surface split across base candle geometry, enabled price overlays,
+ * volume pane, and oscillator sub-panes so toggling one indicator never recomputes others.
+ */
+const TrainCandlestickSvg = React.memo(function TrainCandlestickSvg({
+  candles,
+  indicatorConfig,
+  snapshot,
+  revealedTimestamp,
+}: TrainCandlestickSvgProps) {
   const showVolumePane = indicatorConfig.volumeEnabled && snapshot.volume.hasVolume
   const showOscRsi = indicatorConfig.rsiEnabled
   const showOscMacd = indicatorConfig.macdEnabled
   const showOscStoch = indicatorConfig.stochRsiEnabled
   const showOscAtr = indicatorConfig.atrEnabled
 
-  const oscPanes: {
-    key: 'rsi' | 'macd' | 'stoch' | 'atr'
-    label: string
-    top: number
-  }[] = []
-  let cursorY = MAIN_TOP + MAIN_HEIGHT + (showVolumePane ? VOLUME_GAP + VOLUME_HEIGHT : 0)
-  if (showOscRsi) {
-    cursorY += OSC_GAP
-    oscPanes.push({ key: 'rsi', label: `RSI ${indicatorConfig.rsiPeriod}`, top: cursorY })
-    cursorY += OSC_HEIGHT
-  }
-  if (showOscMacd) {
-    cursorY += OSC_GAP
-    oscPanes.push({ key: 'macd', label: 'MACD 12/26/9', top: cursorY })
-    cursorY += OSC_HEIGHT
-  }
-  if (showOscStoch) {
-    cursorY += OSC_GAP
-    oscPanes.push({ key: 'stoch', label: 'Stoch RSI', top: cursorY })
-    cursorY += OSC_HEIGHT
-  }
-  if (showOscAtr) {
-    cursorY += OSC_GAP
-    oscPanes.push({ key: 'atr', label: `ATR ${indicatorConfig.atrPeriod}`, top: cursorY })
-    cursorY += OSC_HEIGHT
-  }
-  const totalSvgHeight = cursorY + 10
-
-  const geometry = useMemo(() => {
+  // 1. Base candle-only bounds and horizontal coordinates
+  const baseGeometry = useMemo(() => {
     const n = candles.length
-    if (n === 0) {
-      return null
-    }
-    let minPrice = Number.POSITIVE_INFINITY
-    let maxPrice = Number.NEGATIVE_INFINITY
+    if (n === 0) return null
+    let rawMinPrice = Number.POSITIVE_INFINITY
+    let rawMaxPrice = Number.NEGATIVE_INFINITY
+    let maxVol = 0
     for (let i = 0; i < n; i += 1) {
       const c = candles[i]
-      if (c.low < minPrice) minPrice = c.low
-      if (c.high > maxPrice) maxPrice = c.high
-      if (indicatorConfig.bollingerEnabled) {
-        const u = snapshot.bollinger.upper[i]
-        const l = snapshot.bollinger.lower[i]
-        if (u !== null && u > maxPrice) maxPrice = u
-        if (l !== null && l < minPrice) minPrice = l
+      if (c.low < rawMinPrice) rawMinPrice = c.low
+      if (c.high > rawMaxPrice) rawMaxPrice = c.high
+      if (typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > maxVol) {
+        maxVol = c.volume
       }
-      if (indicatorConfig.smaEnabled) {
-        const s = snapshot.smaSeries[i]
-        if (s !== null) {
-          if (s > maxPrice) maxPrice = s
-          if (s < minPrice) minPrice = s
+    }
+    const usableW = CHART_WIDTH - PAD_X * 2 - 22
+    const stepX = n > 1 ? usableW / (n - 1) : usableW
+    const candleW = Math.max(2.4, Math.min(6.4, stepX * 0.62))
+    const toX = (idx: number) => (n === 1 ? CHART_WIDTH / 2 : PAD_X + idx * stepX)
+    const nextSlotX = toX(n - 1) + Math.max(10, stepX * 1.4)
+
+    return {
+      n,
+      rawMinPrice,
+      rawMaxPrice,
+      maxVol,
+      candleW,
+      toX,
+      nextSlotX,
+    }
+  }, [candles])
+
+  // 2. Price bounds (pass-through when all price overlays are off)
+  const priceBounds = useMemo(() => {
+    if (!baseGeometry) return null
+    let minPrice = baseGeometry.rawMinPrice
+    let maxPrice = baseGeometry.rawMaxPrice
+
+    const hasPriceOverlay =
+      indicatorConfig.bollingerEnabled ||
+      indicatorConfig.smaEnabled ||
+      indicatorConfig.emaPeriods.length > 0 ||
+      (indicatorConfig.vwapEnabled && snapshot.vwap.available)
+
+    if (hasPriceOverlay) {
+      for (let i = 0; i < baseGeometry.n; i += 1) {
+        if (indicatorConfig.bollingerEnabled) {
+          const u = snapshot.bollinger.upper[i]
+          const l = snapshot.bollinger.lower[i]
+          if (u !== null && u > maxPrice) maxPrice = u
+          if (l !== null && l < minPrice) minPrice = l
         }
-      }
-      for (const p of indicatorConfig.emaPeriods) {
-        const e = snapshot.emaSeries[p]?.[i]
-        if (e !== null && e !== undefined) {
-          if (e > maxPrice) maxPrice = e
-          if (e < minPrice) minPrice = e
+        if (indicatorConfig.smaEnabled) {
+          const s = snapshot.smaSeries[i]
+          if (s !== null) {
+            if (s > maxPrice) maxPrice = s
+            if (s < minPrice) minPrice = s
+          }
         }
-      }
-      if (indicatorConfig.vwapEnabled && snapshot.vwap.available) {
-        const v = snapshot.vwap.values[i]
-        if (v !== null) {
-          if (v > maxPrice) maxPrice = v
-          if (v < minPrice) minPrice = v
+        for (const p of indicatorConfig.emaPeriods) {
+          const e = snapshot.emaSeries[p]?.[i]
+          if (e !== null && e !== undefined) {
+            if (e > maxPrice) maxPrice = e
+            if (e < minPrice) minPrice = e
+          }
+        }
+        if (indicatorConfig.vwapEnabled && snapshot.vwap.available) {
+          const v = snapshot.vwap.values[i]
+          if (v !== null) {
+            if (v > maxPrice) maxPrice = v
+            if (v < minPrice) minPrice = v
+          }
         }
       }
     }
 
     const priceRange = Math.max(1e-12, maxPrice - minPrice)
-    const usableW = CHART_WIDTH - PAD_X * 2 - 22 // leave room for next-candle slot on right
-    const stepX = n > 1 ? usableW / (n - 1) : usableW
-    const candleW = Math.max(2.4, Math.min(6.4, stepX * 0.62))
-
-    const toX = (idx: number) => (n === 1 ? CHART_WIDTH / 2 : PAD_X + idx * stepX)
     const toMainY = (price: number) => {
       const norm = maxPrice === minPrice ? 0.5 : (price - minPrice) / priceRange
       return MAIN_TOP + (1 - norm) * MAIN_HEIGHT
     }
 
-    const candleItems = candles.map((c, idx) => ({
+    return { minPrice, maxPrice, toMainY }
+  }, [
+    baseGeometry,
+    indicatorConfig.bollingerEnabled,
+    indicatorConfig.emaPeriods,
+    indicatorConfig.smaEnabled,
+    indicatorConfig.vwapEnabled,
+    snapshot.bollinger.lower,
+    snapshot.bollinger.upper,
+    snapshot.emaSeries,
+    snapshot.smaSeries,
+    snapshot.vwap.available,
+    snapshot.vwap.values,
+  ])
+
+  // 3. Candlestick coordinates (only re-runs when candles, price bounds, or revealed candle change)
+  const candleItems = useMemo(() => {
+    if (!baseGeometry || !priceBounds) return []
+    const { toX } = baseGeometry
+    const { toMainY } = priceBounds
+    return candles.map((c, idx) => ({
       x: toX(idx),
       yOpen: toMainY(c.open),
       yClose: toMainY(c.close),
@@ -263,39 +360,24 @@ function TrainCandlestickChartImpl({
       isRevealed: revealedTimestamp !== null && c.timestamp === revealedTimestamp,
       timestamp: c.timestamp,
     }))
+  }, [baseGeometry, candles, priceBounds, revealedTimestamp])
 
-    const nextSlotX = toX(n - 1) + Math.max(10, stepX * 1.4)
-
-    // Volume bars
-    const volTop = MAIN_TOP + MAIN_HEIGHT + VOLUME_GAP
-    let maxVol = 0
-    for (const c of candles) {
-      if (typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > maxVol) {
-        maxVol = c.volume
+  // 4. Price overlay paths (only computed for enabled price overlays)
+  const overlayPaths = useMemo(() => {
+    if (!baseGeometry || !priceBounds) {
+      return {
+        emaPaths: [] as { period: number; color: string; d: string }[],
+        smaPath: '',
+        vwapPath: '',
+        bbFillPath: '',
+        bbUpperPath: '',
+        bbMiddlePath: '',
+        bbLowerPath: '',
       }
     }
-    const volMaxBound = Math.max(1e-9, maxVol)
-    const toVolY = (vol: number) => volTop + VOLUME_HEIGHT - (vol / volMaxBound) * (VOLUME_HEIGHT - 4)
+    const { toX } = baseGeometry
+    const { toMainY } = priceBounds
 
-    const volumeBars = candles.map((c, idx) => {
-      const vol = typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0
-      const barH = vol > 0 ? Math.max(2, (vol / volMaxBound) * (VOLUME_HEIGHT - 4)) : 0
-      return {
-        x: toX(idx) - candleW / 2,
-        y: volTop + VOLUME_HEIGHT - barH,
-        width: candleW,
-        height: barH,
-        isBull: c.close >= c.open,
-        isSpike: Boolean(snapshot.volume.spikeFlags[idx]),
-      }
-    })
-
-    const volumeMaPath =
-      indicatorConfig.volumeMaEnabled && snapshot.volume.hasVolume
-        ? buildPathFromSeries(snapshot.volume.volumeMaSeries, toX, toVolY)
-        : ''
-
-    // Overlay paths
     const emaPaths = indicatorConfig.emaPeriods.map((period) => ({
       period,
       color: EMA_COLORS[period] ?? SUNLIT_COLORS.accent,
@@ -322,15 +404,6 @@ function TrainCandlestickChartImpl({
       : ''
 
     return {
-      minPrice,
-      maxPrice,
-      candleW,
-      toX,
-      candleItems,
-      nextSlotX,
-      volTop,
-      volumeBars,
-      volumeMaPath,
       emaPaths,
       smaPath,
       vwapPath,
@@ -339,7 +412,525 @@ function TrainCandlestickChartImpl({
       bbMiddlePath,
       bbLowerPath,
     }
-  }, [candles, indicatorConfig, revealedTimestamp, snapshot])
+  }, [
+    baseGeometry,
+    indicatorConfig.bollingerEnabled,
+    indicatorConfig.emaPeriods,
+    indicatorConfig.smaEnabled,
+    indicatorConfig.vwapEnabled,
+    priceBounds,
+    snapshot.bollinger.lower,
+    snapshot.bollinger.middle,
+    snapshot.bollinger.upper,
+    snapshot.emaSeries,
+    snapshot.smaSeries,
+    snapshot.vwap.available,
+    snapshot.vwap.values,
+  ])
+
+  // 5. Volume pane geometry (skipped when volume pane is off)
+  const volumeGeometry = useMemo(() => {
+    if (!showVolumePane || !baseGeometry) return null
+    const volTop = MAIN_TOP + MAIN_HEIGHT + VOLUME_GAP
+    const volMaxBound = Math.max(1e-9, baseGeometry.maxVol)
+    const toVolY = (vol: number) => volTop + VOLUME_HEIGHT - (vol / volMaxBound) * (VOLUME_HEIGHT - 4)
+
+    const volumeBars = candles.map((c, idx) => {
+      const vol = typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0
+      const barH = vol > 0 ? Math.max(2, (vol / volMaxBound) * (VOLUME_HEIGHT - 4)) : 0
+      return {
+        x: baseGeometry.toX(idx) - baseGeometry.candleW / 2,
+        y: volTop + VOLUME_HEIGHT - barH,
+        width: baseGeometry.candleW,
+        height: barH,
+        isBull: c.close >= c.open,
+        isSpike: Boolean(snapshot.volume.spikeFlags[idx]),
+      }
+    })
+
+    const volumeMaPath = indicatorConfig.volumeMaEnabled
+      ? buildPathFromSeries(snapshot.volume.volumeMaSeries, baseGeometry.toX, toVolY)
+      : ''
+
+    return { volTop, volumeBars, volumeMaPath }
+  }, [
+    baseGeometry,
+    candles,
+    indicatorConfig.volumeMaEnabled,
+    showVolumePane,
+    snapshot.volume.spikeFlags,
+    snapshot.volume.volumeMaSeries,
+  ])
+
+  // 6. Oscillator sub-panes (precomputed paths inside useMemo)
+  const { totalSvgHeight, oscPanes } = useMemo(() => {
+    let cursorY = MAIN_TOP + MAIN_HEIGHT + (showVolumePane ? VOLUME_GAP + VOLUME_HEIGHT : 0)
+    const panes: OscPaneRendered[] = []
+
+    if (baseGeometry) {
+      const { toX, candleW } = baseGeometry
+      if (showOscRsi) {
+        cursorY += OSC_GAP
+        const top = cursorY
+        const toRsiY = (val: number) =>
+          top + (1 - Math.max(0, Math.min(100, val)) / 100) * OSC_HEIGHT
+        panes.push({
+          key: 'rsi',
+          top,
+          y70: toRsiY(70),
+          y30: toRsiY(30),
+          rsiPath: buildPathFromSeries(snapshot.rsiSeries, toX, toRsiY),
+        })
+        cursorY += OSC_HEIGHT
+      }
+
+      if (showOscMacd) {
+        cursorY += OSC_GAP
+        const top = cursorY
+        let maxAbs = 1e-9
+        for (const v of snapshot.macd.macd) {
+          if (v !== null && Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v))
+        }
+        for (const v of snapshot.macd.signal) {
+          if (v !== null && Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v))
+        }
+        for (const v of snapshot.macd.histogram) {
+          if (v !== null && Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v))
+        }
+        const midY = top + OSC_HEIGHT / 2
+        const toMacdY = (v: number) => midY - (v / maxAbs) * (OSC_HEIGHT * 0.44)
+        const bars: { x: number; y: number; width: number; height: number; positive: boolean }[] = []
+        snapshot.macd.histogram.forEach((h, idx) => {
+          if (h === null || !Number.isFinite(h)) return
+          const yVal = toMacdY(h)
+          bars.push({
+            x: toX(idx) - candleW / 2,
+            y: Math.min(midY, yVal),
+            width: candleW,
+            height: Math.max(1.5, Math.abs(yVal - midY)),
+            positive: h >= 0,
+          })
+        })
+        panes.push({
+          key: 'macd',
+          top,
+          midY,
+          macdPath: buildPathFromSeries(snapshot.macd.macd, toX, toMacdY),
+          sigPath: buildPathFromSeries(snapshot.macd.signal, toX, toMacdY),
+          bars,
+        })
+        cursorY += OSC_HEIGHT
+      }
+
+      if (showOscStoch) {
+        cursorY += OSC_GAP
+        const top = cursorY
+        const toStochY = (val: number) =>
+          top + (1 - Math.max(0, Math.min(100, val)) / 100) * OSC_HEIGHT
+        panes.push({
+          key: 'stoch',
+          top,
+          y80: toStochY(80),
+          y20: toStochY(20),
+          kPath: buildPathFromSeries(snapshot.stochRsi.k, toX, toStochY),
+          dPath: buildPathFromSeries(snapshot.stochRsi.d, toX, toStochY),
+        })
+        cursorY += OSC_HEIGHT
+      }
+
+      if (showOscAtr) {
+        cursorY += OSC_GAP
+        const top = cursorY
+        let minAtr = Number.POSITIVE_INFINITY
+        let maxAtr = Number.NEGATIVE_INFINITY
+        for (const v of snapshot.atrSeries) {
+          if (v !== null && Number.isFinite(v)) {
+            if (v < minAtr) minAtr = v
+            if (v > maxAtr) maxAtr = v
+          }
+        }
+        if (!Number.isFinite(minAtr) || !Number.isFinite(maxAtr)) {
+          minAtr = 0
+          maxAtr = 1
+        }
+        const atrRange = Math.max(1e-12, maxAtr - minAtr)
+        const toAtrY = (val: number) => top + (1 - (val - minAtr) / atrRange) * (OSC_HEIGHT - 4)
+        panes.push({
+          key: 'atr',
+          top,
+          atrPath: buildPathFromSeries(snapshot.atrSeries, toX, toAtrY),
+        })
+        cursorY += OSC_HEIGHT
+      }
+    }
+
+    return { totalSvgHeight: cursorY + 10, oscPanes: panes }
+  }, [
+    baseGeometry,
+    showOscAtr,
+    showOscMacd,
+    showOscRsi,
+    showOscStoch,
+    showVolumePane,
+    snapshot.atrSeries,
+    snapshot.macd.histogram,
+    snapshot.macd.macd,
+    snapshot.macd.signal,
+    snapshot.rsiSeries,
+    snapshot.stochRsi.d,
+    snapshot.stochRsi.k,
+  ])
+
+  if (!baseGeometry || !priceBounds) {
+    return (
+      <View style={styles.emptyChart}>
+        <Text style={styles.emptyChartText}>Waiting for candle data...</Text>
+      </View>
+    )
+  }
+
+  return (
+    <>
+      <Svg
+        width="100%"
+        height={totalSvgHeight}
+        viewBox={`0 0 ${CHART_WIDTH} ${totalSvgHeight}`}
+      >
+        {/* Subtle horizontal reference grid */}
+        <Line
+          x1={PAD_X}
+          y1={MAIN_TOP + MAIN_HEIGHT * 0.25}
+          x2={CHART_WIDTH - PAD_X}
+          y2={MAIN_TOP + MAIN_HEIGHT * 0.25}
+          stroke={SUNLIT_COLORS.hairline}
+          strokeDasharray="3 4"
+          strokeWidth={1}
+        />
+        <Line
+          x1={PAD_X}
+          y1={MAIN_TOP + MAIN_HEIGHT * 0.65}
+          x2={CHART_WIDTH - PAD_X}
+          y2={MAIN_TOP + MAIN_HEIGHT * 0.65}
+          stroke={SUNLIT_COLORS.hairline}
+          strokeDasharray="3 4"
+          strokeWidth={1}
+        />
+
+        {/* Bollinger Bands shaded channel */}
+        {overlayPaths.bbFillPath ? (
+          <Path d={overlayPaths.bbFillPath} fill="rgba(0, 122, 255, 0.08)" />
+        ) : null}
+        {overlayPaths.bbUpperPath ? (
+          <Path
+            d={overlayPaths.bbUpperPath}
+            fill="none"
+            stroke="rgba(0, 122, 255, 0.5)"
+            strokeWidth={1.1}
+          />
+        ) : null}
+        {overlayPaths.bbMiddlePath ? (
+          <Path
+            d={overlayPaths.bbMiddlePath}
+            fill="none"
+            stroke="rgba(0, 122, 255, 0.35)"
+            strokeDasharray="3 3"
+            strokeWidth={1}
+          />
+        ) : null}
+        {overlayPaths.bbLowerPath ? (
+          <Path
+            d={overlayPaths.bbLowerPath}
+            fill="none"
+            stroke="rgba(0, 122, 255, 0.5)"
+            strokeWidth={1.1}
+          />
+        ) : null}
+
+        {/* Candlesticks */}
+        <G testID="train-chart-candlesticks">
+          {candleItems.map((pt, idx) => {
+            const topY = Math.min(pt.yOpen, pt.yClose)
+            const bodyH = Math.max(2.4, Math.abs(pt.yClose - pt.yOpen))
+            const fill = pt.isBull ? SUNLIT_COLORS.safe : '#EF4444'
+            return (
+              <G key={`c-${pt.timestamp}-${idx}`}>
+                {pt.isRevealed ? (
+                  <Rect
+                    x={pt.x - baseGeometry.candleW / 2 - 2}
+                    y={Math.min(pt.yHigh, topY) - 2}
+                    width={baseGeometry.candleW + 4}
+                    height={Math.max(8, pt.yLow - pt.yHigh + 4)}
+                    rx={3}
+                    fill="rgba(0, 122, 255, 0.12)"
+                  />
+                ) : null}
+                <Line
+                  x1={pt.x}
+                  y1={pt.yHigh}
+                  x2={pt.x}
+                  y2={pt.yLow}
+                  stroke={fill}
+                  strokeWidth={1.25}
+                  strokeLinecap="round"
+                />
+                <Rect
+                  x={pt.x - baseGeometry.candleW / 2}
+                  y={topY}
+                  width={baseGeometry.candleW}
+                  height={bodyH}
+                  rx={1.4}
+                  fill={fill}
+                />
+              </G>
+            )
+          })}
+        </G>
+
+        {/* Next unknown candle target guide */}
+        <Line
+          x1={baseGeometry.nextSlotX}
+          y1={MAIN_TOP}
+          x2={baseGeometry.nextSlotX}
+          y2={MAIN_TOP + MAIN_HEIGHT}
+          stroke={SUNLIT_COLORS.border}
+          strokeDasharray="4 4"
+          strokeWidth={1.2}
+        />
+        <Circle
+          cx={baseGeometry.nextSlotX}
+          cy={MAIN_TOP + MAIN_HEIGHT * 0.5}
+          r={4.5}
+          fill="rgba(0, 122, 255, 0.14)"
+          stroke={SUNLIT_COLORS.accent}
+          strokeWidth={1.3}
+        />
+
+        {/* Trend Overlays */}
+        {overlayPaths.emaPaths.map((ema) =>
+          ema.d ? (
+            <Path
+              key={`ema-${ema.period}`}
+              testID={`train-overlay-ema-${ema.period}`}
+              d={ema.d}
+              fill="none"
+              stroke={ema.color}
+              strokeWidth={1.4}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : null,
+        )}
+        {overlayPaths.smaPath ? (
+          <Path
+            testID="train-overlay-sma"
+            d={overlayPaths.smaPath}
+            fill="none"
+            stroke="#475569"
+            strokeDasharray="4 3"
+            strokeWidth={1.35}
+            strokeLinecap="round"
+          />
+        ) : null}
+        {overlayPaths.vwapPath ? (
+          <Path
+            testID="train-overlay-vwap"
+            d={overlayPaths.vwapPath}
+            fill="none"
+            stroke="#0284C7"
+            strokeDasharray="2 3"
+            strokeWidth={1.5}
+            strokeLinecap="round"
+          />
+        ) : null}
+
+        {/* Synchronized Volume Bars + Volume MA */}
+        {volumeGeometry ? (
+          <G testID="train-chart-volume-bars">
+            <Line
+              x1={PAD_X}
+              y1={volumeGeometry.volTop - 3}
+              x2={CHART_WIDTH - PAD_X}
+              y2={volumeGeometry.volTop - 3}
+              stroke={SUNLIT_COLORS.hairline}
+              strokeWidth={1}
+            />
+            {volumeGeometry.volumeBars.map((bar, idx) =>
+              bar.height > 0 ? (
+                <Rect
+                  key={`vol-${idx}`}
+                  x={bar.x}
+                  y={bar.y}
+                  width={bar.width}
+                  height={bar.height}
+                  rx={1}
+                  fill={
+                    bar.isSpike
+                      ? '#D97706'
+                      : bar.isBull
+                        ? 'rgba(22, 163, 74, 0.45)'
+                        : 'rgba(220, 38, 38, 0.42)'
+                  }
+                />
+              ) : null,
+            )}
+            {volumeGeometry.volumeMaPath ? (
+              <Path
+                testID="train-overlay-volume-ma"
+                d={volumeGeometry.volumeMaPath}
+                fill="none"
+                stroke={SUNLIT_COLORS.accent}
+                strokeWidth={1.25}
+              />
+            ) : null}
+          </G>
+        ) : null}
+
+        {/* Synchronized Oscillator Sub-Panes */}
+        {oscPanes.map((pane) => {
+          if (pane.key === 'rsi') {
+            return (
+              <G key="osc-rsi" testID="train-pane-rsi">
+                <Line
+                  x1={PAD_X}
+                  y1={pane.y70}
+                  x2={CHART_WIDTH - PAD_X}
+                  y2={pane.y70}
+                  stroke="rgba(220, 38, 38, 0.28)"
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+                <Line
+                  x1={PAD_X}
+                  y1={pane.y30}
+                  x2={CHART_WIDTH - PAD_X}
+                  y2={pane.y30}
+                  stroke="rgba(22, 163, 74, 0.28)"
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+                {pane.rsiPath ? (
+                  <Path d={pane.rsiPath} fill="none" stroke="#7C3AED" strokeWidth={1.5} />
+                ) : null}
+              </G>
+            )
+          }
+
+          if (pane.key === 'macd') {
+            return (
+              <G key="osc-macd" testID="train-pane-macd">
+                <Line
+                  x1={PAD_X}
+                  y1={pane.midY}
+                  x2={CHART_WIDTH - PAD_X}
+                  y2={pane.midY}
+                  stroke={SUNLIT_COLORS.hairline}
+                  strokeWidth={1}
+                />
+                {pane.bars.map((bar, idx) => (
+                  <Rect
+                    key={`mh-${idx}`}
+                    x={bar.x}
+                    y={bar.y}
+                    width={bar.width}
+                    height={bar.height}
+                    fill={bar.positive ? 'rgba(22, 163, 74, 0.45)' : 'rgba(220, 38, 38, 0.45)'}
+                  />
+                ))}
+                {pane.macdPath ? (
+                  <Path d={pane.macdPath} fill="none" stroke="#007AFF" strokeWidth={1.3} />
+                ) : null}
+                {pane.sigPath ? (
+                  <Path d={pane.sigPath} fill="none" stroke="#D97706" strokeWidth={1.2} />
+                ) : null}
+              </G>
+            )
+          }
+
+          if (pane.key === 'stoch') {
+            return (
+              <G key="osc-stoch" testID="train-pane-stoch-rsi">
+                <Line
+                  x1={PAD_X}
+                  y1={pane.y80}
+                  x2={CHART_WIDTH - PAD_X}
+                  y2={pane.y80}
+                  stroke={SUNLIT_COLORS.hairline}
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+                <Line
+                  x1={PAD_X}
+                  y1={pane.y20}
+                  x2={CHART_WIDTH - PAD_X}
+                  y2={pane.y20}
+                  stroke={SUNLIT_COLORS.hairline}
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+                {pane.kPath ? (
+                  <Path d={pane.kPath} fill="none" stroke="#007AFF" strokeWidth={1.4} />
+                ) : null}
+                {pane.dPath ? (
+                  <Path d={pane.dPath} fill="none" stroke="#D97706" strokeWidth={1.2} />
+                ) : null}
+              </G>
+            )
+          }
+
+          return (
+            <G key="osc-atr" testID="train-pane-atr">
+              <Line
+                x1={PAD_X}
+                y1={pane.top}
+                x2={CHART_WIDTH - PAD_X}
+                y2={pane.top}
+                stroke={SUNLIT_COLORS.hairline}
+                strokeWidth={1}
+              />
+              {pane.atrPath ? (
+                <Path d={pane.atrPath} fill="none" stroke="#0F766E" strokeWidth={1.45} />
+              ) : null}
+            </G>
+          )
+        })}
+      </Svg>
+
+      <Text style={styles.boundMax}>{formatUsd(priceBounds.maxPrice)}</Text>
+      <Text style={styles.boundMin}>{formatUsd(priceBounds.minPrice)}</Text>
+    </>
+  )
+})
+
+function TrainCandlestickChartImpl({
+  asset,
+  timeframe,
+  candles,
+  indicatorConfig,
+  feedback,
+  revealedTimestamp = null,
+  precomputedIndicators = null,
+  indicatorSnapshot = null,
+  onOpenAdvanced,
+  testID = 'train-candlestick-chart',
+}: TrainCandlestickChartProps) {
+  const snapshot = useMemo(
+    () =>
+      indicatorSnapshot ??
+      resolveTrainIndicatorSnapshot({
+        candles,
+        config: indicatorConfig,
+        asset,
+        precomputedIndicators,
+      }),
+    [asset, candles, indicatorConfig, indicatorSnapshot, precomputedIndicators],
+  )
+
+  const showVolumePane = indicatorConfig.volumeEnabled && snapshot.volume.hasVolume
+  const hasAnyOscillator =
+    indicatorConfig.rsiEnabled ||
+    indicatorConfig.macdEnabled ||
+    indicatorConfig.stochRsiEnabled ||
+    indicatorConfig.atrEnabled
 
   const latestClose = candles.length > 0 ? candles[candles.length - 1].close : null
   const activeCount = countActiveIndicators(indicatorConfig)
@@ -392,395 +983,19 @@ function TrainCandlestickChartImpl({
         </SpringPressable>
       </View>
 
-      {/* Main Chart Surface with instant green/red border flash */}
+      {/* Main Chart Surface with isolated animated feedback overlay */}
       <View testID="train-chart-frame" style={styles.chartFrame}>
-        <Animated.View
-          pointerEvents="none"
-          testID="train-chart-flash-border"
-          style={[
-            StyleSheet.absoluteFill,
-            styles.flashBorderOverlay,
-            { borderColor: feedback?.correct ? SUNLIT_COLORS.safe : SUNLIT_COLORS.danger },
-            flashBorderStyle,
-          ]}
+        <TrainFeedbackOverlay feedback={feedback} />
+
+        <TrainCandlestickSvg
+          candles={candles}
+          indicatorConfig={indicatorConfig}
+          snapshot={snapshot}
+          revealedTimestamp={revealedTimestamp}
         />
-        {geometry ? (
-          <Svg
-            width="100%"
-            height={totalSvgHeight}
-            viewBox={`0 0 ${CHART_WIDTH} ${totalSvgHeight}`}
-          >
-            {/* Subtle horizontal reference grid */}
-            <Line
-              x1={PAD_X}
-              y1={MAIN_TOP + MAIN_HEIGHT * 0.25}
-              x2={CHART_WIDTH - PAD_X}
-              y2={MAIN_TOP + MAIN_HEIGHT * 0.25}
-              stroke={SUNLIT_COLORS.hairline}
-              strokeDasharray="3 4"
-              strokeWidth={1}
-            />
-            <Line
-              x1={PAD_X}
-              y1={MAIN_TOP + MAIN_HEIGHT * 0.65}
-              x2={CHART_WIDTH - PAD_X}
-              y2={MAIN_TOP + MAIN_HEIGHT * 0.65}
-              stroke={SUNLIT_COLORS.hairline}
-              strokeDasharray="3 4"
-              strokeWidth={1}
-            />
-
-            {/* Bollinger Bands shaded channel */}
-            {geometry.bbFillPath ? (
-              <Path d={geometry.bbFillPath} fill="rgba(0, 122, 255, 0.08)" />
-            ) : null}
-            {geometry.bbUpperPath ? (
-              <Path
-                d={geometry.bbUpperPath}
-                fill="none"
-                stroke="rgba(0, 122, 255, 0.5)"
-                strokeWidth={1.1}
-              />
-            ) : null}
-            {geometry.bbMiddlePath ? (
-              <Path
-                d={geometry.bbMiddlePath}
-                fill="none"
-                stroke="rgba(0, 122, 255, 0.35)"
-                strokeDasharray="3 3"
-                strokeWidth={1}
-              />
-            ) : null}
-            {geometry.bbLowerPath ? (
-              <Path
-                d={geometry.bbLowerPath}
-                fill="none"
-                stroke="rgba(0, 122, 255, 0.5)"
-                strokeWidth={1.1}
-              />
-            ) : null}
-
-            {/* Candlesticks */}
-            <G testID="train-chart-candlesticks">
-              {geometry.candleItems.map((pt, idx) => {
-                const topY = Math.min(pt.yOpen, pt.yClose)
-                const bodyH = Math.max(2.4, Math.abs(pt.yClose - pt.yOpen))
-                const fill = pt.isBull ? SUNLIT_COLORS.safe : '#EF4444'
-                return (
-                  <G key={`c-${pt.timestamp}-${idx}`}>
-                    {pt.isRevealed ? (
-                      <Rect
-                        x={pt.x - geometry.candleW / 2 - 2}
-                        y={Math.min(pt.yHigh, topY) - 2}
-                        width={geometry.candleW + 4}
-                        height={Math.max(8, pt.yLow - pt.yHigh + 4)}
-                        rx={3}
-                        fill="rgba(0, 122, 255, 0.12)"
-                      />
-                    ) : null}
-                    <Line
-                      x1={pt.x}
-                      y1={pt.yHigh}
-                      x2={pt.x}
-                      y2={pt.yLow}
-                      stroke={fill}
-                      strokeWidth={1.25}
-                      strokeLinecap="round"
-                    />
-                    <Rect
-                      x={pt.x - geometry.candleW / 2}
-                      y={topY}
-                      width={geometry.candleW}
-                      height={bodyH}
-                      rx={1.4}
-                      fill={fill}
-                    />
-                  </G>
-                )
-              })}
-            </G>
-
-            {/* Next unknown candle target guide */}
-            <Line
-              x1={geometry.nextSlotX}
-              y1={MAIN_TOP}
-              x2={geometry.nextSlotX}
-              y2={MAIN_TOP + MAIN_HEIGHT}
-              stroke={SUNLIT_COLORS.border}
-              strokeDasharray="4 4"
-              strokeWidth={1.2}
-            />
-            <Circle
-              cx={geometry.nextSlotX}
-              cy={MAIN_TOP + MAIN_HEIGHT * 0.5}
-              r={4.5}
-              fill="rgba(0, 122, 255, 0.14)"
-              stroke={SUNLIT_COLORS.accent}
-              strokeWidth={1.3}
-            />
-
-            {/* Trend Overlays (drawn cleanly with thin strokes) */}
-            {geometry.emaPaths.map((ema) =>
-              ema.d ? (
-                <Path
-                  key={`ema-${ema.period}`}
-                  testID={`train-overlay-ema-${ema.period}`}
-                  d={ema.d}
-                  fill="none"
-                  stroke={ema.color}
-                  strokeWidth={1.4}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : null,
-            )}
-            {geometry.smaPath ? (
-              <Path
-                testID="train-overlay-sma"
-                d={geometry.smaPath}
-                fill="none"
-                stroke="#475569"
-                strokeDasharray="4 3"
-                strokeWidth={1.35}
-                strokeLinecap="round"
-              />
-            ) : null}
-            {geometry.vwapPath ? (
-              <Path
-                testID="train-overlay-vwap"
-                d={geometry.vwapPath}
-                fill="none"
-                stroke="#0284C7"
-                strokeDasharray="2 3"
-                strokeWidth={1.5}
-                strokeLinecap="round"
-              />
-            ) : null}
-
-            {/* Synchronized Volume Bars + Volume MA */}
-            {showVolumePane ? (
-              <G testID="train-chart-volume-bars">
-                <Line
-                  x1={PAD_X}
-                  y1={geometry.volTop - 3}
-                  x2={CHART_WIDTH - PAD_X}
-                  y2={geometry.volTop - 3}
-                  stroke={SUNLIT_COLORS.hairline}
-                  strokeWidth={1}
-                />
-                {geometry.volumeBars.map((bar, idx) =>
-                  bar.height > 0 ? (
-                    <Rect
-                      key={`vol-${idx}`}
-                      x={bar.x}
-                      y={bar.y}
-                      width={bar.width}
-                      height={bar.height}
-                      rx={1}
-                      fill={
-                        bar.isSpike
-                          ? '#D97706'
-                          : bar.isBull
-                            ? 'rgba(22, 163, 74, 0.45)'
-                            : 'rgba(220, 38, 38, 0.42)'
-                      }
-                    />
-                  ) : null,
-                )}
-                {geometry.volumeMaPath ? (
-                  <Path
-                    testID="train-overlay-volume-ma"
-                    d={geometry.volumeMaPath}
-                    fill="none"
-                    stroke={SUNLIT_COLORS.accent}
-                    strokeWidth={1.25}
-                  />
-                ) : null}
-              </G>
-            ) : null}
-
-            {/* Synchronized Oscillator Sub-Panes */}
-            {oscPanes.map((pane) => {
-              if (pane.key === 'rsi') {
-                const toRsiY = (val: number) =>
-                  pane.top + (1 - Math.max(0, Math.min(100, val)) / 100) * OSC_HEIGHT
-                const rsiPath = buildPathFromSeries(snapshot.rsiSeries, geometry.toX, toRsiY)
-                return (
-                  <G key="osc-rsi" testID="train-pane-rsi">
-                    <Line
-                      x1={PAD_X}
-                      y1={toRsiY(70)}
-                      x2={CHART_WIDTH - PAD_X}
-                      y2={toRsiY(70)}
-                      stroke="rgba(220, 38, 38, 0.28)"
-                      strokeDasharray="3 3"
-                      strokeWidth={1}
-                    />
-                    <Line
-                      x1={PAD_X}
-                      y1={toRsiY(30)}
-                      x2={CHART_WIDTH - PAD_X}
-                      y2={toRsiY(30)}
-                      stroke="rgba(22, 163, 74, 0.28)"
-                      strokeDasharray="3 3"
-                      strokeWidth={1}
-                    />
-                    {rsiPath ? (
-                      <Path d={rsiPath} fill="none" stroke="#7C3AED" strokeWidth={1.5} />
-                    ) : null}
-                  </G>
-                )
-              }
-
-              if (pane.key === 'macd') {
-                const allVals = [
-                  ...snapshot.macd.macd,
-                  ...snapshot.macd.signal,
-                  ...snapshot.macd.histogram,
-                ].filter((v): v is number => v !== null && Number.isFinite(v))
-                const maxAbs = Math.max(1e-9, ...allVals.map((v) => Math.abs(v)))
-                const midY = pane.top + OSC_HEIGHT / 2
-                const toMacdY = (v: number) => midY - (v / maxAbs) * (OSC_HEIGHT * 0.44)
-                const macdPath = buildPathFromSeries(snapshot.macd.macd, geometry.toX, toMacdY)
-                const sigPath = buildPathFromSeries(snapshot.macd.signal, geometry.toX, toMacdY)
-                return (
-                  <G key="osc-macd" testID="train-pane-macd">
-                    <Line
-                      x1={PAD_X}
-                      y1={midY}
-                      x2={CHART_WIDTH - PAD_X}
-                      y2={midY}
-                      stroke={SUNLIT_COLORS.hairline}
-                      strokeWidth={1}
-                    />
-                    {snapshot.macd.histogram.map((h, idx) => {
-                      if (h === null || !Number.isFinite(h)) return null
-                      const yVal = toMacdY(h)
-                      const top = Math.min(midY, yVal)
-                      const barH = Math.max(1.5, Math.abs(yVal - midY))
-                      return (
-                        <Rect
-                          key={`mh-${idx}`}
-                          x={geometry.toX(idx) - geometry.candleW / 2}
-                          y={top}
-                          width={geometry.candleW}
-                          height={barH}
-                          fill={h >= 0 ? 'rgba(22, 163, 74, 0.45)' : 'rgba(220, 38, 38, 0.45)'}
-                        />
-                      )
-                    })}
-                    {macdPath ? (
-                      <Path d={macdPath} fill="none" stroke="#007AFF" strokeWidth={1.3} />
-                    ) : null}
-                    {sigPath ? (
-                      <Path d={sigPath} fill="none" stroke="#D97706" strokeWidth={1.2} />
-                    ) : null}
-                  </G>
-                )
-              }
-
-              if (pane.key === 'stoch') {
-                const toStochY = (val: number) =>
-                  pane.top + (1 - Math.max(0, Math.min(100, val)) / 100) * OSC_HEIGHT
-                const kPath = buildPathFromSeries(snapshot.stochRsi.k, geometry.toX, toStochY)
-                const dPath = buildPathFromSeries(snapshot.stochRsi.d, geometry.toX, toStochY)
-                return (
-                  <G key="osc-stoch" testID="train-pane-stoch-rsi">
-                    <Line
-                      x1={PAD_X}
-                      y1={toStochY(80)}
-                      x2={CHART_WIDTH - PAD_X}
-                      y2={toStochY(80)}
-                      stroke={SUNLIT_COLORS.hairline}
-                      strokeDasharray="3 3"
-                      strokeWidth={1}
-                    />
-                    <Line
-                      x1={PAD_X}
-                      y1={toStochY(20)}
-                      x2={CHART_WIDTH - PAD_X}
-                      y2={toStochY(20)}
-                      stroke={SUNLIT_COLORS.hairline}
-                      strokeDasharray="3 3"
-                      strokeWidth={1}
-                    />
-                    {kPath ? (
-                      <Path d={kPath} fill="none" stroke="#007AFF" strokeWidth={1.4} />
-                    ) : null}
-                    {dPath ? (
-                      <Path d={dPath} fill="none" stroke="#D97706" strokeWidth={1.2} />
-                    ) : null}
-                  </G>
-                )
-              }
-
-              // ATR
-              const validAtr = snapshot.atrSeries.filter(
-                (v): v is number => v !== null && Number.isFinite(v),
-              )
-              const minAtr = validAtr.length > 0 ? Math.min(...validAtr) : 0
-              const maxAtr = validAtr.length > 0 ? Math.max(...validAtr) : 1
-              const atrRange = Math.max(1e-12, maxAtr - minAtr)
-              const toAtrY = (val: number) =>
-                pane.top + (1 - (val - minAtr) / atrRange) * (OSC_HEIGHT - 4)
-              const atrPath = buildPathFromSeries(snapshot.atrSeries, geometry.toX, toAtrY)
-              return (
-                <G key="osc-atr" testID="train-pane-atr">
-                  <Line
-                    x1={PAD_X}
-                    y1={pane.top}
-                    x2={CHART_WIDTH - PAD_X}
-                    y2={pane.top}
-                    stroke={SUNLIT_COLORS.hairline}
-                    strokeWidth={1}
-                  />
-                  {atrPath ? (
-                    <Path d={atrPath} fill="none" stroke="#0F766E" strokeWidth={1.45} />
-                  ) : null}
-                </G>
-              )
-            })}
-          </Svg>
-        ) : (
-          <View style={styles.emptyChart}>
-            <Text style={styles.emptyChartText}>Waiting for candle data...</Text>
-          </View>
-        )}
-
-        {/* High / Low Price Bounds & Next Indicator */}
-        {geometry ? (
-          <>
-            <Text style={styles.boundMax}>{formatUsd(geometry.maxPrice)}</Text>
-            <Text style={styles.boundMin}>{formatUsd(geometry.minPrice)}</Text>
-          </>
-        ) : null}
-
-        {/* Lightweight non-blocking feedback pill */}
-        {feedback ? (
-          <Animated.View
-            pointerEvents="none"
-            testID="train-feedback-pill"
-            style={[
-              styles.feedbackPill,
-              feedback.correct ? styles.feedbackCorrect : styles.feedbackWrong,
-              badgeAnimStyle,
-            ]}
-          >
-            <Text
-              style={[
-                styles.feedbackPillText,
-                { color: feedback.correct ? SUNLIT_COLORS.safeFg : SUNLIT_COLORS.dangerFg },
-              ]}
-            >
-              {feedback.correct
-                ? `+${feedback.pointsAwarded}${feedback.multiplier > 1 ? ` · ${feedback.multiplier}x` : ''} (${formatPct(feedback.movePct)})`
-                : `Miss · ${formatPct(feedback.movePct)}`}
-            </Text>
-          </Animated.View>
-        ) : null}
 
         {/* Compact Active Indicator Readouts */}
-        {(showVolumePane || oscPanes.length > 0 || indicatorConfig.emaPeriods.length > 0) ? (
+        {showVolumePane || hasAnyOscillator || indicatorConfig.emaPeriods.length > 0 ? (
           <View style={styles.readoutStrip}>
             {showVolumePane && snapshot.volume.latestVolume !== null ? (
               <Text style={styles.readoutTag}>

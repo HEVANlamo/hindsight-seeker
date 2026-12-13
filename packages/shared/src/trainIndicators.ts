@@ -1,5 +1,112 @@
 import type { OhlcvCandle } from './schemas';
 
+export const TRAIN_INDICATOR_ALGO_VERSION = 'v1';
+
+export interface TrainIndicatorCustomParams {
+  smaPeriod?: number;
+  rsiPeriod?: number;
+  atrPeriod?: number;
+  bollingerPeriod?: number;
+  bollingerStdDev?: number;
+  volumeMaPeriod?: number;
+}
+
+export const DEFAULT_TRAIN_INDICATOR_PARAMS: Required<TrainIndicatorCustomParams> = {
+  smaPeriod: 20,
+  rsiPeriod: 14,
+  atrPeriod: 14,
+  bollingerPeriod: 20,
+  bollingerStdDev: 2,
+  volumeMaPeriod: 20,
+};
+
+export interface TrainPrecomputedIndicators {
+  version: string;
+  source: 'precomputed_cache' | 'computed_full_series';
+  warmupCandlesUsed: number;
+  ema: {
+    '9': (number | null)[];
+    '20': (number | null)[];
+    '50': (number | null)[];
+    '200': (number | null)[];
+  };
+  sma: {
+    '20': (number | null)[];
+    '50': (number | null)[];
+    '200': (number | null)[];
+  };
+  vwap: { available: boolean; values: (number | null)[] };
+  rsi14: (number | null)[];
+  macd: {
+    macd: (number | null)[];
+    signal: (number | null)[];
+    histogram: (number | null)[];
+  };
+  stochRsi: { k: (number | null)[]; d: (number | null)[] };
+  bollinger: {
+    upper: (number | null)[];
+    middle: (number | null)[];
+    lower: (number | null)[];
+  };
+  atr14: (number | null)[];
+  volume: {
+    hasVolume: boolean;
+    volumeMa20: (number | null)[];
+    rvol: (number | null)[];
+    spikeFlags: boolean[];
+    latestVolume: number | null;
+    latestVolumeMa: number | null;
+    latestRvol: number | null;
+    rvolClassification: RvolClassification;
+    volumeTrend: VolumeTrend;
+  };
+}
+
+export interface FullSeriesPrecomputedIndicators {
+  version: string;
+  timestamps: number[];
+  candleCount: number;
+  params: Required<TrainIndicatorCustomParams>;
+  ema: {
+    '9': (number | null)[];
+    '20': (number | null)[];
+    '50': (number | null)[];
+    '200': (number | null)[];
+  };
+  sma: {
+    '20': (number | null)[];
+    '50': (number | null)[];
+    '200': (number | null)[];
+  };
+  customSma?: (number | null)[];
+  vwap: {
+    values: (number | null)[];
+  };
+  rsi14: (number | null)[];
+  macd: {
+    macd: (number | null)[];
+    signal: (number | null)[];
+    histogram: (number | null)[];
+  };
+  stochRsi: {
+    k: (number | null)[];
+    d: (number | null)[];
+  };
+  bollinger: {
+    upper: (number | null)[];
+    middle: (number | null)[];
+    lower: (number | null)[];
+  };
+  atr14: (number | null)[];
+  volume: {
+    volumes: (number | null)[];
+    firstPositiveVolumeIdx: number;
+    volumeMa20: (number | null)[];
+    rvol: (number | null)[];
+    spikeFlags: boolean[];
+  };
+}
+
 export interface VwapSeriesResult {
   values: (number | null)[];
   available: boolean;
@@ -521,9 +628,9 @@ export function computeAtrSeries(
   }
 
   const out = makeNullArray(n);
-  const tr = new Array<number>(n).fill(0);
+  let trSum = 0;
 
-  for (let i = 1; i < n; i += 1) {
+  for (let i = 1; i <= period; i += 1) {
     const curr = candles[i];
     const prevClose = candles[i - 1]?.close;
     if (
@@ -537,22 +644,36 @@ export function computeAtrSeries(
     ) {
       return out;
     }
-    tr[i] = Math.max(
+    trSum += Math.max(
       curr.high - curr.low,
       Math.abs(curr.high - prevClose),
       Math.abs(curr.low - prevClose),
     );
   }
 
-  let trSum = 0;
-  for (let i = 1; i <= period; i += 1) {
-    trSum += tr[i];
-  }
   let prevAtr = trSum / period;
   out[period] = prevAtr;
 
   for (let i = period + 1; i < n; i += 1) {
-    prevAtr = (prevAtr * (period - 1) + tr[i]) / period;
+    const curr = candles[i];
+    const prevClose = candles[i - 1]?.close;
+    if (
+      !curr ||
+      typeof curr.high !== 'number' ||
+      !Number.isFinite(curr.high) ||
+      typeof curr.low !== 'number' ||
+      !Number.isFinite(curr.low) ||
+      typeof prevClose !== 'number' ||
+      !Number.isFinite(prevClose)
+    ) {
+      break;
+    }
+    const tr = Math.max(
+      curr.high - curr.low,
+      Math.abs(curr.high - prevClose),
+      Math.abs(curr.low - prevClose),
+    );
+    prevAtr = (prevAtr * (period - 1) + tr) / period;
     out[i] = prevAtr;
   }
 
@@ -607,27 +728,20 @@ export function computeVolumeAnalytics(
     };
   }
 
-  const hasVolumeData = candles.some((c) => isFinitePositive(c?.volume));
-  if (!hasVolumeData) {
-    return {
-      hasVolumeData: false,
-      volumeMa: makeNullArray(n),
-      rvolSeries: makeNullArray(n),
-      latestVolume: null,
-      latestRvol: null,
-      rvolClassification: 'Insufficient Data',
-      volumeTrend: 'Insufficient Data',
-      spikeIndices: [],
-    };
-  }
-
   const volumeMa = makeNullArray(n);
   const rvolSeries = makeNullArray(n);
   const spikeIndices: number[] = [];
+  let seenPositiveVolume = false;
 
   for (let i = 0; i < n; i += 1) {
     const currVol = candles[i]?.volume;
     const validCurr = isFiniteNonNegative(currVol);
+    if (isFinitePositive(currVol)) {
+      seenPositiveVolume = true;
+    }
+    if (!seenPositiveVolume) {
+      continue;
+    }
 
     // Volume MA over [i - maPeriod + 1 .. i]
     if (i >= maPeriod - 1) {
@@ -674,6 +788,19 @@ export function computeVolumeAnalytics(
     }
   }
 
+  if (!seenPositiveVolume) {
+    return {
+      hasVolumeData: false,
+      volumeMa: makeNullArray(n),
+      rvolSeries: makeNullArray(n),
+      latestVolume: null,
+      latestRvol: null,
+      rvolClassification: 'Insufficient Data',
+      volumeTrend: 'Insufficient Data',
+      spikeIndices: [],
+    };
+  }
+
   const rawLatestVol = candles[n - 1]?.volume;
   const latestVolume = isFiniteNonNegative(rawLatestVol) ? rawLatestVol : null;
   const latestRvol = rvolSeries[n - 1] ?? null;
@@ -687,5 +814,231 @@ export function computeVolumeAnalytics(
     rvolClassification: classifyRvol(latestRvol),
     volumeTrend: classifyVolumeTrend(latestRvol),
     spikeIndices,
+  };
+}
+
+function normalizeIndicatorParams(
+  raw?: TrainIndicatorCustomParams,
+): Required<TrainIndicatorCustomParams> {
+  const clampInt = (v: number | undefined, fallback: number, min: number, max: number) =>
+    typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : fallback;
+  const clampStd = (v: number | undefined, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0.5 && v <= 5 ? v : fallback;
+
+  return {
+    smaPeriod: clampInt(raw?.smaPeriod, DEFAULT_TRAIN_INDICATOR_PARAMS.smaPeriod, 2, 200),
+    rsiPeriod: clampInt(raw?.rsiPeriod, DEFAULT_TRAIN_INDICATOR_PARAMS.rsiPeriod, 2, 50),
+    atrPeriod: clampInt(raw?.atrPeriod, DEFAULT_TRAIN_INDICATOR_PARAMS.atrPeriod, 2, 50),
+    bollingerPeriod: clampInt(
+      raw?.bollingerPeriod,
+      DEFAULT_TRAIN_INDICATOR_PARAMS.bollingerPeriod,
+      5,
+      100,
+    ),
+    bollingerStdDev: clampStd(
+      raw?.bollingerStdDev,
+      DEFAULT_TRAIN_INDICATOR_PARAMS.bollingerStdDev,
+    ),
+    volumeMaPeriod: clampInt(
+      raw?.volumeMaPeriod,
+      DEFAULT_TRAIN_INDICATOR_PARAMS.volumeMaPeriod,
+      3,
+      100,
+    ),
+  };
+}
+
+/**
+ * Precomputes all strictly causal technical indicators over the full contiguous
+ * historical OHLCV series so long-horizon indicators (EMA 200, SMA 200, RSI 14,
+ * MACD, ATR 14) receive genuine historical warm-up before round slicing.
+ */
+export function computeFullSeriesIndicators(
+  candles: readonly OhlcvCandle[],
+  customParams?: TrainIndicatorCustomParams,
+): FullSeriesPrecomputedIndicators {
+  const params = normalizeIndicatorParams(customParams);
+  const timestamps = candles.map((c) => Math.trunc(c.timestamp));
+  const emaMulti = computeMultiEmaSeries(candles, [9, 20, 50, 200]);
+  const sma20 = computeSmaSeries(candles, 20);
+  const sma50 = computeSmaSeries(candles, 50);
+  const sma200 = computeSmaSeries(candles, 200);
+  const customSma =
+    params.smaPeriod !== 20 ? computeSmaSeries(candles, params.smaPeriod) : undefined;
+  const vwap = computeVwapSeries(candles);
+  const rsi14 = computeRsiSeries(candles, params.rsiPeriod);
+  const macd = computeMacdSeries(candles, 12, 26, 9);
+  const stochRsi = computeStochRsiSeries(candles, 14, 14, 3, 3);
+  const bollinger = computeBollingerBands(
+    candles,
+    params.bollingerPeriod,
+    params.bollingerStdDev,
+  );
+  const atr14 = computeAtrSeries(candles, params.atrPeriod);
+  const volAnalytics = computeVolumeAnalytics(candles, params.volumeMaPeriod);
+
+  const volumes: (number | null)[] = new Array(candles.length);
+  const spikeFlags = new Array<boolean>(candles.length).fill(false);
+  let firstPositiveVolumeIdx = -1;
+  for (let i = 0; i < candles.length; i += 1) {
+    const v = candles[i]?.volume;
+    if (isFiniteNonNegative(v)) {
+      volumes[i] = v;
+      if (v > 0 && firstPositiveVolumeIdx === -1) {
+        firstPositiveVolumeIdx = i;
+      }
+    } else {
+      volumes[i] = null;
+    }
+  }
+  for (const idx of volAnalytics.spikeIndices) {
+    if (idx >= 0 && idx < spikeFlags.length) {
+      spikeFlags[idx] = true;
+    }
+  }
+
+  return {
+    version: TRAIN_INDICATOR_ALGO_VERSION,
+    timestamps,
+    candleCount: candles.length,
+    params,
+    ema: {
+      '9': emaMulti[9],
+      '20': emaMulti[20],
+      '50': emaMulti[50],
+      '200': emaMulti[200],
+    },
+    sma: {
+      '20': sma20,
+      '50': sma50,
+      '200': sma200,
+    },
+    ...(customSma ? { customSma } : {}),
+    vwap: {
+      values: vwap.values,
+    },
+    rsi14,
+    macd,
+    stochRsi,
+    bollinger,
+    atr14,
+    volume: {
+      volumes,
+      firstPositiveVolumeIdx,
+      volumeMa20: volAnalytics.volumeMa,
+      rvol: volAnalytics.rvolSeries,
+      spikeFlags,
+    },
+  };
+}
+
+/**
+ * Extracts a strictly causal slice `[startIdx..endIdxInclusive]` aligned 1:1 with
+ * `visibleCandles`. Zero future elements beyond `endIdxInclusive` are ever read.
+ */
+export function extractCausalIndicatorSlice(
+  full: FullSeriesPrecomputedIndicators,
+  startIdx: number,
+  endIdxInclusive: number,
+  source: 'precomputed_cache' | 'computed_full_series',
+): TrainPrecomputedIndicators {
+  const safeStart = Math.max(0, Math.trunc(startIdx));
+  const safeEnd = Math.min(full.candleCount - 1, Math.trunc(endIdxInclusive));
+
+  if (full.candleCount <= 0 || safeEnd < safeStart) {
+    return {
+      version: full.version,
+      source,
+      warmupCandlesUsed: 0,
+      ema: { '9': [], '20': [], '50': [], '200': [] },
+      sma: { '20': [], '50': [], '200': [] },
+      vwap: { available: false, values: [] },
+      rsi14: [],
+      macd: { macd: [], signal: [], histogram: [] },
+      stochRsi: { k: [], d: [] },
+      bollinger: { upper: [], middle: [], lower: [] },
+      atr14: [],
+      volume: {
+        hasVolume: false,
+        volumeMa20: [],
+        rvol: [],
+        spikeFlags: [],
+        latestVolume: null,
+        latestVolumeMa: null,
+        latestRvol: null,
+        rvolClassification: 'Insufficient Data',
+        volumeTrend: 'Insufficient Data',
+      },
+    };
+  }
+
+  const endExcl = safeEnd + 1;
+  const vwapValues = full.vwap.values.slice(safeStart, endExcl);
+  const vwapAvailable = vwapValues.some((v) => v !== null);
+
+  const hasVolume =
+    full.volume.firstPositiveVolumeIdx !== -1 &&
+    full.volume.firstPositiveVolumeIdx <= safeEnd;
+
+  const volumeMa20 = hasVolume
+    ? full.volume.volumeMa20.slice(safeStart, endExcl)
+    : makeNullArray(endExcl - safeStart);
+  const rvol = hasVolume
+    ? full.volume.rvol.slice(safeStart, endExcl)
+    : makeNullArray(endExcl - safeStart);
+  const spikeFlags = hasVolume
+    ? full.volume.spikeFlags.slice(safeStart, endExcl)
+    : new Array<boolean>(endExcl - safeStart).fill(false);
+
+  const latestVolume = hasVolume ? (full.volume.volumes[safeEnd] ?? null) : null;
+  const latestVolumeMa = hasVolume ? (full.volume.volumeMa20[safeEnd] ?? null) : null;
+  const latestRvol = hasVolume ? (full.volume.rvol[safeEnd] ?? null) : null;
+
+  return {
+    version: full.version,
+    source,
+    warmupCandlesUsed: safeStart,
+    ema: {
+      '9': full.ema['9'].slice(safeStart, endExcl),
+      '20': full.ema['20'].slice(safeStart, endExcl),
+      '50': full.ema['50'].slice(safeStart, endExcl),
+      '200': full.ema['200'].slice(safeStart, endExcl),
+    },
+    sma: {
+      '20': full.sma['20'].slice(safeStart, endExcl),
+      '50': full.sma['50'].slice(safeStart, endExcl),
+      '200': full.sma['200'].slice(safeStart, endExcl),
+    },
+    vwap: {
+      available: vwapAvailable,
+      values: vwapValues,
+    },
+    rsi14: full.rsi14.slice(safeStart, endExcl),
+    macd: {
+      macd: full.macd.macd.slice(safeStart, endExcl),
+      signal: full.macd.signal.slice(safeStart, endExcl),
+      histogram: full.macd.histogram.slice(safeStart, endExcl),
+    },
+    stochRsi: {
+      k: full.stochRsi.k.slice(safeStart, endExcl),
+      d: full.stochRsi.d.slice(safeStart, endExcl),
+    },
+    bollinger: {
+      upper: full.bollinger.upper.slice(safeStart, endExcl),
+      middle: full.bollinger.middle.slice(safeStart, endExcl),
+      lower: full.bollinger.lower.slice(safeStart, endExcl),
+    },
+    atr14: full.atr14.slice(safeStart, endExcl),
+    volume: {
+      hasVolume,
+      volumeMa20,
+      rvol,
+      spikeFlags,
+      latestVolume,
+      latestVolumeMa,
+      latestRvol,
+      rvolClassification: hasVolume ? classifyRvol(latestRvol) : 'Insufficient Data',
+      volumeTrend: hasVolume ? classifyVolumeTrend(latestRvol) : 'Insufficient Data',
+    },
   };
 }

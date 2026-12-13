@@ -10,6 +10,7 @@ import {
 } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
+  type SharedValue,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
@@ -27,7 +28,7 @@ import {
   TrainCandlestickChart,
   type TrainPredictionFeedback,
 } from '@/src/components/TrainCandlestickChart'
-import { type AlertAuthOptions, apiClient, isApiError } from '@/src/services/apiClient'
+import { type TrainRequestOptions, apiClient, isApiError } from '@/src/services/apiClient'
 import { getOrCreateGuestAlertCredentials } from '@/src/services/guestIdentity'
 import {
   triggerRiskHaptic,
@@ -35,6 +36,10 @@ import {
   triggerSuccessHaptic,
 } from '@/src/services/haptics'
 import { useTiltPredict } from '@/src/services/tiltSensor'
+import {
+  hasCustomIndicatorParams,
+  resolveTrainIndicatorSnapshot,
+} from '@/src/services/trainIndicators'
 import {
   DEFAULT_TRAIN_INDICATOR_CONFIG,
   DEFAULT_TRAIN_SETTINGS,
@@ -48,11 +53,13 @@ import {
   saveTrainSettings,
 } from '@/src/services/trainStorage'
 import type {
+  TrainCustomIndicatorOverrides,
   TrainDirection,
   TrainEndResponse,
   TrainIndicatorConfig,
   TrainInputMethod,
   TrainMilestone,
+  TrainSessionIndicatorsResponse,
   TrainSettings,
   TrainStartResponse,
   TrainTimeframe,
@@ -69,8 +76,14 @@ export interface TrainScreenProps {
   isActive?: boolean
 }
 
+export type TrainPredictionSource = 'buttons' | 'swipe' | 'tilt' | 'keyboard'
+
+const TRAIN_TIMEFRAMES: readonly TrainTimeframe[] = ['5m', '15m', '1h', '1d']
+const DEFAULT_MAX_PREDICTIONS_PER_ROUND = 6
+const MAX_CUSTOM_INDICATOR_CACHE = 32
+
 const INPUT_METHODS: readonly { id: TrainInputMethod; label: string; hint: string }[] = [
-  { id: 'swipe', label: 'Swipe', hint: 'Left = Down · Right = Up' },
+  { id: 'swipe', label: 'Swipe', hint: 'Left = Down · Right = Up (preferred hint)' },
   { id: 'tilt', label: 'Tilt', hint: 'Tilt left/right · Return to center' },
   { id: 'buttons', label: 'Buttons', hint: 'Tap Down / Up controls' },
 ]
@@ -113,6 +126,11 @@ interface MidSessionRecoveryState {
   type: 'expired' | 'duplicate' | 'offline' | 'error'
   message: string
   retryDirection?: TrainDirection
+}
+
+interface CustomOverridesEntry {
+  key: string
+  overrides: TrainCustomIndicatorOverrides
 }
 
 function mapApiErrorToTrainError(err: unknown, fallbackMessage: string): MappedTrainError {
@@ -167,10 +185,98 @@ function buildMilestoneLabel(milestone: TrainMilestone): string {
   }
 }
 
+function extractCustomOverrides(
+  res: TrainSessionIndicatorsResponse | null | undefined,
+): TrainCustomIndicatorOverrides | null {
+  if (!res || typeof res !== 'object') return null
+  if (res.customIndicators) return res.customIndicators
+  const out: TrainCustomIndicatorOverrides = {}
+  if (res.sma) out.sma = res.sma
+  if (res.rsi) out.rsi = res.rsi
+  if (res.atr) out.atr = res.atr
+  if (res.bollinger) out.bollinger = res.bollinger
+  if (res.volumeMa) out.volumeMa = res.volumeMa
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function buildCustomParamSignature(config: TrainIndicatorConfig): string {
+  return [
+    config.smaEnabled ? `sma:${config.smaPeriod}` : '',
+    config.rsiEnabled ? `rsi:${config.rsiPeriod}` : '',
+    config.atrEnabled ? `atr:${config.atrPeriod}` : '',
+    config.bollingerEnabled
+      ? `bb:${config.bollingerPeriod}:${config.bollingerStdDev}`
+      : '',
+    config.volumeMaEnabled ? `vma:${config.volumeMaPeriod}` : '',
+    config.emaPeriods.length > 0 ? `ema:${config.emaPeriods.join(',')}` : '',
+  ]
+    .filter(Boolean)
+    .join('|')
+}
+
+interface TrainSwipeSurfaceProps {
+  enabled: boolean
+  swipeTranslateX: SharedValue<number>
+  tiltProgress: SharedValue<number>
+  onSwipe: (direction: TrainDirection) => void
+  children: React.ReactNode
+}
+
+const TrainSwipeSurface = React.memo(function TrainSwipeSurface({
+  enabled,
+  swipeTranslateX,
+  tiltProgress,
+  onSwipe,
+  children,
+}: TrainSwipeSurfaceProps) {
+  const outerSwipeRef = useOuterSwipeRef()
+
+  const chartSwipeGesture = useMemo(() => {
+    let pan = Gesture.Pan()
+      .enabled(enabled)
+      .activeOffsetX([-14, 14])
+      .failOffsetY([-22, 22])
+      .onUpdate((event) => {
+        'worklet'
+        swipeTranslateX.set(Math.max(-90, Math.min(90, event.translationX * 0.45)))
+      })
+      .onEnd((event) => {
+        'worklet'
+        const swipedRight =
+          event.translationX > 52 || (event.velocityX > 420 && event.translationX > 24)
+        const swipedLeft =
+          event.translationX < -52 || (event.velocityX < -420 && event.translationX < -24)
+        swipeTranslateX.set(withSpring(0, { damping: 28, stiffness: 360, overshootClamping: true }))
+        if (swipedRight) {
+          scheduleOnRN(onSwipe, 'UP')
+        } else if (swipedLeft) {
+          scheduleOnRN(onSwipe, 'DOWN')
+        }
+      })
+
+    if (outerSwipeRef) {
+      pan = pan.blocksExternalGesture(outerSwipeRef)
+    }
+    return pan
+  }, [enabled, onSwipe, outerSwipeRef, swipeTranslateX])
+
+  const chartPanStyle = useAnimatedStyle(() => {
+    const dx = swipeTranslateX.get() + tiltProgress.get() * 28
+    return {
+      transform: [{ translateX: dx }],
+    }
+  })
+
+  return (
+    <GestureDetector gesture={chartSwipeGesture}>
+      <Animated.View style={chartPanStyle}>{children}</Animated.View>
+    </GestureDetector>
+  )
+})
+
 export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const insets = useSafeAreaInsets()
   const wallet = useTapCheckWallet()
-  const outerSwipeRef = useOuterSwipeRef()
 
   const [ownerId, setOwnerId] = useState<string | null>(null)
   const [alertToken, setAlertToken] = useState<string | null>(null)
@@ -201,18 +307,28 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const [summaryOpen, setSummaryOpen] = useState(false)
   const [summaryData, setSummaryData] = useState<TrainEndResponse | null>(null)
   const [localBest, setLocalBest] = useState({ personalBestScore: 0, personalBestCombo: 0 })
-  const [swipeRequest, setSwipeRequest] = useState<{ direction: TrainDirection; seq: number } | null>(
+  const [customOverridesEntry, setCustomOverridesEntry] = useState<CustomOverridesEntry | null>(
     null,
   )
 
   const submittingRef = useRef(false)
+  const inputLockedRef = useRef(false)
+  const lastSubmittedStepTokenRef = useRef<string | null>(null)
+  const sessionRef = useRef<TrainStartResponse | null>(null)
   const recentSegmentsRef = useRef<string[]>([])
   const feedbackSeqRef = useRef(0)
   const startSeqRef = useRef(0)
   const hasAttemptedAutoStartRef = useRef(false)
+  const startAbortRef = useRef<AbortController | null>(null)
+  const indicatorAbortRef = useRef<AbortController | null>(null)
+  const customIndicatorCacheRef = useRef<Map<string, TrainCustomIndicatorOverrides>>(new Map())
   const swipeTranslateX = useSharedValue(0)
   const milestoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const segmentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    sessionRef.current = session
+  }, [session])
 
   // Resolve active user identity (connected wallet or guest ownerId)
   useEffect(() => {
@@ -254,12 +370,14 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
   useEffect(() => {
     return () => {
+      startAbortRef.current?.abort()
+      indicatorAbortRef.current?.abort()
       if (milestoneTimerRef.current) clearTimeout(milestoneTimerRef.current)
       if (segmentTimerRef.current) clearTimeout(segmentTimerRef.current)
     }
   }, [])
 
-  const authOpts = useMemo<AlertAuthOptions | undefined>(
+  const authOpts = useMemo<TrainRequestOptions | undefined>(
     () => (alertToken ? { alertToken } : undefined),
     [alertToken],
   )
@@ -299,9 +417,15 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         setLoading(false)
         return
       }
+      startAbortRef.current?.abort()
+      indicatorAbortRef.current?.abort()
+      const controller = new AbortController()
+      startAbortRef.current = controller
+
       const seq = startSeqRef.current + 1
       startSeqRef.current = seq
       if (opts?.clearExisting) {
+        sessionRef.current = null
         setSession(null)
       }
       setLoading(true)
@@ -311,7 +435,11 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       setMidSessionRecovery(null)
       setFeedback(null)
       setRevealedTimestamp(null)
+      setCustomOverridesEntry(null)
+      swipeTranslateX.set(0)
       submittingRef.current = false
+      inputLockedRef.current = true
+      lastSubmittedStepTokenRef.current = null
       setSubmitting(false)
 
       const tf = timeframeOverride ?? settings.timeframe
@@ -325,19 +453,30 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           timeframe: tf,
           excludeSegmentIds: excludes,
         }
-        const res = authOpts
-          ? await apiClient.startTrainSession(payload, authOpts)
-          : await apiClient.startTrainSession(payload)
-        if (startSeqRef.current !== seq) return
+        const reqOpts: TrainRequestOptions = {
+          ...(authOpts ?? {}),
+          signal: controller.signal,
+        }
+        const res = await apiClient.startTrainSession(payload, reqOpts)
+        if (startSeqRef.current !== seq || controller.signal.aborted) return
+        sessionRef.current = res
         setSession(res)
+        inputLockedRef.current = res.dataStatus !== 'ready'
         if (res.segmentId) {
           recordRecentSegment(ownerId, res.segmentId)
         }
         if (res.segmentTransition) {
-          showTransientSegmentBanner(`New chart segment: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`)
+          showTransientSegmentBanner(`New coin: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`)
         }
       } catch (err) {
-        if (startSeqRef.current !== seq) return
+        if (
+          startSeqRef.current !== seq ||
+          controller.signal.aborted ||
+          (isApiError(err) && err.code === 'REQUEST_CANCELLED')
+        ) {
+          return
+        }
+        inputLockedRef.current = false
         const mapped = mapApiErrorToTrainError(err, 'Unable to start Train session.')
         setErrorKind(mapped.kind)
         setErrorTitle(mapped.title)
@@ -349,7 +488,14 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         }
       }
     },
-    [authOpts, ownerId, recordRecentSegment, settings.timeframe, showTransientSegmentBanner],
+    [
+      authOpts,
+      ownerId,
+      recordRecentSegment,
+      settings.timeframe,
+      showTransientSegmentBanner,
+      swipeTranslateX,
+    ],
   )
 
   useEffect(() => {
@@ -395,36 +541,171 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     [ownerId],
   )
 
-  const handlePredict = useCallback(
-    async (direction: TrainDirection) => {
-      if (!session || !ownerId || session.dataStatus !== 'ready') {
+  // Optional background fetch for custom non-default indicator parameters
+  const customParamSignature = useMemo(
+    () => (hasCustomIndicatorParams(indicatorConfig) ? buildCustomParamSignature(indicatorConfig) : ''),
+    [indicatorConfig],
+  )
+  const lastVisibleTs =
+    session && session.visibleCandles.length > 0
+      ? session.visibleCandles[session.visibleCandles.length - 1]?.timestamp ?? 0
+      : 0
+  const activeCustomKey =
+    session && customParamSignature
+      ? `${session.sessionId}:${session.segmentId}:${session.visibleCandles.length}:${lastVisibleTs}:${customParamSignature}`
+      : ''
+
+  useEffect(() => {
+    if (
+      !activeCustomKey ||
+      !session ||
+      session.dataStatus !== 'ready' ||
+      typeof apiClient.fetchTrainSessionIndicators !== 'function'
+    ) {
+      return
+    }
+    const cached = customIndicatorCacheRef.current.get(activeCustomKey)
+    if (cached) {
+      setCustomOverridesEntry({ key: activeCustomKey, overrides: cached })
+      return
+    }
+
+    indicatorAbortRef.current?.abort()
+    const controller = new AbortController()
+    indicatorAbortRef.current = controller
+    const targetKey = activeCustomKey
+
+    void apiClient
+      .fetchTrainSessionIndicators(
+        {
+          sessionId: session.sessionId,
+          ownerId: ownerId ?? undefined,
+          smaPeriod: indicatorConfig.smaEnabled ? indicatorConfig.smaPeriod : undefined,
+          rsiPeriod: indicatorConfig.rsiEnabled ? indicatorConfig.rsiPeriod : undefined,
+          atrPeriod: indicatorConfig.atrEnabled ? indicatorConfig.atrPeriod : undefined,
+          bollingerPeriod: indicatorConfig.bollingerEnabled
+            ? indicatorConfig.bollingerPeriod
+            : undefined,
+          bollingerStdDev: indicatorConfig.bollingerEnabled
+            ? indicatorConfig.bollingerStdDev
+            : undefined,
+          volumeMaPeriod: indicatorConfig.volumeMaEnabled
+            ? indicatorConfig.volumeMaPeriod
+            : undefined,
+          emaPeriods: indicatorConfig.emaPeriods.length > 0 ? indicatorConfig.emaPeriods : undefined,
+        },
+        { ...(authOpts ?? {}), signal: controller.signal },
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return
+        const overrides = extractCustomOverrides(res)
+        if (!overrides) return
+        const cache = customIndicatorCacheRef.current
+        if (cache.size >= MAX_CUSTOM_INDICATOR_CACHE) {
+          const oldest = cache.keys().next().value
+          if (oldest !== undefined) cache.delete(oldest)
+        }
+        cache.set(targetKey, overrides)
+        setCustomOverridesEntry({ key: targetKey, overrides })
+      })
+      .catch(() => {
+        // Silent fallback: resolveTrainIndicatorSnapshot falls back to bounded client memo cache.
+      })
+
+    return () => {
+      controller.abort()
+    }
+  }, [
+    activeCustomKey,
+    authOpts,
+    indicatorConfig.atrEnabled,
+    indicatorConfig.atrPeriod,
+    indicatorConfig.bollingerEnabled,
+    indicatorConfig.bollingerPeriod,
+    indicatorConfig.bollingerStdDev,
+    indicatorConfig.emaPeriods,
+    indicatorConfig.rsiEnabled,
+    indicatorConfig.rsiPeriod,
+    indicatorConfig.smaEnabled,
+    indicatorConfig.smaPeriod,
+    indicatorConfig.volumeMaEnabled,
+    indicatorConfig.volumeMaPeriod,
+    ownerId,
+    session,
+  ])
+
+  const activeCustomOverrides =
+    customOverridesEntry && customOverridesEntry.key === activeCustomKey
+      ? customOverridesEntry.overrides
+      : null
+
+  // Single shared indicator snapshot consumed by both chart & drawer (zero recalculation)
+  const indicatorSnapshot = useMemo(
+    () =>
+      session
+        ? resolveTrainIndicatorSnapshot({
+            candles: session.visibleCandles,
+            config: indicatorConfig,
+            asset: session.asset,
+            precomputedIndicators: session.precomputedIndicators,
+            customOverrides: activeCustomOverrides,
+            cacheKey: `${session.sessionId}:${session.segmentId}`,
+          })
+        : null,
+    [activeCustomOverrides, indicatorConfig, session],
+  )
+
+  const submitPrediction = useCallback(
+    async (direction: TrainDirection, _source: TrainPredictionSource = 'buttons') => {
+      const currentSession = sessionRef.current
+      if (!currentSession || !ownerId || currentSession.dataStatus !== 'ready') {
         return
       }
       if (midSessionRecovery?.type === 'expired') {
         return
       }
-      if (submittingRef.current) {
+      if (submittingRef.current || inputLockedRef.current) {
+        return
+      }
+      if (
+        lastSubmittedStepTokenRef.current &&
+        lastSubmittedStepTokenRef.current === currentSession.stepToken
+      ) {
         return
       }
       if (typeof apiClient.submitTrainPrediction !== 'function') {
         return
       }
 
+      const submittedToken = currentSession.stepToken
       submittingRef.current = true
+      inputLockedRef.current = true
+      lastSubmittedStepTokenRef.current = submittedToken
       setSubmitting(true)
       setErrorMessage(null)
       setMidSessionRecovery(null)
 
       try {
         const payload = {
-          sessionId: session.sessionId,
-          stepToken: session.stepToken,
+          sessionId: currentSession.sessionId,
+          stepToken: submittedToken,
           direction,
           ownerId,
         }
         const res = authOpts
           ? await apiClient.submitTrainPrediction(payload, authOpts)
           : await apiClient.submitTrainPrediction(payload)
+
+        // Ignore stale prediction response if user restarted or switched timeframes mid-flight
+        if (
+          sessionRef.current &&
+          sessionRef.current.sessionId !== res.sessionId &&
+          sessionRef.current.sessionId !== currentSession.sessionId
+        ) {
+          return
+        }
+
+        const isCoinTransition = Boolean(res.roundCompleted || res.segmentTransition)
 
         feedbackSeqRef.current += 1
         setFeedback({
@@ -435,7 +716,15 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           multiplier: res.stats.multiplier,
           actualDirection: res.actualDirection,
         })
-        setRevealedTimestamp(res.revealedCandle?.timestamp ?? null)
+
+        if (isCoinTransition) {
+          // Reset ONLY round-specific state when moving to the next coin
+          setRevealedTimestamp(null)
+          swipeTranslateX.set(0)
+          setCustomOverridesEntry(null)
+        } else {
+          setRevealedTimestamp(res.revealedCandle?.timestamp ?? null)
+        }
 
         if (settings.hapticsEnabled) {
           if (res.correct) {
@@ -448,34 +737,86 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         if (res.milestoneReached) {
           showTransientMilestone(res.milestoneReached)
         }
-        if (res.segmentTransition) {
+
+        if (isCoinTransition) {
           if (res.segmentId) {
             recordRecentSegment(ownerId, res.segmentId)
           }
-          showTransientSegmentBanner(`Next segment: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`)
+          const maxRound =
+            res.maxPredictionsPerRound ??
+            currentSession.maxPredictionsPerRound ??
+            DEFAULT_MAX_PREDICTIONS_PER_ROUND
+          if (res.roundCompleted && res.previousAsset) {
+            showTransientSegmentBanner(
+              `Completed $${res.previousAsset.symbol} (${maxRound}/${maxRound}) → Next: $${res.asset.symbol}`,
+            )
+          } else if (res.roundCompleted) {
+            showTransientSegmentBanner(
+              `Round #${res.roundsCompleted ?? currentSession.roundNumber ?? 1} complete → Next: $${res.asset.symbol}`,
+            )
+          } else {
+            showTransientSegmentBanner(
+              `Next coin: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`,
+            )
+          }
         }
 
-        setSession((prev) =>
-          prev
-            ? {
-                ...prev,
-                sessionId: res.sessionId,
-                stepToken: res.nextStepToken,
-                segmentId: res.segmentId,
-                asset: res.asset,
-                timeframe: res.timeframe,
-                visibleCandles: res.visibleCandles,
-                remainingInSegment: res.remainingInSegment,
-                stats: res.stats,
-                segmentTransition: res.segmentTransition,
-                dataStatus: res.dataStatus,
-                updatedAt: res.updatedAt,
-              }
-            : null,
-        )
+        const prevRound = currentSession.roundNumber ?? 1
+        const prevPredsInRound = currentSession.predictionsInRound ?? 0
+        const maxPerRound =
+          res.maxPredictionsPerRound ??
+          currentSession.maxPredictionsPerRound ??
+          DEFAULT_MAX_PREDICTIONS_PER_ROUND
+        const derivedRoundNumber =
+          res.roundNumber ?? (isCoinTransition ? prevRound + 1 : prevRound)
+        const derivedPredsInRound =
+          res.predictionsInRound ??
+          (isCoinTransition ? 0 : Math.min(maxPerRound, prevPredsInRound + 1))
+        const derivedRoundsCompleted =
+          res.roundsCompleted ??
+          (isCoinTransition
+            ? (currentSession.roundsCompleted ?? 0) + 1
+            : (currentSession.roundsCompleted ?? 0))
 
-        const bestScore = Math.max(localBest.personalBestScore, res.stats.personalBestScore, res.stats.score)
-        const bestCombo = Math.max(localBest.personalBestCombo, res.stats.personalBestCombo, res.stats.bestCombo)
+        const nextSessionState: TrainStartResponse = {
+          ...currentSession,
+          sessionId: res.sessionId,
+          stepToken: res.nextStepToken,
+          segmentId: res.segmentId,
+          asset: res.asset,
+          timeframe: res.timeframe,
+          visibleCandles: res.visibleCandles,
+          remainingInSegment: res.remainingInSegment,
+          stats: res.stats,
+          segmentTransition: res.segmentTransition,
+          dataStatus: res.dataStatus,
+          updatedAt: res.updatedAt,
+          roundNumber: derivedRoundNumber,
+          predictionsInRound: derivedPredsInRound,
+          maxPredictionsPerRound: maxPerRound,
+          remainingInRound:
+            res.remainingInRound ?? Math.max(0, maxPerRound - derivedPredsInRound),
+          roundsCompleted: derivedRoundsCompleted,
+          nextRoundPreloaded: res.nextRoundPreloaded ?? currentSession.nextRoundPreloaded,
+          precomputedIndicators: res.precomputedIndicators,
+        }
+
+        sessionRef.current = nextSessionState
+        setSession(nextSessionState)
+        if (res.nextStepToken !== submittedToken) {
+          lastSubmittedStepTokenRef.current = null
+        }
+
+        const bestScore = Math.max(
+          localBest.personalBestScore,
+          res.stats.personalBestScore,
+          res.stats.score,
+        )
+        const bestCombo = Math.max(
+          localBest.personalBestCombo,
+          res.stats.personalBestCombo,
+          res.stats.bestCombo,
+        )
         if (bestScore > localBest.personalBestScore || bestCombo > localBest.personalBestCombo) {
           const nextBest = { personalBestScore: bestScore, personalBestCombo: bestCombo }
           setLocalBest(nextBest)
@@ -500,6 +841,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
             return
           }
           if (err.kind === 'OFFLINE') {
+            // Allow user to retry the same stepToken if the request failed offline
+            lastSubmittedStepTokenRef.current = null
             setMidSessionRecovery({
               type: 'offline',
               message: 'Connection lost — tap Retry',
@@ -509,6 +852,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
             return
           }
         }
+        lastSubmittedStepTokenRef.current = null
         setMidSessionRecovery({
           type: 'error',
           message: msg,
@@ -517,6 +861,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         setErrorMessage(msg)
       } finally {
         submittingRef.current = false
+        inputLockedRef.current = false
         setSubmitting(false)
       }
     },
@@ -527,23 +872,25 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       midSessionRecovery?.type,
       ownerId,
       recordRecentSegment,
-      session,
       settings.hapticsEnabled,
       showTransientMilestone,
       showTransientSegmentBanner,
+      swipeTranslateX,
     ],
   )
 
-  const handleTiltCommit = useCallback(
-    (pick: DailyCandleOutcome) => {
-      void handlePredict(pick === 'PUMP' ? 'UP' : 'DOWN')
-    },
-    [handlePredict],
-  )
+  const submitPredictionRef = useRef(submitPrediction)
+  useEffect(() => {
+    submitPredictionRef.current = submitPrediction
+  }, [submitPrediction])
 
+  const handleTiltCommit = useCallback((pick: DailyCandleOutcome) => {
+    void submitPredictionRef.current(pick === 'PUMP' ? 'UP' : 'DOWN', 'tilt')
+  }, [])
+
+  // Tilt stays active simultaneously with Swipe and Buttons whenever Train is active & ready.
   const tiltActive =
     isActive &&
-    settings.inputMethod === 'tilt' &&
     !advancedOpen &&
     !settingsOpen &&
     !summaryOpen &&
@@ -552,7 +899,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
   const tilt = useTiltPredict({
     enabled: tiltActive,
-    locked: submitting || !session,
+    locked: submitting || !session || session.dataStatus !== 'ready',
     onCommit: handleTiltCommit,
     sensitivityThreshold: settings.tiltSensitivity,
     deadzone: settings.tiltDeadzone,
@@ -580,84 +927,31 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       }
       if (event.key === 'ArrowRight' || event.key === 'd' || event.key === 'D') {
         event.preventDefault()
-        void handlePredict('UP')
+        void submitPredictionRef.current('UP', 'keyboard')
       } else if (event.key === 'ArrowLeft' || event.key === 'a' || event.key === 'A') {
         event.preventDefault()
-        void handlePredict('DOWN')
+        void submitPredictionRef.current('DOWN', 'keyboard')
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [advancedOpen, handlePredict, isActive, settingsOpen, summaryOpen])
+  }, [advancedOpen, isActive, settingsOpen, summaryOpen])
 
-  const commitSwipeDirection = useCallback((dir: TrainDirection) => {
-    setSwipeRequest((prev) => ({ direction: dir, seq: (prev?.seq ?? 0) + 1 }))
-  }, [])
+  const handleSwipePrediction = useCallback(
+    (dir: TrainDirection) => {
+      void submitPrediction(dir, 'swipe')
+    },
+    [submitPrediction],
+  )
 
-  useEffect(() => {
-    if (!swipeRequest) {
-      return
-    }
-    let cancelled = false
-    void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void handlePredict(swipeRequest.direction)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [handlePredict, swipeRequest])
-
-  const chartSwipeGesture = useMemo(() => {
-    let pan = Gesture.Pan()
-      .enabled(
-        Boolean(
-          session &&
-            session.dataStatus === 'ready' &&
-            !submitting &&
-            midSessionRecovery?.type !== 'expired',
-        ),
-      )
-      .activeOffsetX([-14, 14])
-      .failOffsetY([-22, 22])
-      .onUpdate((event) => {
-        'worklet'
-        swipeTranslateX.set(Math.max(-90, Math.min(90, event.translationX * 0.45)))
-      })
-      .onEnd((event) => {
-        'worklet'
-        const swipedRight = event.translationX > 52 || event.velocityX > 420
-        const swipedLeft = event.translationX < -52 || event.velocityX < -420
-        swipeTranslateX.set(withSpring(0, { damping: 28, stiffness: 360, overshootClamping: true }))
-        if (swipedRight) {
-          scheduleOnRN(commitSwipeDirection, 'UP')
-        } else if (swipedLeft) {
-          scheduleOnRN(commitSwipeDirection, 'DOWN')
-        }
-      })
-
-    if (outerSwipeRef) {
-      pan = pan.blocksExternalGesture(outerSwipeRef)
-    }
-    return pan
-  }, [
-    commitSwipeDirection,
-    midSessionRecovery?.type,
-    outerSwipeRef,
-    session,
-    submitting,
-    swipeTranslateX,
-  ])
-
-  const chartPanStyle = useAnimatedStyle(() => {
-    const dx = swipeTranslateX.get() + tilt.tiltProgress.get() * 28
-    return {
-      transform: [{ translateX: dx }],
-    }
-  })
+  const swipeEnabled = Boolean(
+    session &&
+      session.dataStatus === 'ready' &&
+      !submitting &&
+      midSessionRecovery?.type !== 'expired',
+  )
 
   const tiltBarFillStyle = useAnimatedStyle(() => {
     const p = tilt.tiltProgress.get()
@@ -670,28 +964,42 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
   const handleExitTrain = useCallback(async () => {
     void triggerSelectionHaptic()
-    if (!session) {
+    const currentSession = sessionRef.current
+    if (!currentSession) {
       return
     }
+    const roundsDone =
+      currentSession.roundsCompleted ?? Math.max(0, (currentSession.roundNumber ?? 1) - 1)
     const fallbackSummary: TrainEndResponse = {
-      sessionId: session.sessionId,
-      totalPredictions: session.stats.totalPredictions,
-      correctPredictions: session.stats.correctPredictions,
-      incorrectPredictions: session.stats.incorrectPredictions,
-      accuracyPct: session.stats.accuracyPct,
-      highestCombo: session.stats.bestCombo,
-      totalScore: session.stats.score,
-      personalBestScore: Math.max(localBest.personalBestScore, session.stats.personalBestScore, session.stats.score),
-      personalBestCombo: Math.max(localBest.personalBestCombo, session.stats.personalBestCombo, session.stats.bestCombo),
-      isNewPersonalBest: session.stats.score > localBest.personalBestScore && session.stats.score > 0,
+      sessionId: currentSession.sessionId,
+      totalPredictions: currentSession.stats.totalPredictions,
+      correctPredictions: currentSession.stats.correctPredictions,
+      incorrectPredictions: currentSession.stats.incorrectPredictions,
+      accuracyPct: currentSession.stats.accuracyPct,
+      highestCombo: currentSession.stats.bestCombo,
+      totalScore: currentSession.stats.score,
+      personalBestScore: Math.max(
+        localBest.personalBestScore,
+        currentSession.stats.personalBestScore,
+        currentSession.stats.score,
+      ),
+      personalBestCombo: Math.max(
+        localBest.personalBestCombo,
+        currentSession.stats.personalBestCombo,
+        currentSession.stats.bestCombo,
+      ),
+      isNewPersonalBest:
+        currentSession.stats.score > localBest.personalBestScore && currentSession.stats.score > 0,
       previousPersonalBestScore: localBest.personalBestScore,
       endedAt: new Date().toISOString(),
+      roundsCompleted: roundsDone,
+      coinsPlayed: currentSession.roundNumber ?? 1,
     }
 
     if (typeof apiClient.endTrainSession === 'function') {
       try {
         const endPayload = {
-          sessionId: session.sessionId,
+          sessionId: currentSession.sessionId,
           ownerId: ownerId ?? undefined,
         }
         const res = authOpts
@@ -714,7 +1022,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     }
     setSummaryData(fallbackSummary)
     setSummaryOpen(true)
-  }, [authOpts, localBest.personalBestCombo, localBest.personalBestScore, ownerId, session])
+  }, [authOpts, localBest.personalBestCombo, localBest.personalBestScore, ownerId])
 
   const handleOpenAdvanced = useCallback(() => {
     void triggerSelectionHaptic()
@@ -727,6 +1035,17 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     stats?.personalBestScore ?? 0,
     stats?.score ?? 0,
   )
+
+  const roundNumber = session?.roundNumber ?? 1
+  const maxPredictionsPerRound =
+    session?.maxPredictionsPerRound ?? DEFAULT_MAX_PREDICTIONS_PER_ROUND
+  const predictionsInRound = Math.max(
+    0,
+    Math.min(maxPredictionsPerRound, session?.predictionsInRound ?? 0),
+  )
+  const currentStepInRound = Math.min(maxPredictionsPerRound, predictionsInRound + 1)
+  const roundsCompleted = session?.roundsCompleted ?? Math.max(0, roundNumber - 1)
+  const showTiltBar = tilt.available || settings.inputMethod === 'tilt'
 
   return (
     <AmbientBackdrop>
@@ -743,12 +1062,12 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           <View style={styles.headerRow}>
             <View style={styles.titleBlock}>
               <Text style={styles.titleText}>Train</Text>
-              <Text style={styles.subtitleText}>Endless candle loop</Text>
+              <Text style={styles.subtitleText}>6 picks per coin · Endless</Text>
             </View>
 
             <View style={styles.headerActions}>
               <View style={styles.tfSwitch}>
-                {(['1h', '1d'] as const).map((tf) => {
+                {TRAIN_TIMEFRAMES.map((tf) => {
                   const active = settings.timeframe === tf
                   return (
                     <SpringPressable
@@ -842,6 +1161,48 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
               </View>
             </View>
           </GlassCard>
+
+          {/* 6-Prediction Per-Coin Round Progress Strip */}
+          {session && session.dataStatus === 'ready' ? (
+            <View testID="train-round-progress" style={styles.roundBar}>
+              <View style={styles.roundLeft}>
+                <View testID="train-round-badge" style={styles.roundPill}>
+                  <Text style={styles.roundPillText}>{`Round #${roundNumber}`}</Text>
+                </View>
+                <Text testID="train-round-coin" style={styles.roundCoinText}>
+                  {`$${session.asset.symbol}`}
+                </Text>
+              </View>
+
+              <View style={styles.roundPipsRow}>
+                {Array.from({ length: maxPredictionsPerRound }, (_, idx) => {
+                  const completed = idx < predictionsInRound
+                  const active = idx === predictionsInRound
+                  return (
+                    <View
+                      key={`pip-${idx}`}
+                      testID={`train-round-pip-${idx}`}
+                      style={[
+                        styles.roundPip,
+                        completed
+                          ? styles.roundPipDone
+                          : active
+                            ? styles.roundPipActive
+                            : undefined,
+                      ]}
+                    />
+                  )
+                })}
+                <Text testID="train-round-step-text" style={styles.roundStepText}>
+                  {`${currentStepInRound}/${maxPredictionsPerRound}`}
+                </Text>
+              </View>
+
+              <Text testID="train-hud-rounds" style={styles.roundsDoneText}>
+                {`Done ${roundsCompleted}`}
+              </Text>
+            </View>
+          ) : null}
 
           {/* Lightweight Non-blocking Milestone / Segment Transition Pills */}
           {milestoneBanner ? (
@@ -949,19 +1310,27 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
               ) : null}
 
               {/* Continuous Candlestick Chart with Swipe Gesture Arbitration */}
-              <GestureDetector gesture={chartSwipeGesture}>
-                <Animated.View style={chartPanStyle}>
-                  <TrainCandlestickChart
-                    asset={session.asset}
-                    timeframe={session.timeframe}
-                    candles={session.visibleCandles}
-                    indicatorConfig={indicatorConfig}
-                    feedback={feedback}
-                    revealedTimestamp={revealedTimestamp}
-                    onOpenAdvanced={handleOpenAdvanced}
-                  />
-                </Animated.View>
-              </GestureDetector>
+              <TrainSwipeSurface
+                enabled={swipeEnabled}
+                swipeTranslateX={swipeTranslateX}
+                tiltProgress={tilt.tiltProgress}
+                onSwipe={handleSwipePrediction}
+              >
+                <TrainCandlestickChart
+                  asset={session.asset}
+                  timeframe={session.timeframe}
+                  candles={session.visibleCandles}
+                  indicatorConfig={indicatorConfig}
+                  indicatorSnapshot={indicatorSnapshot}
+                  precomputedIndicators={session.precomputedIndicators}
+                  feedback={feedback}
+                  revealedTimestamp={revealedTimestamp}
+                  roundNumber={roundNumber}
+                  predictionsInRound={predictionsInRound}
+                  maxPredictionsPerRound={maxPredictionsPerRound}
+                  onOpenAdvanced={handleOpenAdvanced}
+                />
+              </TrainSwipeSurface>
 
               {errorMessage && midSessionRecovery && midSessionRecovery.type !== 'expired' ? (
                 <View style={styles.inlineRecoveryRow}>
@@ -976,7 +1345,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                         active
                         onPress={() => {
                           if (midSessionRecovery.retryDirection) {
-                            void handlePredict(midSessionRecovery.retryDirection)
+                            void submitPrediction(midSessionRecovery.retryDirection, 'buttons')
                           }
                         }}
                         style={styles.inlineRecoveryBtn}
@@ -1006,8 +1375,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 </Text>
               ) : null}
 
-              {/* Optional Tilt Sensor Bar & Permission Handling */}
-              {settings.inputMethod === 'tilt' ? (
+              {/* Always-Ready Tilt Status & Calibration Bar (coexists with Swipe + Buttons) */}
+              {showTiltBar ? (
                 <GlassCard testID="train-tilt-bar" style={styles.tiltCard}>
                   {tilt.permissionStatus === 'undetermined' || tilt.permissionStatus === 'denied' ? (
                     <View style={styles.tiltPermRow}>
@@ -1045,7 +1414,9 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                         onPress={tilt.recalibrate}
                         style={styles.recalibrateBtn}
                       >
-                        <Text style={styles.recalibrateText}>Zero</Text>
+                        <Text style={styles.recalibrateText}>
+                          {tilt.isCalibrating ? 'Zeroing...' : 'Zero'}
+                        </Text>
                       </SpringPressable>
                     </View>
                   )}
@@ -1060,7 +1431,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                   disabled={submitting || midSessionRecovery?.type === 'expired'}
                   accessibilityRole="button"
                   accessibilityLabel="Predict next candle moves down"
-                  onPress={() => void handlePredict('DOWN')}
+                  onPress={() => void submitPrediction('DOWN', 'buttons')}
                   style={[
                     styles.predictBtn,
                     styles.predictDownBtn,
@@ -1081,7 +1452,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                   disabled={submitting || midSessionRecovery?.type === 'expired'}
                   accessibilityRole="button"
                   accessibilityLabel="Predict next candle moves up"
-                  onPress={() => void handlePredict('UP')}
+                  onPress={() => void submitPrediction('UP', 'buttons')}
                   style={[
                     styles.predictBtn,
                     styles.predictUpBtn,
@@ -1097,10 +1468,12 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
               <Text style={styles.controlHint}>
                 {Platform.OS === 'web'
-                  ? 'Swipe chart, tap Down / Up, or press Arrow Left / Right (A / D)'
+                  ? 'Swipe chart, tap Down / Up, tilt device, or press Arrow Left / Right (A / D)'
                   : settings.inputMethod === 'tilt'
-                    ? 'Tilt right = UP · Tilt left = DOWN · Return to center between picks'
-                    : 'Swipe right = UP · Swipe left = DOWN · or tap below'}
+                    ? 'Tilt right = UP · Tilt left = DOWN · Swipe & buttons also active'
+                    : settings.inputMethod === 'buttons'
+                      ? 'Tap DOWN / UP · Swipe & tilt also active anytime'
+                      : 'Swipe right = UP · Swipe left = DOWN · Tilt & buttons also active'}
               </Text>
             </>
           ) : null}
@@ -1117,6 +1490,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
             timeframe={session.timeframe}
             candles={session.visibleCandles}
             config={indicatorConfig}
+            snapshot={indicatorSnapshot}
+            precomputedIndicators={session.precomputedIndicators}
             onChange={handleUpdateIndicators}
           />
         ) : null}
@@ -1127,8 +1502,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           visible={settingsOpen}
           onClose={() => setSettingsOpen(false)}
           title="Train Controls & Feel"
-          subtitle="Choose your preferred input method and tilt calibration"
-          maxHeightRatio={0.78}
+          subtitle="Tilt, Swipe, and Buttons stay active together — choose your default hint & tilt feel"
+          maxHeightRatio={0.82}
         >
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.sheetBody}>
             <Text style={styles.sheetSectionLabel}>Preferred Input</Text>
@@ -1159,64 +1534,70 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
               })}
             </View>
 
-            {settings.inputMethod === 'tilt' ? (
-              <>
-                <Text style={styles.sheetSectionLabel}>Tilt Sensitivity</Text>
-                <View style={styles.presetRow}>
-                  {TILT_SENSITIVITY_PRESETS.map((preset) => {
-                    const active = Math.abs(settings.tiltSensitivity - preset.value) < 0.02
-                    return (
-                      <GlassPill
-                        key={preset.label}
-                        testID={`train-tilt-sens-${preset.label.toLowerCase()}`}
-                        tone={active ? 'accent' : 'neutral'}
-                        active={active}
-                        onPress={() =>
-                          handleUpdateSettings({ ...settings, tiltSensitivity: preset.value })
-                        }
-                        style={styles.presetPill}
-                      >
-                        <Text
-                          style={[
-                            styles.presetText,
-                            active ? styles.presetTextActive : undefined,
-                          ]}
-                        >
-                          {preset.label}
-                        </Text>
-                      </GlassPill>
-                    )
-                  })}
-                </View>
+            <Text style={styles.sheetSectionLabel}>Tilt Sensitivity</Text>
+            <View style={styles.presetRow}>
+              {TILT_SENSITIVITY_PRESETS.map((preset) => {
+                const active = Math.abs(settings.tiltSensitivity - preset.value) < 0.02
+                return (
+                  <GlassPill
+                    key={preset.label}
+                    testID={`train-tilt-sens-${preset.label.toLowerCase()}`}
+                    tone={active ? 'accent' : 'neutral'}
+                    active={active}
+                    onPress={() =>
+                      handleUpdateSettings({ ...settings, tiltSensitivity: preset.value })
+                    }
+                    style={styles.presetPill}
+                  >
+                    <Text
+                      style={[
+                        styles.presetText,
+                        active ? styles.presetTextActive : undefined,
+                      ]}
+                    >
+                      {preset.label}
+                    </Text>
+                  </GlassPill>
+                )
+              })}
+            </View>
 
-                <Text style={styles.sheetSectionLabel}>Neutral Deadzone</Text>
-                <View style={styles.presetRow}>
-                  {TILT_DEADZONE_PRESETS.map((preset) => {
-                    const active = Math.abs(settings.tiltDeadzone - preset.value) < 0.02
-                    return (
-                      <GlassPill
-                        key={preset.label}
-                        testID={`train-tilt-deadzone-${preset.label.toLowerCase()}`}
-                        tone={active ? 'accent' : 'neutral'}
-                        active={active}
-                        onPress={() =>
-                          handleUpdateSettings({ ...settings, tiltDeadzone: preset.value })
-                        }
-                        style={styles.presetPill}
-                      >
-                        <Text
-                          style={[
-                            styles.presetText,
-                            active ? styles.presetTextActive : undefined,
-                          ]}
-                        >
-                          {preset.label}
-                        </Text>
-                      </GlassPill>
-                    )
-                  })}
-                </View>
-              </>
+            <Text style={styles.sheetSectionLabel}>Neutral Deadzone</Text>
+            <View style={styles.presetRow}>
+              {TILT_DEADZONE_PRESETS.map((preset) => {
+                const active = Math.abs(settings.tiltDeadzone - preset.value) < 0.02
+                return (
+                  <GlassPill
+                    key={preset.label}
+                    testID={`train-tilt-deadzone-${preset.label.toLowerCase()}`}
+                    tone={active ? 'accent' : 'neutral'}
+                    active={active}
+                    onPress={() =>
+                      handleUpdateSettings({ ...settings, tiltDeadzone: preset.value })
+                    }
+                    style={styles.presetPill}
+                  >
+                    <Text
+                      style={[
+                        styles.presetText,
+                        active ? styles.presetTextActive : undefined,
+                      ]}
+                    >
+                      {preset.label}
+                    </Text>
+                  </GlassPill>
+                )
+              })}
+            </View>
+
+            {tilt.available ? (
+              <GlassPill
+                testID="train-settings-recalibrate-btn"
+                tone="neutral"
+                onPress={tilt.recalibrate}
+              >
+                <Text style={styles.presetText}>Recalibrate Tilt Center</Text>
+              </GlassPill>
             ) : null}
 
             <View style={styles.hapticRow}>
@@ -1243,8 +1624,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           visible={summaryOpen}
           onClose={() => setSummaryOpen(false)}
           title="Session Summary"
-          subtitle="Endless training recap"
-          maxHeightRatio={0.78}
+          subtitle="Endless coin training recap"
+          maxHeightRatio={0.82}
         >
           {summaryData ? (
             <View style={styles.summaryBody}>
@@ -1292,6 +1673,12 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                     {`${summaryData.correctPredictions} / ${summaryData.incorrectPredictions}`}
                   </Text>
                 </View>
+                <View style={styles.summaryCell}>
+                  <Text style={styles.summaryLabel}>Rounds Completed</Text>
+                  <Text testID="train-summary-rounds" style={styles.summaryValue}>
+                    {String(summaryData.roundsCompleted ?? roundsCompleted)}
+                  </Text>
+                </View>
               </View>
 
               <View style={styles.summaryActions}>
@@ -1309,6 +1696,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                   onPress={() => {
                     const lastSeg = session?.segmentId
                     setSummaryOpen(false)
+                    sessionRef.current = null
                     setSession(null)
                     void startNewSession(settings.timeframe, lastSeg)
                   }}
@@ -1338,6 +1726,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     gap: 8,
   },
   titleBlock: {
@@ -1368,8 +1757,8 @@ const styles = StyleSheet.create({
     borderColor: SUNLIT_COLORS.border,
   },
   tfChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
     borderRadius: GLASS_RADII.pill,
   },
   tfChipActive: {
@@ -1377,7 +1766,7 @@ const styles = StyleSheet.create({
     boxShadow: SUNLIT_SHADOWS.pill,
   },
   tfChipText: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
     color: SUNLIT_COLORS.textSecondary,
   },
@@ -1440,6 +1829,74 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '800',
     color: SUNLIT_COLORS.safeFg,
+    ...TABULAR_NUMS_STYLE,
+  },
+  roundBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: SUNLIT_COLORS.elevated,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+  },
+  roundLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  roundPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.accentBg,
+  },
+  roundPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.accent,
+    ...TABULAR_NUMS_STYLE,
+  },
+  roundCoinText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  roundPipsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  roundPip: {
+    width: 10,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+  },
+  roundPipDone: {
+    backgroundColor: SUNLIT_COLORS.safe,
+    borderColor: SUNLIT_COLORS.safe,
+  },
+  roundPipActive: {
+    backgroundColor: SUNLIT_COLORS.accent,
+    borderColor: SUNLIT_COLORS.accent,
+  },
+  roundStepText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.textPrimary,
+    marginLeft: 3,
+    ...TABULAR_NUMS_STYLE,
+  },
+  roundsDoneText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textMuted,
     ...TABULAR_NUMS_STYLE,
   },
   milestoneToast: {

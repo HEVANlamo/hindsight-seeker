@@ -450,15 +450,22 @@ async function fetchMultiTokensLive(
 
 export async function fetchPoolOhlcv(
   poolAddress: string,
-  timeframe: 'day' | 'hour',
+  timeframe: 'day' | 'hour' | 'minute',
   limit: number,
   isBaseToken: boolean,
   onchainBase: string,
   onchainHeaders: Record<string, string>,
   httpOpts: Required<Pick<CoingeckoServiceOptions, 'fetchFn' | 'sleepFn' | 'randomFn'>>,
+  options?: { aggregate?: number; beforeTimestamp?: number },
 ): Promise<OhlcvCandle[]> {
   const tokenQuery = isBaseToken ? '' : '&token=quote';
-  const url = `${onchainBase}/networks/solana/pools/${poolAddress}/ohlcv/${timeframe}?limit=${limit}${tokenQuery}`;
+  const aggregateQuery =
+    options?.aggregate !== undefined ? `&aggregate=${Math.trunc(options.aggregate)}` : '';
+  const beforeQuery =
+    options?.beforeTimestamp !== undefined
+      ? `&before_timestamp=${Math.trunc(options.beforeTimestamp)}`
+      : '';
+  const url = `${onchainBase}/networks/solana/pools/${poolAddress}/ohlcv/${timeframe}?limit=${limit}${aggregateQuery}${beforeQuery}${tokenQuery}`;
   const res = await fetchJsonWithBackoff<any>(url, onchainHeaders, httpOpts);
   if (!res.ok || !res.data) {
     return [];

@@ -15,6 +15,8 @@ export interface UseTiltPredictOptions {
   deadzone?: number
   holdCommitMs?: number
   calibrateOnStart?: boolean
+  calibrationSamples?: number
+  smoothingAlpha?: number
 }
 
 export interface UseTiltPredictResult {
@@ -24,11 +26,16 @@ export interface UseTiltPredictResult {
   requestPermission: () => Promise<boolean>
   recalibrate: () => void
   calibratedBaselineX: number
+  isCalibrating: boolean
 }
 
 export const TILT_DEADZONE = 0.14
 export const TILT_COMMIT_THRESHOLD = 0.48
 export const TILT_HOLD_COMMIT_MS = 280
+export const TILT_CALIBRATION_SAMPLES = 5
+export const TILT_SMOOTHING_ALPHA = 0.28
+export const TILT_NEUTRAL_SETTLE_SAMPLES = 2
+export const TILT_MAX_PLAUSIBLE_G = 2.5
 const SAMPLE_INTERVAL_MS = 50
 
 /**
@@ -59,6 +66,18 @@ export function normalizeTiltInput(
   return x >= 0 ? mag : -mag
 }
 
+function computeTrimmedMean(samples: readonly number[]): number {
+  if (samples.length === 0) return 0
+  if (samples.length >= 5) {
+    const sorted = [...samples].sort((a, b) => a - b)
+    const middle = sorted.slice(1, sorted.length - 1)
+    const sum = middle.reduce((acc, v) => acc + v, 0)
+    return sum / middle.length
+  }
+  const sum = samples.reduce((acc, v) => acc + v, 0)
+  return sum / samples.length
+}
+
 interface SensorPermissionsApi {
   getPermissionsAsync?: () => Promise<{ status?: string; granted?: boolean }>
   requestPermissionsAsync?: () => Promise<{ status?: string; granted?: boolean }>
@@ -71,9 +90,9 @@ interface WebDeviceMotionGlobal {
 }
 
 /**
- * Automatic Accelerometer-driven tilt-to-predict hook with optional neutral calibration,
- * configurable sensitivity/deadzone, single-trigger neutral-return latch, and iOS/Android
- * sensor permission handling.
+ * Accelerometer-driven tilt-to-predict hook with multi-sample neutral calibration,
+ * low-pass EMA smoothing, deadzone + hysteresis neutral-return latch, and zero
+ * listener churn across lock state transitions.
  */
 export function useTiltPredict({
   enabled,
@@ -83,26 +102,68 @@ export function useTiltPredict({
   deadzone = TILT_DEADZONE,
   holdCommitMs = TILT_HOLD_COMMIT_MS,
   calibrateOnStart = false,
+  calibrationSamples = TILT_CALIBRATION_SAMPLES,
+  smoothingAlpha = TILT_SMOOTHING_ALPHA,
 }: UseTiltPredictOptions): UseTiltPredictResult {
   const [available, setAvailable] = useState(false)
   const [permissionStatus, setPermissionStatus] = useState<TiltPermissionStatus>('undetermined')
   const [calibratedBaselineX, setCalibratedBaselineX] = useState(0)
-
-  const tiltProgress = useSharedValue(0)
-  const onCommitRef = useRef(onCommit)
-  const holdDirectionRef = useRef<DailyCandleOutcome | null>(null)
-  const holdStartMsRef = useRef<number>(0)
-  const committedThisTiltRef = useRef(false)
-  const baselineXRef = useRef(0)
-  const needsCalibrationRef = useRef(calibrateOnStart)
+  const [isCalibrating, setIsCalibrating] = useState(false)
 
   const effectiveDeadzone = Math.max(0.04, Math.min(0.35, deadzone))
   const effectiveThreshold = Math.max(effectiveDeadzone + 0.08, Math.min(0.9, sensitivityThreshold))
   const effectiveHoldMs = Math.max(120, holdCommitMs)
+  const effectiveCalibrationSamples = Math.max(1, Math.min(20, Math.floor(calibrationSamples)))
+  const effectiveAlpha = Math.max(0.05, Math.min(1, smoothingAlpha))
+
+  const tiltProgress = useSharedValue(0)
+  const onCommitRef = useRef(onCommit)
+  const lockedRef = useRef(locked)
+  const deadzoneRef = useRef(effectiveDeadzone)
+  const thresholdRef = useRef(effectiveThreshold)
+  const holdMsRef = useRef(effectiveHoldMs)
+  const calibrationCountRef = useRef(effectiveCalibrationSamples)
+  const smoothingAlphaRef = useRef(effectiveAlpha)
+
+  const holdDirectionRef = useRef<DailyCandleOutcome | null>(null)
+  const holdStartMsRef = useRef<number>(0)
+  const committedThisTiltRef = useRef(false)
+  const neutralSettleCountRef = useRef(0)
+  const baselineXRef = useRef(0)
+  const smoothedDeltaRef = useRef(0)
+  const hasSmoothedRef = useRef(false)
+  const needsCalibrationRef = useRef(calibrateOnStart)
+  const calibrationBufferRef = useRef<number[]>([])
 
   useEffect(() => {
     onCommitRef.current = onCommit
   }, [onCommit])
+
+  useEffect(() => {
+    deadzoneRef.current = effectiveDeadzone
+    thresholdRef.current = effectiveThreshold
+    holdMsRef.current = effectiveHoldMs
+    calibrationCountRef.current = effectiveCalibrationSamples
+    smoothingAlphaRef.current = effectiveAlpha
+  }, [
+    effectiveAlpha,
+    effectiveCalibrationSamples,
+    effectiveDeadzone,
+    effectiveHoldMs,
+    effectiveThreshold,
+  ])
+
+  useEffect(() => {
+    lockedRef.current = locked
+    const releaseThreshold = Math.min(effectiveDeadzone * 0.85, effectiveThreshold * 0.45)
+    holdDirectionRef.current = null
+    holdStartMsRef.current = 0
+    if (Math.abs(smoothedDeltaRef.current) > releaseThreshold) {
+      // Holding tilted across lock release or round transitions must return to neutral first.
+      committedThisTiltRef.current = true
+      neutralSettleCountRef.current = 0
+    }
+  }, [effectiveDeadzone, effectiveThreshold, locked])
 
   useEffect(() => {
     let mounted = true
@@ -170,6 +231,8 @@ export function useTiltPredict({
         setPermissionStatus(granted ? 'granted' : 'denied')
         if (granted) {
           needsCalibrationRef.current = true
+          calibrationBufferRef.current = []
+          setIsCalibrating(true)
         }
         return granted
       } catch {
@@ -186,6 +249,8 @@ export function useTiltPredict({
         setPermissionStatus(granted ? 'granted' : 'denied')
         if (granted) {
           needsCalibrationRef.current = true
+          calibrationBufferRef.current = []
+          setIsCalibrating(true)
         }
         return granted
       } catch {
@@ -200,46 +265,93 @@ export function useTiltPredict({
 
   const recalibrate = useCallback(() => {
     needsCalibrationRef.current = true
+    calibrationBufferRef.current = []
+    smoothedDeltaRef.current = 0
+    hasSmoothedRef.current = false
     holdDirectionRef.current = null
     holdStartMsRef.current = 0
     committedThisTiltRef.current = false
+    neutralSettleCountRef.current = 0
+    setIsCalibrating(true)
     tiltProgress.set(withSpring(0, { damping: 24, stiffness: 300, overshootClamping: true }))
   }, [tiltProgress])
 
   useEffect(() => {
     if (enabled && calibrateOnStart) {
       needsCalibrationRef.current = true
+      calibrationBufferRef.current = []
+      smoothedDeltaRef.current = 0
+      hasSmoothedRef.current = false
     } else if (!enabled) {
       baselineXRef.current = 0
+      smoothedDeltaRef.current = 0
+      hasSmoothedRef.current = false
+      calibrationBufferRef.current = []
+      holdDirectionRef.current = null
+      holdStartMsRef.current = 0
       committedThisTiltRef.current = false
+      neutralSettleCountRef.current = 0
     }
   }, [calibrateOnStart, enabled])
 
   useEffect(() => {
-    if (!enabled || !available || permissionStatus === 'denied') {
+    if (!enabled || !available || permissionStatus !== 'granted') {
       holdDirectionRef.current = null
       holdStartMsRef.current = 0
+      smoothedDeltaRef.current = 0
+      hasSmoothedRef.current = false
+      calibrationBufferRef.current = []
       tiltProgress.set(withSpring(0, { damping: 24, stiffness: 300, overshootClamping: true }))
       return
     }
 
     Accelerometer?.setUpdateInterval?.(SAMPLE_INTERVAL_MS)
-    const subscription = Accelerometer?.addListener?.(({ x: rawX }) => {
-      const adjustedX = adjustAccelerometerXForPlatform(rawX)
-
-      if (needsCalibrationRef.current) {
-        needsCalibrationRef.current = false
-        baselineXRef.current = adjustedX
-        setCalibratedBaselineX(adjustedX)
-        holdDirectionRef.current = null
-        holdStartMsRef.current = 0
-        committedThisTiltRef.current = false
-        tiltProgress.set(0)
+    const subscription = Accelerometer?.addListener?.((sample) => {
+      const rawX = sample?.x
+      if (typeof rawX !== 'number' || !Number.isFinite(rawX) || Math.abs(rawX) > TILT_MAX_PLAUSIBLE_G) {
         return
       }
 
-      const x = adjustedX - baselineXRef.current
-      const normalized = normalizeTiltInput(x, effectiveDeadzone, effectiveThreshold)
+      const adjustedX = adjustAccelerometerXForPlatform(rawX)
+
+      if (needsCalibrationRef.current) {
+        if (calibrationBufferRef.current.length === 0) {
+          setIsCalibrating(true)
+        }
+        calibrationBufferRef.current.push(adjustedX)
+        tiltProgress.set(0)
+        if (calibrationBufferRef.current.length < calibrationCountRef.current) {
+          return
+        }
+        const baseline = computeTrimmedMean(calibrationBufferRef.current)
+        calibrationBufferRef.current = []
+        needsCalibrationRef.current = false
+        baselineXRef.current = baseline
+        smoothedDeltaRef.current = 0
+        hasSmoothedRef.current = false
+        holdDirectionRef.current = null
+        holdStartMsRef.current = 0
+        committedThisTiltRef.current = false
+        neutralSettleCountRef.current = 0
+        setCalibratedBaselineX(baseline)
+        setIsCalibrating(false)
+        return
+      }
+
+      const rawDelta = adjustedX - baselineXRef.current
+      const alpha = smoothingAlphaRef.current
+      const smoothed = hasSmoothedRef.current
+        ? alpha * rawDelta + (1 - alpha) * smoothedDeltaRef.current
+        : alpha * rawDelta
+      smoothedDeltaRef.current = smoothed
+      hasSmoothedRef.current = true
+
+      const x = smoothed
+      const dz = deadzoneRef.current
+      const thresh = thresholdRef.current
+      const releaseThreshold = Math.min(dz * 0.85, thresh * 0.45)
+
+      const normalized = normalizeTiltInput(x, dz, thresh)
       if (normalized === 0) {
         tiltProgress.set(withSpring(0, { damping: 24, stiffness: 300, overshootClamping: true }))
       } else {
@@ -247,22 +359,32 @@ export function useTiltPredict({
       }
 
       if (committedThisTiltRef.current) {
-        if (Math.abs(x) < effectiveDeadzone) {
-          committedThisTiltRef.current = false
-          holdDirectionRef.current = null
-          holdStartMsRef.current = 0
+        if (Math.abs(x) <= releaseThreshold) {
+          neutralSettleCountRef.current += 1
+          if (neutralSettleCountRef.current >= TILT_NEUTRAL_SETTLE_SAMPLES) {
+            committedThisTiltRef.current = false
+            neutralSettleCountRef.current = 0
+            holdDirectionRef.current = null
+            holdStartMsRef.current = 0
+          }
+        } else {
+          neutralSettleCountRef.current = 0
         }
         return
       }
 
-      if (locked) {
+      if (lockedRef.current) {
         holdDirectionRef.current = null
         holdStartMsRef.current = 0
+        if (Math.abs(x) > releaseThreshold) {
+          committedThisTiltRef.current = true
+          neutralSettleCountRef.current = 0
+        }
         return
       }
 
       const direction: DailyCandleOutcome | null =
-        x >= effectiveThreshold ? 'PUMP' : x <= -effectiveThreshold ? 'DUMP' : null
+        x >= thresh ? 'PUMP' : x <= -thresh ? 'DUMP' : null
 
       if (!direction) {
         holdDirectionRef.current = null
@@ -277,9 +399,11 @@ export function useTiltPredict({
         return
       }
 
-      if (now - holdStartMsRef.current >= effectiveHoldMs) {
+      if (now - holdStartMsRef.current >= holdMsRef.current) {
         committedThisTiltRef.current = true
+        neutralSettleCountRef.current = 0
         holdDirectionRef.current = null
+        holdStartMsRef.current = 0
         void triggerSelectionHaptic()
         onCommitRef.current(direction)
       }
@@ -287,17 +411,15 @@ export function useTiltPredict({
 
     return () => {
       subscription?.remove?.()
+      holdDirectionRef.current = null
+      holdStartMsRef.current = 0
+      smoothedDeltaRef.current = 0
+      hasSmoothedRef.current = false
+      calibrationBufferRef.current = []
+      committedThisTiltRef.current = false
+      neutralSettleCountRef.current = 0
     }
-  }, [
-    available,
-    effectiveDeadzone,
-    effectiveHoldMs,
-    effectiveThreshold,
-    enabled,
-    locked,
-    permissionStatus,
-    tiltProgress,
-  ])
+  }, [available, enabled, permissionStatus, tiltProgress])
 
   return {
     available,
@@ -306,5 +428,6 @@ export function useTiltPredict({
     requestPermission,
     recalibrate,
     calibratedBaselineX: enabled ? calibratedBaselineX : 0,
+    isCalibrating: enabled && available && permissionStatus === 'granted' ? isCalibrating : false,
   }
 }

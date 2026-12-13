@@ -203,13 +203,20 @@ describe('trainPool service & preloaded historical snapshot', () => {
   });
 
   describe('1. Real preloaded JSON snapshot integrity', () => {
-    it('contains non-empty verified 1h and 1d pools with all 3 pattern categories represented', () => {
+    it('contains non-empty verified 5m, 15m, 1h and 1d pools with all 3 pattern categories represented', () => {
       expect(preloadedPoolJson.dataSource).toBe('geckoterminal_historical_snapshot');
       expect(typeof preloadedPoolJson.generatedAt).toBe('string');
       expect(Number.isFinite(Date.parse(preloadedPoolJson.generatedAt))).toBe(true);
 
-      for (const timeframe of ['1h', '1d'] as const satisfies readonly TrainTimeframe[]) {
-        const expectedStepSec = timeframe === '1h' ? 3600 : 86400;
+      for (const timeframe of ['5m', '15m', '1h', '1d'] as const satisfies readonly TrainTimeframe[]) {
+        const expectedStepSec =
+          timeframe === '5m'
+            ? 300
+            : timeframe === '15m'
+              ? 900
+              : timeframe === '1h'
+                ? 3600
+                : 86400;
         const maxAllowedGap = expectedStepSec * 4;
         const segments = getPreloadedSeedSegments(timeframe);
 
@@ -227,6 +234,7 @@ describe('trainPool service & preloaded historical snapshot', () => {
           expect(seg.candles.length).toBeGreaterThanOrEqual(25);
           expect(seg.initialVisibleCount).toBeGreaterThanOrEqual(20);
           expect(seg.candles.length - seg.initialVisibleCount).toBeGreaterThanOrEqual(5);
+          expect(seg.candles.length - seg.initialVisibleCount).toBeLessThanOrEqual(6);
           expect(seg.startTimestamp).toBe(seg.candles[0].timestamp);
           expect(seg.endTimestamp).toBe(seg.candles[seg.candles.length - 1].timestamp);
           expect(seg.patternSubtypes.length).toBeGreaterThan(0);
@@ -716,6 +724,8 @@ describe('trainPool service & preloaded historical snapshot', () => {
         fetchFn: async () => new Response('down', { status: 503 }),
         sleepFn: async () => {},
       });
+      expect(outageResult['5m'].totalSegments).toBeGreaterThan(0);
+      expect(outageResult['15m'].totalSegments).toBeGreaterThan(0);
       expect(outageResult['1h'].totalSegments).toBeGreaterThan(0);
       expect(outageResult['1d'].totalSegments).toBeGreaterThan(0);
 

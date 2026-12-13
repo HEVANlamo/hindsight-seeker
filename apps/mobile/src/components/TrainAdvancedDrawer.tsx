@@ -6,12 +6,18 @@ import { GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import { InteractiveLiquidSheet } from '@/src/components/InteractiveLiquidSheet'
 import { SpringPressable } from '@/src/components/SpringPressable'
 import {
-  computeTrainIndicatorSnapshot,
   describeActiveIndicators,
   lastFinite,
+  resolveTrainIndicatorSnapshot,
+  type TrainIndicatorSnapshot,
 } from '@/src/services/trainIndicators'
 import { DEFAULT_TRAIN_INDICATOR_CONFIG } from '@/src/services/trainStorage'
-import type { TrainAssetInfo, TrainIndicatorConfig, TrainTimeframe } from '@/src/services/trainTypes'
+import type {
+  TrainAssetInfo,
+  TrainIndicatorConfig,
+  TrainPrecomputedIndicators,
+  TrainTimeframe,
+} from '@/src/services/trainTypes'
 import {
   formatCompactUsd,
   GLASS_RADII,
@@ -27,15 +33,17 @@ export interface TrainAdvancedDrawerProps {
   candles: readonly OhlcvCandle[]
   config: TrainIndicatorConfig
   onChange: (next: TrainIndicatorConfig) => void
+  snapshot?: TrainIndicatorSnapshot | null
+  precomputedIndicators?: TrainPrecomputedIndicators | null
 }
 
 const EMA_PERIODS = [9, 20, 50, 200] as const
-const SMA_PERIODS = [10, 20, 50] as const
+const SMA_PERIODS = [10, 20, 50, 200] as const
 const RSI_PERIODS = [7, 14, 21] as const
 const ATR_PERIODS = [7, 14] as const
 const VOL_MA_PERIODS = [10, 20] as const
 
-export function TrainAdvancedDrawer({
+const TrainAdvancedDrawerContent = React.memo(function TrainAdvancedDrawerContent({
   visible,
   onClose,
   asset,
@@ -43,10 +51,19 @@ export function TrainAdvancedDrawer({
   candles,
   config,
   onChange,
+  snapshot: providedSnapshot,
+  precomputedIndicators,
 }: TrainAdvancedDrawerProps) {
   const snapshot = useMemo(
-    () => computeTrainIndicatorSnapshot(candles, config, asset),
-    [asset, candles, config],
+    () =>
+      providedSnapshot ??
+      resolveTrainIndicatorSnapshot({
+        candles,
+        config,
+        asset,
+        precomputedIndicators,
+      }),
+    [asset, candles, config, precomputedIndicators, providedSnapshot],
   )
   const activeLabels = useMemo(() => describeActiveIndicators(config), [config])
 
@@ -69,7 +86,7 @@ export function TrainAdvancedDrawer({
       visible={visible}
       onClose={onClose}
       title="Advanced Chart Tools"
-      subtitle="Causal overlays & volume activity computed strictly from visible candles"
+      subtitle="Precomputed causal overlays & volume activity — zero lookahead"
       maxHeightRatio={0.86}
     >
       <ScrollView
@@ -176,6 +193,7 @@ export function TrainAdvancedDrawer({
                 {SMA_PERIODS.map((p) => (
                   <SpringPressable
                     key={`sma-p-${p}`}
+                    testID={`adv-param-sma-${p}`}
                     onPress={() => onChange({ ...config, smaPeriod: p })}
                     style={[
                       styles.paramChip,
@@ -237,6 +255,7 @@ export function TrainAdvancedDrawer({
                 {RSI_PERIODS.map((p) => (
                   <SpringPressable
                     key={`rsi-p-${p}`}
+                    testID={`adv-param-rsi-${p}`}
                     onPress={() => onChange({ ...config, rsiPeriod: p })}
                     style={[
                       styles.paramChip,
@@ -330,6 +349,7 @@ export function TrainAdvancedDrawer({
                 {ATR_PERIODS.map((p) => (
                   <SpringPressable
                     key={`atr-p-${p}`}
+                    testID={`adv-param-atr-${p}`}
                     onPress={() => onChange({ ...config, atrPeriod: p })}
                     style={[
                       styles.paramChip,
@@ -415,6 +435,7 @@ export function TrainAdvancedDrawer({
                 {VOL_MA_PERIODS.map((p) => (
                   <SpringPressable
                     key={`vma-p-${p}`}
+                    testID={`adv-param-vma-${p}`}
                     onPress={() => onChange({ ...config, volumeMaPeriod: p })}
                     style={[
                       styles.paramChip,
@@ -458,7 +479,20 @@ export function TrainAdvancedDrawer({
       </ScrollView>
     </InteractiveLiquidSheet>
   )
-}
+})
+
+/**
+ * Advanced indicator drawer that short-circuits cleanly while closed so zero indicator or modal
+ * work runs during gameplay when the drawer is not open.
+ */
+export const TrainAdvancedDrawer = React.memo(function TrainAdvancedDrawer(
+  props: TrainAdvancedDrawerProps,
+) {
+  if (!props.visible) {
+    return null
+  }
+  return <TrainAdvancedDrawerContent {...props} />
+})
 
 const styles = StyleSheet.create({
   scrollContent: {

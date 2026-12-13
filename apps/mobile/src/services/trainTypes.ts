@@ -1,7 +1,7 @@
 import type { OhlcvCandle } from '@tapcheck/shared'
 import type { TapCheckWidgetSnapshot } from '@/src/widget/TapCheckWidget'
 
-export type TrainTimeframe = '1h' | '1d'
+export type TrainTimeframe = '5m' | '15m' | '1h' | '1d'
 export type TrainDirection = 'UP' | 'DOWN'
 export type TrainMilestone = 10 | 25 | 50 | 100
 export type TrainDataStatus = 'ready' | 'preparing'
@@ -13,6 +13,102 @@ export interface TrainAssetInfo {
   name: string
   poolAddress: string
   poolLiquidityUsd: number | null
+  coinId?: string
+  timeframe?: TrainTimeframe
+}
+
+export interface TrainPrecomputedIndicators {
+  version: string
+  source: 'precomputed_cache' | 'computed_full_series'
+  warmupCandlesUsed: number
+  ema: {
+    '9': (number | null)[]
+    '20': (number | null)[]
+    '50': (number | null)[]
+    '200': (number | null)[]
+  }
+  sma: {
+    '20': (number | null)[]
+    '50': (number | null)[]
+    '200': (number | null)[]
+  }
+  vwap: { available: boolean; values: (number | null)[] }
+  rsi14: (number | null)[]
+  macd: {
+    macd: (number | null)[]
+    signal: (number | null)[]
+    histogram: (number | null)[]
+  }
+  stochRsi: { k: (number | null)[]; d: (number | null)[] }
+  bollinger: {
+    upper: (number | null)[]
+    middle: (number | null)[]
+    lower: (number | null)[]
+  }
+  atr14: (number | null)[]
+  volume: {
+    hasVolume: boolean
+    volumeMa20: (number | null)[]
+    rvol: (number | null)[]
+    spikeFlags: boolean[]
+    latestVolume: number | null
+    latestVolumeMa: number | null
+    latestRvol: number | null
+    rvolClassification:
+      | 'Very Low Volume'
+      | 'Low Volume'
+      | 'Normal Volume'
+      | 'High Volume'
+      | 'Very High Volume'
+      | 'Insufficient Data'
+    volumeTrend: 'Above Average' | 'Near Average' | 'Below Average' | 'Insufficient Data'
+  }
+}
+
+export interface TrainCustomIndicatorOverrides {
+  ema?: Record<string, (number | null)[]>
+  sma?: { period: number; values: (number | null)[] }
+  rsi?: { period: number; values: (number | null)[] }
+  atr?: { period: number; values: (number | null)[] }
+  bollinger?: {
+    period: number
+    stdDev: number
+    upper: (number | null)[]
+    middle: (number | null)[]
+    lower: (number | null)[]
+  }
+  volumeMa?: { period: number; values: (number | null)[] }
+}
+
+export interface TrainSessionIndicatorsRequest {
+  sessionId: string
+  ownerId?: string
+  smaPeriod?: number
+  rsiPeriod?: number
+  atrPeriod?: number
+  bollingerPeriod?: number
+  bollingerStdDev?: number
+  volumeMaPeriod?: number
+  emaPeriods?: number[]
+}
+
+export interface TrainSessionIndicatorsResponse {
+  sessionId?: string
+  segmentId?: string
+  precomputedIndicators?: TrainPrecomputedIndicators
+  customIndicators?: TrainCustomIndicatorOverrides
+  sma?: { period: number; values: (number | null)[] }
+  rsi?: { period: number; values: (number | null)[] }
+  atr?: { period: number; values: (number | null)[] }
+  bollinger?: {
+    period: number
+    stdDev: number
+    upper: (number | null)[]
+    middle: (number | null)[]
+    lower: (number | null)[]
+  }
+  volumeMa?: { period: number; values: (number | null)[] }
+  updatedAt?: string
 }
 
 export interface TrainSessionStats {
@@ -50,6 +146,13 @@ export interface TrainStartResponse {
   patternCategory?: 'bullish' | 'bearish' | 'mixed'
   qualityScore?: number
   poolSource?: string
+  roundNumber?: number
+  predictionsInRound?: number
+  maxPredictionsPerRound?: number
+  remainingInRound?: number
+  roundsCompleted?: number
+  nextRoundPreloaded?: boolean
+  precomputedIndicators?: TrainPrecomputedIndicators
 }
 
 export interface TrainPredictRequest {
@@ -78,6 +181,15 @@ export interface TrainPredictResponse {
   stats: TrainSessionStats
   dataStatus: TrainDataStatus
   updatedAt: string
+  roundNumber?: number
+  predictionsInRound?: number
+  maxPredictionsPerRound?: number
+  remainingInRound?: number
+  roundCompleted?: boolean
+  roundsCompleted?: number
+  previousAsset?: TrainAssetInfo
+  nextRoundPreloaded?: boolean
+  precomputedIndicators?: TrainPrecomputedIndicators
 }
 
 export interface TrainEndRequest {
@@ -98,6 +210,8 @@ export interface TrainEndResponse {
   isNewPersonalBest: boolean
   previousPersonalBestScore: number
   endedAt: string
+  roundsCompleted?: number
+  coinsPlayed?: number
 }
 
 export interface TrainStatsResponse {

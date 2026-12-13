@@ -8,6 +8,7 @@ import {
   TradeSwapRequestSchema,
   TrainPredictRequestSchema,
   TrainSessionEndRequestSchema,
+  TrainSessionIndicatorsRequestSchema,
   TrainSessionStartRequestSchema,
   getDefaultEnsembleArtifacts,
   isValidSolanaAddress,
@@ -64,6 +65,7 @@ import {
   SUPPORTED_TRAIN_TIMEFRAMES,
   endTrainSession,
   getTrainPoolStatus,
+  getTrainSessionIndicators,
   getTrainUserStats,
   startTrainSession,
   submitTrainPrediction,
@@ -541,6 +543,28 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       });
     }
     const result = await endTrainSession(parsed.data, env, buildTrainServiceOpts(c));
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.post('/api/train/session/indicators', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const raw = await parseJsonBody(c.req.raw);
+    const obj = assertPlainJsonObject(raw, 'Train session indicators payload');
+    const parsed = TrainSessionIndicatorsRequestSchema.safeParse(obj);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session indicators payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await getTrainSessionIndicators(parsed.data, env, buildTrainServiceOpts(c));
     c.header('Cache-Control', 'no-store');
     return c.json(result, 200);
   });

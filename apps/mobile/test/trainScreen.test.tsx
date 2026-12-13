@@ -55,6 +55,7 @@ const safeAreaInitialMetrics = {
 const mocks = vi.hoisted(() => ({
   startTrainSession: vi.fn(),
   submitTrainPrediction: vi.fn(),
+  fetchTrainSessionIndicators: vi.fn(),
   endTrainSession: vi.fn(),
   getTrainStats: vi.fn(),
   triggerSuccessHaptic: vi.fn(async () => undefined),
@@ -90,6 +91,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       baseUrl: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
       startTrainSession: mocks.startTrainSession,
       submitTrainPrediction: mocks.submitTrainPrediction,
+      fetchTrainSessionIndicators: mocks.fetchTrainSessionIndicators,
       endTrainSession: mocks.endTrainSession,
       getTrainStats: mocks.getTrainStats,
     },
@@ -192,6 +194,7 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     vi.clearAllMocks()
     mocks.startTrainSession.mockReset()
     mocks.submitTrainPrediction.mockReset()
+    mocks.fetchTrainSessionIndicators.mockReset()
     mocks.endTrainSession.mockReset()
     mocks.getTrainStats.mockReset()
     resetGuestIdentityCacheForTests()
@@ -349,22 +352,27 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       expect(granted).toBe(true)
       expect(result.current.permissionStatus).toBe('granted')
 
-      // First reading calibrates neutral baseline at rawX = -0.20 (on android adjustedX = +0.20)
+      // Collect 5 neutral baseline samples around rawX = -0.20 (on android adjustedX = +0.20)
       await act(async () => {
-        listener?.({ x: -0.2, y: 0, z: 0 })
+        for (let i = 0; i < 5; i += 1) {
+          listener?.({ x: -0.2, y: 0, z: 0 })
+        }
       })
       expect(onCommit).not.toHaveBeenCalled()
+      expect(result.current.isCalibrating).toBe(false)
 
-      // Tilt right relative to calibrated baseline (+0.20 + 0.50 = +0.70 adjusted => rawX = -0.70 on android)
+      // Tilt right relative to calibrated baseline (+0.20 + 0.60 = +0.80 adjusted => rawX = -0.80 on android)
       nowMs = 1100
       await act(async () => {
-        listener?.({ x: -0.7, y: 0, z: 0 })
+        for (let i = 0; i < 5; i += 1) {
+          listener?.({ x: -0.8, y: 0, z: 0 })
+        }
       })
       expect(onCommit).not.toHaveBeenCalled()
 
       nowMs = 1400
       await act(async () => {
-        listener?.({ x: -0.7, y: 0, z: 0 })
+        listener?.({ x: -0.8, y: 0, z: 0 })
       })
       expect(onCommit).toHaveBeenCalledTimes(1)
       expect(onCommit).toHaveBeenCalledWith('PUMP')
@@ -372,24 +380,28 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       // Staying tilted must NOT fire a second prediction even after hold time passes
       nowMs = 2000
       await act(async () => {
-        listener?.({ x: -0.7, y: 0, z: 0 })
+        listener?.({ x: -0.8, y: 0, z: 0 })
       })
       expect(onCommit).toHaveBeenCalledTimes(1)
 
-      // Return inside deadzone (near baseline rawX = -0.22 -> delta = 0.02 < 0.14) clears latch
+      // Return inside releaseThreshold for neutral settle (near baseline rawX = -0.22) clears latch
       nowMs = 2100
       await act(async () => {
-        listener?.({ x: -0.22, y: 0, z: 0 })
+        for (let i = 0; i < 6; i += 1) {
+          listener?.({ x: -0.22, y: 0, z: 0 })
+        }
       })
 
-      // Now tilt left (-0.50 delta => adjustedX = -0.30 => rawX = +0.30 on android)
+      // Now tilt left (-0.60 delta => adjustedX = -0.40 => rawX = +0.40 on android)
       nowMs = 2200
       await act(async () => {
-        listener?.({ x: 0.3, y: 0, z: 0 })
+        for (let i = 0; i < 6; i += 1) {
+          listener?.({ x: 0.4, y: 0, z: 0 })
+        }
       })
       nowMs = 2500
       await act(async () => {
-        listener?.({ x: 0.3, y: 0, z: 0 })
+        listener?.({ x: 0.4, y: 0, z: 0 })
       })
       expect(onCommit).toHaveBeenCalledTimes(2)
       expect(onCommit).toHaveBeenLastCalledWith('DUMP')
@@ -994,7 +1006,7 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
     expect(mocks.startTrainSession).toHaveBeenCalledWith(
-      expect.objectContaining({ ownerId: expect.any(String), timeframe: '1h' }),
+      expect.objectContaining({ ownerId: expect.any(String), timeframe: '5m' }),
       expect.objectContaining({ alertToken: expect.any(String) }),
     )
 

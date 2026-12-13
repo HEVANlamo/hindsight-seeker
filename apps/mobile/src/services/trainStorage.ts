@@ -17,7 +17,7 @@ export const DEFAULT_TRAIN_SETTINGS: TrainSettings = {
   tiltSensitivity: 0.48,
   tiltDeadzone: 0.14,
   hapticsEnabled: true,
-  timeframe: '1h',
+  timeframe: '5m',
 }
 
 export const DEFAULT_TRAIN_INDICATOR_CONFIG: TrainIndicatorConfig = {
@@ -50,7 +50,7 @@ function sanitizeInputMethod(val: unknown): TrainInputMethod {
 }
 
 function sanitizeTimeframe(val: unknown): TrainTimeframe {
-  return val === '1d' ? '1d' : '1h'
+  return val === '5m' || val === '15m' || val === '1h' || val === '1d' ? val : '5m'
 }
 
 export async function loadTrainSettings(ownerId: string): Promise<TrainSettings> {

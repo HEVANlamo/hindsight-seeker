@@ -1,4 +1,6 @@
 import {
+  SUPPORTED_TRAIN_TIMEFRAMES,
+  TRAIN_PREDICTIONS_PER_ROUND,
   computeTrainPredictionPoints,
   getTrainComboMultiplier,
   getTrainMilestoneReached,
@@ -7,10 +9,14 @@ import {
   type TrainAssetInfo,
   type TrainDirection,
   type TrainHudStats,
+  type TrainIndicatorCustomParams,
+  type TrainPrecomputedIndicators,
   type TrainPredictRequest,
   type TrainPredictResponse,
   type TrainSessionEndRequest,
   type TrainSessionEndResponse,
+  type TrainSessionIndicatorsRequest,
+  type TrainSessionIndicatorsResponse,
   type TrainSessionStartRequest,
   type TrainSessionStartResponse,
   type TrainTimeframe,
@@ -44,20 +50,33 @@ import {
   type DailyPoolCandidate,
 } from './hindsight';
 import {
+  getCausalIndicatorsForSegmentCursor,
+  getIndicatorCacheMetrics,
+  warmIndicatorCacheForPool,
+  type IndicatorCacheMetrics,
+} from './trainIndicatorCache';
+import {
+  TRAIN_TIMEFRAME_CONFIG,
+  computeRawRunHash,
+  getCachedRawRunsSync,
   getTrainCoinGeckoMetrics,
   getTrainPoolStatus as getPreloadedPoolStatus,
   loadPreloadedTrainPool,
+  rawOhlcvSeriesKey,
+  readRawHistoricalOhlcv,
   replenishTrainPool,
+  storeRawHistoricalOhlcv,
   type PreloadedTrainSegment,
   type TrainCoinGeckoMetrics,
   type TrainPatternCategory,
   type TrainPoolSnapshot,
 } from './trainPool';
 
-export const SUPPORTED_TRAIN_TIMEFRAMES = ['1h', '1d'] as const;
+export { SUPPORTED_TRAIN_TIMEFRAMES };
 
 export interface TrainSegment {
   segmentId: string;
+  coinId?: string;
   asset: TrainAssetInfo;
   initialVisibleCount: number;
   candles: OhlcvCandle[];
@@ -65,6 +84,12 @@ export interface TrainSegment {
   qualityScore?: number;
   patternType?: 'bullish' | 'bearish' | 'mixed';
   dataSource?: string;
+  rawSeriesKey?: string;
+  rawHash?: string;
+  runIndex?: number;
+  segmentStartInRun?: number;
+  warmupCandleCount?: number;
+  predictionCount?: number;
 }
 
 export interface TrainPoolCache {
@@ -93,6 +118,7 @@ export interface TrainPoolStatusResponse {
   coingeckoMode: CoingeckoMode;
   pools: Record<TrainTimeframe, TrainTimeframePoolStatus>;
   coingeckoMetrics?: TrainCoinGeckoMetrics;
+  indicatorCacheMetrics?: IndicatorCacheMetrics;
   checkedAt: string;
 }
 
@@ -160,7 +186,13 @@ interface TrainSessionState {
   consumedStepTokens?: string[];
   currentSegment: TrainSegment;
   cursorIndex: number;
+  roundNumber: number;
+  predictionsInRound: number;
+  maxPredictionsPerRound: number;
+  roundsCompleted: number;
   visitedSegmentIds: string[];
+  visitedCoinIds: string[];
+  preparedNextSegment: TrainSegment | null;
   score: number;
   combo: number;
   bestCombo: number;
@@ -180,14 +212,16 @@ const defaultSleep = (ms: number): Promise<void> =>
 const defaultRandom = (): number => Math.random();
 
 const TARGET_VISIBLE_CANDLES = 50;
-const PREFERRED_MIN_FUTURE_CANDLES = 15;
-const PREFERRED_SEGMENT_TARGET_LEN = 80;
+const ROUND_PREDICTIONS = TRAIN_PREDICTIONS_PER_ROUND; // 6
+const PREFERRED_SEGMENT_LEN = TARGET_VISIBLE_CANDLES + ROUND_PREDICTIONS; // 56
+const WARMUP_PREFIX_CANDLES = 200;
 const FALLBACK_MIN_VISIBLE_CANDLES = 20;
 const FALLBACK_MIN_FUTURE_CANDLES = 5;
 const MAX_CANDLE_WICK_RATIO = 4.0;
 const MAX_RECENT_SEGMENTS = 64;
+const MAX_RECENT_COINS = 16;
 const MAX_CONSUMED_STEP_TOKENS = 32;
-const MAX_GLOBAL_ASSIGNMENTS = 256;
+const MAX_GLOBAL_ASSIGNMENTS = 512;
 const SEGMENT_OVERLAP_THRESHOLD = 0.35;
 
 const OWNER_ID_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
@@ -195,6 +229,7 @@ const OWNER_ID_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
 const memTrainSessions = new Map<string, TrainSessionState>();
 const memTrainUserStats = new Map<string, TrainUserStats>();
 const memGlobalAssignments = new Map<TrainTimeframe, GlobalAssignmentMap>();
+const memLiveRawRuns = new Map<string, OhlcvCandle[][]>();
 const refreshInFlight = new Map<string, Promise<void>>();
 const preloadedRefreshInFlight = new Set<string>();
 
@@ -202,6 +237,7 @@ export function clearTrainMemoryStore(): void {
   memTrainSessions.clear();
   memTrainUserStats.clear();
   memGlobalAssignments.clear();
+  memLiveRawRuns.clear();
   refreshInFlight.clear();
   preloadedRefreshInFlight.clear();
 }
@@ -257,6 +293,7 @@ function createEmptyUserStats(ownerId: string, nowIso: string): TrainUserStats {
     lifetimeAccuracyPct: 0,
     sessionsCompleted: 0,
     recentSegmentIds: [],
+    recentCoinIds: [],
     updatedAt: nowIso,
   };
 }
@@ -274,7 +311,16 @@ function trainGlobalAssignmentsKey(timeframe: TrainTimeframe): string {
 }
 
 function trainPoolCacheKey(mode: CoingeckoMode, timeframe: TrainTimeframe): string {
-  return `train:pool:v1:${mode}:${timeframe}`;
+  return `train:pool:v2:${mode}:${timeframe}`;
+}
+
+function getCoinKey(seg: Pick<TrainSegment, 'coinId' | 'asset'>): string {
+  return seg.coinId ?? seg.asset.coinId ?? seg.asset.mint;
+}
+
+function computeMaxPredictionsForSegment(seg: TrainSegment): number {
+  const available = Math.max(1, seg.candles.length - seg.initialVisibleCount);
+  return Math.min(ROUND_PREDICTIONS, available);
 }
 
 async function readUserStats(
@@ -282,19 +328,23 @@ async function readUserStats(
   env: Env,
   nowMs: number,
 ): Promise<TrainUserStats> {
+  const mem = memTrainUserStats.get(ownerId);
+  if (mem) {
+    return mem;
+  }
   if (env.TAPCHECK_KV) {
     const fromKv = await env.TAPCHECK_KV.get<TrainUserStats>(
       trainStatsKey(ownerId),
       'json',
     ).catch(() => null);
     if (fromKv && typeof fromKv.ownerId === 'string') {
-      memTrainUserStats.set(ownerId, fromKv);
-      return fromKv;
+      const normalized: TrainUserStats = {
+        ...fromKv,
+        recentCoinIds: Array.isArray(fromKv.recentCoinIds) ? fromKv.recentCoinIds : [],
+      };
+      memTrainUserStats.set(ownerId, normalized);
+      return normalized;
     }
-  }
-  const mem = memTrainUserStats.get(ownerId);
-  if (mem) {
-    return mem;
   }
   return createEmptyUserStats(ownerId, new Date(nowMs).toISOString());
 }
@@ -338,14 +388,18 @@ async function recordGlobalSegmentAssignment(
   segmentId: string,
   nowMs: number,
   env: Env,
+  scheduleBackground?: (task: Promise<unknown>) => void,
 ): Promise<void> {
-  const current = await readGlobalAssignments(timeframe, env);
+  const current = memGlobalAssignments.get(timeframe)
+    ? { ...memGlobalAssignments.get(timeframe)! }
+    : await readGlobalAssignments(timeframe, env);
   const existing = current[segmentId];
   current[segmentId] = {
     usageCount: (existing?.usageCount ?? 0) + 1,
     lastAssignedAtMs: nowMs,
   };
 
+  let nextMap = current;
   const entries = Object.entries(current);
   if (entries.length > MAX_GLOBAL_ASSIGNMENTS) {
     entries.sort((a, b) => b[1].lastAssignedAtMs - a[1].lastAssignedAtMs);
@@ -353,22 +407,25 @@ async function recordGlobalSegmentAssignment(
     for (const [key, val] of entries.slice(0, MAX_GLOBAL_ASSIGNMENTS)) {
       trimmed[key] = val;
     }
-    memGlobalAssignments.set(timeframe, trimmed);
-    if (env.TAPCHECK_KV) {
-      await env.TAPCHECK_KV.put(
-        trainGlobalAssignmentsKey(timeframe),
-        JSON.stringify(trimmed),
-      ).catch(() => undefined);
-    }
-    return;
+    nextMap = trimmed;
   }
 
-  memGlobalAssignments.set(timeframe, current);
-  if (env.TAPCHECK_KV) {
-    await env.TAPCHECK_KV.put(
-      trainGlobalAssignmentsKey(timeframe),
-      JSON.stringify(current),
-    ).catch(() => undefined);
+  memGlobalAssignments.set(timeframe, nextMap);
+  if (!env.TAPCHECK_KV) return;
+
+  const kvPutTask = env.TAPCHECK_KV.put(
+    trainGlobalAssignmentsKey(timeframe),
+    JSON.stringify(nextMap),
+  ).catch(() => undefined);
+
+  if (scheduleBackground) {
+    try {
+      scheduleBackground(kvPutTask);
+    } catch {
+      void kvPutTask;
+    }
+  } else {
+    await kvPutTask;
   }
 }
 
@@ -468,7 +525,7 @@ function cleanChronologicalRuns(
   const sorted = Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
   if (sorted.length === 0) return [];
 
-  const expectedStepSec = timeframe === '1h' ? 3600 : 86400;
+  const expectedStepSec = TRAIN_TIMEFRAME_CONFIG[timeframe]?.stepSec ?? 3600;
   const maxGapSec = expectedStepSec * 4;
 
   const runs: OhlcvCandle[][] = [];
@@ -556,13 +613,17 @@ function scoreSegmentQuality(candles: readonly OhlcvCandle[]): number {
   }
   const activeScore = (activeCount / candles.length) * 50;
   const volScore = (withVol / candles.length) * 20;
-  const lengthScore = Math.min(30, (candles.length / PREFERRED_SEGMENT_TARGET_LEN) * 30);
+  const lengthScore = Math.min(30, (candles.length / PREFERRED_SEGMENT_LEN) * 30);
   return round2(Math.min(100, activeScore + volScore + lengthScore));
 }
 
 function buildSegmentsFromRun(
   candidate: DailyPoolCandidate,
   run: readonly OhlcvCandle[],
+  runIndex: number,
+  rawSeriesKey: string,
+  rawHash: string,
+  coinId: string,
   timeframe: TrainTimeframe,
   dataSource: string,
 ): TrainSegment[] {
@@ -575,6 +636,7 @@ function buildSegmentsFromRun(
       : null;
 
   const asset: TrainAssetInfo = {
+    coinId,
     mint: candidate.mint,
     symbol: candidate.symbol,
     name: candidate.name,
@@ -583,7 +645,12 @@ function buildSegmentsFromRun(
     timeframe,
   };
 
-  const pushSlice = (slice: OhlcvCandle[], initialVisibleCount: number, sliceIdx: number) => {
+  const pushSlice = (
+    slice: OhlcvCandle[],
+    initialVisibleCount: number,
+    sliceIdx: number,
+    segmentStartInRun: number,
+  ) => {
     if (!isHealthySegmentCandles(slice, initialVisibleCount)) {
       return;
     }
@@ -591,6 +658,7 @@ function buildSegmentsFromRun(
     const endTs = slice[slice.length - 1].timestamp;
     segments.push({
       segmentId: `${candidate.mint.slice(0, 8)}:${timeframe}:${startTs}:${endTs}:${sliceIdx}`,
+      coinId,
       asset,
       initialVisibleCount,
       candles: slice,
@@ -598,24 +666,31 @@ function buildSegmentsFromRun(
       qualityScore: scoreSegmentQuality(slice),
       patternType: classifyPatternType(slice),
       dataSource,
+      rawSeriesKey,
+      rawHash,
+      runIndex,
+      segmentStartInRun,
+      warmupCandleCount: segmentStartInRun,
+      predictionCount: slice.length - initialVisibleCount,
     });
   };
 
-  const preferredMinLen = TARGET_VISIBLE_CANDLES + PREFERRED_MIN_FUTURE_CANDLES;
-  if (run.length >= preferredMinLen) {
+  if (run.length >= WARMUP_PREFIX_CANDLES + PREFERRED_SEGMENT_LEN) {
+    let offset = WARMUP_PREFIX_CANDLES;
+    let sliceIdx = 0;
+    while (offset + PREFERRED_SEGMENT_LEN <= run.length) {
+      const slice = run.slice(offset, offset + PREFERRED_SEGMENT_LEN);
+      pushSlice(slice, TARGET_VISIBLE_CANDLES, sliceIdx, offset);
+      offset += PREFERRED_SEGMENT_LEN;
+      sliceIdx += 1;
+    }
+  } else if (run.length >= PREFERRED_SEGMENT_LEN) {
     let offset = 0;
     let sliceIdx = 0;
-    while (offset < run.length) {
-      const remaining = run.length - offset;
-      if (remaining < preferredMinLen) break;
-
-      const takeLen =
-        remaining - PREFERRED_SEGMENT_TARGET_LEN >= preferredMinLen
-          ? PREFERRED_SEGMENT_TARGET_LEN
-          : Math.min(100, remaining);
-      const slice = run.slice(offset, offset + takeLen);
-      pushSlice(slice, TARGET_VISIBLE_CANDLES, sliceIdx);
-      offset += takeLen;
+    while (offset + PREFERRED_SEGMENT_LEN <= run.length) {
+      const slice = run.slice(offset, offset + PREFERRED_SEGMENT_LEN);
+      pushSlice(slice, TARGET_VISIBLE_CANDLES, sliceIdx, offset);
+      offset += PREFERRED_SEGMENT_LEN;
       sliceIdx += 1;
     }
     if (segments.length > 0) {
@@ -623,14 +698,16 @@ function buildSegmentsFromRun(
     }
   }
 
-  // Graceful fallback for shorter upstream histories (>= 20 visible + >= 5 future), never inventing candles
-  const fallbackMinLen = FALLBACK_MIN_VISIBLE_CANDLES + FALLBACK_MIN_FUTURE_CANDLES;
-  if (run.length >= fallbackMinLen) {
-    const initialVisibleCount = Math.min(
-      TARGET_VISIBLE_CANDLES,
-      run.length - FALLBACK_MIN_FUTURE_CANDLES,
-    );
-    pushSlice(run.slice(), initialVisibleCount, 0);
+  if (segments.length === 0) {
+    const fallbackMinLen = FALLBACK_MIN_VISIBLE_CANDLES + FALLBACK_MIN_FUTURE_CANDLES;
+    if (run.length >= fallbackMinLen) {
+      const futureLen = Math.min(
+        ROUND_PREDICTIONS,
+        Math.max(FALLBACK_MIN_FUTURE_CANDLES, run.length - FALLBACK_MIN_VISIBLE_CANDLES),
+      );
+      const initialVisibleCount = Math.min(TARGET_VISIBLE_CANDLES, run.length - futureLen);
+      pushSlice(run.slice(), initialVisibleCount, 0, 0);
+    }
   }
 
   return segments;
@@ -769,10 +846,11 @@ async function fetchAndStoreLivePool(
   );
   let sawRateLimit = candRateLimit;
 
-  const ohlcvTf = timeframe === '1h' ? 'hour' : 'day';
-  const limit = timeframe === '1h' ? 200 : 180;
+  const spec = TRAIN_TIMEFRAME_CONFIG[timeframe];
+  const ohlcvOpts = spec.aggregate > 1 ? { aggregate: spec.aggregate } : undefined;
   const rawSegments: TrainSegment[] = [];
   const BATCH_SIZE = 6;
+  const nowIso = new Date(nowMs).toISOString();
 
   for (let offset = 0; offset < candidates.length; offset += BATCH_SIZE) {
     const batch = candidates.slice(offset, offset + BATCH_SIZE);
@@ -780,22 +858,24 @@ async function fetchAndStoreLivePool(
       batch.map(async (candidate) => {
         let candles = await fetchPoolOhlcv(
           candidate.poolAddress,
-          ohlcvTf,
-          limit,
+          spec.apiTimeframe,
+          spec.fetchLimit,
           candidate.isBaseToken,
           cfg.onchainBase,
           cfg.onchainHeaders,
           httpOpts,
+          ohlcvOpts,
         );
         if (candles.length < 25 && cfg.onchainBase !== GECKOTERMINAL_BASE) {
           candles = await fetchPoolOhlcv(
             candidate.poolAddress,
-            ohlcvTf,
-            limit,
+            spec.apiTimeframe,
+            spec.fetchLimit,
             candidate.isBaseToken,
             GECKOTERMINAL_BASE,
             {},
             httpOpts,
+            ohlcvOpts,
           );
         }
         return { candidate, candles };
@@ -811,8 +891,51 @@ async function fetchAndStoreLivePool(
       }
       const { candidate, candles } = settled.value;
       const runs = cleanChronologicalRuns(candles, timeframe);
-      for (const run of runs) {
-        rawSegments.push(...buildSegmentsFromRun(candidate, run, timeframe, cfg.dataSource));
+      if (runs.length === 0) continue;
+
+      const coinId = `solana:${candidate.mint.slice(0, 8).toLowerCase()}`;
+      const seriesKey = rawOhlcvSeriesKey(coinId, timeframe);
+      const rawHash = computeRawRunHash(coinId, timeframe, runs);
+      memLiveRawRuns.set(seriesKey, runs);
+      const flatCount = runs.reduce((acc, r) => acc + r.length, 0);
+      const lastRun = runs[runs.length - 1];
+      await storeRawHistoricalOhlcv(
+        {
+          version: 1,
+          coinId,
+          mint: candidate.mint,
+          symbol: candidate.symbol,
+          name: candidate.name,
+          poolAddress: candidate.poolAddress,
+          poolLiquidityUsd:
+            typeof candidate.liquidityUsd === 'number' && Number.isFinite(candidate.liquidityUsd)
+              ? round2(candidate.liquidityUsd)
+              : null,
+          timeframe,
+          dataSource: cfg.dataSource,
+          rawHash,
+          startTimestamp: runs[0][0].timestamp,
+          endTimestamp: lastRun[lastRun.length - 1].timestamp,
+          candleCount: flatCount,
+          runs,
+          updatedAt: nowIso,
+        },
+        env,
+      );
+
+      for (let runIdx = 0; runIdx < runs.length; runIdx += 1) {
+        rawSegments.push(
+          ...buildSegmentsFromRun(
+            candidate,
+            runs[runIdx],
+            runIdx,
+            seriesKey,
+            rawHash,
+            coinId,
+            timeframe,
+            cfg.dataSource,
+          ),
+        );
       }
     }
   }
@@ -853,7 +976,7 @@ async function fetchAndStoreLivePool(
   const pool: TrainPoolCache = {
     timeframe,
     segments,
-    updatedAt: new Date(nowMs).toISOString(),
+    updatedAt: nowIso,
     source: 'live_coingecko',
   };
 
@@ -987,7 +1110,8 @@ function filterSegmentsByAsset(
     (s) =>
       s.asset.mint === trimmed ||
       s.asset.symbol.toLowerCase() === lower ||
-      s.asset.name.toLowerCase() === lower,
+      s.asset.name.toLowerCase() === lower ||
+      (s.coinId && s.coinId.toLowerCase() === lower),
   );
 }
 
@@ -999,26 +1123,54 @@ function pickSegment(
   opts: {
     avoidOverlapWith?: readonly TrainSegment[];
     globalAssignments?: GlobalAssignmentMap;
+    currentCoinKey?: string | null;
+    recentCoinIds?: readonly string[];
   } = {},
 ): TrainSegment | null {
   if (segments.length === 0) return null;
 
   const assignments = opts.globalAssignments ?? {};
   const avoidOverlapWith = opts.avoidOverlapWith ?? [];
+  const currentCoinKey = opts.currentCoinKey ?? null;
+  const recentCoinsWindow = new Set((opts.recentCoinIds ?? []).slice(0, 5));
 
-  const withIndex = segments.map((seg, idx) => ({
-    seg,
-    idx,
-    usageCount: assignments[seg.segmentId]?.usageCount ?? 0,
-    lastAssignedAtMs: assignments[seg.segmentId]?.lastAssignedAtMs ?? 0,
-  }));
+  const withMeta = segments.map((seg, idx) => {
+    const coinKey = getCoinKey(seg);
+    const isSameCurrentCoin = currentCoinKey !== null && coinKey === currentCoinKey ? 1 : 0;
+    const isRecentCoin = recentCoinsWindow.has(coinKey) ? 1 : 0;
+    return {
+      seg,
+      idx,
+      isSameCurrentCoin,
+      isRecentCoin,
+      usageCount: assignments[seg.segmentId]?.usageCount ?? 0,
+      lastAssignedAtMs: assignments[seg.segmentId]?.lastAssignedAtMs ?? 0,
+    };
+  });
 
-  const sortFresh = (a: (typeof withIndex)[number], b: (typeof withIndex)[number]) =>
+  const sortFresh = (a: (typeof withMeta)[number], b: (typeof withMeta)[number]) =>
+    a.isSameCurrentCoin - b.isSameCurrentCoin ||
+    a.isRecentCoin - b.isRecentCoin ||
     a.usageCount - b.usageCount ||
     a.lastAssignedAtMs - b.lastAssignedAtMs ||
     a.idx - b.idx;
 
-  const freshNonOverlapping = withIndex
+  // Priority 1: unvisited, non-overlapping, different coin from current & recent
+  const freshDistinctCoin = withMeta
+    .filter(
+      (entry) =>
+        !excludedIds.has(entry.seg.segmentId) &&
+        entry.isSameCurrentCoin === 0 &&
+        !avoidOverlapWith.some((played) => segmentsOverlap(entry.seg, played)),
+    )
+    .sort(sortFresh);
+
+  if (freshDistinctCoin.length > 0) {
+    return freshDistinctCoin[0].seg;
+  }
+
+  // Priority 2: unvisited, non-overlapping (even if same coin when asset filter or small pool)
+  const freshNonOverlapping = withMeta
     .filter(
       (entry) =>
         !excludedIds.has(entry.seg.segmentId) &&
@@ -1030,7 +1182,8 @@ function pickSegment(
     return freshNonOverlapping[0].seg;
   }
 
-  const freshAny = withIndex
+  // Priority 3: any unvisited segment
+  const freshAny = withMeta
     .filter((entry) => !excludedIds.has(entry.seg.segmentId))
     .sort(sortFresh);
 
@@ -1042,16 +1195,11 @@ function pickSegment(
     return null;
   }
 
-  // Avoid immediately repeating the most recently played segment when all segments were visited
+  // Priority 4 (endless mode fallback): pick least-used segment on a DIFFERENT coin, never immediate repeat
   const mostRecent = recentSegmentIds[0];
-  const nonImmediate = withIndex
+  const nonImmediate = withMeta
     .filter((entry) => entry.seg.segmentId !== mostRecent)
-    .sort(
-      (a, b) =>
-        a.usageCount - b.usageCount ||
-        a.lastAssignedAtMs - b.lastAssignedAtMs ||
-        b.idx - a.idx,
-    );
+    .sort(sortFresh);
 
   if (nonImmediate.length > 0) {
     return nonImmediate[0].seg;
@@ -1062,6 +1210,12 @@ function pickSegment(
 function recordRecentSegmentId(recent: readonly string[], segmentId: string): string[] {
   const next = [segmentId, ...recent.filter((id) => id !== segmentId)];
   return next.slice(0, MAX_RECENT_SEGMENTS);
+}
+
+function recordRecentCoinId(recent: readonly string[] | undefined, coinKey: string): string[] {
+  const list = recent ?? [];
+  const next = [coinKey, ...list.filter((id) => id !== coinKey)];
+  return next.slice(0, MAX_RECENT_COINS);
 }
 
 function buildHudStats(
@@ -1086,9 +1240,130 @@ function buildHudStats(
   };
 }
 
+async function resolveRawRunsForSegment(
+  segment: TrainSegment,
+  env: Env,
+): Promise<readonly (readonly OhlcvCandle[])[] | null> {
+  const coinId = getCoinKey(segment);
+  const tf = segment.asset.timeframe;
+
+  const syncRuns = getCachedRawRunsSync(coinId, tf);
+  if (syncRuns && syncRuns.length > 0) {
+    return syncRuns;
+  }
+
+  const liveRuns = segment.rawSeriesKey ? memLiveRawRuns.get(segment.rawSeriesKey) : undefined;
+  if (liveRuns && liveRuns.length > 0) {
+    return liveRuns;
+  }
+
+  const kvSeries = await readRawHistoricalOhlcv(coinId, tf, env);
+  if (kvSeries && kvSeries.runs.length > 0) {
+    return kvSeries.runs;
+  }
+
+  return null;
+}
+
+async function computeCausalIndicatorsForSessionStep(
+  segment: TrainSegment,
+  cursorIndex: number,
+  env: Env,
+  opts: TrainServiceOptions,
+  customParams?: TrainIndicatorCustomParams,
+): Promise<{
+  indicators: TrainPrecomputedIndicators;
+  customSma?: (number | null)[];
+  params: Required<TrainIndicatorCustomParams>;
+}> {
+  const rawRuns = await resolveRawRunsForSegment(segment, env);
+  const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+
+  const res = await getCausalIndicatorsForSegmentCursor({
+    segment: {
+      coinId: getCoinKey(segment),
+      asset: segment.asset,
+      candles: segment.candles,
+      runIndex: segment.runIndex,
+      segmentStartInRun: segment.segmentStartInRun,
+      rawHash: segment.rawHash,
+    },
+    rawRuns,
+    cursorIndexInSegment: cursorIndex,
+    env,
+    customParams,
+    visibleWindowSize: TARGET_VISIBLE_CANDLES,
+    nowMs,
+    scheduleBackground: opts.scheduleBackground,
+  });
+
+  return {
+    indicators: res.indicators,
+    ...(res.customSma ? { customSma: res.customSma } : {}),
+    params: res.params,
+  };
+}
+
+function preloadNextRoundFromPool(
+  poolSegments: readonly TrainSegment[],
+  currentSegment: TrainSegment,
+  visitedSegmentIds: readonly string[],
+  recentSegmentIds: readonly string[],
+  recentCoinIds: readonly string[],
+  globalAssignments: GlobalAssignmentMap,
+  assetFilter: string | undefined,
+): TrainSegment | null {
+  const scopedSegments = filterSegmentsByAsset(poolSegments, assetFilter);
+  if (scopedSegments.length === 0) return null;
+
+  const currentCoinKey = getCoinKey(currentSegment);
+  const visitedSet = new Set<string>([...visitedSegmentIds, currentSegment.segmentId]);
+  const playedSegments = poolSegments.filter((s) => visitedSet.has(s.segmentId));
+  const recentSet = new Set<string>([...visitedSet, ...recentSegmentIds]);
+
+  return (
+    pickSegment(scopedSegments, recentSet, recentSegmentIds, false, {
+      avoidOverlapWith: playedSegments,
+      globalAssignments,
+      currentCoinKey,
+      recentCoinIds,
+    }) ??
+    pickSegment(scopedSegments, visitedSet, recentSegmentIds, true, {
+      avoidOverlapWith: playedSegments,
+      globalAssignments,
+      currentCoinKey,
+      recentCoinIds,
+    })
+  );
+}
+
+function scheduleNextRoundIndicatorWarmup(
+  nextSegment: TrainSegment | null,
+  env: Env,
+  opts: TrainServiceOptions,
+): void {
+  if (!nextSegment) return;
+  const task = computeCausalIndicatorsForSessionStep(
+    nextSegment,
+    nextSegment.initialVisibleCount - 1,
+    env,
+    opts,
+  ).catch(() => undefined);
+
+  if (opts.scheduleBackground) {
+    try {
+      opts.scheduleBackground(task);
+    } catch {
+      void task;
+    }
+  } else {
+    void task;
+  }
+}
+
 /**
- * Starts a new endless Train session, returning ONLY the initial visible candle window
- * (zero future candles exposed) and an opaque single-use `stepToken`.
+ * Starts a new endless Train session (6 prediction opportunities per coin round),
+ * preloads the next coin round + causal indicators, and returns ONLY visible candles.
  */
 export async function startTrainSession(
   req: ExtendedTrainSessionStartRequest,
@@ -1099,7 +1374,7 @@ export async function startTrainSession(
   const nowIso = new Date(nowMs).toISOString();
   const genId = opts.idGeneratorFn ?? defaultIdGenerator;
   const ownerId = normalizeOwnerId(req.ownerId);
-  const timeframe: TrainTimeframe = req.timeframe ?? '1h';
+  const timeframe: TrainTimeframe = req.timeframe ?? '5m';
   const requestedAsset = (req.mint ?? req.symbol ?? req.asset)?.trim() || undefined;
 
   await enforceTrainOwnerAuth(ownerId, opts.authToken, env, 'write');
@@ -1128,6 +1403,7 @@ export async function startTrainSession(
 
   const recentSet = new Set(userStats.recentSegmentIds.slice(0, 8));
   const recentlyPlayedSegments = pool.segments.filter((s) => recentSet.has(s.segmentId));
+  const recentCoinIds = userStats.recentCoinIds ?? [];
 
   const segment = pickSegment(
     candidateSegments,
@@ -1137,6 +1413,7 @@ export async function startTrainSession(
     {
       avoidOverlapWith: recentlyPlayedSegments,
       globalAssignments,
+      recentCoinIds,
     },
   );
   if (!segment) {
@@ -1150,6 +1427,21 @@ export async function startTrainSession(
   const sessionId = genId();
   const stepToken = genId();
   const cursorIndex = segment.initialVisibleCount - 1;
+  const maxPredictionsPerRound = computeMaxPredictionsForSegment(segment);
+  const currentCoinKey = getCoinKey(segment);
+
+  const nextRecentSegmentIds = recordRecentSegmentId(userStats.recentSegmentIds, segment.segmentId);
+  const nextRecentCoinIds = recordRecentCoinId(recentCoinIds, currentCoinKey);
+
+  const preparedNextSegment = preloadNextRoundFromPool(
+    pool.segments,
+    segment,
+    [segment.segmentId],
+    nextRecentSegmentIds,
+    nextRecentCoinIds,
+    globalAssignments,
+    requestedAsset,
+  );
 
   const session: TrainSessionState = {
     sessionId,
@@ -1160,7 +1452,13 @@ export async function startTrainSession(
     consumedStepTokens: [],
     currentSegment: segment,
     cursorIndex,
+    roundNumber: 1,
+    predictionsInRound: 0,
+    maxPredictionsPerRound,
+    roundsCompleted: 0,
     visitedSegmentIds: [segment.segmentId],
+    visitedCoinIds: [currentCoinKey],
+    preparedNextSegment,
     score: 0,
     combo: 0,
     bestCombo: 0,
@@ -1176,17 +1474,26 @@ export async function startTrainSession(
 
   const updatedStats: TrainUserStats = {
     ...userStats,
-    recentSegmentIds: recordRecentSegmentId(userStats.recentSegmentIds, segment.segmentId),
+    recentSegmentIds: nextRecentSegmentIds,
+    recentCoinIds: nextRecentCoinIds,
     updatedAt: nowIso,
   };
 
-  await Promise.all([
+  const [indicatorResult] = await Promise.all([
+    computeCausalIndicatorsForSessionStep(segment, cursorIndex, env, opts),
     writeSessionState(session, env),
     writeUserStats(updatedStats, env),
-    recordGlobalSegmentAssignment(timeframe, segment.segmentId, nowMs, env),
+    recordGlobalSegmentAssignment(
+      timeframe,
+      segment.segmentId,
+      nowMs,
+      env,
+      opts.scheduleBackground,
+    ),
   ]);
 
-  const remainingInSegment = Math.max(0, segment.candles.length - 1 - cursorIndex);
+  // Warm the preloaded next coin's indicator cache in background
+  scheduleNextRoundIndicatorWarmup(preparedNextSegment, env, opts);
 
   return {
     sessionId,
@@ -1195,7 +1502,14 @@ export async function startTrainSession(
     asset: segment.asset,
     timeframe: segment.asset.timeframe,
     visibleCandles: getVisibleWindow(segment, cursorIndex),
-    remainingInSegment,
+    remainingInSegment: maxPredictionsPerRound,
+    roundNumber: 1,
+    predictionsInRound: 0,
+    maxPredictionsPerRound,
+    remainingInRound: maxPredictionsPerRound,
+    roundsCompleted: 0,
+    nextRoundPreloaded: Boolean(preparedNextSegment),
+    precomputedIndicators: indicatorResult.indicators,
     stats: buildHudStats(session, updatedStats),
     segmentTransition: false,
     dataStatus: 'ready',
@@ -1210,9 +1524,10 @@ export async function startTrainSession(
 }
 
 /**
- * Validates a Train prediction strictly server-side using the stored segment candles,
- * enforces single-use `stepToken` anti-duplicate protection, advances the window +1
- * (or rotates seamlessly to a fresh chronological segment), and persists user records.
+ * Validates a Train prediction strictly server-side, enforces single-use `stepToken`
+ * anti-duplicate protection, advances the 6-prediction round (or transitions seamlessly
+ * to the preloaded next coin while preserving global session stats), and returns strictly
+ * causal precomputed indicators.
  */
 export async function submitTrainPrediction(
   req: TrainPredictRequest,
@@ -1293,6 +1608,7 @@ export async function submitTrainPrediction(
     session.incorrectPredictions += 1;
   }
   session.cursorIndex += 1;
+  session.predictionsInRound = (session.predictionsInRound ?? 0) + 1;
   session.updatedAt = nowIso;
   session.expiresAtMs = nowMs + CACHE_TTLS.TRAIN_SESSION_TTL_SEC * 1000;
 
@@ -1316,100 +1632,132 @@ export async function submitTrainPrediction(
   };
 
   let segmentTransition = false;
+  let roundCompleted = false;
+  let previousAsset: TrainAssetInfo | undefined;
   let dataStatus: 'ready' | 'preparing' = 'ready';
   let message: string | undefined;
   let nextStepToken: string | null = null;
   let visibleCandles = getVisibleWindow(session.currentSegment, session.cursorIndex);
   let transitionedSegmentId: string | null = null;
 
-  const hasMoreInSegment = session.cursorIndex + 1 < session.currentSegment.candles.length;
+  const maxPerRound =
+    session.maxPredictionsPerRound ?? computeMaxPredictionsForSegment(session.currentSegment);
+  const hasMoreInRound =
+    session.predictionsInRound < maxPerRound &&
+    session.cursorIndex + 1 < session.currentSegment.candles.length;
 
-  if (hasMoreInSegment) {
+  if (hasMoreInRound) {
     nextStepToken = genId();
     session.stepToken = nextStepToken;
   } else {
-    // End of current chronological segment: seamlessly rotate to an unvisited segment
-    const visitedSet = new Set<string>(session.visitedSegmentIds);
-    let nextSegment: TrainSegment | null = null;
+    // 6th prediction of the round completed: transition immediately to the next coin
+    roundCompleted = true;
+    session.roundsCompleted = (session.roundsCompleted ?? 0) + 1;
+    previousAsset = session.currentSegment.asset;
 
-    try {
-      const [pool, globalAssignments] = await Promise.all([
-        loadTrainSegmentPool(session.timeframe, env, opts, false),
-        readGlobalAssignments(session.timeframe, env),
-      ]);
-      const scopedSegments = filterSegmentsByAsset(pool.segments, session.assetFilter);
-      const playedSegments = pool.segments.filter((s) => visitedSet.has(s.segmentId));
+    let nextSegment: TrainSegment | null = session.preparedNextSegment ?? null;
+    let poolForPreload: TrainPoolCache | null = null;
+    const globalAssignments = memGlobalAssignments.get(session.timeframe) ?? {};
 
-      nextSegment = pickSegment(
-        scopedSegments,
-        new Set<string>([...visitedSet, ...updatedUserStats.recentSegmentIds]),
-        updatedUserStats.recentSegmentIds,
-        false,
-        { avoidOverlapWith: playedSegments, globalAssignments },
-      );
-      if (!nextSegment) {
-        nextSegment = pickSegment(
-          scopedSegments,
-          visitedSet,
+    if (!nextSegment) {
+      try {
+        poolForPreload = await loadTrainSegmentPool(session.timeframe, env, opts, false);
+        nextSegment = preloadNextRoundFromPool(
+          poolForPreload.segments,
+          session.currentSegment,
+          session.visitedSegmentIds,
           updatedUserStats.recentSegmentIds,
-          false,
-          { avoidOverlapWith: playedSegments, globalAssignments },
-        );
-      }
-
-      if (!nextSegment) {
-        const refreshedPool = await loadTrainSegmentPool(session.timeframe, env, opts, true);
-        const refreshedScoped = filterSegmentsByAsset(
-          refreshedPool.segments,
+          updatedUserStats.recentCoinIds ?? [],
+          globalAssignments,
           session.assetFilter,
         );
-        nextSegment = pickSegment(
-          refreshedScoped,
-          visitedSet,
-          updatedUserStats.recentSegmentIds,
-          false,
-          { avoidOverlapWith: playedSegments, globalAssignments },
-        );
+      } catch {
+        nextSegment = null;
       }
-    } catch {
-      nextSegment = null;
     }
 
     if (nextSegment) {
       segmentTransition = true;
       transitionedSegmentId = nextSegment.segmentId;
+      const nextCoinKey = getCoinKey(nextSegment);
+
       session.currentSegment = nextSegment;
       session.cursorIndex = nextSegment.initialVisibleCount - 1;
+      session.roundNumber = (session.roundNumber ?? 1) + 1;
+      session.predictionsInRound = 0;
+      session.maxPredictionsPerRound = computeMaxPredictionsForSegment(nextSegment);
       session.visitedSegmentIds = [...session.visitedSegmentIds, nextSegment.segmentId];
+      session.visitedCoinIds = [...(session.visitedCoinIds ?? []), nextCoinKey];
       nextStepToken = genId();
       session.stepToken = nextStepToken;
       visibleCandles = getVisibleWindow(nextSegment, session.cursorIndex);
+
+      const nextRecentSegs = recordRecentSegmentId(
+        updatedUserStats.recentSegmentIds,
+        nextSegment.segmentId,
+      );
+      const nextRecentCoins = recordRecentCoinId(updatedUserStats.recentCoinIds, nextCoinKey);
+
       updatedUserStats = {
         ...updatedUserStats,
-        recentSegmentIds: recordRecentSegmentId(
-          updatedUserStats.recentSegmentIds,
-          nextSegment.segmentId,
-        ),
+        recentSegmentIds: nextRecentSegs,
+        recentCoinIds: nextRecentCoins,
       };
+
+      // Preload the FOLLOWING coin round immediately from cached pool (0 external HTTP calls)
+      try {
+        const pool =
+          poolForPreload ?? (await loadTrainSegmentPool(session.timeframe, env, opts, false));
+        session.preparedNextSegment = preloadNextRoundFromPool(
+          pool.segments,
+          nextSegment,
+          session.visitedSegmentIds,
+          nextRecentSegs,
+          nextRecentCoins,
+          globalAssignments,
+          session.assetFilter,
+        );
+      } catch {
+        session.preparedNextSegment = null;
+      }
+
+      scheduleNextRoundIndicatorWarmup(session.preparedNextSegment, env, opts);
     } else {
       dataStatus = 'preparing';
       session.stepToken = null;
+      session.preparedNextSegment = null;
       message = 'More verified historical candle data is being prepared.';
     }
   }
 
-  await Promise.all([
+  const [indicatorResult] = await Promise.all([
+    computeCausalIndicatorsForSessionStep(
+      session.currentSegment,
+      session.cursorIndex,
+      env,
+      opts,
+    ),
     writeSessionState(session, env),
     writeUserStats(updatedUserStats, env),
     ...(transitionedSegmentId
-      ? [recordGlobalSegmentAssignment(session.timeframe, transitionedSegmentId, nowMs, env)]
+      ? [
+          recordGlobalSegmentAssignment(
+            session.timeframe,
+            transitionedSegmentId,
+            nowMs,
+            env,
+            opts.scheduleBackground,
+          ),
+        ]
       : []),
   ]);
 
-  const remainingInSegment =
+  const currentMaxPerRound =
+    session.maxPredictionsPerRound ?? computeMaxPredictionsForSegment(session.currentSegment);
+  const remainingInRound =
     dataStatus === 'preparing'
       ? 0
-      : Math.max(0, session.currentSegment.candles.length - 1 - session.cursorIndex);
+      : Math.max(0, currentMaxPerRound - (session.predictionsInRound ?? 0));
 
   return {
     sessionId: session.sessionId,
@@ -1426,7 +1774,16 @@ export async function submitTrainPrediction(
     movePct,
     revealedCandle,
     visibleCandles,
-    remainingInSegment,
+    remainingInSegment: remainingInRound,
+    roundNumber: session.roundNumber ?? 1,
+    predictionsInRound: session.predictionsInRound ?? 0,
+    maxPredictionsPerRound: currentMaxPerRound,
+    remainingInRound,
+    roundCompleted,
+    roundsCompleted: session.roundsCompleted ?? 0,
+    ...(previousAsset ? { previousAsset } : {}),
+    nextRoundPreloaded: Boolean(session.preparedNextSegment),
+    precomputedIndicators: indicatorResult.indicators,
     segmentTransition,
     milestoneReached,
     stats: buildHudStats(session, updatedUserStats),
@@ -1437,8 +1794,91 @@ export async function submitTrainPrediction(
 }
 
 /**
+ * Returns strictly causal precomputed indicators for the current visible window of an
+ * active Train session using optional custom indicator parameters, backed by persistent cache.
+ * Zero future candle data beyond `session.cursorIndex` is ever used or returned.
+ */
+export async function getTrainSessionIndicators(
+  req: TrainSessionIndicatorsRequest,
+  env: Env,
+  opts: TrainServiceOptions = {},
+): Promise<TrainSessionIndicatorsResponse> {
+  const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const session = await readSessionState(req.sessionId, env);
+  if (!session) {
+    throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
+  }
+
+  assertSessionNotExpired(session, nowMs);
+
+  if (req.ownerId !== undefined) {
+    const requestedOwner = normalizeOwnerId(req.ownerId);
+    if (requestedOwner !== session.ownerId) {
+      throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
+    }
+  }
+
+  await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
+
+  const customParams: TrainIndicatorCustomParams = {
+    smaPeriod: req.smaPeriod,
+    rsiPeriod: req.rsiPeriod,
+    atrPeriod: req.atrPeriod,
+    bollingerPeriod: req.bollingerPeriod,
+    bollingerStdDev: req.bollingerStdDev,
+    volumeMaPeriod: req.volumeMaPeriod,
+  };
+
+  const result = await computeCausalIndicatorsForSessionStep(
+    session.currentSegment,
+    session.cursorIndex,
+    env,
+    opts,
+    customParams,
+  );
+
+  const customIndicators: NonNullable<TrainSessionIndicatorsResponse['customIndicators']> = {};
+  if (result.customSma) {
+    customIndicators.sma = { period: result.params.smaPeriod, values: result.customSma };
+  }
+  if (result.params.rsiPeriod !== 14) {
+    customIndicators.rsi = { period: result.params.rsiPeriod, values: result.indicators.rsi14 };
+  }
+  if (result.params.atrPeriod !== 14) {
+    customIndicators.atr = { period: result.params.atrPeriod, values: result.indicators.atr14 };
+  }
+  if (result.params.bollingerPeriod !== 20 || result.params.bollingerStdDev !== 2) {
+    customIndicators.bollinger = {
+      period: result.params.bollingerPeriod,
+      stdDev: result.params.bollingerStdDev,
+      ...result.indicators.bollinger,
+    };
+  }
+  if (result.params.volumeMaPeriod !== 20) {
+    customIndicators.volumeMa = {
+      period: result.params.volumeMaPeriod,
+      values: result.indicators.volume.volumeMa20,
+    };
+  }
+
+  return {
+    sessionId: session.sessionId,
+    segmentId: session.currentSegment.segmentId,
+    timeframe: session.timeframe,
+    visibleCount: result.indicators.rsi14.length,
+    params: result.params,
+    precomputedIndicators: result.indicators,
+    ...(result.customSma ? { customSma: result.customSma } : {}),
+    ...(Object.keys(customIndicators).length > 0 ? { customIndicators } : {}),
+    updatedAt: nowIso,
+  };
+}
+
+/**
  * Ends a Train session voluntarily, persists final records, and returns the session summary
- * including personal best comparison.
+ * including personal best comparison, completed rounds, and coins played.
  */
 export async function endTrainSession(
   req: TrainSessionEndRequest,
@@ -1492,6 +1932,12 @@ export async function endTrainSession(
       ? round2((session.correctPredictions / session.totalPredictions) * 100)
       : 0;
 
+  const coinsPlayed = new Set(
+    session.visitedCoinIds && session.visitedCoinIds.length > 0
+      ? session.visitedCoinIds
+      : [getCoinKey(session.currentSegment)],
+  ).size;
+
   return {
     sessionId: session.sessionId,
     ownerId: session.ownerId,
@@ -1506,6 +1952,8 @@ export async function endTrainSession(
     isNewPersonalBest,
     personalBestCombo,
     segmentsPlayed: session.visitedSegmentIds.length,
+    roundsCompleted: session.roundsCompleted ?? 0,
+    coinsPlayed,
     endedAt: nowIso,
   };
 }
@@ -1525,8 +1973,8 @@ export async function getTrainUserStats(
 }
 
 /**
- * Warms Train segment pools for all supported timeframes (`1h`, `1d`) in persistent KV cache.
- * Intended for scheduled cron maintenance and safe against upstream failures.
+ * Warms Train segment pools and indicator caches for all supported timeframes (`5m`, `15m`, `1h`, `1d`)
+ * in persistent KV cache. Intended for scheduled cron maintenance and safe against upstream failures.
  */
 export async function warmTrainSegmentPools(
   env: Env,
@@ -1539,27 +1987,40 @@ export async function warmTrainSegmentPools(
     SUPPORTED_TRAIN_TIMEFRAMES.map(async (timeframe) => {
       const cacheKey = trainPoolCacheKey(mode, timeframe);
       try {
+        let pool: TrainPoolCache | null = null;
+        let sourceStatus: 'cache_hit' | 'refreshed' = 'cache_hit';
+
         if (!opts.forceRefresh) {
           const fresh = await kvCacheGet<TrainPoolCache>(cacheKey, env.TAPCHECK_KV, nowMs);
           if (fresh && fresh.segments.length > 0) {
-            return [
-              timeframe,
-              {
-                ok: true,
-                segmentCount: fresh.segments.length,
-                source: 'cache_hit' as const,
-              },
-            ] as const;
+            pool = fresh;
           }
         }
 
-        const refreshed = await loadTrainSegmentPool(timeframe, env, opts, true);
+        if (!pool) {
+          pool = await loadTrainSegmentPool(timeframe, env, opts, true);
+          sourceStatus = 'refreshed';
+        }
+
+        await warmIndicatorCacheForPool(
+          pool.segments.map((s) => ({
+            coinId: getCoinKey(s),
+            timeframe,
+            runIndex: s.runIndex,
+            rawHash: s.rawHash,
+            candles: s.candles,
+          })),
+          (coinId, tf) => getCachedRawRunsSync(coinId, tf),
+          env,
+          { maxSeries: 32, nowMs },
+        );
+
         return [
           timeframe,
           {
             ok: true,
-            segmentCount: refreshed.segments.length,
-            source: 'refreshed' as const,
+            segmentCount: pool.segments.length,
+            source: sourceStatus,
           },
         ] as const;
       } catch (err) {
@@ -1625,6 +2086,7 @@ export async function getTrainPoolStatus(
     kvBound: Boolean(env.TAPCHECK_KV),
     coingeckoMode: mode,
     pools: Object.fromEntries(entries) as Record<TrainTimeframe, TrainTimeframePoolStatus>,
+    indicatorCacheMetrics: getIndicatorCacheMetrics(),
     checkedAt: new Date(nowMs).toISOString(),
   };
 
@@ -1650,6 +2112,7 @@ export async function getTrainPoolStatus(
 function mapPreloadedSegment(seg: PreloadedTrainSegment): TrainSegment {
   return {
     segmentId: seg.segmentId,
+    coinId: seg.coinId,
     asset: seg.asset,
     initialVisibleCount: seg.initialVisibleCount,
     candles: seg.candles,
@@ -1657,6 +2120,12 @@ function mapPreloadedSegment(seg: PreloadedTrainSegment): TrainSegment {
     qualityScore: seg.qualityScore,
     patternType: seg.patternCategory,
     dataSource: seg.dataSource,
+    rawSeriesKey: seg.rawSeriesKey,
+    rawHash: seg.rawHash,
+    runIndex: seg.runIndex,
+    segmentStartInRun: seg.segmentStartInRun,
+    warmupCandleCount: seg.warmupCandleCount,
+    predictionCount: seg.predictionCount,
   };
 }
 
@@ -1676,8 +2145,8 @@ function mapPoolSource(
 
 /**
  * Default TrainPoolProvider backed by the verified preloaded historical snapshot,
- * KV/memory pool cache, CoinGecko/GeckoTerminal range cache, and deduplicated
- * non-blocking background replenishment.
+ * KV/memory pool cache, CoinGecko/GeckoTerminal range cache, precomputed indicator cache,
+ * and deduplicated non-blocking background replenishment.
  */
 export function createPreloadedTrainPoolProvider(): TrainPoolProvider {
   return {
@@ -1722,6 +2191,14 @@ export function createPreloadedTrainPoolProvider(): TrainPoolProvider {
       ) {
         preloadedRefreshInFlight.add(timeframe);
         const bgTask = replenishTrainPool(timeframe, env, poolOpts)
+          .then(() =>
+            warmIndicatorCacheForPool(
+              snapshot.segments,
+              (coinId, tf) => getCachedRawRunsSync(coinId, tf),
+              env,
+              { maxSeries: 24, nowMs: providerOpts.nowMs },
+            ),
+          )
           .catch(() => undefined)
           .finally(() => {
             preloadedRefreshInFlight.delete(timeframe);
@@ -1742,31 +2219,33 @@ export function createPreloadedTrainPoolProvider(): TrainPoolProvider {
     },
 
     async getStatus(env, nowMs) {
-      const [status1h, status1d] = await Promise.all([
-        getPreloadedPoolStatus('1h', env, { nowFn: () => nowMs }),
-        getPreloadedPoolStatus('1d', env, { nowFn: () => nowMs }),
-      ]);
-
-      const toTimeframeStatus = (
-        s: Awaited<ReturnType<typeof getPreloadedPoolStatus>>,
-      ): TrainTimeframePoolStatus => ({
-        timeframe: s.timeframe,
-        freshCached: s.poolSource === 'kv_cache' || s.poolSource === 'preloaded_snapshot',
-        staleCached: s.stale,
-        segmentCount: s.totalSegments,
-        assetsCount: s.assets.length,
-        updatedAt: s.updatedAt,
-        source: s.poolSource,
-        byPattern: s.byPattern,
-        assets: s.assets,
-      });
+      const statusEntries = await Promise.all(
+        SUPPORTED_TRAIN_TIMEFRAMES.map(async (tf) => {
+          const s = await getPreloadedPoolStatus(tf, env, { nowFn: () => nowMs });
+          return [
+            tf,
+            {
+              timeframe: s.timeframe,
+              freshCached: s.poolSource === 'kv_cache' || s.poolSource === 'preloaded_snapshot',
+              staleCached: s.stale,
+              segmentCount: s.totalSegments,
+              assetsCount: s.assets.length,
+              updatedAt: s.updatedAt,
+              source: s.poolSource,
+              byPattern: s.byPattern,
+              assets: s.assets,
+            } satisfies TrainTimeframePoolStatus,
+          ] as const;
+        }),
+      );
 
       return {
-        pools: {
-          '1h': toTimeframeStatus(status1h),
-          '1d': toTimeframeStatus(status1d),
-        },
+        pools: Object.fromEntries(statusEntries) as Record<
+          TrainTimeframe,
+          TrainTimeframePoolStatus
+        >,
         coingeckoMetrics: getTrainCoinGeckoMetrics(),
+        indicatorCacheMetrics: getIndicatorCacheMetrics(),
       };
     },
   };

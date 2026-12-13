@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  TRAIN_INDICATOR_ALGO_VERSION,
   classifyRvol,
   classifyVolumeTrend,
   computeAtrSeries,
   computeBollingerBands,
   computeEmaSeries,
+  computeFullSeriesIndicators,
   computeMacdSeries,
   computeMultiEmaSeries,
   computeRsiSeries,
@@ -12,6 +14,7 @@ import {
   computeStochRsiSeries,
   computeVolumeAnalytics,
   computeVwapSeries,
+  extractCausalIndicatorSlice,
   type OhlcvCandle,
 } from '../src/index';
 
@@ -202,5 +205,99 @@ describe('trainIndicators — strictly causal technical analysis & volume analyt
     expect(computeVolumeAnalytics(prefix, 20).rvolSeries).toEqual(
       computeVolumeAnalytics(mutated, 20).rvolSeries.slice(0, cutoff + 1),
     );
+  });
+
+  it('precomputes EMA 200 / SMA 200 with full historical warm-up and guarantees zero future leakage across slice extraction & corrupt future bars', () => {
+    const base = buildCandles(300);
+    const fullBase = computeFullSeriesIndicators(base);
+    expect(fullBase.version).toBe(TRAIN_INDICATOR_ALGO_VERSION);
+
+    const slice = extractCausalIndicatorSlice(fullBase, 200, 249, 'precomputed_cache');
+    expect(slice.source).toBe('precomputed_cache');
+    expect(slice.warmupCandlesUsed).toBe(200);
+    expect(slice.ema['200']).toHaveLength(50);
+    expect(slice.sma['200']).toHaveLength(50);
+    expect(slice.ema['200'].every((v) => typeof v === 'number' && Number.isFinite(v))).toBe(true);
+    expect(slice.sma['200'].every((v) => typeof v === 'number' && Number.isFinite(v))).toBe(true);
+    expect(slice.rsi14).toHaveLength(50);
+    expect(slice.macd.macd).toHaveLength(50);
+    expect(slice.bollinger.upper).toHaveLength(50);
+    expect(slice.atr14).toHaveLength(50);
+    expect(slice.volume.volumeMa20).toHaveLength(50);
+    expect(slice.volume.rvol).toHaveLength(50);
+    expect(slice.volume.spikeFlags).toHaveLength(50);
+
+    const mutatedFuture = base.map((c, idx) =>
+      idx > 249
+        ? {
+            ...c,
+            open: idx === 255 ? Number.NaN : c.open * 9,
+            high: idx === 255 ? Number.NaN : c.high * 10,
+            low: idx === 255 ? Number.NaN : c.low * 0.1,
+            close: idx === 255 ? Number.NaN : c.close * 7,
+            volume: c.volume * 50,
+          }
+        : c,
+    );
+    const fullMutated = computeFullSeriesIndicators(mutatedFuture);
+    const mutatedSlice = extractCausalIndicatorSlice(fullMutated, 200, 249, 'precomputed_cache');
+    expect(mutatedSlice).toEqual(slice);
+
+    const zeroPrefixFutureVol = buildCandles(70, { zeroVolume: true }).map((c, idx) =>
+      idx >= 55 ? { ...c, volume: 5000 } : c,
+    );
+    const fullZeroPrefix = computeFullSeriesIndicators(zeroPrefixFutureVol);
+    const prefixSlice = extractCausalIndicatorSlice(fullZeroPrefix, 0, 49, 'computed_full_series');
+    expect(prefixSlice.vwap.available).toBe(false);
+    expect(prefixSlice.vwap.values.every((v) => v === null)).toBe(true);
+    expect(prefixSlice.volume.hasVolume).toBe(false);
+    expect(prefixSlice.volume.rvolClassification).toBe('Insufficient Data');
+  });
+
+  it('matches independent textbook reference calculations for EMA, SMA, Wilder RSI, Wilder ATR, Bollinger, and VWAP', () => {
+    const candles: OhlcvCandle[] = [
+      { timestamp: 1000, open: 10, high: 12, low: 9, close: 11, volume: 100 },
+      { timestamp: 2000, open: 11, high: 13, low: 10, close: 12, volume: 200 },
+      { timestamp: 3000, open: 12, high: 14, low: 11, close: 11.5, volume: 150 },
+      { timestamp: 4000, open: 11.5, high: 15, low: 11, close: 14, volume: 300 },
+      { timestamp: 5000, open: 14, high: 16, low: 13, close: 15, volume: 250 },
+      { timestamp: 6000, open: 15, high: 16, low: 12, close: 13, volume: 400 },
+    ];
+
+    const sma3 = computeSmaSeries(candles, 3);
+    expect(sma3[2]).toBeCloseTo((11 + 12 + 11.5) / 3, 10);
+    expect(sma3[5]).toBeCloseTo((14 + 15 + 13) / 3, 10);
+
+    const ema3 = computeEmaSeries(candles, 3);
+    const seed = (11 + 12 + 11.5) / 3;
+    const e3 = 0.5 * 14 + 0.5 * seed;
+    const e4 = 0.5 * 15 + 0.5 * e3;
+    const e5 = 0.5 * 13 + 0.5 * e4;
+    expect(ema3[2]).toBeCloseTo(seed, 10);
+    expect(ema3[5]).toBeCloseTo(e5, 10);
+
+    const vwap = computeVwapSeries(candles);
+    const tp0 = (12 + 9 + 11) / 3;
+    const tp1 = (13 + 10 + 12) / 3;
+    const tp2 = (14 + 11 + 11.5) / 3;
+    const expectedVwap2 = (tp0 * 100 + tp1 * 200 + tp2 * 150) / (100 + 200 + 150);
+    expect(vwap.values[2]).toBeCloseTo(expectedVwap2, 10);
+
+    const rsi3 = computeRsiSeries(candles, 3);
+    expect(rsi3[3]).toBeCloseTo(87.5, 10);
+
+    const atr3 = computeAtrSeries(candles, 3);
+    const tr1 = Math.max(13 - 10, Math.abs(13 - 11), Math.abs(10 - 11));
+    const tr2 = Math.max(14 - 11, Math.abs(14 - 12), Math.abs(11 - 12));
+    const tr3 = Math.max(15 - 11, Math.abs(15 - 11.5), Math.abs(11 - 11.5));
+    expect(atr3[3]).toBeCloseTo((tr1 + tr2 + tr3) / 3, 10);
+
+    const bb4 = computeBollingerBands(candles, 4, 2);
+    const closes = [11, 12, 11.5, 14];
+    const mean = closes.reduce((a, b) => a + b, 0) / 4;
+    const sd = Math.sqrt(closes.reduce((a, c) => a + (c - mean) ** 2, 0) / 4);
+    expect(bb4.middle[3]).toBeCloseTo(mean, 10);
+    expect(bb4.upper[3]).toBeCloseTo(mean + 2 * sd, 10);
+    expect(bb4.lower[3]).toBeCloseTo(mean - 2 * sd, 10);
   });
 });

@@ -28,6 +28,8 @@ import type {
   TrainEndResponse,
   TrainPredictRequest,
   TrainPredictResponse,
+  TrainSessionIndicatorsRequest,
+  TrainSessionIndicatorsResponse,
   TrainStartRequest,
   TrainStartResponse,
   TrainStatsResponse,
@@ -99,6 +101,10 @@ export interface ApiClientOptions {
 
 export interface AlertAuthOptions {
   alertToken?: string
+}
+
+export interface TrainRequestOptions extends AlertAuthOptions {
+  signal?: AbortSignal
 }
 
 function buildAlertHeaders(opts?: AlertAuthOptions): Record<string, string> | undefined {
@@ -594,40 +600,55 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
     startTrainSession(
       payload: TrainStartRequest = {},
-      opts?: AlertAuthOptions,
+      opts?: TrainRequestOptions,
     ): Promise<TrainStartResponse> {
       return request<TrainStartResponse>('/api/train/session/start', {
         method: 'POST',
         headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
+        signal: opts?.signal,
       })
     },
     submitTrainPrediction(
       payload: TrainPredictRequest,
-      opts?: AlertAuthOptions,
+      opts?: TrainRequestOptions,
     ): Promise<TrainPredictResponse> {
       return request<TrainPredictResponse>('/api/train/session/predict', {
         method: 'POST',
         headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
+        signal: opts?.signal,
+      })
+    },
+    fetchTrainSessionIndicators(
+      payload: TrainSessionIndicatorsRequest,
+      opts?: TrainRequestOptions,
+    ): Promise<TrainSessionIndicatorsResponse> {
+      return request<TrainSessionIndicatorsResponse>('/api/train/session/indicators', {
+        method: 'POST',
+        headers: buildAlertHeaders(opts),
+        body: JSON.stringify(payload),
+        signal: opts?.signal,
       })
     },
     endTrainSession(
       payload: TrainEndRequest,
-      opts?: AlertAuthOptions,
+      opts?: TrainRequestOptions,
     ): Promise<TrainEndResponse> {
       return request<TrainEndResponse>('/api/train/session/end', {
         method: 'POST',
         headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
+        signal: opts?.signal,
       })
     },
-    getTrainStats(ownerId: string, opts?: AlertAuthOptions): Promise<TrainStatsResponse> {
+    getTrainStats(ownerId: string, opts?: TrainRequestOptions): Promise<TrainStatsResponse> {
       return request<TrainStatsResponse>(
         `/api/train/stats?ownerId=${encodeURIComponent(ownerId.trim())}`,
         {
           method: 'GET',
           headers: buildAlertHeaders(opts),
+          signal: opts?.signal,
         },
       )
     },
