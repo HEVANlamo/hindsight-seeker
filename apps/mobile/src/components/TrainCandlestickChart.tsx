@@ -115,7 +115,7 @@ function buildBandFillPath(
   return `${upperCmds} ${lowerCmds} Z`
 }
 
-export function TrainCandlestickChart({
+function TrainCandlestickChartImpl({
   asset,
   timeframe,
   candles,
@@ -808,6 +808,12 @@ export function TrainCandlestickChart({
     </View>
   )
 }
+
+/**
+ * Memoized candlestick chart surface so HUD/banner updates do not re-render SVG candles.
+ */
+export const TrainCandlestickChart = React.memo(TrainCandlestickChartImpl)
+TrainCandlestickChart.displayName = 'TrainCandlestickChart'
 
 const styles = StyleSheet.create({
   root: {

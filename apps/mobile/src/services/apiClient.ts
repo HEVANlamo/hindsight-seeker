@@ -45,8 +45,15 @@ export type ApiErrorKind =
   | 'GUARD_BLOCKED'
   | 'RPC_UNAVAILABLE'
   | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
   | 'ALERT_LIMIT_REACHED'
   | 'VALIDATION_ERROR'
+  | 'ROUTE_NOT_FOUND'
+  | 'SESSION_EXPIRED'
+  | 'DUPLICATE_PREDICTION'
+  | 'NO_ELIGIBLE_DATA'
+  | 'UPSTREAM_API_ERROR'
+  | 'SERVER_ERROR'
   | 'HTTP_ERROR'
 
 export interface ApiErrorOptions {
@@ -135,12 +142,20 @@ function classifyHttpError(
   path: string,
   res: Response,
   body: Record<string, unknown> | null,
+  rawText?: string,
 ): ApiError {
   const code = typeof body?.error === 'string' ? body.error : `HTTP_${status}`
+  const trimmedRaw = typeof rawText === 'string' ? rawText.trim() : ''
+  const plainMessage =
+    trimmedRaw.length > 0 && trimmedRaw.length <= 300 && !trimmedRaw.startsWith('<')
+      ? trimmedRaw
+      : ''
   const message =
     typeof body?.message === 'string' && body.message.trim().length > 0
       ? body.message
-      : `Request failed with HTTP ${status}`
+      : plainMessage.length > 0
+        ? plainMessage
+        : `Request failed with HTTP ${status}`
 
   if (status === 429 || code === 'RATE_LIMITED') {
     return new ApiError({
@@ -153,9 +168,53 @@ function classifyHttpError(
     })
   }
 
+  if (code === 'NO_ELIGIBLE_DATA') {
+    return new ApiError({
+      kind: 'NO_ELIGIBLE_DATA',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (
+    status === 410 ||
+    code === 'TRAIN_SESSION_EXPIRED' ||
+    code === 'TRAIN_SESSION_NOT_FOUND'
+  ) {
+    return new ApiError({
+      kind: 'SESSION_EXPIRED',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
   if (status === 404 && (code === 'TOKEN_NOT_FOUND' || path.startsWith('/api/token/'))) {
     return new ApiError({
       kind: 'UNKNOWN_MINT',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 404 && (code === 'NOT_FOUND' || /Route .+ not found/i.test(message))) {
+    return new ApiError({
+      kind: 'ROUTE_NOT_FOUND',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (code === 'DUPLICATE_PREDICTION' || code === 'TRAIN_SESSION_ENDED') {
+    return new ApiError({
+      kind: 'DUPLICATE_PREDICTION',
       code,
       status,
       message,
@@ -185,7 +244,22 @@ function classifyHttpError(
     })
   }
 
-  if (status === 503 || code === 'RPC_UNAVAILABLE') {
+  if (
+    code === 'COINGECKO_UPSTREAM_ERROR' ||
+    code === 'UPSTREAM_UNAVAILABLE' ||
+    status === 502 ||
+    status === 504
+  ) {
+    return new ApiError({
+      kind: 'UPSTREAM_API_ERROR',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (code === 'RPC_UNAVAILABLE' || (status === 503 && !path.startsWith('/api/train/'))) {
     return new ApiError({
       kind: 'RPC_UNAVAILABLE',
       code,
@@ -195,7 +269,27 @@ function classifyHttpError(
     })
   }
 
-  if (status === 401) {
+  if (status === 503) {
+    return new ApiError({
+      kind: 'UPSTREAM_API_ERROR',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 500 || code === 'INTERNAL_ERROR') {
+    return new ApiError({
+      kind: 'SERVER_ERROR',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (status === 401 || code === 'UNAUTHORIZED') {
     return new ApiError({
       kind: 'UNAUTHORIZED',
       code,
@@ -215,7 +309,22 @@ function classifyHttpError(
     })
   }
 
-  if (status === 400) {
+  if (status === 403 || code === 'FORBIDDEN') {
+    return new ApiError({
+      kind: 'FORBIDDEN',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (
+    status === 400 ||
+    code === 'VALIDATION_ERROR' ||
+    code === 'INVALID_TIMEFRAME' ||
+    code === 'INVALID_ASSET'
+  ) {
     return new ApiError({
       kind: 'VALIDATION_ERROR',
       code,
@@ -310,7 +419,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
 
     if (!response.ok) {
       const record = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : null
-      throw classifyHttpError(response.status, path, response, record)
+      throw classifyHttpError(response.status, path, response, record, body === null ? text : undefined)
     }
 
     return body as T
@@ -427,28 +536,43 @@ export function createApiClient(options: ApiClientOptions = {}) {
         body: JSON.stringify(payload),
       })
     },
-    startTrainSession(payload: TrainStartRequest = {}): Promise<TrainStartResponse> {
+    startTrainSession(
+      payload: TrainStartRequest = {},
+      opts?: AlertAuthOptions,
+    ): Promise<TrainStartResponse> {
       return request<TrainStartResponse>('/api/train/session/start', {
         method: 'POST',
+        headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
     },
-    submitTrainPrediction(payload: TrainPredictRequest): Promise<TrainPredictResponse> {
+    submitTrainPrediction(
+      payload: TrainPredictRequest,
+      opts?: AlertAuthOptions,
+    ): Promise<TrainPredictResponse> {
       return request<TrainPredictResponse>('/api/train/session/predict', {
         method: 'POST',
+        headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
     },
-    endTrainSession(payload: TrainEndRequest): Promise<TrainEndResponse> {
+    endTrainSession(
+      payload: TrainEndRequest,
+      opts?: AlertAuthOptions,
+    ): Promise<TrainEndResponse> {
       return request<TrainEndResponse>('/api/train/session/end', {
         method: 'POST',
+        headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),
       })
     },
-    getTrainStats(ownerId: string): Promise<TrainStatsResponse> {
+    getTrainStats(ownerId: string, opts?: AlertAuthOptions): Promise<TrainStatsResponse> {
       return request<TrainStatsResponse>(
         `/api/train/stats?ownerId=${encodeURIComponent(ownerId.trim())}`,
-        { method: 'GET' },
+        {
+          method: 'GET',
+          headers: buildAlertHeaders(opts),
+        },
       )
     },
     listWidgetPins(

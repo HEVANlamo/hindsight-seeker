@@ -31,6 +31,7 @@ export interface TrainSessionStats {
 export interface TrainStartRequest {
   ownerId?: string
   timeframe?: TrainTimeframe
+  asset?: string
   excludeSegmentIds?: string[]
 }
 
@@ -46,6 +47,9 @@ export interface TrainStartResponse {
   segmentTransition: boolean
   dataStatus: TrainDataStatus
   updatedAt: string
+  patternCategory?: 'bullish' | 'bearish' | 'mixed'
+  qualityScore?: number
+  poolSource?: string
 }
 
 export interface TrainPredictRequest {

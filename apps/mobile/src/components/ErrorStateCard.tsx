@@ -11,6 +11,13 @@ export type ErrorStateKind =
   | 'empty_wallet'
   | 'camera_denied'
   | 'rpc_unavailable'
+  | 'route_not_found'
+  | 'unauthorized'
+  | 'validation_error'
+  | 'no_data'
+  | 'upstream_error'
+  | 'server_error'
+  | 'session_expired'
   | 'generic'
 
 export interface ErrorStateCardProps {
@@ -18,6 +25,7 @@ export interface ErrorStateCardProps {
   title?: string
   message?: string
   retryAfterSeconds?: number
+  retryLabel?: string
   onRetry?: () => void
   onPickGallery?: () => void
   onOpenSettings?: () => void
@@ -69,6 +77,48 @@ const DEFAULT_COPY: Record<
     message: 'Try again shortly.',
     tone: 'warn',
   },
+  route_not_found: {
+    badge: 'API ROUTE',
+    title: 'Train service endpoint unavailable',
+    message: 'The backend route is missing or not yet deployed.',
+    tone: 'danger',
+  },
+  unauthorized: {
+    badge: 'AUTH',
+    title: 'Authentication required',
+    message: 'Sign in or refresh your session to continue.',
+    tone: 'warn',
+  },
+  validation_error: {
+    badge: 'INVALID',
+    title: 'Invalid request',
+    message: 'Check the selected asset or timeframe and try again.',
+    tone: 'warn',
+  },
+  no_data: {
+    badge: 'NO DATA',
+    title: 'No historical candles available',
+    message: 'No eligible market segments are ready for this selection yet.',
+    tone: 'neutral',
+  },
+  upstream_error: {
+    badge: 'DATA SOURCE',
+    title: 'Market data provider unavailable',
+    message: 'CoinGecko market data is temporarily unreachable. Please retry.',
+    tone: 'warn',
+  },
+  server_error: {
+    badge: 'SERVER',
+    title: 'Server error',
+    message: 'An unexpected backend error occurred. Please retry.',
+    tone: 'danger',
+  },
+  session_expired: {
+    badge: 'EXPIRED',
+    title: 'Session expired',
+    message: 'Your Train session expired. Start a fresh session to continue.',
+    tone: 'warn',
+  },
   generic: {
     badge: 'ERROR',
     title: 'Network temporarily unavailable',
@@ -82,6 +132,7 @@ export function ErrorStateCard({
   title,
   message,
   retryAfterSeconds,
+  retryLabel,
   onRetry,
   onPickGallery,
   onOpenSettings,
@@ -173,7 +224,9 @@ export function ErrorStateCard({
               onPress={onRetry}
               style={styles.ctaPill}
             >
-              <Text style={styles.primaryButtonText}>{retryDisabled ? `Wait ${remainingSeconds}s` : 'Retry'}</Text>
+              <Text style={styles.primaryButtonText}>
+                {retryDisabled ? `Wait ${remainingSeconds}s` : (retryLabel ?? 'Retry')}
+              </Text>
             </GlassPill>
           ) : null}
 

@@ -9,6 +9,8 @@ import type {
 const TRAIN_SETTINGS_KEY_PREFIX = 'hindsight:train:settings:v1:'
 const TRAIN_INDICATORS_KEY_PREFIX = 'hindsight:train:indicators:v1:'
 const TRAIN_BEST_KEY_PREFIX = 'hindsight:train:best:v1:'
+const TRAIN_RECENT_SEGMENTS_KEY_PREFIX = 'hindsight:train:recent_segments:v1:'
+const MAX_RECENT_TRAIN_SEGMENTS = 48
 
 export const DEFAULT_TRAIN_SETTINGS: TrainSettings = {
   inputMethod: 'swipe',
@@ -185,6 +187,53 @@ export async function saveLocalTrainBest(
 ): Promise<void> {
   try {
     await AsyncStorage.setItem(`${TRAIN_BEST_KEY_PREFIX}${ownerId}`, JSON.stringify(best))
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+function sanitizeRecentSegments(input: unknown): string[] {
+  if (!Array.isArray(input)) return []
+  const seen = new Set<string>()
+  const dedupedReversed: string[] = []
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const raw = input[i]
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    dedupedReversed.push(trimmed)
+    if (dedupedReversed.length >= MAX_RECENT_TRAIN_SEGMENTS) break
+  }
+  return dedupedReversed.reverse()
+}
+
+/**
+ * Loads the persisted bounded list of recently played Train segment IDs for an owner.
+ */
+export async function loadRecentTrainSegments(ownerId: string): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(`${TRAIN_RECENT_SEGMENTS_KEY_PREFIX}${ownerId}`)
+    if (!raw) return []
+    return sanitizeRecentSegments(JSON.parse(raw) as unknown)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Persists up to the most recent 48 played Train segment IDs for an owner.
+ */
+export async function saveRecentTrainSegments(
+  ownerId: string,
+  segmentIds: readonly string[],
+): Promise<void> {
+  try {
+    const sanitized = sanitizeRecentSegments(segmentIds)
+    await AsyncStorage.setItem(
+      `${TRAIN_RECENT_SEGMENTS_KEY_PREFIX}${ownerId}`,
+      JSON.stringify(sanitized),
+    )
   } catch {
     // Ignore storage failures
   }

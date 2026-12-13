@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons'
 import type { DailyCandleOutcome } from '@tapcheck/shared'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ActivityIndicator,
   Platform,
   ScrollView,
   StyleSheet,
@@ -18,7 +17,7 @@ import Animated, {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
 import { CoinGeckoAttribution } from '@/src/components/CoinGeckoAttribution'
-import { ErrorStateCard } from '@/src/components/ErrorStateCard'
+import { ErrorStateCard, type ErrorStateKind } from '@/src/components/ErrorStateCard'
 import { AmbientBackdrop, GlassCard, GlassPill } from '@/src/components/GlassSurface'
 import { InteractiveLiquidSheet } from '@/src/components/InteractiveLiquidSheet'
 import { useOuterSwipeRef } from '@/src/components/MainPagerContainer'
@@ -28,7 +27,7 @@ import {
   TrainCandlestickChart,
   type TrainPredictionFeedback,
 } from '@/src/components/TrainCandlestickChart'
-import { apiClient, isApiError } from '@/src/services/apiClient'
+import { type AlertAuthOptions, apiClient, isApiError } from '@/src/services/apiClient'
 import { getOrCreateGuestAlertCredentials } from '@/src/services/guestIdentity'
 import {
   triggerRiskHaptic,
@@ -40,9 +39,11 @@ import {
   DEFAULT_TRAIN_INDICATOR_CONFIG,
   DEFAULT_TRAIN_SETTINGS,
   loadLocalTrainBest,
+  loadRecentTrainSegments,
   loadTrainIndicatorConfig,
   loadTrainSettings,
   saveLocalTrainBest,
+  saveRecentTrainSegments,
   saveTrainIndicatorConfig,
   saveTrainSettings,
 } from '@/src/services/trainStorage'
@@ -86,6 +87,68 @@ const TILT_DEADZONE_PRESETS: readonly { label: string; value: number }[] = [
   { label: 'Wide', value: 0.2 },
 ]
 
+const SKELETON_CANDLE_BARS: readonly { wickTop: number; wickH: number; bodyTop: number; bodyH: number; bull: boolean }[] = [
+  { wickTop: 62, wickH: 42, bodyTop: 72, bodyH: 22, bull: true },
+  { wickTop: 52, wickH: 46, bodyTop: 60, bodyH: 26, bull: true },
+  { wickTop: 58, wickH: 38, bodyTop: 66, bodyH: 18, bull: false },
+  { wickTop: 68, wickH: 44, bodyTop: 76, bodyH: 24, bull: false },
+  { wickTop: 60, wickH: 40, bodyTop: 68, bodyH: 20, bull: true },
+  { wickTop: 46, wickH: 48, bodyTop: 54, bodyH: 28, bull: true },
+  { wickTop: 40, wickH: 42, bodyTop: 48, bodyH: 22, bull: true },
+  { wickTop: 44, wickH: 36, bodyTop: 52, bodyH: 16, bull: false },
+  { wickTop: 50, wickH: 44, bodyTop: 58, bodyH: 24, bull: true },
+  { wickTop: 36, wickH: 46, bodyTop: 44, bodyH: 26, bull: true },
+  { wickTop: 42, wickH: 40, bodyTop: 50, bodyH: 18, bull: false },
+  { wickTop: 34, wickH: 48, bodyTop: 42, bodyH: 26, bull: true },
+]
+
+interface MappedTrainError {
+  kind: ErrorStateKind
+  message: string
+  retryAfterSeconds?: number
+}
+
+interface MidSessionRecoveryState {
+  type: 'expired' | 'duplicate' | 'offline' | 'error'
+  message: string
+  retryDirection?: TrainDirection
+}
+
+function mapApiErrorToTrainError(err: unknown, fallbackMessage: string): MappedTrainError {
+  const message =
+    err instanceof Error && err.message.trim().length > 0 ? err.message : fallbackMessage
+
+  if (!isApiError(err)) {
+    return { kind: 'server_error', message }
+  }
+
+  switch (err.kind) {
+    case 'OFFLINE':
+      return { kind: 'offline', message }
+    case 'RATE_LIMITED':
+      return { kind: 'rate_limited', message, retryAfterSeconds: err.retryAfterSeconds }
+    case 'ROUTE_NOT_FOUND':
+      return { kind: 'route_not_found', message }
+    case 'UNAUTHORIZED':
+    case 'FORBIDDEN':
+      return { kind: 'unauthorized', message }
+    case 'VALIDATION_ERROR':
+      return { kind: 'validation_error', message }
+    case 'NO_ELIGIBLE_DATA':
+      return { kind: 'no_data', message }
+    case 'UPSTREAM_API_ERROR':
+      return { kind: 'upstream_error', message }
+    case 'SERVER_ERROR':
+      return { kind: 'server_error', message }
+    case 'SESSION_EXPIRED':
+      return { kind: 'session_expired', message }
+    case 'RPC_UNAVAILABLE':
+      return { kind: 'rpc_unavailable', message }
+    default:
+      return { kind: 'server_error', message }
+  }
+}
+
 function buildMilestoneLabel(milestone: TrainMilestone): string {
   switch (milestone) {
     case 10:
@@ -106,6 +169,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const outerSwipeRef = useOuterSwipeRef()
 
   const [ownerId, setOwnerId] = useState<string | null>(null)
+  const [alertToken, setAlertToken] = useState<string | null>(null)
   const [settings, setSettings] = useState<TrainSettings>(DEFAULT_TRAIN_SETTINGS)
   const [indicatorConfig, setIndicatorConfig] = useState<TrainIndicatorConfig>(
     DEFAULT_TRAIN_INDICATOR_CONFIG,
@@ -115,7 +179,11 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const [session, setSession] = useState<TrainStartResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [errorKind, setErrorKind] = useState<'offline' | 'rate_limited' | 'generic'>('generic')
+  const [errorKind, setErrorKind] = useState<ErrorStateKind>('server_error')
+  const [errorRetryAfterSeconds, setErrorRetryAfterSeconds] = useState<number | undefined>(
+    undefined,
+  )
+  const [midSessionRecovery, setMidSessionRecovery] = useState<MidSessionRecoveryState | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   const [feedback, setFeedback] = useState<TrainPredictionFeedback | null>(null)
@@ -135,6 +203,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const submittingRef = useRef(false)
   const recentSegmentsRef = useRef<string[]>([])
   const feedbackSeqRef = useRef(0)
+  const startSeqRef = useRef(0)
+  const hasAttemptedAutoStartRef = useRef(false)
   const swipeTranslateX = useSharedValue(0)
   const milestoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const segmentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -144,20 +214,28 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     let cancelled = false
     const resolveIdentity = async () => {
       let resolvedId: string
+      let resolvedAlertToken: string | null = null
       if (wallet.connected && wallet.account?.address) {
         resolvedId = String(wallet.account.address)
       } else {
         const creds = await getOrCreateGuestAlertCredentials()
         resolvedId = creds.ownerId
+        resolvedAlertToken = creds.alertToken
       }
       if (cancelled) return
-      const [loadedSettings, loadedIndicators, loadedBest] = await Promise.all([
-        loadTrainSettings(resolvedId),
-        loadTrainIndicatorConfig(resolvedId),
-        loadLocalTrainBest(resolvedId),
-      ])
+      const [loadedSettings, loadedIndicators, loadedBest, loadedRecentSegments] = await Promise.all(
+        [
+          loadTrainSettings(resolvedId),
+          loadTrainIndicatorConfig(resolvedId),
+          loadLocalTrainBest(resolvedId),
+          loadRecentTrainSegments(resolvedId),
+        ],
+      )
       if (cancelled) return
+      recentSegmentsRef.current = loadedRecentSegments
+      hasAttemptedAutoStartRef.current = false
       setOwnerId(resolvedId)
+      setAlertToken(resolvedAlertToken)
       setSettings(loadedSettings)
       setIndicatorConfig(loadedIndicators)
       setLocalBest(loadedBest)
@@ -174,6 +252,19 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       if (milestoneTimerRef.current) clearTimeout(milestoneTimerRef.current)
       if (segmentTimerRef.current) clearTimeout(segmentTimerRef.current)
     }
+  }, [])
+
+  const authOpts = useMemo<AlertAuthOptions | undefined>(
+    () => (alertToken ? { alertToken } : undefined),
+    [alertToken],
+  )
+
+  const recordRecentSegment = useCallback((targetOwnerId: string, segmentId: string) => {
+    const trimmed = segmentId.trim()
+    if (!trimmed) return
+    const next = [...recentSegmentsRef.current.filter((id) => id !== trimmed), trimmed].slice(-48)
+    recentSegmentsRef.current = next
+    void saveRecentTrainSegments(targetOwnerId, next)
   }, [])
 
   const showTransientSegmentBanner = useCallback((label: string) => {
@@ -193,14 +284,25 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   }, [])
 
   const startNewSession = useCallback(
-    async (timeframeOverride?: TrainTimeframe, extraExclude?: string) => {
+    async (
+      timeframeOverride?: TrainTimeframe,
+      extraExclude?: string,
+      opts?: { clearExisting?: boolean },
+    ) => {
       if (!ownerId) return
       if (typeof apiClient.startTrainSession !== 'function') {
         setLoading(false)
         return
       }
+      const seq = startSeqRef.current + 1
+      startSeqRef.current = seq
+      if (opts?.clearExisting) {
+        setSession(null)
+      }
       setLoading(true)
       setErrorMessage(null)
+      setErrorRetryAfterSeconds(undefined)
+      setMidSessionRecovery(null)
       setFeedback(null)
       setRevealedTimestamp(null)
       submittingRef.current = false
@@ -208,46 +310,53 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
       const tf = timeframeOverride ?? settings.timeframe
       const excludes = extraExclude
-        ? Array.from(new Set([...recentSegmentsRef.current, extraExclude])).slice(-12)
-        : recentSegmentsRef.current.slice(-12)
+        ? Array.from(new Set([...recentSegmentsRef.current, extraExclude])).slice(-24)
+        : recentSegmentsRef.current.slice(-24)
 
       try {
-        const res = await apiClient.startTrainSession({
+        const payload = {
           ownerId,
           timeframe: tf,
           excludeSegmentIds: excludes,
-        })
+        }
+        const res = authOpts
+          ? await apiClient.startTrainSession(payload, authOpts)
+          : await apiClient.startTrainSession(payload)
+        if (startSeqRef.current !== seq) return
         setSession(res)
-        if (res.segmentId && !recentSegmentsRef.current.includes(res.segmentId)) {
-          recentSegmentsRef.current = [...recentSegmentsRef.current, res.segmentId].slice(-12)
+        if (res.segmentId) {
+          recordRecentSegment(ownerId, res.segmentId)
         }
         if (res.segmentTransition) {
           showTransientSegmentBanner(`New chart segment: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`)
         }
       } catch (err) {
-        setErrorKind(
-          isApiError(err)
-            ? err.kind === 'OFFLINE'
-              ? 'offline'
-              : err.kind === 'RATE_LIMITED'
-                ? 'rate_limited'
-                : 'generic'
-            : 'generic',
-        )
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Unable to start Train session.',
-        )
+        if (startSeqRef.current !== seq) return
+        const mapped = mapApiErrorToTrainError(err, 'Unable to start Train session.')
+        setErrorKind(mapped.kind)
+        setErrorRetryAfterSeconds(mapped.retryAfterSeconds)
+        setErrorMessage(mapped.message)
       } finally {
-        setLoading(false)
+        if (startSeqRef.current === seq) {
+          setLoading(false)
+        }
       }
     },
-    [ownerId, settings.timeframe, showTransientSegmentBanner],
+    [authOpts, ownerId, recordRecentSegment, settings.timeframe, showTransientSegmentBanner],
   )
 
   useEffect(() => {
-    if (!isActive || !prefsLoaded || !ownerId || session || (!loading && errorMessage)) {
+    if (
+      !isActive ||
+      !prefsLoaded ||
+      !ownerId ||
+      session ||
+      errorMessage ||
+      hasAttemptedAutoStartRef.current
+    ) {
       return
     }
+    hasAttemptedAutoStartRef.current = true
     let cancelled = false
     void Promise.resolve().then(() => {
       if (!cancelled) {
@@ -257,7 +366,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     return () => {
       cancelled = true
     }
-  }, [errorMessage, isActive, loading, ownerId, prefsLoaded, session, startNewSession])
+  }, [errorMessage, isActive, ownerId, prefsLoaded, session, startNewSession])
 
   const handleUpdateSettings = useCallback(
     (next: TrainSettings) => {
@@ -284,6 +393,9 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       if (!session || !ownerId || session.dataStatus !== 'ready') {
         return
       }
+      if (midSessionRecovery?.type === 'expired') {
+        return
+      }
       if (submittingRef.current) {
         return
       }
@@ -294,14 +406,18 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       submittingRef.current = true
       setSubmitting(true)
       setErrorMessage(null)
+      setMidSessionRecovery(null)
 
       try {
-        const res = await apiClient.submitTrainPrediction({
+        const payload = {
           sessionId: session.sessionId,
           stepToken: session.stepToken,
           direction,
           ownerId,
-        })
+        }
+        const res = authOpts
+          ? await apiClient.submitTrainPrediction(payload, authOpts)
+          : await apiClient.submitTrainPrediction(payload)
 
         feedbackSeqRef.current += 1
         setFeedback({
@@ -326,8 +442,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           showTransientMilestone(res.milestoneReached)
         }
         if (res.segmentTransition) {
-          if (res.segmentId && !recentSegmentsRef.current.includes(res.segmentId)) {
-            recentSegmentsRef.current = [...recentSegmentsRef.current, res.segmentId].slice(-12)
+          if (res.segmentId) {
+            recordRecentSegment(ownerId, res.segmentId)
           }
           showTransientSegmentBanner(`Next segment: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`)
         }
@@ -359,17 +475,51 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           void saveLocalTrainBest(ownerId, nextBest)
         }
       } catch (err) {
-        setErrorKind(isApiError(err) && err.kind === 'OFFLINE' ? 'offline' : 'generic')
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to submit prediction.')
+        const msg = err instanceof Error ? err.message : 'Unable to submit prediction.'
+        if (isApiError(err)) {
+          if (err.kind === 'SESSION_EXPIRED') {
+            setMidSessionRecovery({
+              type: 'expired',
+              message: msg || 'Your Train session expired. Start a fresh session to continue.',
+            })
+            return
+          }
+          if (err.kind === 'DUPLICATE_PREDICTION') {
+            setMidSessionRecovery({
+              type: 'duplicate',
+              message: msg || 'Prediction step already processed or out of sync.',
+            })
+            setErrorMessage(msg || 'Prediction step already processed or out of sync.')
+            return
+          }
+          if (err.kind === 'OFFLINE') {
+            setMidSessionRecovery({
+              type: 'offline',
+              message: 'Connection lost — tap Retry',
+              retryDirection: direction,
+            })
+            setErrorMessage('Connection lost — tap Retry')
+            return
+          }
+        }
+        setMidSessionRecovery({
+          type: 'error',
+          message: msg,
+          retryDirection: direction,
+        })
+        setErrorMessage(msg)
       } finally {
         submittingRef.current = false
         setSubmitting(false)
       }
     },
     [
+      authOpts,
       localBest.personalBestCombo,
       localBest.personalBestScore,
+      midSessionRecovery?.type,
       ownerId,
+      recordRecentSegment,
       session,
       settings.hapticsEnabled,
       showTransientMilestone,
@@ -390,6 +540,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     !advancedOpen &&
     !settingsOpen &&
     !summaryOpen &&
+    midSessionRecovery?.type !== 'expired' &&
     session?.dataStatus === 'ready'
 
   const tilt = useTiltPredict({
@@ -455,7 +606,14 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
   const chartSwipeGesture = useMemo(() => {
     let pan = Gesture.Pan()
-      .enabled(Boolean(session && session.dataStatus === 'ready' && !submitting))
+      .enabled(
+        Boolean(
+          session &&
+            session.dataStatus === 'ready' &&
+            !submitting &&
+            midSessionRecovery?.type !== 'expired',
+        ),
+      )
       .activeOffsetX([-14, 14])
       .failOffsetY([-22, 22])
       .onUpdate((event) => {
@@ -478,7 +636,14 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       pan = pan.blocksExternalGesture(outerSwipeRef)
     }
     return pan
-  }, [commitSwipeDirection, outerSwipeRef, session, submitting, swipeTranslateX])
+  }, [
+    commitSwipeDirection,
+    midSessionRecovery?.type,
+    outerSwipeRef,
+    session,
+    submitting,
+    swipeTranslateX,
+  ])
 
   const chartPanStyle = useAnimatedStyle(() => {
     const dx = swipeTranslateX.get() + tilt.tiltProgress.get() * 28
@@ -518,10 +683,13 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
     if (typeof apiClient.endTrainSession === 'function') {
       try {
-        const res = await apiClient.endTrainSession({
+        const endPayload = {
           sessionId: session.sessionId,
           ownerId: ownerId ?? undefined,
-        })
+        }
+        const res = authOpts
+          ? await apiClient.endTrainSession(endPayload, authOpts)
+          : await apiClient.endTrainSession(endPayload)
         setSummaryData(res)
         if (ownerId) {
           const best = {
@@ -539,7 +707,12 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     }
     setSummaryData(fallbackSummary)
     setSummaryOpen(true)
-  }, [localBest.personalBestCombo, localBest.personalBestScore, ownerId, session])
+  }, [authOpts, localBest.personalBestCombo, localBest.personalBestScore, ownerId, session])
+
+  const handleOpenAdvanced = useCallback(() => {
+    void triggerSelectionHaptic()
+    setAdvancedOpen(true)
+  }, [])
 
   const stats = session?.stats
   const displayPersonalBest = Math.max(
@@ -680,14 +853,48 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
           {/* Main Content States */}
           {loading && !session ? (
-            <GlassCard testID="train-loading-card" style={styles.stateCard}>
-              <ActivityIndicator size="small" color={SUNLIT_COLORS.accent} />
-              <Text style={styles.stateText}>Loading historical candle window...</Text>
+            <GlassCard testID="train-loading-card" style={styles.skeletonCard}>
+              <View testID="train-loading-skeleton" style={styles.skeletonRoot}>
+                <View style={styles.skeletonToolbar}>
+                  <View style={styles.skeletonTitlePill} />
+                  <View style={styles.skeletonActionPill} />
+                </View>
+                <View style={styles.skeletonChartFrame}>
+                  <View style={styles.skeletonCandleRow}>
+                    {SKELETON_CANDLE_BARS.map((bar, idx) => (
+                      <View key={`skel-${idx}`} style={styles.skeletonCandleCol}>
+                        <View
+                          style={[
+                            styles.skeletonWick,
+                            {
+                              top: bar.wickTop,
+                              height: bar.wickH,
+                            },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.skeletonBody,
+                            bar.bull ? styles.skeletonBodyBull : styles.skeletonBodyBear,
+                            {
+                              top: bar.bodyTop,
+                              height: bar.bodyH,
+                            },
+                          ]}
+                        />
+                      </View>
+                    ))}
+                  </View>
+                  <Text style={styles.skeletonStatusText}>Preparing chart...</Text>
+                </View>
+              </View>
             </GlassCard>
           ) : errorMessage && !session ? (
             <ErrorStateCard
               kind={errorKind}
               message={errorMessage}
+              retryAfterSeconds={errorRetryAfterSeconds}
+              retryLabel={errorKind === 'session_expired' ? 'Start Fresh Session' : undefined}
               onRetry={() => void startNewSession()}
             />
           ) : session && session.dataStatus === 'preparing' ? (
@@ -708,6 +915,31 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
             </GlassCard>
           ) : session ? (
             <>
+              {midSessionRecovery?.type === 'expired' ? (
+                <GlassCard testID="train-session-recovery-banner" style={styles.recoveryBanner}>
+                  <View style={styles.recoveryCopy}>
+                    <View style={styles.recoveryHeaderRow}>
+                      <Ionicons name="time-outline" size={16} color={SUNLIT_COLORS.warnFg} />
+                      <Text style={styles.recoveryTitle}>Session expired</Text>
+                    </View>
+                    <Text style={styles.recoveryMessage}>{midSessionRecovery.message}</Text>
+                  </View>
+                  <GlassPill
+                    testID="train-restart-session-btn"
+                    tone="accent"
+                    active
+                    onPress={() =>
+                      void startNewSession(settings.timeframe, session.segmentId, {
+                        clearExisting: true,
+                      })
+                    }
+                    style={styles.recoveryCta}
+                  >
+                    <Text style={styles.recoveryCtaText}>Start Fresh Session</Text>
+                  </GlassPill>
+                </GlassCard>
+              ) : null}
+
               {/* Continuous Candlestick Chart with Swipe Gesture Arbitration */}
               <GestureDetector gesture={chartSwipeGesture}>
                 <Animated.View style={chartPanStyle}>
@@ -718,15 +950,49 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                     indicatorConfig={indicatorConfig}
                     feedback={feedback}
                     revealedTimestamp={revealedTimestamp}
-                    onOpenAdvanced={() => {
-                      void triggerSelectionHaptic()
-                      setAdvancedOpen(true)
-                    }}
+                    onOpenAdvanced={handleOpenAdvanced}
                   />
                 </Animated.View>
               </GestureDetector>
 
-              {errorMessage ? (
+              {errorMessage && midSessionRecovery && midSessionRecovery.type !== 'expired' ? (
+                <View style={styles.inlineRecoveryRow}>
+                  <Text testID="train-inline-error" style={styles.inlineErrorText}>
+                    {errorMessage}
+                  </Text>
+                  <View style={styles.inlineRecoveryActions}>
+                    {midSessionRecovery.retryDirection ? (
+                      <GlassPill
+                        testID="train-inline-retry-btn"
+                        tone="accent"
+                        active
+                        onPress={() => {
+                          if (midSessionRecovery.retryDirection) {
+                            void handlePredict(midSessionRecovery.retryDirection)
+                          }
+                        }}
+                        style={styles.inlineRecoveryBtn}
+                      >
+                        <Text style={styles.inlineRecoveryBtnText}>Retry</Text>
+                      </GlassPill>
+                    ) : null}
+                    {midSessionRecovery.type === 'duplicate' ? (
+                      <GlassPill
+                        testID="train-restart-session-btn"
+                        tone="neutral"
+                        onPress={() =>
+                          void startNewSession(settings.timeframe, session.segmentId, {
+                            clearExisting: true,
+                          })
+                        }
+                        style={styles.inlineRecoveryBtn}
+                      >
+                        <Text style={styles.inlineRecoveryBtnText}>Start Fresh Session</Text>
+                      </GlassPill>
+                    ) : null}
+                  </View>
+                </View>
+              ) : errorMessage ? (
                 <Text testID="train-inline-error" style={styles.inlineErrorText}>
                   {errorMessage}
                 </Text>
@@ -783,14 +1049,16 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 <SpringPressable
                   testID="train-predict-down-btn"
                   haptic={false}
-                  disabled={submitting}
+                  disabled={submitting || midSessionRecovery?.type === 'expired'}
                   accessibilityRole="button"
                   accessibilityLabel="Predict next candle moves down"
                   onPress={() => void handlePredict('DOWN')}
                   style={[
                     styles.predictBtn,
                     styles.predictDownBtn,
-                    submitting ? styles.predictBtnDisabled : undefined,
+                    submitting || midSessionRecovery?.type === 'expired'
+                      ? styles.predictBtnDisabled
+                      : undefined,
                   ]}
                 >
                   <Ionicons name="arrow-down" size={18} color={SUNLIT_COLORS.dangerFg} />
@@ -802,14 +1070,16 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 <SpringPressable
                   testID="train-predict-up-btn"
                   haptic={false}
-                  disabled={submitting}
+                  disabled={submitting || midSessionRecovery?.type === 'expired'}
                   accessibilityRole="button"
                   accessibilityLabel="Predict next candle moves up"
                   onPress={() => void handlePredict('UP')}
                   style={[
                     styles.predictBtn,
                     styles.predictUpBtn,
-                    submitting ? styles.predictBtnDisabled : undefined,
+                    submitting || midSessionRecovery?.type === 'expired'
+                      ? styles.predictBtnDisabled
+                      : undefined,
                   ]}
                 >
                   <Ionicons name="arrow-up" size={18} color={SUNLIT_COLORS.safeFg} />
@@ -1203,6 +1473,127 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 10,
     paddingVertical: 28,
+  },
+  skeletonCard: {
+    padding: 12,
+  },
+  skeletonRoot: {
+    gap: 10,
+  },
+  skeletonToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  skeletonTitlePill: {
+    width: 112,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+  },
+  skeletonActionPill: {
+    width: 78,
+    height: 24,
+    borderRadius: GLASS_RADII.pill,
+    backgroundColor: SUNLIT_COLORS.recessedTrack,
+  },
+  skeletonChartFrame: {
+    height: 184,
+    borderRadius: 16,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    borderColor: SUNLIT_COLORS.border,
+    backgroundColor: SUNLIT_COLORS.elevated,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    justifyContent: 'space-between',
+  },
+  skeletonCandleRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    justifyContent: 'space-between',
+  },
+  skeletonCandleCol: {
+    width: 14,
+    position: 'relative',
+    alignItems: 'center',
+  },
+  skeletonWick: {
+    position: 'absolute',
+    width: 2,
+    borderRadius: 1,
+    backgroundColor: SUNLIT_COLORS.border,
+  },
+  skeletonBody: {
+    position: 'absolute',
+    width: 7,
+    borderRadius: 2,
+  },
+  skeletonBodyBull: {
+    backgroundColor: 'rgba(22, 163, 74, 0.2)',
+  },
+  skeletonBodyBear: {
+    backgroundColor: 'rgba(220, 38, 38, 0.18)',
+  },
+  skeletonStatusText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textMuted,
+    textAlign: 'center',
+  },
+  recoveryBanner: {
+    gap: 10,
+    padding: 12,
+    borderColor: 'rgba(217, 119, 6, 0.35)',
+    backgroundColor: SUNLIT_COLORS.warnBg,
+  },
+  recoveryCopy: {
+    gap: 4,
+  },
+  recoveryHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  recoveryTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: SUNLIT_COLORS.warnFg,
+  },
+  recoveryMessage: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.textPrimary,
+  },
+  recoveryCta: {
+    alignSelf: 'flex-start',
+    minHeight: 36,
+    paddingHorizontal: 14,
+  },
+  recoveryCtaText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.accent,
+  },
+  inlineRecoveryRow: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  inlineRecoveryActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  inlineRecoveryBtn: {
+    minHeight: 34,
+    paddingHorizontal: 14,
+  },
+  inlineRecoveryBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: SUNLIT_COLORS.textPrimary,
   },
   stateTitle: {
     fontSize: 16,

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AnimatedTabIcon } from '@/src/components/AnimatedTabIcon'
 import { FloatingTabBar } from '@/src/components/FloatingTabBar'
 import { TrainScreen } from '@/src/screens/TrainScreen'
+import { ApiError, createApiClient, type ApiErrorKind } from '@/src/services/apiClient'
 import { resetGuestIdentityCacheForTests } from '@/src/services/guestIdentity'
 import { useTiltPredict } from '@/src/services/tiltSensor'
 import {
@@ -25,7 +26,11 @@ import {
   computeVolumeAnalytics,
   computeVwapSeries,
 } from '@/src/services/trainIndicators'
-import { DEFAULT_TRAIN_INDICATOR_CONFIG } from '@/src/services/trainStorage'
+import {
+  DEFAULT_TRAIN_INDICATOR_CONFIG,
+  loadRecentTrainSegments,
+  saveRecentTrainSegments,
+} from '@/src/services/trainStorage'
 import type {
   TrainAssetInfo,
   TrainEndResponse,
@@ -176,6 +181,10 @@ function makeStartResponse(overrides: Partial<TrainStartResponse> = {}): TrainSt
 describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
+    mocks.startTrainSession.mockReset()
+    mocks.submitTrainPrediction.mockReset()
+    mocks.endTrainSession.mockReset()
+    mocks.getTrainStats.mockReset()
     resetGuestIdentityCacheForTests()
     await AsyncStorage.clear()
     mocks.walletState.connected = false
@@ -582,6 +591,7 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       await waitFor(() => {
         expect(mocks.submitTrainPrediction).toHaveBeenCalledWith(
           expect.objectContaining({ direction: 'DOWN' }),
+          expect.objectContaining({ alertToken: expect.any(String) }),
         )
       })
 
@@ -595,5 +605,554 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       Object.defineProperty(Platform, 'OS', { value: prevOs, configurable: true })
       Object.defineProperty(globalThis, 'window', { value: origWindow, configurable: true })
     }
+  })
+
+  it('classifies all Train and HTTP error types accurately without misclassifying Trade Guard or RPC errors', async () => {
+    const cases: {
+      name: string
+      status: number
+      body: Record<string, unknown> | string
+      call: (c: ReturnType<typeof createApiClient>) => Promise<unknown>
+      expectedKind: ApiErrorKind
+    }[] = [
+      {
+        name: '404 NOT_FOUND route missing (JSON)',
+        status: 404,
+        body: { error: 'NOT_FOUND', message: 'Route POST /api/train/session/start not found' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'ROUTE_NOT_FOUND',
+      },
+      {
+        name: '404 plain-text route missing',
+        status: 404,
+        body: 'Route POST /api/train/session/start not found',
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'ROUTE_NOT_FOUND',
+      },
+      {
+        name: '401 UNAUTHORIZED',
+        status: 401,
+        body: { error: 'UNAUTHORIZED', message: 'Invalid alert token' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'UNAUTHORIZED',
+      },
+      {
+        name: '403 FORBIDDEN',
+        status: 403,
+        body: { error: 'FORBIDDEN', message: 'Access denied' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'FORBIDDEN',
+      },
+      {
+        name: '400 VALIDATION_ERROR',
+        status: 400,
+        body: { error: 'VALIDATION_ERROR', message: 'Invalid payload' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'VALIDATION_ERROR',
+      },
+      {
+        name: '400 INVALID_TIMEFRAME',
+        status: 400,
+        body: { error: 'INVALID_TIMEFRAME', message: 'Unsupported timeframe' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'VALIDATION_ERROR',
+      },
+      {
+        name: '400 INVALID_ASSET',
+        status: 400,
+        body: { error: 'INVALID_ASSET', message: 'Unsupported asset' },
+        call: (c) => c.startTrainSession({ asset: 'INVALID' }),
+        expectedKind: 'VALIDATION_ERROR',
+      },
+      {
+        name: '503 NO_ELIGIBLE_DATA',
+        status: 503,
+        body: { error: 'NO_ELIGIBLE_DATA', message: 'No eligible candle data ready' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'NO_ELIGIBLE_DATA',
+      },
+      {
+        name: '404 NO_ELIGIBLE_DATA',
+        status: 404,
+        body: { error: 'NO_ELIGIBLE_DATA', message: 'No segments available' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'NO_ELIGIBLE_DATA',
+      },
+      {
+        name: '502 COINGECKO_UPSTREAM_ERROR',
+        status: 502,
+        body: { error: 'COINGECKO_UPSTREAM_ERROR', message: 'CoinGecko API failed' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'UPSTREAM_API_ERROR',
+      },
+      {
+        name: '503 UPSTREAM_UNAVAILABLE',
+        status: 503,
+        body: { error: 'UPSTREAM_UNAVAILABLE', message: 'Upstream market provider down' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'UPSTREAM_API_ERROR',
+      },
+      {
+        name: '500 INTERNAL_ERROR',
+        status: 500,
+        body: { error: 'INTERNAL_ERROR', message: 'Unexpected server failure' },
+        call: (c) => c.startTrainSession({ timeframe: '1h' }),
+        expectedKind: 'SERVER_ERROR',
+      },
+      {
+        name: '409 DUPLICATE_PREDICTION',
+        status: 409,
+        body: { error: 'DUPLICATE_PREDICTION', message: 'Step already submitted' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'DUPLICATE_PREDICTION',
+      },
+      {
+        name: '409 TRAIN_SESSION_ENDED',
+        status: 409,
+        body: { error: 'TRAIN_SESSION_ENDED', message: 'Session already ended' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'DUPLICATE_PREDICTION',
+      },
+      {
+        name: '409 TRADE_GUARD_WARN_CONFIRM_REQUIRED stays WARN_CONFIRM_REQUIRED',
+        status: 409,
+        body: { error: 'TRADE_GUARD_WARN_CONFIRM_REQUIRED', message: 'Confirm swap' },
+        call: (c) =>
+          c.buildTradeSwap({
+            userPublicKey: SAMPLE_MINTS.SOL,
+            inputMint: SAMPLE_MINTS.SOL,
+            outputMint: SAMPLE_MINTS.JUP,
+            amountAtomic: '1000000',
+          }),
+        expectedKind: 'WARN_CONFIRM_REQUIRED',
+      },
+      {
+        name: '404 TRAIN_SESSION_NOT_FOUND',
+        status: 404,
+        body: { error: 'TRAIN_SESSION_NOT_FOUND', message: 'Session not found' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'SESSION_EXPIRED',
+      },
+      {
+        name: '410 TRAIN_SESSION_EXPIRED',
+        status: 410,
+        body: { error: 'TRAIN_SESSION_EXPIRED', message: 'Session expired' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'SESSION_EXPIRED',
+      },
+      {
+        name: '503 RPC_UNAVAILABLE stays RPC_UNAVAILABLE',
+        status: 503,
+        body: { error: 'RPC_UNAVAILABLE', message: 'RPC down' },
+        call: (c) =>
+          c.verifySeekerWallet({
+            address: SAMPLE_MINTS.SOL,
+            nonce: '0123456789abcdef0123456789abcdef',
+            signature: [1],
+            signedMessage: [1],
+          }),
+        expectedKind: 'RPC_UNAVAILABLE',
+      },
+    ]
+
+    for (const c of cases) {
+      const client = createApiClient({
+        baseUrl: 'https://example.workers.dev',
+        fetchFn: vi.fn(async () => {
+          const payload = typeof c.body === 'string' ? c.body : JSON.stringify(c.body)
+          const contentType = typeof c.body === 'string' ? 'text/plain' : 'application/json'
+          return new Response(payload, {
+            status: c.status,
+            headers: { 'Content-Type': contentType },
+          })
+        }),
+      })
+
+      let caught: unknown
+      try {
+        await c.call(client)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught, c.name).toBeInstanceOf(ApiError)
+      expect((caught as ApiError).kind, c.name).toBe(c.expectedKind)
+    }
+
+    // Network throw -> OFFLINE
+    const offlineClient = createApiClient({
+      baseUrl: 'https://example.workers.dev',
+      fetchFn: vi.fn(async () => {
+        throw new TypeError('Network request failed')
+      }),
+    })
+    await expect(offlineClient.startTrainSession({ timeframe: '1h' })).rejects.toMatchObject({
+      kind: 'OFFLINE',
+      code: 'NETWORK_OFFLINE',
+    })
+  })
+
+  it('forwards X-Alert-Token headers on Train endpoints and from guest TrainScreen sessions', async () => {
+    const fetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify(makeStartResponse()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient({
+      baseUrl: 'https://example.workers.dev',
+      fetchFn: fetchSpy as never,
+    })
+
+    await client.startTrainSession({ ownerId: 'owner-1', timeframe: '1h' }, { alertToken: 'tok-abc' })
+    await client.submitTrainPrediction(
+      { sessionId: 's1', stepToken: 'st1', direction: 'UP', ownerId: 'owner-1' },
+      { alertToken: 'tok-abc' },
+    )
+    await client.endTrainSession({ sessionId: 's1', ownerId: 'owner-1' }, { alertToken: 'tok-abc' })
+    await client.getTrainStats('owner-1', { alertToken: 'tok-abc' })
+
+    expect(fetchSpy).toHaveBeenCalledTimes(4)
+    for (const call of fetchSpy.mock.calls as unknown as [string, RequestInit][]) {
+      const headers = new Headers(call[1]?.headers)
+      expect(headers.get('X-Alert-Token')).toBe('tok-abc')
+    }
+
+    // Also verify TrainScreen forwards guest alertToken on start, predict, and end
+    mocks.submitTrainPrediction.mockResolvedValueOnce({
+      sessionId: 'train-sess-1',
+      nextStepToken: 'step-tok-2',
+      prediction: 'UP',
+      actualDirection: 'UP',
+      correct: true,
+      pointsAwarded: 100,
+      revealedCandle: makeCandles(50)[49],
+      movePct: 1.5,
+      milestoneReached: null,
+      segmentTransition: false,
+      segmentId: 'seg-sol-1h-01',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: makeCandles(50),
+      remainingInSegment: 29,
+      stats: {
+        score: 100,
+        combo: 1,
+        multiplier: 1,
+        bestCombo: 1,
+        totalPredictions: 1,
+        correctPredictions: 1,
+        incorrectPredictions: 0,
+        accuracyPct: 100,
+        personalBestScore: 450,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:01:00.000Z',
+    } satisfies TrainPredictResponse)
+    mocks.endTrainSession.mockResolvedValueOnce({
+      sessionId: 'train-sess-1',
+      totalPredictions: 1,
+      correctPredictions: 1,
+      incorrectPredictions: 0,
+      accuracyPct: 100,
+      highestCombo: 1,
+      totalScore: 100,
+      personalBestScore: 450,
+      personalBestCombo: 6,
+      isNewPersonalBest: false,
+      previousPersonalBestScore: 450,
+      endedAt: '2026-12-13T05:02:00.000Z',
+    })
+
+    const screen = await wrapSafe(<TrainScreen isActive />)
+    await screen.findByTestId('train-candlestick-chart')
+    expect(mocks.startTrainSession).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerId: expect.any(String), timeframe: '1h' }),
+      expect.objectContaining({ alertToken: expect.any(String) }),
+    )
+
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(mocks.submitTrainPrediction).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'train-sess-1', direction: 'UP' }),
+        expect.objectContaining({ alertToken: expect.any(String) }),
+      )
+    })
+
+    await fireEvent.press(screen.getByTestId('train-exit-btn'))
+    await waitFor(() => {
+      expect(mocks.endTrainSession).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'train-sess-1' }),
+        expect.objectContaining({ alertToken: expect.any(String) }),
+      )
+    })
+    await screen.unmount()
+  })
+
+  it('renders distinct honest error cards for backend failures and reserves Network temporarily unavailable for offline/rate-limit', async () => {
+    const errorCases: {
+      apiError: ApiError
+      expectedCardTestId: string
+      expectedTitle: string
+      expectNetworkUnavailable: boolean
+    }[] = [
+      {
+        apiError: new ApiError({
+          kind: 'ROUTE_NOT_FOUND',
+          code: 'NOT_FOUND',
+          status: 404,
+          message: 'Route POST /api/train/session/start not found',
+        }),
+        expectedCardTestId: 'error-card-route_not_found',
+        expectedTitle: 'Train service endpoint unavailable',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'UNAUTHORIZED',
+          code: 'UNAUTHORIZED',
+          status: 401,
+          message: 'Missing or invalid token',
+        }),
+        expectedCardTestId: 'error-card-unauthorized',
+        expectedTitle: 'Authentication required',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'VALIDATION_ERROR',
+          code: 'INVALID_TIMEFRAME',
+          status: 400,
+          message: 'Timeframe 5m is not supported',
+        }),
+        expectedCardTestId: 'error-card-validation_error',
+        expectedTitle: 'Invalid request',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'NO_ELIGIBLE_DATA',
+          code: 'NO_ELIGIBLE_DATA',
+          status: 503,
+          message: 'No cached segments available',
+        }),
+        expectedCardTestId: 'error-card-no_data',
+        expectedTitle: 'No historical candles available',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'UPSTREAM_API_ERROR',
+          code: 'COINGECKO_UPSTREAM_ERROR',
+          status: 502,
+          message: 'CoinGecko request failed',
+        }),
+        expectedCardTestId: 'error-card-upstream_error',
+        expectedTitle: 'Market data provider unavailable',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'SERVER_ERROR',
+          code: 'INTERNAL_ERROR',
+          status: 500,
+          message: 'Database error',
+        }),
+        expectedCardTestId: 'error-card-server_error',
+        expectedTitle: 'Server error',
+        expectNetworkUnavailable: false,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'OFFLINE',
+          code: 'NETWORK_OFFLINE',
+          message: 'Unable to reach Hindsight server. Check your internet connection.',
+        }),
+        expectedCardTestId: 'error-card-offline',
+        expectedTitle: 'Network temporarily unavailable',
+        expectNetworkUnavailable: true,
+      },
+      {
+        apiError: new ApiError({
+          kind: 'RATE_LIMITED',
+          code: 'RATE_LIMITED',
+          status: 429,
+          retryAfterSeconds: 8,
+          message: 'Too many requests',
+        }),
+        expectedCardTestId: 'error-card-rate_limited',
+        expectedTitle: 'Network temporarily unavailable',
+        expectNetworkUnavailable: true,
+      },
+    ]
+
+    for (const item of errorCases) {
+      mocks.startTrainSession.mockRejectedValueOnce(item.apiError)
+      if (item.apiError.kind !== 'RATE_LIMITED') {
+        mocks.startTrainSession.mockResolvedValueOnce(makeStartResponse())
+      }
+
+      const screen = await wrapSafe(<TrainScreen isActive />)
+      try {
+        const card = await screen.findByTestId(item.expectedCardTestId)
+        expect(card).toBeTruthy()
+        expect(screen.getByText(item.expectedTitle)).toBeTruthy()
+        if (!item.expectNetworkUnavailable) {
+          expect(screen.queryByText('Network temporarily unavailable')).toBeNull()
+        }
+
+        if (item.apiError.kind !== 'RATE_LIMITED') {
+          await fireEvent.press(screen.getByTestId('error-retry-button'))
+          expect(await screen.findByTestId('train-candlestick-chart')).toBeTruthy()
+        }
+      } finally {
+        await screen.unmount()
+      }
+    }
+  })
+
+  it('shows HUD and candlestick skeleton immediately while loading, then renders chart', async () => {
+    let resolveStart: ((val: TrainStartResponse) => void) | undefined
+    mocks.startTrainSession.mockImplementationOnce(
+      () =>
+        new Promise<TrainStartResponse>((resolve) => {
+          resolveStart = resolve
+        }),
+    )
+
+    const screen = await wrapSafe(<TrainScreen isActive />)
+    expect(screen.getByTestId('train-hud')).toBeTruthy()
+    expect(await screen.findByTestId('train-loading-card')).toBeTruthy()
+    expect(screen.getByTestId('train-loading-skeleton')).toBeTruthy()
+
+    await act(async () => {
+      resolveStart?.(makeStartResponse())
+    })
+    expect(await screen.findByTestId('train-candlestick-chart')).toBeTruthy()
+  })
+
+  it('recovers cleanly from mid-session expiration, duplicate step conflict, and transient offline drop', async () => {
+    // 1. Mid-session expiration
+    mocks.submitTrainPrediction.mockRejectedValueOnce(
+      new ApiError({
+        kind: 'SESSION_EXPIRED',
+        code: 'TRAIN_SESSION_NOT_FOUND',
+        status: 404,
+        message: 'Session expired on server',
+      }),
+    )
+    const freshSession = makeStartResponse({
+      sessionId: 'train-sess-2',
+      stepToken: 'step-tok-fresh',
+      segmentId: 'seg-jup-1h-02',
+      asset: JUP_ASSET,
+    })
+    mocks.startTrainSession.mockResolvedValueOnce(makeStartResponse()).mockResolvedValueOnce(freshSession)
+
+    const screen = await wrapSafe(<TrainScreen isActive />)
+    await screen.findByTestId('train-candlestick-chart')
+
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    expect(await screen.findByTestId('train-session-recovery-banner')).toBeTruthy()
+    expect(screen.getByTestId('train-restart-session-btn')).toBeTruthy()
+
+    await fireEvent.press(screen.getByTestId('train-restart-session-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-chart-asset').props.children).toBe('$JUP · 1H')
+    })
+
+    // 2. Mid-session network drop preserves chart & HUD and retries cleanly
+    mocks.submitTrainPrediction
+      .mockRejectedValueOnce(
+        new ApiError({
+          kind: 'OFFLINE',
+          code: 'NETWORK_OFFLINE',
+          message: 'Connection dropped',
+        }),
+      )
+      .mockResolvedValueOnce({
+        sessionId: 'train-sess-2',
+        nextStepToken: 'step-tok-3',
+        prediction: 'DOWN',
+        actualDirection: 'DOWN',
+        correct: true,
+        pointsAwarded: 120,
+        revealedCandle: makeCandles(50)[49],
+        movePct: -1.4,
+        milestoneReached: null,
+        segmentTransition: false,
+        segmentId: 'seg-jup-1h-02',
+        asset: JUP_ASSET,
+        timeframe: '1h',
+        visibleCandles: makeCandles(50),
+        remainingInSegment: 28,
+        stats: {
+          score: 120,
+          combo: 1,
+          multiplier: 1,
+          bestCombo: 1,
+          totalPredictions: 1,
+          correctPredictions: 1,
+          incorrectPredictions: 0,
+          accuracyPct: 100,
+          personalBestScore: 450,
+          personalBestCombo: 6,
+        },
+        dataStatus: 'ready',
+        updatedAt: '2026-12-13T05:03:00.000Z',
+      } satisfies TrainPredictResponse)
+
+    await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
+    const inlineErr = await screen.findByTestId('train-inline-error')
+    expect(inlineErr.props.children).toBe('Connection lost — tap Retry')
+    expect(screen.getByTestId('train-candlestick-chart')).toBeTruthy()
+
+    await fireEvent.press(screen.getByTestId('train-inline-retry-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('120')
+    })
+
+    // 3. Mid-session 409 DUPLICATE_PREDICTION shows inline notice + restart option without crashing
+    mocks.submitTrainPrediction.mockRejectedValueOnce(
+      new ApiError({
+        kind: 'DUPLICATE_PREDICTION',
+        code: 'DUPLICATE_PREDICTION',
+        status: 409,
+        message: 'Step token already used',
+      }),
+    )
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    const dupErr = await screen.findByTestId('train-inline-error')
+    expect(dupErr.props.children).toBe('Step token already used')
+    expect(screen.getByTestId('train-restart-session-btn')).toBeTruthy()
+  })
+
+  it('persists recent segment IDs per owner bounded to 48 entries across restarts', async () => {
+    const ids = Array.from({ length: 60 }, (_, idx) => `seg-${idx + 1}`)
+    await saveRecentTrainSegments('owner-persist', [...ids, 'seg-60'])
+    const loaded = await loadRecentTrainSegments('owner-persist')
+    expect(loaded).toHaveLength(48)
+    expect(loaded[0]).toBe('seg-13')
+    expect(loaded[47]).toBe('seg-60')
   })
 })
