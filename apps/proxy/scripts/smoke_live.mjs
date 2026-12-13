@@ -635,6 +635,121 @@ async function main() {
     `  [PASS] GET /api/trade/trigger/orders -> available=${triggerOrders.json.available}, orders=${triggerOrders.json.orders.length}`,
   );
 
+  // 25b. Train Endless Candle Prediction API lifecycle (/api/train/*)
+  const trainOwnerId = encodeBase58(randomBytes(32));
+  const trainAuthToken = randomBytes(32).toString('hex');
+  const trainStart = await fetchJson('/api/train/session/start', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': trainAuthToken,
+    },
+    body: JSON.stringify({ ownerId: trainOwnerId, timeframe: '1h' }),
+  });
+  if (trainStart.status === 404) {
+    throw new Error(
+      `Deployed Worker at ${baseUrl} returned 404 on POST /api/train/session/start (${trainStart.json?.message || 'NOT_FOUND'}). Deploy the updated apps/proxy Worker via wrangler deploy.`,
+    );
+  }
+  assert.equal(trainStart.status, 201, 'POST /api/train/session/start must return 201');
+  assert.ok(typeof trainStart.json?.sessionId === 'string' && trainStart.json.sessionId.length > 0);
+  assert.ok(typeof trainStart.json?.stepToken === 'string' && trainStart.json.stepToken.length > 0);
+  assert.ok(
+    Array.isArray(trainStart.json?.visibleCandles) && trainStart.json.visibleCandles.length >= 20,
+    'Train start must return >= 20 visibleCandles',
+  );
+  assert.equal('candles' in trainStart.json, false, 'Train start must never expose full candles');
+  assert.equal(
+    'upcomingDirections' in trainStart.json,
+    false,
+    'Train start must never expose upcomingDirections',
+  );
+  for (let i = 1; i < trainStart.json.visibleCandles.length; i += 1) {
+    assert.ok(
+      trainStart.json.visibleCandles[i].timestamp > trainStart.json.visibleCandles[i - 1].timestamp,
+      'visibleCandles timestamps must be strictly ascending',
+    );
+  }
+  const lastVisibleTs =
+    trainStart.json.visibleCandles[trainStart.json.visibleCandles.length - 1].timestamp;
+
+  const unauthTrainStats = await fetchJson(`/api/train/stats?ownerId=${trainOwnerId}`);
+  assert.equal(
+    unauthTrainStats.status,
+    401,
+    'GET /api/train/stats for bound owner without X-Alert-Token must return 401',
+  );
+
+  const trainPredict = await fetchJson('/api/train/session/predict', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': trainAuthToken,
+    },
+    body: JSON.stringify({
+      sessionId: trainStart.json.sessionId,
+      stepToken: trainStart.json.stepToken,
+      direction: 'UP',
+      ownerId: trainOwnerId,
+    }),
+  });
+  assert.equal(trainPredict.status, 200, 'POST /api/train/session/predict must return 200');
+  assert.ok(
+    trainPredict.json.revealedCandle?.timestamp > lastVisibleTs,
+    'revealedCandle timestamp must follow last visible candle',
+  );
+  assert.equal(trainPredict.json.stats?.totalPredictions, 1);
+
+  const trainReplay = await fetchJson('/api/train/session/predict', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': trainAuthToken,
+    },
+    body: JSON.stringify({
+      sessionId: trainStart.json.sessionId,
+      stepToken: trainStart.json.stepToken,
+      direction: 'UP',
+      ownerId: trainOwnerId,
+    }),
+  });
+  assert.equal(trainReplay.status, 409, 'Replayed stepToken must return 409');
+  assert.equal(trainReplay.json?.error, 'DUPLICATE_PREDICTION');
+
+  const trainEnd = await fetchJson('/api/train/session/end', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': trainAuthToken,
+    },
+    body: JSON.stringify({
+      sessionId: trainStart.json.sessionId,
+      ownerId: trainOwnerId,
+    }),
+  });
+  assert.equal(trainEnd.status, 200, 'POST /api/train/session/end must return 200');
+  assert.equal(trainEnd.json?.totalPredictions, 1);
+
+  const trainStats = await fetchJson(`/api/train/stats?ownerId=${trainOwnerId}`, {
+    headers: { 'X-Alert-Token': trainAuthToken },
+  });
+  assert.equal(trainStats.status, 200, 'GET /api/train/stats with X-Alert-Token must return 200');
+  assert.equal(trainStats.json?.sessionsCompleted, 1);
+
+  const trainPoolStatus = await fetchJson('/api/train/pool/status');
+  assert.equal(trainPoolStatus.status, 200, 'GET /api/train/pool/status must return 200');
+  assert.equal(trainPoolStatus.json?.ok, true);
+  assert.ok(
+    Array.isArray(trainPoolStatus.json?.supportedTimeframes) &&
+      trainPoolStatus.json.supportedTimeframes.includes('1h') &&
+      trainPoolStatus.json.supportedTimeframes.includes('1d'),
+    'Pool status must list 1h and 1d supportedTimeframes',
+  );
+  assert.equal('candles' in trainPoolStatus.json, false, 'Pool status must never expose candles');
+  console.log(
+    `  [PASS] /api/train/* lifecycle -> asset=${trainStart.json.asset.symbol}, 1h_segments=${trainPoolStatus.json.pools['1h'].segmentCount}, duplicate_409=verified`,
+  );
+
   // 26. Deployed Web Probe (/ and /actions.json same-origin routing)
   if (!skipWeb) {
     const webHome = await fetchRaw(`${webUrl}/`);

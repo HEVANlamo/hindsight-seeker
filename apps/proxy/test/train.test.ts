@@ -5,11 +5,18 @@ import {
   TrainSessionEndResponseSchema,
   TrainSessionStartResponseSchema,
   TrainUserStatsSchema,
+  sha256Hex,
   type OhlcvCandle,
 } from '@tapcheck/shared';
-import { createApp } from '../src/index';
-import { clearMemoryCache } from '../src/services/cache';
-import { clearTrainMemoryStore } from '../src/services/train';
+import { createApp, runScheduledMaintenance } from '../src/index';
+import { clearAlertsMemoryStore } from '../src/services/alerts';
+import { CACHE_TTLS, clearMemoryCache } from '../src/services/cache';
+import { clearSeekerMemoryStores } from '../src/services/seeker';
+import {
+  clearTrainMemoryStore,
+  type TrainPoolProvider,
+} from '../src/services/train';
+import { clearTrainPoolMemoryStore } from '../src/services/trainPool';
 import { createMockKv, jsonResponse } from './helpers';
 
 const POOL_SOL = '58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2';
@@ -181,11 +188,17 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
   beforeEach(() => {
     clearMemoryCache();
     clearTrainMemoryStore();
+    clearTrainPoolMemoryStore();
+    clearAlertsMemoryStore();
+    clearSeekerMemoryStores();
   });
 
   afterEach(() => {
     clearMemoryCache();
     clearTrainMemoryStore();
+    clearTrainPoolMemoryStore();
+    clearAlertsMemoryStore();
+    clearSeekerMemoryStores();
   });
 
   it('guarantees zero lookahead, validates predictions server-side, handles combos/resets, and blocks duplicate stepTokens', async () => {
@@ -497,5 +510,850 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
         startJson.visibleCandles[i].timestamp - startJson.visibleCandles[i - 1].timestamp,
       ).toBe(3600);
     }
+  });
+
+  it('enforces existing SIWS & guest token auth and blocks cross-owner mutations', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'DOWN', 'UP']);
+    const nowMs = 1_700_300_000_000;
+
+    // 1. Seed a SIWS-verified wallet session in KV (expiresAt checked against real Date.now() by readWalletSiwsSession)
+    const siwsWallet = '4h4ZbAPF62fJ4CWJhg1AsrKtTz6zbKeHWhqP9TtggBou';
+    const siwsToken = 'siws-secret-session-token-12345';
+    const realNowMs = Date.now();
+    await kv.put(
+      `siws_session:${siwsWallet}`,
+      JSON.stringify({
+        tokenHash: sha256Hex(siwsToken),
+        walletAddress: siwsWallet,
+        issuedAt: new Date(realNowMs - 60_000).toISOString(),
+        expiresAt: new Date(realNowMs + 3600_000).toISOString(),
+      }),
+    );
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => nowMs },
+    });
+
+    // Missing token for SIWS wallet -> 401 UNAUTHORIZED
+    const missingSiws = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: siwsWallet, timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(missingSiws.status).toBe(401);
+    expect(((await missingSiws.json()) as { error: string }).error).toBe('UNAUTHORIZED');
+
+    // Wrong token for SIWS wallet -> 401 UNAUTHORIZED
+    const wrongSiws = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer wrong-token',
+        },
+        body: JSON.stringify({ ownerId: siwsWallet, timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(wrongSiws.status).toBe(401);
+    expect(((await wrongSiws.json()) as { error: string }).error).toBe('UNAUTHORIZED');
+
+    // Valid Authorization: Bearer token -> 201
+    const okSiws = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${siwsToken}`,
+        },
+        body: JSON.stringify({ ownerId: siwsWallet, timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(okSiws.status).toBe(201);
+    const siwsStart = TrainSessionStartResponseSchema.parse(await okSiws.json());
+
+    // Cross-owner predict -> 403 FORBIDDEN
+    const crossPredict = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${siwsToken}`,
+        },
+        body: JSON.stringify({
+          sessionId: siwsStart.sessionId,
+          stepToken: siwsStart.stepToken,
+          direction: 'UP',
+          ownerId: 'different_owner',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(crossPredict.status).toBe(403);
+    expect(((await crossPredict.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+    // 2. Guest TOFU binding with X-Alert-Token
+    const guestWallet = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+    const guestToken = 'guest-alert-token-abcdef';
+
+    const guestStart = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': guestToken,
+        },
+        body: JSON.stringify({ ownerId: guestWallet, timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(guestStart.status).toBe(201);
+    const guestStartJson = TrainSessionStartResponseSchema.parse(await guestStart.json());
+
+    // Bound guest predict without token -> 401 UNAUTHORIZED
+    const unauthGuestPredict = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: guestStartJson.sessionId,
+          stepToken: guestStartJson.stepToken,
+          direction: 'UP',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(unauthGuestPredict.status).toBe(401);
+
+    // Bound guest stats without token -> 401 UNAUTHORIZED
+    const unauthGuestStats = await app.fetch(
+      new Request(`https://proxy.test/api/train/stats?ownerId=${guestWallet}`),
+      { TAPCHECK_KV: kv },
+    );
+    expect(unauthGuestStats.status).toBe(401);
+
+    // Bound guest predict + end + stats with valid X-Alert-Token -> 200
+    const authGuestPredict = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': guestToken,
+        },
+        body: JSON.stringify({
+          sessionId: guestStartJson.sessionId,
+          stepToken: guestStartJson.stepToken,
+          direction: 'UP',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(authGuestPredict.status).toBe(200);
+
+    const authGuestEnd = await app.fetch(
+      new Request('https://proxy.test/api/train/session/end', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': guestToken,
+        },
+        body: JSON.stringify({ sessionId: guestStartJson.sessionId }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(authGuestEnd.status).toBe(200);
+
+    const authGuestStats = await app.fetch(
+      new Request(`https://proxy.test/api/train/stats?ownerId=${guestWallet}`, {
+        headers: { 'X-Alert-Token': guestToken },
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(authGuestStats.status).toBe(200);
+  });
+
+  it('validates asset/timeframe inputs, exposes pool diagnostics & health metadata, and differentiates error codes', async () => {
+    const kv = createMockKv();
+    const solCandles1h = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'DOWN']);
+    const jupCandles1h = makeOhlcvSeries(70, 1_700_000_000, 3600, 1.2, ['DOWN', 'UP']);
+    const solCandles1d = makeOhlcvSeries(70, 1_690_000_000, 86400, 120, ['UP', 'UP', 'DOWN']);
+
+    let mode: 'ok' | '500' | '429' | 'empty' = 'ok';
+    const baseFetch = createTrainMockFetch(
+      {
+        [POOL_SOL]: solCandles1h,
+        [POOL_JUP]: jupCandles1h,
+      },
+      { noTrending: true },
+    );
+
+    const dynamicFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (mode === '500') {
+        return jsonResponse({ error: 'upstream down' }, 500);
+      }
+      if (mode === '429') {
+        return jsonResponse({ error: 'rate limit' }, 429, { 'Retry-After': '2' });
+      }
+      if (mode === 'empty' && url.includes('/ohlcv/')) {
+        return jsonResponse({ data: { attributes: { ohlcv_list: [] } } });
+      }
+      if (url.includes('/ohlcv/day') && url.includes(POOL_SOL)) {
+        return jsonResponse({
+          data: { attributes: { ohlcv_list: toRawOhlcvList(solCandles1d) } },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    let currentNowMs = 1_700_300_000_000;
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: dynamicFetch,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: {
+        nowFn: () => currentNowMs,
+      },
+    });
+
+    // Health diagnostic metadata
+    const healthRes = await app.fetch(new Request('https://proxy.test/health'), {
+      TAPCHECK_KV: kv,
+    });
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    expect(healthJson.trainRoutesAvailable).toBe(true);
+    expect(healthJson.supportedTrainTimeframes).toEqual(['1h', '1d']);
+
+    // Non-object JSON body -> 400 VALIDATION_ERROR
+    const arrayBodyRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(['not-an-object']),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(arrayBodyRes.status).toBe(400);
+    expect(((await arrayBodyRes.json()) as { error: string }).error).toBe('VALIDATION_ERROR');
+
+    // Unsupported timeframe -> 400 INVALID_TIMEFRAME
+    const badTfRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '5m' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(badTfRes.status).toBe(400);
+    expect(((await badTfRes.json()) as { error: string }).error).toBe('INVALID_TIMEFRAME');
+
+    // Malformed asset filter -> 400 INVALID_ASSET
+    const badAssetRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h', asset: 'SOL; DROP TABLE' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(badAssetRes.status).toBe(400);
+    expect(((await badAssetRes.json()) as { error: string }).error).toBe('INVALID_ASSET');
+
+    // Upstream 500 on cold cache -> 502 COINGECKO_UPSTREAM_ERROR
+    mode = '500';
+    const upstream500Res = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(upstream500Res.status).toBe(502);
+    expect(((await upstream500Res.json()) as { error: string }).error).toBe(
+      'COINGECKO_UPSTREAM_ERROR',
+    );
+
+    // Upstream 429 -> 429 RATE_LIMITED
+    mode = '429';
+    const rateLimitRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(rateLimitRes.status).toBe(429);
+    const rateLimitJson = (await rateLimitRes.json()) as {
+      error: string;
+      retryAfterSeconds: number;
+    };
+    expect(rateLimitJson.error).toBe('RATE_LIMITED');
+    expect(rateLimitJson.retryAfterSeconds).toBeGreaterThan(0);
+
+    // Upstream 200 with empty candles -> 503 NO_ELIGIBLE_DATA
+    mode = 'empty';
+    const noDataRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(noDataRes.status).toBe(503);
+    expect(((await noDataRes.json()) as { error: string }).error).toBe('NO_ELIGIBLE_DATA');
+
+    // Valid asset filter ('JUP') and 1d timeframe
+    mode = 'ok';
+    const jupStartRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h', asset: 'JUP' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(jupStartRes.status).toBe(201);
+    const jupStart = TrainSessionStartResponseSchema.parse(await jupStartRes.json());
+    expect(jupStart.asset.symbol).toBe('JUP');
+
+    // Unmatched asset filter -> 503 NO_ELIGIBLE_DATA
+    const unknownAssetRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1h', asset: 'UNKNOWN_TOKEN' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(unknownAssetRes.status).toBe(503);
+    expect(((await unknownAssetRes.json()) as { error: string }).error).toBe('NO_ELIGIBLE_DATA');
+
+    // Valid '1d' timeframe
+    const dailyStartRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeframe: '1d' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(dailyStartRes.status).toBe(201);
+    const dailyStart = TrainSessionStartResponseSchema.parse(await dailyStartRes.json());
+    expect(dailyStart.timeframe).toBe('1d');
+
+    // Pool status diagnostics (read-only, never exposes candle data)
+    const statusRes = await app.fetch(new Request('https://proxy.test/api/train/pool/status'), {
+      TAPCHECK_KV: kv,
+    });
+    expect(statusRes.status).toBe(200);
+    const statusText = await statusRes.text();
+    const statusJson = JSON.parse(statusText) as {
+      ok: boolean;
+      pools: Record<'1h' | '1d', { freshCached: boolean; segmentCount: number }>;
+    };
+    expect(statusJson.ok).toBe(true);
+    expect(statusJson.pools['1h'].freshCached).toBe(true);
+    expect(statusJson.pools['1h'].segmentCount).toBe(2);
+    expect(statusJson.pools['1d'].freshCached).toBe(true);
+    expect(statusText).not.toContain('visibleCandles');
+    expect(statusText).not.toContain('"candles"');
+
+    // Missing session -> 404 TRAIN_SESSION_NOT_FOUND
+    const missingSessionRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: 'non-existent-session',
+          stepToken: 'tok-0',
+          direction: 'UP',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(missingSessionRes.status).toBe(404);
+    expect(((await missingSessionRes.json()) as { error: string }).error).toBe(
+      'TRAIN_SESSION_NOT_FOUND',
+    );
+
+    // End session -> subsequent predict returns 409 TRAIN_SESSION_ENDED
+    await app.fetch(
+      new Request('https://proxy.test/api/train/session/end', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: jupStart.sessionId }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    const endedPredictRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: jupStart.sessionId,
+          stepToken: jupStart.stepToken,
+          direction: 'UP',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(endedPredictRes.status).toBe(409);
+    expect(((await endedPredictRes.json()) as { error: string }).error).toBe(
+      'TRAIN_SESSION_ENDED',
+    );
+
+    // Expired session -> 410 TRAIN_SESSION_EXPIRED
+    currentNowMs += (CACHE_TTLS.TRAIN_SESSION_TTL_SEC + 60) * 1000;
+    const expiredPredictRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: dailyStart.sessionId,
+          stepToken: dailyStart.stepToken,
+          direction: 'UP',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(expiredPredictRes.status).toBe(410);
+    expect(((await expiredPredictRes.json()) as { error: string }).error).toBe(
+      'TRAIN_SESSION_EXPIRED',
+    );
+  });
+
+  it('prevents future candle leakage, enforces KV-backed consumedStepTokens across isolate resets, and ignores tampered client score fields', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['DOWN', 'DOWN']);
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => 1_700_300_000_000 },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'anticheat_tester', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startRaw = await startRes.text();
+    const startJson = TrainSessionStartResponseSchema.parse(JSON.parse(startRaw));
+
+    // Hidden future candle [50] must NEVER appear in start response
+    expect(startRaw).not.toContain(String(solCandles[50].timestamp));
+    expect(startRaw).not.toContain(String(solCandles[50].close));
+
+    // Client injects tampered score/combo/correct fields -> server ignores them and scores wrong UP guess as 0
+    const predRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: 'UP',
+          ownerId: 'anticheat_tester',
+          score: 999999,
+          combo: 50,
+          multiplier: 5,
+          correct: true,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(predRes.status).toBe(200);
+    const predRaw = await predRes.text();
+    const predJson = TrainPredictResponseSchema.parse(JSON.parse(predRaw));
+    expect(predJson.correct).toBe(false);
+    expect(predJson.pointsAwarded).toBe(0);
+    expect(predJson.stats.score).toBe(0);
+    expect(predJson.stats.combo).toBe(0);
+    // Next future candle [51] must NEVER appear in predict response
+    expect(predRaw).not.toContain(String(solCandles[51].timestamp));
+
+    // Simulate cold Worker isolate reset, then replay consumed stepToken -> 409 DUPLICATE_PREDICTION
+    clearTrainMemoryStore();
+    const replayRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: 'DOWN',
+          ownerId: 'anticheat_tester',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(replayRes.status).toBe(409);
+    expect(((await replayRes.json()) as { error: string }).error).toBe('DUPLICATE_PREDICTION');
+  });
+
+  it('starts instantly from persistent KV cache on cold isolates, serves stale KV pools during CoinGecko outages, supports poolProvider, and warms via cron', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'DOWN', 'UP']);
+    const solCandles1d = makeOhlcvSeries(70, 1_690_000_000, 86400, 140, ['DOWN', 'UP', 'UP']);
+
+    let upstreamCalls = 0;
+    let forceOutage = false;
+    const baseFetch = createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true });
+    const countingFetch: typeof fetch = async (input, init) => {
+      upstreamCalls += 1;
+      if (forceOutage) {
+        return jsonResponse({ error: 'outage' }, 500);
+      }
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/ohlcv/day') && url.includes(POOL_SOL)) {
+        return jsonResponse({
+          data: { attributes: { ohlcv_list: toRawOhlcvList(solCandles1d) } },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    let currentNowMs = 1_700_300_000_000;
+    const backgroundTasks: Promise<unknown>[] = [];
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: countingFetch,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: {
+        nowFn: () => currentNowMs,
+        scheduleBackground: (task) => {
+          backgroundTasks.push(task);
+        },
+      },
+    });
+
+    // 1. Cold start populates KV
+    const coldStartRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'perf_player', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(coldStartRes.status).toBe(201);
+    expect(upstreamCalls).toBeGreaterThan(0);
+
+    // 2. Simulate brand-new cold Worker isolate (memory wiped, KV intact)
+    clearMemoryCache();
+    clearTrainMemoryStore();
+    upstreamCalls = 0;
+
+    const t0 = performance.now();
+    const cachedStartRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'perf_player', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    const cachedDurationMs = performance.now() - t0;
+    expect(cachedStartRes.status).toBe(201);
+    expect(upstreamCalls).toBe(0);
+    expect(cachedDurationMs).toBeLessThan(50);
+
+    // 3. Advance past fresh TTL into stale window during CoinGecko 500 outage
+    clearMemoryCache();
+    clearTrainMemoryStore();
+    currentNowMs += (CACHE_TTLS.TRAIN_POOL_SEC + 60) * 1000;
+    forceOutage = true;
+    backgroundTasks.length = 0;
+
+    const staleStartRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'perf_player', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(staleStartRes.status).toBe(201);
+    expect(backgroundTasks.length).toBe(1);
+    await Promise.allSettled(backgroundTasks);
+
+    // 4. Pluggable poolProvider adapter hook works with 0 CoinGecko calls
+    clearMemoryCache();
+    clearTrainMemoryStore();
+    upstreamCalls = 0;
+    const preloadedProvider: TrainPoolProvider = {
+      async loadPool(timeframe) {
+        return {
+          timeframe,
+          updatedAt: new Date(currentNowMs).toISOString(),
+          source: 'preloaded',
+          segments: [
+            {
+              segmentId: `preloaded:${timeframe}:0`,
+              asset: {
+                mint: SAMPLE_MINTS.SOL,
+                symbol: 'SOL',
+                name: 'Solana',
+                poolAddress: POOL_SOL,
+                poolLiquidityUsd: 12_500_000,
+                timeframe,
+              },
+              initialVisibleCount: 50,
+              candles: solCandles,
+            },
+          ],
+        };
+      },
+    };
+    const providerApp = createApp({
+      coingeckoOpts: { fetchFn: countingFetch, sleepFn: async () => undefined },
+      trainOpts: { nowFn: () => currentNowMs, poolProvider: preloadedProvider },
+    });
+    const providerStart = await providerApp.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'provider_player', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: createMockKv() },
+    );
+    expect(providerStart.status).toBe(201);
+    expect(upstreamCalls).toBe(0);
+
+    // 5. Scheduled maintenance warms both '1h' and '1d' pools in KV & stays resilient on outages
+    const cronKv = createMockKv();
+    forceOutage = false;
+    clearMemoryCache();
+    clearTrainMemoryStore();
+    const maintOk = await runScheduledMaintenance(
+      { TAPCHECK_KV: cronKv },
+      {
+        fetchFn: countingFetch,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+        nowFn: () => currentNowMs,
+      },
+    );
+    expect(maintOk.trainPools.status).toBe('fulfilled');
+    if (maintOk.trainPools.status === 'fulfilled') {
+      expect(maintOk.trainPools.value.results['1h'].ok).toBe(true);
+      expect(maintOk.trainPools.value.results['1h'].segmentCount).toBeGreaterThan(0);
+      expect(maintOk.trainPools.value.results['1d'].ok).toBe(true);
+      expect(maintOk.trainPools.value.results['1d'].segmentCount).toBeGreaterThan(0);
+    }
+
+    // Outage during cron still resolves cleanly without throwing
+    forceOutage = true;
+    clearMemoryCache();
+    clearTrainMemoryStore();
+    const maintOutage = await runScheduledMaintenance(
+      { TAPCHECK_KV: createMockKv() },
+      {
+        fetchFn: countingFetch,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+        nowFn: () => currentNowMs,
+      },
+    );
+    expect(maintOutage.trainPools.status).toBe('fulfilled');
+    if (maintOutage.trainPools.status === 'fulfilled') {
+      expect(maintOutage.trainPools.value.results['1h'].ok).toBe(false);
+    }
+  });
+
+  it('uses default preloaded pool in createApp() for instant <50ms cold start, exposes full pool diagnostics, runs full lifecycle, and survives background refresh outages', async () => {
+    const kv = createMockKv();
+    const backgroundTasks: Promise<unknown>[] = [];
+    const failingBgFetch: typeof fetch = async () => {
+      throw new Error('simulated upstream outage during background refresh');
+    };
+
+    const app = createApp({
+      trainOpts: {
+        fetchFn: failingBgFetch,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+        scheduleBackground: (task) => {
+          backgroundTasks.push(task);
+        },
+      },
+    });
+
+    // 1. Cold-start 1h session directly from default preloaded snapshot
+    const t0_1h = performance.now();
+    const start1hRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'preloaded_e2e_user', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    const ms1h = performance.now() - t0_1h;
+    expect(start1hRes.status).toBe(201);
+    expect(ms1h).toBeLessThan(50);
+
+    const start1h = TrainSessionStartResponseSchema.parse(await start1hRes.json());
+    expect(start1h.poolSource).toBe('preloaded');
+    expect(['bullish', 'bearish', 'mixed']).toContain(start1h.patternCategory);
+    expect(start1h.qualityScore).toBeGreaterThan(0);
+    expect(start1h.visibleCandles).toHaveLength(50);
+    expect(start1h.remainingInSegment).toBeGreaterThan(0);
+    expect('candles' in start1h).toBe(false);
+
+    // 2. Cold-start 1d session directly from default preloaded snapshot
+    const t0_1d = performance.now();
+    const start1dRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'preloaded_e2e_daily', timeframe: '1d' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    const ms1d = performance.now() - t0_1d;
+    expect(start1dRes.status).toBe(201);
+    expect(ms1d).toBeLessThan(50);
+
+    const start1d = TrainSessionStartResponseSchema.parse(await start1dRes.json());
+    expect(start1d.poolSource).toBe('preloaded');
+    expect(['bullish', 'bearish', 'mixed']).toContain(start1d.patternCategory);
+    expect(start1d.qualityScore).toBeGreaterThan(0);
+    expect(start1d.visibleCandles).toHaveLength(50);
+
+    // Ensure background refresh outages settle cleanly without disrupting sessions
+    expect(backgroundTasks.length).toBeGreaterThan(0);
+    await Promise.allSettled(backgroundTasks);
+
+    // 3. Read-only pool diagnostics reflect 60 1h + 30 1d segments and never leak candle arrays
+    const statusRes = await app.fetch(new Request('https://proxy.test/api/train/pool/status'), {
+      TAPCHECK_KV: kv,
+    });
+    expect(statusRes.status).toBe(200);
+    const statusText = await statusRes.text();
+    const statusJson = JSON.parse(statusText) as {
+      ok: boolean;
+      pools: {
+        '1h': {
+          segmentCount: number;
+          assetsCount: number;
+          byPattern?: { bullish: number; bearish: number; mixed: number };
+        };
+        '1d': {
+          segmentCount: number;
+          assetsCount: number;
+          byPattern?: { bullish: number; bearish: number; mixed: number };
+        };
+      };
+      coingeckoMetrics?: { totalRequests: number; failures: number };
+    };
+    expect(statusJson.ok).toBe(true);
+    expect(statusJson.pools['1h'].segmentCount).toBe(60);
+    expect(statusJson.pools['1h'].assetsCount).toBe(19);
+    expect(statusJson.pools['1h'].byPattern).toEqual({ bullish: 20, bearish: 20, mixed: 20 });
+    expect(statusJson.pools['1d'].segmentCount).toBe(30);
+    expect(statusJson.pools['1d'].assetsCount).toBe(15);
+    expect(statusJson.pools['1d'].byPattern).toEqual({ bullish: 12, bearish: 13, mixed: 5 });
+    expect(statusJson.coingeckoMetrics).toBeDefined();
+    expect(statusText).not.toContain('"candles"');
+    expect(statusText).not.toContain('visibleCandles');
+
+    // 4. Full session lifecycle: predict 3x -> replay 409 -> end -> stats -> next session rotates segment
+    let stepToken = start1h.stepToken;
+    let lastKnownTs = start1h.visibleCandles[start1h.visibleCandles.length - 1].timestamp;
+    for (let i = 0; i < 3; i += 1) {
+      const predRes = await app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: start1h.sessionId,
+            stepToken,
+            direction: i % 2 === 0 ? 'UP' : 'DOWN',
+            ownerId: 'preloaded_e2e_user',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(predRes.status).toBe(200);
+      const predJson = TrainPredictResponseSchema.parse(await predRes.json());
+      expect(predJson.revealedCandle.timestamp).toBeGreaterThan(lastKnownTs);
+      lastKnownTs = predJson.revealedCandle.timestamp;
+      stepToken = predJson.nextStepToken!;
+    }
+
+    const replayRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: start1h.sessionId,
+          stepToken: start1h.stepToken,
+          direction: 'UP',
+          ownerId: 'preloaded_e2e_user',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(replayRes.status).toBe(409);
+    expect(((await replayRes.json()) as { error: string }).error).toBe('DUPLICATE_PREDICTION');
+
+    const endRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/end', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: start1h.sessionId, ownerId: 'preloaded_e2e_user' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(endRes.status).toBe(200);
+    const endJson = TrainSessionEndResponseSchema.parse(await endRes.json());
+    expect(endJson.totalPredictions).toBe(3);
+
+    const userStatsRes = await app.fetch(
+      new Request('https://proxy.test/api/train/stats?ownerId=preloaded_e2e_user'),
+      { TAPCHECK_KV: kv },
+    );
+    expect(userStatsRes.status).toBe(200);
+    const userStats = TrainUserStatsSchema.parse(await userStatsRes.json());
+    expect(userStats.sessionsCompleted).toBe(1);
+    expect(userStats.lifetimePredictions).toBe(3);
+
+    const second1hRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'preloaded_e2e_user', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(second1hRes.status).toBe(201);
+    const second1h = TrainSessionStartResponseSchema.parse(await second1hRes.json());
+    expect(second1h.segmentId).not.toBe(start1h.segmentId);
   });
 });

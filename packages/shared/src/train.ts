@@ -105,6 +105,9 @@ export const TrainSessionStartRequestSchema = z.object({
   ownerId: z.string().trim().min(1).max(64).optional(),
   timeframe: TrainTimeframeSchema.default('1h'),
   excludeSegmentIds: z.array(z.string().min(1)).max(50).optional(),
+  asset: z.string().trim().min(1).max(64).optional(),
+  symbol: z.string().trim().min(1).max(64).optional(),
+  mint: z.string().trim().min(1).max(64).optional(),
 });
 export type TrainSessionStartRequest = z.infer<typeof TrainSessionStartRequestSchema>;
 
@@ -121,6 +124,9 @@ export const TrainSessionStartResponseSchema = z.object({
   dataStatus: TrainDataStatusSchema,
   startedAt: z.string(),
   updatedAt: z.string(),
+  patternCategory: z.enum(['bullish', 'bearish', 'mixed']).optional(),
+  qualityScore: z.number().finite().min(0).max(100).optional(),
+  poolSource: z.string().min(1).optional(),
 });
 export type TrainSessionStartResponse = z.infer<typeof TrainSessionStartResponseSchema>;
 

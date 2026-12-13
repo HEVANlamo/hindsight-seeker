@@ -24,7 +24,7 @@ export const CACHE_TTLS = {
   HINDSIGHT_RATE_LIMIT_WINDOW_SEC: 60,
   HINDSIGHT_RATE_LIMIT_MAX_PER_MIN: 60,
   TRAIN_POOL_SEC: 1800,
-  TRAIN_POOL_STALE_SEC: 7200,
+  TRAIN_POOL_STALE_SEC: 86400,
   TRAIN_SESSION_TTL_SEC: 7200,
   TRAIN_RATE_LIMIT_WINDOW_SEC: 60,
   TRAIN_RATE_LIMIT_MAX_PER_MIN: 240,
@@ -182,6 +182,120 @@ export async function cacheGetStale<T>(
   nowMs: number = Date.now(),
 ): Promise<T | null> {
   return cacheGet<T>(staleKey(key), kv, nowMs);
+}
+
+/**
+ * Reads a cached entry layering isolate memory -> Edge Cache -> persistent TAPCHECK_KV.
+ */
+export async function kvCacheGet<T>(
+  key: string,
+  kv?: KVNamespace,
+  nowMs: number = Date.now(),
+): Promise<T | null> {
+  const fast = await cacheGet<T>(key, kv, nowMs);
+  if (fast !== null) {
+    return fast;
+  }
+
+  if (!kv) {
+    return null;
+  }
+
+  let raw: Partial<CacheEnvelope<T>> | null = null;
+  try {
+    raw = await kv.get<Partial<CacheEnvelope<T>>>(key, 'json');
+  } catch {
+    return null;
+  }
+
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    typeof raw.expiresAt !== 'number' ||
+    raw.expiresAt <= nowMs ||
+    !('value' in raw) ||
+    raw.value === undefined
+  ) {
+    return null;
+  }
+
+  const envelope: CacheEnvelope<T> = {
+    value: raw.value as T,
+    expiresAt: raw.expiresAt,
+  };
+  memoryCache.set(key, envelope);
+
+  const edgeCache = getDefaultEdgeCache();
+  if (edgeCache) {
+    const remainingSec = Math.max(1, Math.ceil((envelope.expiresAt - nowMs) / 1000));
+    try {
+      const response = new Response(JSON.stringify(envelope), {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': `public, max-age=${remainingSec}`,
+        },
+      });
+      await edgeCache.put(buildEdgeCacheRequest(key), response);
+    } catch {
+      // Non-fatal: isolate memory and KV still hold the entry.
+    }
+  }
+
+  return envelope.value;
+}
+
+/**
+ * Writes a cached entry to isolate memory, Edge Cache, and persistent TAPCHECK_KV.
+ */
+export async function kvCacheSet<T>(
+  key: string,
+  value: T,
+  ttlSeconds: number,
+  kv?: KVNamespace,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const safeTtl = Math.max(1, ttlSeconds);
+  const expiresAt = nowMs + safeTtl * 1000;
+  const envelope: CacheEnvelope<T> = { value, expiresAt };
+
+  await cacheSet(key, value, safeTtl, kv, nowMs);
+
+  if (!kv) {
+    return;
+  }
+
+  try {
+    await kv.put(key, JSON.stringify(envelope), {
+      expirationTtl: Math.max(60, Math.ceil(safeTtl)),
+    });
+  } catch (err) {
+    console.warn(
+      'KV put failed in kvCacheSet:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+export async function kvCacheGetStale<T>(
+  key: string,
+  kv?: KVNamespace,
+  nowMs: number = Date.now(),
+): Promise<T | null> {
+  return kvCacheGet<T>(staleKey(key), kv, nowMs);
+}
+
+export async function kvCacheSetWithStale<T>(
+  key: string,
+  value: T,
+  freshTtlSec: number,
+  kv?: KVNamespace,
+  nowMs: number = Date.now(),
+  staleTtlSec: number = CACHE_TTLS.HINDSIGHT_STALE_SEC,
+): Promise<void> {
+  await Promise.all([
+    kvCacheSet(key, value, freshTtlSec, kv, nowMs),
+    kvCacheSet(staleKey(key), value, Math.max(freshTtlSec, staleTtlSec), kv, nowMs),
+  ]);
 }
 
 function normalizeRateLimitIp(clientIp?: string): string {

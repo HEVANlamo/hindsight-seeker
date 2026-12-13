@@ -15,6 +15,13 @@ import {
   lockScheduledPredictions,
   type TrackRecordOptions,
 } from './services/trackRecord';
+import {
+  createPreloadedTrainPoolProvider,
+  warmTrainSegmentPools,
+  type TrainServiceOptions,
+} from './services/train';
+
+const defaultPreloadedTrainPoolProvider = createPreloadedTrainPoolProvider();
 
 export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {}) {
   const app = new Hono<{ Bindings: Env }>();
@@ -51,7 +58,18 @@ export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {
     }),
   );
 
-  app.route('/', createApiRouter(deps));
+  const resolvedDeps: RouteDependencies =
+    !deps.trainOpts?.poolProvider && !deps.coingeckoOpts?.fetchFn
+      ? {
+          ...deps,
+          trainOpts: {
+            ...deps.trainOpts,
+            poolProvider: defaultPreloadedTrainPoolProvider,
+          },
+        }
+      : deps;
+
+  app.route('/', createApiRouter(resolvedDeps));
   const triggerOpts =
     deps.triggerOpts ??
     (deps.coingeckoOpts?.fetchFn ? { fetchFn: deps.coingeckoOpts.fetchFn } : undefined);
@@ -116,7 +134,7 @@ export function createApp(deps: RouteDependencies & TriggerRouteDependencies = {
 
 export async function runScheduledMaintenance(
   env: Env,
-  opts: AlertEvaluationOptions & TrackRecordOptions = {},
+  opts: AlertEvaluationOptions & TrackRecordOptions & TrainServiceOptions = {},
 ) {
   const alertsPromise = Promise.allSettled([evaluateActiveAlertsAndPush(env, opts)]).then(
     ([res]) => res,
@@ -129,9 +147,22 @@ export async function runScheduledMaintenance(
     return { graded, locked };
   })();
 
-  const [alerts, { graded, locked }] = await Promise.all([alertsPromise, ledgerPromise]);
+  const trainWarmOpts: AlertEvaluationOptions & TrackRecordOptions & TrainServiceOptions =
+    !opts.poolProvider && !opts.fetchFn
+      ? { ...opts, poolProvider: defaultPreloadedTrainPoolProvider }
+      : opts;
 
-  return { alerts, graded, locked };
+  const trainPoolsPromise = Promise.allSettled([
+    warmTrainSegmentPools(env, trainWarmOpts),
+  ]).then(([res]) => res);
+
+  const [alerts, { graded, locked }, trainPools] = await Promise.all([
+    alertsPromise,
+    ledgerPromise,
+    trainPoolsPromise,
+  ]);
+
+  return { alerts, graded, locked, trainPools };
 }
 
 const app = createApp();

@@ -12,6 +12,7 @@ import {
   getDefaultEnsembleArtifacts,
   isValidSolanaAddress,
   type HealthResponse,
+  type TrainTimeframe,
 } from '@tapcheck/shared';
 import { AppError, resolveCoingeckoMode, type Env } from '../types';
 import {
@@ -60,10 +61,13 @@ import {
   type HindsightServiceOptions,
 } from '../services/hindsight';
 import {
+  SUPPORTED_TRAIN_TIMEFRAMES,
   endTrainSession,
+  getTrainPoolStatus,
   getTrainUserStats,
   startTrainSession,
   submitTrainPrediction,
+  type ExtendedTrainSessionStartRequest,
   type TrainServiceOptions,
 } from '../services/train';
 import {
@@ -253,6 +257,66 @@ function buildModelPipelineSummary(purgeGapHours: number) {
   };
 }
 
+const TRAIN_ASSET_FILTER_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+function assertPlainJsonObject(raw: unknown, label: string): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new AppError(400, 'VALIDATION_ERROR', `${label} must be a JSON object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function parseTrainStartPayload(raw: unknown): ExtendedTrainSessionStartRequest {
+  const obj = assertPlainJsonObject(raw, 'Train session start payload');
+
+  if (obj.timeframe !== undefined) {
+    if (
+      typeof obj.timeframe !== 'string' ||
+      !(SUPPORTED_TRAIN_TIMEFRAMES as readonly string[]).includes(obj.timeframe)
+    ) {
+      throw new AppError(
+        400,
+        'INVALID_TIMEFRAME',
+        `Unsupported timeframe "${String(obj.timeframe)}". Supported Train timeframes are: ${SUPPORTED_TRAIN_TIMEFRAMES.join(', ')}.`,
+        { supportedTimeframes: [...SUPPORTED_TRAIN_TIMEFRAMES] },
+      );
+    }
+  }
+
+  let asset: string | undefined;
+  let symbol: string | undefined;
+  let mint: string | undefined;
+  for (const field of ['asset', 'symbol', 'mint'] as const) {
+    const rawVal = obj[field];
+    if (rawVal === undefined) continue;
+    if (typeof rawVal !== 'string' || !TRAIN_ASSET_FILTER_REGEX.test(rawVal.trim())) {
+      throw new AppError(
+        400,
+        'INVALID_ASSET',
+        `Invalid ${field} filter; expected 1-64 alphanumeric, underscore, or hyphen characters`,
+      );
+    }
+    const trimmed = rawVal.trim();
+    if (field === 'asset') asset = trimmed;
+    if (field === 'symbol') symbol = trimmed;
+    if (field === 'mint') mint = trimmed;
+  }
+
+  const parsed = TrainSessionStartRequestSchema.safeParse(obj);
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session start payload', {
+      issues: parsed.error.issues,
+    });
+  }
+
+  return {
+    ...parsed.data,
+    ...(asset !== undefined ? { asset } : {}),
+    ...(symbol !== undefined ? { symbol } : {}),
+    ...(mint !== undefined ? { mint } : {}),
+  };
+}
+
 function extractAlertAuthToken(headerGetter: (name: string) => string | undefined): string | undefined {
   const alertToken = headerGetter('X-Alert-Token')?.trim();
   if (alertToken) {
@@ -273,7 +337,10 @@ export function createApiRouter(deps: RouteDependencies = {}) {
 
   api.get('/health', (c) => {
     const env = c.env ?? ({} as Env);
-    const body: HealthResponse = {
+    const body: HealthResponse & {
+      trainRoutesAvailable: boolean;
+      supportedTrainTimeframes: TrainTimeframe[];
+    } = {
       ok: true,
       service: 'tapcheck-proxy',
       version: env.PROXY_VERSION?.trim() || '5.0.0',
@@ -282,6 +349,8 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       mainnetRpcConfigured: Boolean(env.SOLANA_MAINNET_RPC_URL?.trim()),
       kvBound: Boolean(env.TAPCHECK_KV),
       timestamp: new Date().toISOString(),
+      trainRoutesAvailable: true,
+      supportedTrainTimeframes: [...SUPPORTED_TRAIN_TIMEFRAMES],
     };
     return c.json(body, 200);
   });
@@ -394,6 +463,28 @@ export function createApiRouter(deps: RouteDependencies = {}) {
     return c.json(endless, 200);
   });
 
+  const buildTrainServiceOpts = (c: {
+    req: { header: (name: string) => string | undefined };
+    executionCtx?: { waitUntil?: (task: Promise<unknown>) => void };
+  }): TrainServiceOptions => {
+    const authToken = extractAlertAuthToken((name) => c.req.header(name)) ?? deps.trainOpts?.authToken;
+    const scheduleBackground =
+      deps.trainOpts?.scheduleBackground ??
+      ((task: Promise<unknown>) => {
+        try {
+          c.executionCtx?.waitUntil?.(task);
+        } catch {
+          void task.catch(() => undefined);
+        }
+      });
+    return {
+      ...deps.coingeckoOpts,
+      ...deps.trainOpts,
+      authToken,
+      scheduleBackground,
+    };
+  };
+
   api.post('/api/train/session/start', async (c) => {
     const env = c.env ?? ({} as Env);
     const clientIp =
@@ -404,16 +495,8 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
     });
     const raw = await parseJsonBody(c.req.raw);
-    const parsed = TrainSessionStartRequestSchema.safeParse(raw ?? {});
-    if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session start payload', {
-        issues: parsed.error.issues,
-      });
-    }
-    const result = await startTrainSession(parsed.data, env, {
-      ...deps.coingeckoOpts,
-      ...deps.trainOpts,
-    });
+    const payload = parseTrainStartPayload(raw);
+    const result = await startTrainSession(payload, env, buildTrainServiceOpts(c));
     c.header('Cache-Control', 'no-store');
     return c.json(result, 201);
   });
@@ -428,16 +511,14 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
     });
     const raw = await parseJsonBody(c.req.raw);
-    const parsed = TrainPredictRequestSchema.safeParse(raw);
+    const obj = assertPlainJsonObject(raw, 'Train prediction payload');
+    const parsed = TrainPredictRequestSchema.safeParse(obj);
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train prediction payload', {
         issues: parsed.error.issues,
       });
     }
-    const result = await submitTrainPrediction(parsed.data, env, {
-      ...deps.coingeckoOpts,
-      ...deps.trainOpts,
-    });
+    const result = await submitTrainPrediction(parsed.data, env, buildTrainServiceOpts(c));
     c.header('Cache-Control', 'no-store');
     return c.json(result, 200);
   });
@@ -452,16 +533,14 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
     });
     const raw = await parseJsonBody(c.req.raw);
-    const parsed = TrainSessionEndRequestSchema.safeParse(raw);
+    const obj = assertPlainJsonObject(raw, 'Train session end payload');
+    const parsed = TrainSessionEndRequestSchema.safeParse(obj);
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session end payload', {
         issues: parsed.error.issues,
       });
     }
-    const result = await endTrainSession(parsed.data, env, {
-      ...deps.coingeckoOpts,
-      ...deps.trainOpts,
-    });
+    const result = await endTrainSession(parsed.data, env, buildTrainServiceOpts(c));
     c.header('Cache-Control', 'no-store');
     return c.json(result, 200);
   });
@@ -476,7 +555,14 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
     });
     const ownerId = c.req.query('ownerId');
-    const result = await getTrainUserStats(ownerId, env, {
+    const result = await getTrainUserStats(ownerId, env, buildTrainServiceOpts(c));
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.get('/api/train/pool/status', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const result = await getTrainPoolStatus(env, {
       ...deps.coingeckoOpts,
       ...deps.trainOpts,
     });
