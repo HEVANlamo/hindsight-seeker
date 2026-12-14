@@ -39,11 +39,17 @@ import {
   DEFAULT_TRAIN_INDICATOR_CONFIG,
   loadRecentTrainSegments,
   saveRecentTrainSegments,
+  saveTrainSettings,
 } from '@/src/services/trainStorage'
+import {
+  TrainPredictionLifecycleMachine,
+  type TrainLifecycleLogEvent,
+} from '@/src/services/trainPredictionLifecycle'
 import type {
   TrainAssetInfo,
   TrainEndResponse,
   TrainPredictResponse,
+  TrainSessionStatusResponse,
   TrainStartResponse,
 } from '@/src/services/trainTypes'
 
@@ -55,6 +61,7 @@ const safeAreaInitialMetrics = {
 const mocks = vi.hoisted(() => ({
   startTrainSession: vi.fn(),
   submitTrainPrediction: vi.fn(),
+  getTrainSessionStatus: vi.fn(),
   fetchTrainSessionIndicators: vi.fn(),
   endTrainSession: vi.fn(),
   getTrainStats: vi.fn(),
@@ -91,6 +98,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       baseUrl: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
       startTrainSession: mocks.startTrainSession,
       submitTrainPrediction: mocks.submitTrainPrediction,
+      getTrainSessionStatus: mocks.getTrainSessionStatus,
       fetchTrainSessionIndicators: mocks.fetchTrainSessionIndicators,
       endTrainSession: mocks.endTrainSession,
       getTrainStats: mocks.getTrainStats,
@@ -123,6 +131,18 @@ function wrapSafe(ui: React.ReactElement) {
   return render(
     <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>{ui}</SafeAreaProvider>,
   )
+}
+
+async function selectInputModeInSettings(
+  screen: Awaited<ReturnType<typeof render>>,
+  mode: 'swipe' | 'tilt' | 'buttons',
+) {
+  await fireEvent.press(screen.getByTestId('train-settings-btn'))
+  await fireEvent.press(screen.getByTestId(`train-setting-input-${mode}`))
+  await fireEvent.press(screen.getByTestId('train-settings-sheet-backdrop'))
+  await waitFor(() => {
+    expect(screen.queryByTestId('train-settings-sheet')).toBeNull()
+  })
 }
 
 function makeCandles(count: number, startTs = 1700000000, basePrice = 100): OhlcvCandle[] {
@@ -194,6 +214,7 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     vi.clearAllMocks()
     mocks.startTrainSession.mockReset()
     mocks.submitTrainPrediction.mockReset()
+    mocks.getTrainSessionStatus.mockReset()
     mocks.fetchTrainSessionIndicators.mockReset()
     mocks.endTrainSession.mockReset()
     mocks.getTrainStats.mockReset()
@@ -441,16 +462,28 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     expect(screen.getByTestId('train-chart-asset').props.children).toBe('$SOL · 1H')
     expect((screen.getByTestId('train-chart-candlesticks').props.children as unknown[]).length).toBe(50)
 
-    // Swipe gesture arbitrates against outer tab pager
+    // Default Swipe mode hides UP/DOWN buttons completely and arbitrates against outer tab pager
+    expect(screen.queryByTestId('train-controls-row')).toBeNull()
+    expect(screen.queryByTestId('train-predict-up-btn')).toBeNull()
+    expect(screen.queryByTestId('train-predict-down-btn')).toBeNull()
     const blocksCalls = panSpy.mock.results
       .map((r) => (r.value as { blocksExternalGesture?: ReturnType<typeof vi.fn> })?.blocksExternalGesture)
       .filter((fn) => fn && fn.mock.calls.length > 0)
     expect(blocksCalls.length).toBeGreaterThanOrEqual(1)
 
+    // Switch to Button mode in Settings to show UP/DOWN controls
+    await selectInputModeInSettings(screen, 'buttons')
+
     // Tap UP twice rapidly -> duplicate submission is blocked while in-flight
     await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
     await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
     expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(1)
+    expect(mocks.submitTrainPrediction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        predictionRequestId: expect.stringMatching(/^pred_/),
+      }),
+      expect.any(Object),
+    )
 
     // Resolve prediction #1 (correct, combo 3, milestone 10, segmentTransition)
     await act(async () => {
@@ -601,6 +634,19 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       const screen = await wrapSafe(<TrainScreen isActive />)
       await screen.findByTestId('train-candlestick-chart')
 
+      // In default Swipe mode, keyboard shortcuts are NOT active
+      await act(async () => {
+        listeners.keydown?.({
+          key: 'ArrowLeft',
+          preventDefault: vi.fn(),
+          target: null,
+        } as unknown as KeyboardEvent)
+      })
+      expect(mocks.submitTrainPrediction).not.toHaveBeenCalled()
+
+      // Switch to Button mode -> keyboard listener attaches and submits DOWN
+      await selectInputModeInSettings(screen, 'buttons')
+
       await act(async () => {
         listeners.keydown?.({
           key: 'ArrowLeft',
@@ -611,7 +657,10 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
 
       await waitFor(() => {
         expect(mocks.submitTrainPrediction).toHaveBeenCalledWith(
-          expect.objectContaining({ direction: 'DOWN' }),
+          expect.objectContaining({
+            direction: 'DOWN',
+            predictionRequestId: expect.stringMatching(/^pred_/),
+          }),
           expect.objectContaining({ alertToken: expect.any(String) }),
         )
       })
@@ -797,6 +846,43 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         expectedKind: 'DUPLICATE_PREDICTION',
       },
       {
+        name: '409 INVALID_STEP_TOKEN',
+        status: 409,
+        body: { error: 'INVALID_STEP_TOKEN', message: 'Step token already consumed or invalid' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'INVALID_STEP_TOKEN',
+      },
+      {
+        name: '409 STEP_TOKEN_UNAVAILABLE',
+        status: 409,
+        body: { error: 'STEP_TOKEN_UNAVAILABLE', message: 'Step token unavailable' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+          }),
+        expectedKind: 'INVALID_STEP_TOKEN',
+      },
+      {
+        name: '409 IDEMPOTENCY_CONFLICT',
+        status: 409,
+        body: { error: 'IDEMPOTENCY_CONFLICT', message: 'Prediction request ID conflict' },
+        call: (c) =>
+          c.submitTrainPrediction({
+            sessionId: 's1',
+            stepToken: 't1',
+            direction: 'UP',
+            predictionRequestId: 'pred-dup-1',
+          }),
+        expectedKind: 'IDEMPOTENCY_CONFLICT',
+      },
+      {
         name: '409 TRAIN_SESSION_ENDED',
         status: 409,
         body: { error: 'TRAIN_SESSION_ENDED', message: 'Session already ended' },
@@ -897,6 +983,27 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         code: 'NETWORK_OFFLINE',
       })
 
+      // AbortError timeout -> OFFLINE with REQUEST_TIMEOUT
+      const timeoutClient = createApiClient({
+        baseUrl: 'https://example.workers.dev',
+        fetchFn: vi.fn(async () => {
+          const err = new Error('The operation was aborted.')
+          err.name = 'AbortError'
+          throw err
+        }),
+      })
+      await expect(
+        timeoutClient.submitTrainPrediction({
+          sessionId: 's1',
+          stepToken: 't1',
+          direction: 'UP',
+          predictionRequestId: 'pred-timeout-1',
+        }),
+      ).rejects.toMatchObject({
+        kind: 'OFFLINE',
+        code: 'REQUEST_TIMEOUT',
+      })
+
       // Sanitized diagnostic logs exclude query params and secret auth tokens
       warnSpy.mockClear()
       const diagClient = createApiClient({
@@ -944,17 +1051,29 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
 
     await client.startTrainSession({ ownerId: 'owner-1', timeframe: '1h' }, { alertToken: 'tok-abc' })
     await client.submitTrainPrediction(
-      { sessionId: 's1', stepToken: 'st1', direction: 'UP', ownerId: 'owner-1' },
+      {
+        sessionId: 's1',
+        stepToken: 'st1',
+        direction: 'UP',
+        ownerId: 'owner-1',
+        predictionRequestId: 'pred-hdr-1',
+      },
+      { alertToken: 'tok-abc' },
+    )
+    await client.getTrainSessionStatus(
+      { sessionId: 's1', ownerId: 'owner-1', predictionRequestId: 'pred-hdr-1' },
       { alertToken: 'tok-abc' },
     )
     await client.endTrainSession({ sessionId: 's1', ownerId: 'owner-1' }, { alertToken: 'tok-abc' })
     await client.getTrainStats('owner-1', { alertToken: 'tok-abc' })
 
-    expect(fetchSpy).toHaveBeenCalledTimes(4)
+    expect(fetchSpy).toHaveBeenCalledTimes(5)
     for (const call of fetchSpy.mock.calls as unknown as [string, RequestInit][]) {
       const headers = new Headers(call[1]?.headers)
       expect(headers.get('X-Alert-Token')).toBe('tok-abc')
     }
+    const predictHeaders = new Headers((fetchSpy.mock.calls[1] as unknown as [string, RequestInit])[1]?.headers)
+    expect(predictHeaders.get('Idempotency-Key')).toBe('pred-hdr-1')
 
     // Also verify TrainScreen forwards guest alertToken on start, predict, and end
     mocks.submitTrainPrediction.mockResolvedValueOnce({
@@ -1005,15 +1124,21 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
 
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
+    await selectInputModeInSettings(screen, 'buttons')
     expect(mocks.startTrainSession).toHaveBeenCalledWith(
       expect.objectContaining({ ownerId: expect.any(String), timeframe: '5m' }),
       expect.objectContaining({ alertToken: expect.any(String) }),
     )
 
+    await selectInputModeInSettings(screen, 'buttons')
     await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
     await waitFor(() => {
       expect(mocks.submitTrainPrediction).toHaveBeenCalledWith(
-        expect.objectContaining({ sessionId: 'train-sess-1', direction: 'UP' }),
+        expect.objectContaining({
+          sessionId: 'train-sess-1',
+          direction: 'UP',
+          predictionRequestId: expect.stringMatching(/^pred_/),
+        }),
         expect.objectContaining({ alertToken: expect.any(String) }),
       )
     })
@@ -1246,6 +1371,8 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
 
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
+    await selectInputModeInSettings(screen, 'buttons')
+    await selectInputModeInSettings(screen, 'buttons')
 
     await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
     expect(await screen.findByTestId('train-session-recovery-banner')).toBeTruthy()
@@ -1256,15 +1383,17 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
       expect(screen.getByTestId('train-chart-asset').props.children).toBe('$JUP · 1H')
     })
 
-    // 2. Mid-session network drop preserves chart & HUD and retries cleanly
+    // 2. Mid-session network drop preserves chart & HUD and retries cleanly with the SAME predictionRequestId
+    let capturedOfflineReqId: string | undefined
     mocks.submitTrainPrediction
-      .mockRejectedValueOnce(
-        new ApiError({
+      .mockImplementationOnce(async (req) => {
+        capturedOfflineReqId = req.predictionRequestId
+        throw new ApiError({
           kind: 'OFFLINE',
           code: 'NETWORK_OFFLINE',
           message: 'Connection dropped',
-        }),
-      )
+        })
+      })
       .mockResolvedValueOnce({
         sessionId: 'train-sess-2',
         nextStepToken: 'step-tok-3',
@@ -1297,17 +1426,69 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         updatedAt: '2026-12-13T05:03:00.000Z',
       } satisfies TrainPredictResponse)
 
+    mocks.getTrainSessionStatus.mockResolvedValueOnce({
+      sessionId: 'train-sess-2',
+      active: true,
+      ended: false,
+      stepToken: 'step-tok-fresh',
+      stepId: 'step-0',
+      stepSequence: 0,
+      segmentId: 'seg-jup-1h-02',
+      asset: JUP_ASSET,
+      timeframe: '1h',
+      visibleCandles: makeCandles(50),
+      remainingInSegment: 29,
+      roundNumber: 1,
+      predictionsInRound: 0,
+      maxPredictionsPerRound: 6,
+      remainingInRound: 6,
+      roundsCompleted: 0,
+      nextRoundPreloaded: true,
+      stats: {
+        score: 0,
+        combo: 0,
+        multiplier: 1,
+        bestCombo: 0,
+        totalPredictions: 0,
+        correctPredictions: 0,
+        incorrectPredictions: 0,
+        accuracyPct: 0,
+        personalBestScore: 450,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:02:30.000Z',
+      requestStatus: 'not_found',
+    } satisfies TrainSessionStatusResponse)
+
     await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
     const inlineErr = await screen.findByTestId('train-inline-error')
     expect(inlineErr.props.children).toBe('Connection lost — tap Retry')
     expect(screen.getByTestId('train-candlestick-chart')).toBeTruthy()
+    expect(capturedOfflineReqId).toMatch(/^pred_/)
 
     await fireEvent.press(screen.getByTestId('train-inline-retry-btn'))
     await waitFor(() => {
       expect(screen.getByTestId('train-hud-score').props.children).toBe('120')
     })
+    expect(mocks.getTrainSessionStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'train-sess-2',
+        predictionRequestId: capturedOfflineReqId,
+      }),
+      expect.any(Object),
+    )
+    expect(mocks.submitTrainPrediction).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionId: 'train-sess-2',
+        stepToken: 'step-tok-fresh',
+        direction: 'DOWN',
+        predictionRequestId: capturedOfflineReqId,
+      }),
+      expect.any(Object),
+    )
 
-    // 3. Mid-session 409 DUPLICATE_PREDICTION shows inline notice + restart option without crashing
+    // 3. Mid-session 409 DUPLICATE_PREDICTION when unrecoverable shows inline notice + restart option without crashing
     mocks.submitTrainPrediction.mockRejectedValueOnce(
       new ApiError({
         kind: 'DUPLICATE_PREDICTION',
@@ -1316,6 +1497,40 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
         message: 'Step token already used',
       }),
     )
+    mocks.getTrainSessionStatus.mockResolvedValueOnce({
+      sessionId: 'train-sess-2',
+      active: true,
+      ended: false,
+      stepToken: 'step-tok-3',
+      stepId: 'step-1',
+      stepSequence: 1,
+      segmentId: 'seg-jup-1h-02',
+      asset: JUP_ASSET,
+      timeframe: '1h',
+      visibleCandles: makeCandles(50),
+      remainingInSegment: 28,
+      roundNumber: 1,
+      predictionsInRound: 1,
+      maxPredictionsPerRound: 6,
+      remainingInRound: 5,
+      roundsCompleted: 0,
+      nextRoundPreloaded: true,
+      stats: {
+        score: 120,
+        combo: 1,
+        multiplier: 1,
+        bestCombo: 1,
+        totalPredictions: 1,
+        correctPredictions: 1,
+        incorrectPredictions: 0,
+        accuracyPct: 100,
+        personalBestScore: 450,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:03:00.000Z',
+      requestStatus: 'not_found',
+    } satisfies TrainSessionStatusResponse)
     await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
     const dupErr = await screen.findByTestId('train-inline-error')
     expect(dupErr.props.children).toBe('Step token already used')
@@ -1469,6 +1684,7 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
 
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
+    await selectInputModeInSettings(screen, 'buttons')
 
     // Initial 50 candles shown; future candle #51 remains hidden until predicted
     const initialRendered = screen.getByTestId('train-chart-candlesticks').props.children as {
@@ -1561,5 +1777,504 @@ describe('Train Feature — Navigation, Indicators, Tilt & Endless Gameplay', ()
     )
     expect(mainManifest).toContain('android.permission.INTERNET')
     expect(mainManifest).not.toContain('usesCleartextTraffic="true"')
+  })
+
+  it('enforces TrainPredictionLifecycleMachine transitions, single-flight locking, consumed-token guards, and redacted structured logs', () => {
+    const logs: TrainLifecycleLogEvent[] = []
+    const machine = new TrainPredictionLifecycleMachine({ onLog: (evt) => logs.push(evt) })
+
+    expect(machine.getSnapshot().phase).toBe('IDLE')
+    expect(
+      machine.beginSubmission({
+        sessionId: 'sess-sm-1',
+        direction: 'UP',
+        source: 'buttons',
+        activeInputMethod: 'buttons',
+      }),
+    ).toEqual({ ok: false, reason: 'NOT_READY' })
+
+    machine.bindSession({
+      sessionId: 'sess-sm-1',
+      stepToken: 'tok-0',
+      stepId: 'step-0',
+      stepSequence: 0,
+      dataStatus: 'ready',
+    })
+    expect(machine.getSnapshot().phase).toBe('READY')
+
+    // Wrong input mode rejected synchronously
+    expect(
+      machine.beginSubmission({
+        sessionId: 'sess-sm-1',
+        direction: 'UP',
+        source: 'tilt',
+        activeInputMethod: 'buttons',
+      }),
+    ).toEqual({ ok: false, reason: 'INPUT_MODE_MISMATCH' })
+
+    // Accepted input moves immediately to SUBMITTING and rejects concurrent submissions
+    const started = machine.beginSubmission({
+      sessionId: 'sess-sm-1',
+      direction: 'UP',
+      source: 'buttons',
+      activeInputMethod: 'buttons',
+    })
+    expect(started.ok).toBe(true)
+    expect(machine.getSnapshot().phase).toBe('SUBMITTING')
+    expect(
+      machine.beginSubmission({
+        sessionId: 'sess-sm-1',
+        direction: 'DOWN',
+        source: 'buttons',
+        activeInputMethod: 'buttons',
+      }),
+    ).toEqual({ ok: false, reason: 'NOT_READY' })
+
+    // Result received with nextStepToken unlocks READY with rotated token
+    const candle = makeCandles(1)[0]
+    const completed = machine.completeWithResult({
+      sessionId: 'sess-sm-1',
+      nextStepToken: 'tok-1',
+      stepId: 'step-1',
+      stepSequence: 1,
+      prediction: 'UP',
+      actualDirection: 'UP',
+      correct: true,
+      pointsAwarded: 100,
+      revealedCandle: candle,
+      movePct: 1.5,
+      milestoneReached: null,
+      segmentTransition: false,
+      segmentId: 'seg-1',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: makeCandles(50),
+      remainingInSegment: 5,
+      stats: makeStartResponse().stats,
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:01:00.000Z',
+    })
+    expect(completed).toEqual({ applied: true, unlocked: true, nextStepToken: 'tok-1' })
+    expect(machine.getSnapshot().phase).toBe('READY')
+    expect(logs.map((l) => l.phase)).toContain('SUBMITTING')
+    expect(logs.map((l) => l.phase)).toContain('RESULT_RECEIVED')
+    expect(logs.map((l) => l.phase)).toContain('NEXT_STEP_READY')
+    expect(logs.map((l) => l.phase)).toContain('READY')
+
+    // Rebinding consumed token tok-0 is rejected; null nextStepToken keeps machine IDLE (locked)
+    machine.bindSession({
+      sessionId: 'sess-sm-1',
+      stepToken: 'tok-0',
+      stepId: 'step-0',
+      stepSequence: 0,
+      dataStatus: 'ready',
+    })
+    expect(machine.getSnapshot().phase).toBe('IDLE')
+
+    machine.bindSession({
+      sessionId: 'sess-sm-1',
+      stepToken: 'tok-1',
+      stepId: 'step-1',
+      stepSequence: 1,
+      dataStatus: 'ready',
+    })
+    expect(machine.beginSubmission({
+      sessionId: 'sess-sm-1',
+      direction: 'DOWN',
+      source: 'buttons',
+      activeInputMethod: 'buttons',
+    }).ok).toBe(true)
+    const lockedCompletion = machine.completeWithResult({
+      sessionId: 'sess-sm-1',
+      nextStepToken: null,
+      stepId: 'step-2',
+      stepSequence: 2,
+      prediction: 'DOWN',
+      actualDirection: 'DOWN',
+      correct: true,
+      pointsAwarded: 100,
+      revealedCandle: candle,
+      movePct: -1.2,
+      milestoneReached: null,
+      segmentTransition: false,
+      segmentId: 'seg-1',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: makeCandles(50),
+      remainingInSegment: 4,
+      stats: makeStartResponse().stats,
+      dataStatus: 'preparing',
+      updatedAt: '2026-12-13T05:02:00.000Z',
+    })
+    expect(lockedCompletion).toEqual({ applied: true, unlocked: false, nextStepToken: null })
+    expect(machine.getSnapshot().phase).toBe('IDLE')
+    expect(logs.every((l) => !JSON.stringify(l).includes('tok-0'))).toBe(true)
+  })
+
+  it('recovers idempotently from REQUEST_TIMEOUT across completed, not_found+same-token retry, and not_found+rotated-token sync', async () => {
+    await saveTrainSettings('owner-timeout', {
+      inputMethod: 'buttons',
+      tiltSensitivity: 0.48,
+      tiltDeadzone: 0.14,
+      hapticsEnabled: true,
+      timeframe: '1h',
+    })
+
+    const candles = makeCandles(50)
+    mocks.startTrainSession.mockResolvedValueOnce(
+      makeStartResponse({
+        sessionId: 'sess-timeout-1',
+        stepToken: 'tok-t0',
+        stepId: 'step-0',
+        stepSequence: 0,
+      }),
+    )
+
+    const screen = await wrapSafe(<TrainScreen isActive />)
+    await screen.findByTestId('train-candlestick-chart')
+    await selectInputModeInSettings(screen, 'buttons')
+
+    // Case A: REQUEST_TIMEOUT after backend already processed prediction -> status returns 'completed'
+    let reqIdA: string | undefined
+    mocks.submitTrainPrediction.mockImplementationOnce(async (req) => {
+      reqIdA = req.predictionRequestId
+      throw new ApiError({
+        kind: 'OFFLINE',
+        code: 'REQUEST_TIMEOUT',
+        message: 'Request timed out',
+      })
+    })
+    mocks.getTrainSessionStatus.mockImplementationOnce(async (statusReq) => {
+      expect(statusReq.predictionRequestId).toBe(reqIdA)
+      return {
+        sessionId: 'sess-timeout-1',
+        active: true,
+        ended: false,
+        stepToken: 'tok-t1',
+        stepId: 'step-1',
+        stepSequence: 1,
+        segmentId: 'seg-sol-1h-01',
+        asset: SOL_ASSET,
+        timeframe: '1h',
+        visibleCandles: candles,
+        remainingInSegment: 29,
+        roundNumber: 1,
+        predictionsInRound: 1,
+        maxPredictionsPerRound: 6,
+        remainingInRound: 5,
+        roundsCompleted: 0,
+        nextRoundPreloaded: true,
+        stats: {
+          score: 100,
+          combo: 1,
+          multiplier: 1,
+          bestCombo: 1,
+          totalPredictions: 1,
+          correctPredictions: 1,
+          incorrectPredictions: 0,
+          accuracyPct: 100,
+          personalBestScore: 450,
+          personalBestCombo: 6,
+        },
+        dataStatus: 'ready',
+        updatedAt: '2026-12-13T05:01:00.000Z',
+        requestStatus: 'completed',
+        predictionResult: {
+          sessionId: 'sess-timeout-1',
+          nextStepToken: 'tok-t1',
+          predictionRequestId: reqIdA,
+          idempotentReplay: true,
+          stepId: 'step-1',
+          stepSequence: 1,
+          prediction: 'UP',
+          actualDirection: 'UP',
+          correct: true,
+          pointsAwarded: 100,
+          revealedCandle: candles[49],
+          movePct: 1.3,
+          milestoneReached: null,
+          segmentTransition: false,
+          segmentId: 'seg-sol-1h-01',
+          asset: SOL_ASSET,
+          timeframe: '1h',
+          visibleCandles: candles,
+          remainingInSegment: 29,
+          stats: {
+            score: 100,
+            combo: 1,
+            multiplier: 1,
+            bestCombo: 1,
+            totalPredictions: 1,
+            correctPredictions: 1,
+            incorrectPredictions: 0,
+            accuracyPct: 100,
+            personalBestScore: 450,
+            personalBestCombo: 6,
+          },
+          dataStatus: 'ready',
+          updatedAt: '2026-12-13T05:01:00.000Z',
+        },
+      } satisfies TrainSessionStatusResponse
+    })
+
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('100')
+    })
+    expect(screen.queryByTestId('train-inline-error')).toBeNull()
+
+    // Case B: REQUEST_TIMEOUT when backend returns not_found + same stepToken -> retries with EXACT SAME predictionRequestId
+    let reqIdB1: string | undefined
+    let reqIdB2: string | undefined
+    mocks.submitTrainPrediction
+      .mockImplementationOnce(async (req) => {
+        reqIdB1 = req.predictionRequestId
+        throw new ApiError({
+          kind: 'OFFLINE',
+          code: 'REQUEST_TIMEOUT',
+          message: 'Request timed out',
+        })
+      })
+      .mockImplementationOnce(async (req) => {
+        reqIdB2 = req.predictionRequestId
+        return {
+          sessionId: 'sess-timeout-1',
+          nextStepToken: 'tok-t2',
+          predictionRequestId: req.predictionRequestId,
+          prediction: 'DOWN',
+          actualDirection: 'DOWN',
+          correct: true,
+          pointsAwarded: 100,
+          revealedCandle: candles[49],
+          movePct: -1.1,
+          milestoneReached: null,
+          segmentTransition: false,
+          segmentId: 'seg-sol-1h-01',
+          asset: SOL_ASSET,
+          timeframe: '1h',
+          visibleCandles: candles,
+          remainingInSegment: 28,
+          stats: {
+            score: 200,
+            combo: 2,
+            multiplier: 1,
+            bestCombo: 2,
+            totalPredictions: 2,
+            correctPredictions: 2,
+            incorrectPredictions: 0,
+            accuracyPct: 100,
+            personalBestScore: 450,
+            personalBestCombo: 6,
+          },
+          dataStatus: 'ready',
+          updatedAt: '2026-12-13T05:02:00.000Z',
+        } satisfies TrainPredictResponse
+      })
+    mocks.getTrainSessionStatus.mockResolvedValueOnce({
+      sessionId: 'sess-timeout-1',
+      active: true,
+      ended: false,
+      stepToken: 'tok-t1',
+      stepId: 'step-1',
+      stepSequence: 1,
+      segmentId: 'seg-sol-1h-01',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: candles,
+      remainingInSegment: 29,
+      roundNumber: 1,
+      predictionsInRound: 1,
+      maxPredictionsPerRound: 6,
+      remainingInRound: 5,
+      roundsCompleted: 0,
+      nextRoundPreloaded: true,
+      stats: {
+        score: 100,
+        combo: 1,
+        multiplier: 1,
+        bestCombo: 1,
+        totalPredictions: 1,
+        correctPredictions: 1,
+        incorrectPredictions: 0,
+        accuracyPct: 100,
+        personalBestScore: 450,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:01:30.000Z',
+      requestStatus: 'not_found',
+    } satisfies TrainSessionStatusResponse)
+
+    await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('200')
+    })
+    expect(reqIdB1).toBeTruthy()
+    expect(reqIdB2).toBe(reqIdB1)
+
+    // Case C: REQUEST_TIMEOUT when backend already moved to tok-t3 (not_found + different stepToken) -> syncs without re-submitting stale tok-t2
+    const callsBeforeC = mocks.submitTrainPrediction.mock.calls.length
+    mocks.submitTrainPrediction.mockRejectedValueOnce(
+      new ApiError({
+        kind: 'OFFLINE',
+        code: 'REQUEST_TIMEOUT',
+        message: 'Request timed out',
+      }),
+    )
+    mocks.getTrainSessionStatus.mockResolvedValueOnce({
+      sessionId: 'sess-timeout-1',
+      active: true,
+      ended: false,
+      stepToken: 'tok-t3',
+      stepId: 'step-3',
+      stepSequence: 3,
+      segmentId: 'seg-sol-1h-01',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: candles,
+      remainingInSegment: 27,
+      roundNumber: 1,
+      predictionsInRound: 3,
+      maxPredictionsPerRound: 6,
+      remainingInRound: 3,
+      roundsCompleted: 0,
+      nextRoundPreloaded: true,
+      stats: {
+        score: 300,
+        combo: 3,
+        multiplier: 2,
+        bestCombo: 3,
+        totalPredictions: 3,
+        correctPredictions: 3,
+        incorrectPredictions: 0,
+        accuracyPct: 100,
+        personalBestScore: 450,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:03:00.000Z',
+      requestStatus: 'not_found',
+    } satisfies TrainSessionStatusResponse)
+
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('300')
+    })
+    expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(callsBeforeC + 1)
+
+    // Next prediction uses the synchronized stepToken tok-t3
+    mocks.submitTrainPrediction.mockResolvedValueOnce({
+      sessionId: 'sess-timeout-1',
+      nextStepToken: 'tok-t4',
+      prediction: 'UP',
+      actualDirection: 'UP',
+      correct: true,
+      pointsAwarded: 200,
+      revealedCandle: candles[49],
+      movePct: 1.9,
+      milestoneReached: null,
+      segmentTransition: false,
+      segmentId: 'seg-sol-1h-01',
+      asset: SOL_ASSET,
+      timeframe: '1h',
+      visibleCandles: candles,
+      remainingInSegment: 26,
+      stats: {
+        score: 500,
+        combo: 4,
+        multiplier: 2,
+        bestCombo: 4,
+        totalPredictions: 4,
+        correctPredictions: 4,
+        incorrectPredictions: 0,
+        accuracyPct: 100,
+        personalBestScore: 500,
+        personalBestCombo: 6,
+      },
+      dataStatus: 'ready',
+      updatedAt: '2026-12-13T05:04:00.000Z',
+    } satisfies TrainPredictResponse)
+
+    await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('train-hud-score').props.children).toBe('500')
+    })
+    expect(mocks.submitTrainPrediction).toHaveBeenLastCalledWith(
+      expect.objectContaining({ stepToken: 'tok-t3' }),
+      expect.any(Object),
+    )
+    await screen.unmount()
+  })
+
+  it('cleans up and re-attaches Tilt listeners cleanly across navigation away/return and AppState background/resume without resetting session', async () => {
+    const { AppState } = await import('react-native')
+    const appStateListeners: ((state: string) => void)[] = []
+    const appStateRemove = vi.fn()
+    const appStateSpy = vi.spyOn(AppState, 'addEventListener').mockImplementation((_type, cb) => {
+      appStateListeners.push(cb as (state: string) => void)
+      return { remove: appStateRemove } as never
+    })
+    const removeMock = vi.fn()
+    vi.mocked(Accelerometer.isAvailableAsync).mockResolvedValue(true)
+    vi.mocked(Accelerometer.addListener).mockImplementation(() => ({ remove: removeMock }) as never)
+    ;(Accelerometer as unknown as Record<string, unknown>).getPermissionsAsync = vi.fn(async () => ({
+      status: 'granted',
+      granted: true,
+    }))
+
+    try {
+      const screen = await wrapSafe(<TrainScreen isActive />)
+      await screen.findByTestId('train-candlestick-chart')
+      expect(Accelerometer.addListener).not.toHaveBeenCalled()
+
+      await selectInputModeInSettings(screen, 'tilt')
+      await waitFor(() => {
+        expect(Accelerometer.addListener).toHaveBeenCalledTimes(1)
+      })
+
+      // Navigate away (isActive = false) -> removes sensor listener, keeps session intact
+      await screen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <TrainScreen isActive={false} />
+        </SafeAreaProvider>,
+      )
+      await waitFor(() => {
+        expect(removeMock).toHaveBeenCalledTimes(1)
+      })
+      expect(mocks.startTrainSession).toHaveBeenCalledTimes(1)
+
+      // Navigate back (isActive = true) -> attaches cleanly (total 2 calls, 1 active)
+      await screen.rerender(
+        <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>
+          <TrainScreen isActive />
+        </SafeAreaProvider>,
+      )
+      await waitFor(() => {
+        expect(Accelerometer.addListener).toHaveBeenCalledTimes(2)
+      })
+
+      // AppState background -> removes sensor listener; active -> re-attaches without resetting session
+      await act(async () => {
+        appStateListeners.forEach((cb) => cb('background'))
+      })
+      await waitFor(() => {
+        expect(removeMock).toHaveBeenCalledTimes(2)
+      })
+      await act(async () => {
+        appStateListeners.forEach((cb) => cb('active'))
+      })
+      await waitFor(() => {
+        expect(Accelerometer.addListener).toHaveBeenCalledTimes(3)
+      })
+      expect(mocks.startTrainSession).toHaveBeenCalledTimes(1)
+
+      await screen.unmount()
+      expect(removeMock).toHaveBeenCalledTimes(3)
+      expect(appStateRemove).toHaveBeenCalled()
+    } finally {
+      appStateSpy.mockRestore()
+      vi.mocked(Accelerometer.isAvailableAsync).mockResolvedValue(false)
+      delete (Accelerometer as unknown as Record<string, unknown>).getPermissionsAsync
+    }
   })
 })

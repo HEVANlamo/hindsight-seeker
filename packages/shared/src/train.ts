@@ -189,6 +189,8 @@ export type TrainSessionStartRequest = z.infer<typeof TrainSessionStartRequestSc
 export const TrainSessionStartResponseSchema = z.object({
   sessionId: z.string().min(1),
   stepToken: z.string().min(1),
+  stepId: z.string().min(1).optional(),
+  stepSequence: z.number().int().nonnegative().optional(),
   segmentId: z.string().min(1),
   asset: TrainAssetInfoSchema,
   timeframe: TrainTimeframeSchema,
@@ -217,6 +219,7 @@ export const TrainPredictRequestSchema = z.object({
   stepToken: z.string().trim().min(1),
   direction: TrainDirectionSchema,
   ownerId: z.string().trim().min(1).max(64).optional(),
+  predictionRequestId: z.string().trim().min(1).max(128).optional(),
 });
 export type TrainPredictRequest = z.infer<typeof TrainPredictRequestSchema>;
 
@@ -224,6 +227,10 @@ export const TrainPredictResponseSchema = z.object({
   sessionId: z.string().min(1),
   stepToken: z.string().min(1).nullable(),
   nextStepToken: z.string().min(1).nullable(),
+  predictionRequestId: z.string().min(1).optional(),
+  idempotentReplay: z.boolean().optional(),
+  stepId: z.string().min(1).optional(),
+  stepSequence: z.number().int().nonnegative().optional(),
   segmentId: z.string().min(1),
   asset: TrainAssetInfoSchema,
   timeframe: TrainTimeframeSchema,
@@ -285,6 +292,40 @@ export const TrainSessionEndResponseSchema = z.object({
   endedAt: z.string(),
 });
 export type TrainSessionEndResponse = z.infer<typeof TrainSessionEndResponseSchema>;
+
+export const TrainSessionStatusRequestSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  ownerId: z.string().trim().min(1).max(64).optional(),
+  predictionRequestId: z.string().trim().min(1).max(128).optional(),
+});
+export type TrainSessionStatusRequest = z.infer<typeof TrainSessionStatusRequestSchema>;
+
+export const TrainSessionStatusResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  active: z.boolean(),
+  ended: z.boolean(),
+  stepToken: z.string().min(1).nullable(),
+  stepId: z.string().min(1),
+  stepSequence: z.number().int().nonnegative(),
+  segmentId: z.string().min(1),
+  asset: TrainAssetInfoSchema,
+  timeframe: TrainTimeframeSchema,
+  visibleCandles: z.array(OhlcvCandleSchema).min(1),
+  remainingInSegment: z.number().int().nonnegative(),
+  roundNumber: z.number().int().positive(),
+  predictionsInRound: z.number().int().nonnegative(),
+  maxPredictionsPerRound: z.number().int().positive(),
+  remainingInRound: z.number().int().nonnegative(),
+  roundsCompleted: z.number().int().nonnegative(),
+  nextRoundPreloaded: z.boolean(),
+  precomputedIndicators: TrainPrecomputedIndicatorsSchema.optional(),
+  stats: TrainHudStatsSchema,
+  dataStatus: TrainDataStatusSchema,
+  updatedAt: z.string(),
+  requestStatus: z.enum(['completed', 'not_found']).optional(),
+  predictionResult: TrainPredictResponseSchema.optional(),
+});
+export type TrainSessionStatusResponse = z.infer<typeof TrainSessionStatusResponseSchema>;
 
 export const TrainSessionIndicatorsRequestSchema = z.object({
   sessionId: z.string().trim().min(1),

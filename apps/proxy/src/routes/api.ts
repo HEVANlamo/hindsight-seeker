@@ -10,6 +10,7 @@ import {
   TrainSessionEndRequestSchema,
   TrainSessionIndicatorsRequestSchema,
   TrainSessionStartRequestSchema,
+  TrainSessionStatusRequestSchema,
   getDefaultEnsembleArtifacts,
   isValidSolanaAddress,
   type HealthResponse,
@@ -66,6 +67,7 @@ import {
   endTrainSession,
   getTrainPoolStatus,
   getTrainSessionIndicators,
+  getTrainSessionStatus,
   getTrainUserStats,
   startTrainSession,
   submitTrainPrediction,
@@ -266,6 +268,31 @@ function assertPlainJsonObject(raw: unknown, label: string): Record<string, unkn
     throw new AppError(400, 'VALIDATION_ERROR', `${label} must be a JSON object`);
   }
   return raw as Record<string, unknown>;
+}
+
+function applyIdempotencyKeyHeader(
+  obj: Record<string, unknown>,
+  idempotencyHeader: string | undefined,
+): Record<string, unknown> {
+  const trimmedHeader = idempotencyHeader?.trim();
+  if (!trimmedHeader) {
+    return obj;
+  }
+  if (
+    typeof obj.predictionRequestId === 'string' &&
+    obj.predictionRequestId.trim().length > 0 &&
+    obj.predictionRequestId.trim() !== trimmedHeader
+  ) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Conflicting Idempotency-Key header and predictionRequestId body field',
+    );
+  }
+  if (obj.predictionRequestId === undefined) {
+    return { ...obj, predictionRequestId: trimmedHeader };
+  }
+  return obj;
 }
 
 function parseTrainStartPayload(raw: unknown): ExtendedTrainSessionStartRequest {
@@ -513,7 +540,10 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
     });
     const raw = await parseJsonBody(c.req.raw);
-    const obj = assertPlainJsonObject(raw, 'Train prediction payload');
+    const obj = applyIdempotencyKeyHeader(
+      assertPlainJsonObject(raw, 'Train prediction payload'),
+      c.req.header('Idempotency-Key'),
+    );
     const parsed = TrainPredictRequestSchema.safeParse(obj);
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train prediction payload', {
@@ -521,6 +551,31 @@ export function createApiRouter(deps: RouteDependencies = {}) {
       });
     }
     const result = await submitTrainPrediction(parsed.data, env, buildTrainServiceOpts(c));
+    c.header('Cache-Control', 'no-store');
+    return c.json(result, 200);
+  });
+
+  api.post('/api/train/session/status', async (c) => {
+    const env = c.env ?? ({} as Env);
+    const clientIp =
+      c.req.header('CF-Connecting-IP')?.trim() || c.req.header('x-forwarded-for')?.trim();
+    await enforceKvIpRateLimit('train', clientIp, undefined, {
+      nowMs: deps.trainOpts?.nowFn?.(),
+      maxRequests: deps.trainOpts?.rateLimitMax ?? CACHE_TTLS.TRAIN_RATE_LIMIT_MAX_PER_MIN,
+      windowSec: deps.trainOpts?.rateLimitWindowSec ?? CACHE_TTLS.TRAIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    const raw = await parseJsonBody(c.req.raw);
+    const obj = applyIdempotencyKeyHeader(
+      assertPlainJsonObject(raw, 'Train session status payload'),
+      c.req.header('Idempotency-Key'),
+    );
+    const parsed = TrainSessionStatusRequestSchema.safeParse(obj);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid Train session status payload', {
+        issues: parsed.error.issues,
+      });
+    }
+    const result = await getTrainSessionStatus(parsed.data, env, buildTrainServiceOpts(c));
     c.header('Cache-Control', 'no-store');
     return c.json(result, 200);
   });

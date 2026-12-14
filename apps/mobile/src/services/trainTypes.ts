@@ -134,6 +134,8 @@ export interface TrainStartRequest {
 export interface TrainStartResponse {
   sessionId: string
   stepToken: string
+  stepId?: string
+  stepSequence?: number
   segmentId: string
   asset: TrainAssetInfo
   timeframe: TrainTimeframe
@@ -160,11 +162,17 @@ export interface TrainPredictRequest {
   stepToken: string
   direction: TrainDirection
   ownerId?: string
+  predictionRequestId?: string
 }
 
 export interface TrainPredictResponse {
   sessionId: string
-  nextStepToken: string
+  nextStepToken: string | null
+  stepToken?: string | null
+  predictionRequestId?: string
+  idempotentReplay?: boolean
+  stepId?: string
+  stepSequence?: number
   prediction: TrainDirection
   actualDirection: TrainDirection
   correct: boolean
@@ -190,6 +198,38 @@ export interface TrainPredictResponse {
   previousAsset?: TrainAssetInfo
   nextRoundPreloaded?: boolean
   precomputedIndicators?: TrainPrecomputedIndicators
+}
+
+export interface TrainSessionStatusRequest {
+  sessionId: string
+  ownerId?: string
+  predictionRequestId?: string
+}
+
+export interface TrainSessionStatusResponse {
+  sessionId: string
+  active: boolean
+  ended: boolean
+  stepToken: string | null
+  stepId: string
+  stepSequence: number
+  segmentId: string
+  asset: TrainAssetInfo
+  timeframe: TrainTimeframe
+  visibleCandles: OhlcvCandle[]
+  remainingInSegment: number
+  roundNumber: number
+  predictionsInRound: number
+  maxPredictionsPerRound: number
+  remainingInRound: number
+  roundsCompleted: number
+  nextRoundPreloaded: boolean
+  precomputedIndicators?: TrainPrecomputedIndicators
+  stats: TrainSessionStats
+  dataStatus: TrainDataStatus
+  updatedAt: string
+  requestStatus?: 'completed' | 'not_found'
+  predictionResult?: TrainPredictResponse
 }
 
 export interface TrainEndRequest {

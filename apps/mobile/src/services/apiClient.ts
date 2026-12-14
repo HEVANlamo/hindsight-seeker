@@ -30,6 +30,8 @@ import type {
   TrainPredictResponse,
   TrainSessionIndicatorsRequest,
   TrainSessionIndicatorsResponse,
+  TrainSessionStatusRequest,
+  TrainSessionStatusResponse,
   TrainStartRequest,
   TrainStartResponse,
   TrainStatsResponse,
@@ -52,6 +54,8 @@ export type ApiErrorKind =
   | 'VALIDATION_ERROR'
   | 'ROUTE_NOT_FOUND'
   | 'SESSION_EXPIRED'
+  | 'INVALID_STEP_TOKEN'
+  | 'IDEMPOTENCY_CONFLICT'
   | 'DUPLICATE_PREDICTION'
   | 'NO_ELIGIBLE_DATA'
   | 'UPSTREAM_API_ERROR'
@@ -253,6 +257,26 @@ function classifyHttpError(
   ) {
     return new ApiError({
       kind: 'ROUTE_NOT_FOUND',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (code === 'INVALID_STEP_TOKEN' || code === 'STEP_TOKEN_UNAVAILABLE') {
+    return new ApiError({
+      kind: 'INVALID_STEP_TOKEN',
+      code,
+      status,
+      message,
+      details: body ?? undefined,
+    })
+  }
+
+  if (code === 'IDEMPOTENCY_CONFLICT') {
+    return new ApiError({
+      kind: 'IDEMPOTENCY_CONFLICT',
       code,
       status,
       message,
@@ -613,7 +637,25 @@ export function createApiClient(options: ApiClientOptions = {}) {
       payload: TrainPredictRequest,
       opts?: TrainRequestOptions,
     ): Promise<TrainPredictResponse> {
+      const headers: Record<string, string> = {
+        ...(buildAlertHeaders(opts) ?? {}),
+      }
+      const reqId = payload.predictionRequestId?.trim()
+      if (reqId) {
+        headers['Idempotency-Key'] = reqId
+      }
       return request<TrainPredictResponse>('/api/train/session/predict', {
+        method: 'POST',
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        body: JSON.stringify(payload),
+        signal: opts?.signal,
+      })
+    },
+    getTrainSessionStatus(
+      payload: TrainSessionStatusRequest,
+      opts?: TrainRequestOptions,
+    ): Promise<TrainSessionStatusResponse> {
+      return request<TrainSessionStatusResponse>('/api/train/session/status', {
         method: 'POST',
         headers: buildAlertHeaders(opts),
         body: JSON.stringify(payload),

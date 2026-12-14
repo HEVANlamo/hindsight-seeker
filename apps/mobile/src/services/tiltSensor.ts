@@ -117,6 +117,9 @@ export function useTiltPredict({
   const effectiveAlpha = Math.max(0.05, Math.min(1, smoothingAlpha))
 
   const tiltProgress = useSharedValue(0)
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const subscriptionGenRef = useRef(0)
   const onCommitRef = useRef(onCommit)
   const lockedRef = useRef(locked)
   const deadzoneRef = useRef(effectiveDeadzone)
@@ -296,17 +299,28 @@ export function useTiltPredict({
 
   useEffect(() => {
     if (!enabled || !available || permissionStatus !== 'granted') {
+      subscriptionGenRef.current += 1
       holdDirectionRef.current = null
       holdStartMsRef.current = 0
       smoothedDeltaRef.current = 0
       hasSmoothedRef.current = false
       calibrationBufferRef.current = []
+      committedThisTiltRef.current = false
+      neutralSettleCountRef.current = 0
+      setIsCalibrating(false)
       tiltProgress.set(withSpring(0, { damping: 24, stiffness: 300, overshootClamping: true }))
       return
     }
 
+    const gen = subscriptionGenRef.current + 1
+    subscriptionGenRef.current = gen
+    let active = true
+
     Accelerometer?.setUpdateInterval?.(SAMPLE_INTERVAL_MS)
     const subscription = Accelerometer?.addListener?.((sample) => {
+      if (!active || subscriptionGenRef.current !== gen || !enabledRef.current) {
+        return
+      }
       const rawX = sample?.x
       if (typeof rawX !== 'number' || !Number.isFinite(rawX) || Math.abs(rawX) > TILT_MAX_PLAUSIBLE_G) {
         return
@@ -410,6 +424,8 @@ export function useTiltPredict({
     })
 
     return () => {
+      active = false
+      subscriptionGenRef.current += 1
       subscription?.remove?.()
       holdDirectionRef.current = null
       holdStartMsRef.current = 0
@@ -418,6 +434,7 @@ export function useTiltPredict({
       calibrationBufferRef.current = []
       committedThisTiltRef.current = false
       neutralSettleCountRef.current = 0
+      setIsCalibrating(false)
     }
   }, [available, enabled, permissionStatus, tiltProgress])
 

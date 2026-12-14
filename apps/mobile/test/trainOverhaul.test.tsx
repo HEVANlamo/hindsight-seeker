@@ -45,6 +45,7 @@ const safeAreaInitialMetrics = {
 const mocks = vi.hoisted(() => ({
   startTrainSession: vi.fn(),
   submitTrainPrediction: vi.fn(),
+  getTrainSessionStatus: vi.fn(),
   fetchTrainSessionIndicators: vi.fn(),
   endTrainSession: vi.fn(),
   getTrainStats: vi.fn(),
@@ -78,6 +79,7 @@ vi.mock('@/src/services/apiClient', async (importOriginal) => {
       baseUrl: 'https://tapcheck-proxy.tapcheck-proxy.workers.dev',
       startTrainSession: mocks.startTrainSession,
       submitTrainPrediction: mocks.submitTrainPrediction,
+      getTrainSessionStatus: mocks.getTrainSessionStatus,
       fetchTrainSessionIndicators: mocks.fetchTrainSessionIndicators,
       endTrainSession: mocks.endTrainSession,
       getTrainStats: mocks.getTrainStats,
@@ -110,6 +112,18 @@ function wrapSafe(ui: React.ReactElement) {
   return render(
     <SafeAreaProvider initialMetrics={safeAreaInitialMetrics}>{ui}</SafeAreaProvider>,
   )
+}
+
+async function selectInputModeInSettings(
+  screen: Awaited<ReturnType<typeof render>>,
+  mode: 'swipe' | 'tilt' | 'buttons',
+) {
+  await fireEvent.press(screen.getByTestId('train-settings-btn'))
+  await fireEvent.press(screen.getByTestId(`train-setting-input-${mode}`))
+  await fireEvent.press(screen.getByTestId('train-settings-sheet-backdrop'))
+  await waitFor(() => {
+    expect(screen.queryByTestId('train-settings-sheet')).toBeNull()
+  })
 }
 
 function makeCandles(count: number, startTs = 1700000000, basePrice = 100): OhlcvCandle[] {
@@ -227,6 +241,7 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
     resetIndicatorRecalculationCount()
     mocks.startTrainSession.mockReset()
     mocks.submitTrainPrediction.mockReset()
+    mocks.getTrainSessionStatus.mockReset()
     mocks.fetchTrainSessionIndicators.mockReset()
     mocks.endTrainSession.mockReset()
     mocks.getTrainStats.mockReset()
@@ -254,6 +269,10 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
 
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
+    // Default Swipe mode attaches ZERO accelerometer listeners
+    expect(Accelerometer.addListener).not.toHaveBeenCalled()
+
+    await selectInputModeInSettings(screen, 'tilt')
     await waitFor(() => {
       expect(listener).toBeDefined()
     })
@@ -472,12 +491,15 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
     }
   })
 
-  it('keeps Tilt + Swipe + Buttons active simultaneously regardless of Preferred Input, blocks concurrent submissions, and cancels obsolete timeframe fetches', async () => {
+  it('enforces exclusive Swipe, Tilt, and Button input modes, cleans up old listeners, hides non-selected UI, defers mid-flight switches, persists across restarts, and cancels obsolete timeframe fetches', async () => {
     let listener: ((data: { x: number; y: number; z: number }) => void) | undefined
+    const removeMocks: ReturnType<typeof vi.fn>[] = []
     vi.mocked(Accelerometer.isAvailableAsync).mockResolvedValue(true)
     vi.mocked(Accelerometer.addListener).mockImplementation((cb) => {
       listener = cb as typeof listener
-      return { remove: vi.fn() } as never
+      const remove = vi.fn()
+      removeMocks.push(remove)
+      return { remove } as never
     })
     ;(Accelerometer as unknown as Record<string, unknown>).getPermissionsAsync = vi.fn(async () => ({
       status: 'granted',
@@ -555,40 +577,74 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
 
       const screen = await wrapSafe(<TrainScreen isActive />)
       await screen.findByTestId('train-candlestick-chart')
-      await waitFor(() => expect(listener).toBeDefined())
 
-      // Calibrate tilt
-      await act(async () => {
-        for (let i = 0; i < 5; i += 1) listener?.({ x: 0, y: 0, z: 0 })
-      })
+      // 1. DEFAULT SWIPE MODE: buttons & tilt bar completely hidden, 0 accelerometer listeners, exact hint
+      expect(screen.queryByTestId('train-controls-row')).toBeNull()
+      expect(screen.queryByTestId('train-predict-up-btn')).toBeNull()
+      expect(screen.queryByTestId('train-predict-down-btn')).toBeNull()
+      expect(screen.queryByTestId('train-tilt-bar')).toBeNull()
+      expect(Accelerometer.addListener).not.toHaveBeenCalled()
+      expect(screen.getByTestId('train-control-hint').props.children).toBe(
+        'Swipe right or left to predict.',
+      )
+      expect(screen.queryByText(/also active/i)).toBeNull()
+      expect(screen.queryByText(/Swipe up = Right/i)).toBeNull()
 
-      // Preferred Input defaults to 'swipe', yet Button, Swipe, and Tilt ALL work!
+      const swipeOnEnd = getLatestPanOnEnd()
+      expect(swipeOnEnd).toBeDefined()
       mocks.submitTrainPrediction.mockImplementationOnce(async () => makePred('UP'))
-      await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
-      await waitFor(() => expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(1))
-
-      // Swipe works without changing settings
-      mocks.submitTrainPrediction.mockImplementationOnce(async () => makePred('DOWN'))
       await act(async () => {
-        getLatestPanOnEnd()?.({ translationX: -90, velocityX: -700 })
+        swipeOnEnd?.({ translationX: 90, velocityX: 680 })
       })
-      await waitFor(() => expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(1))
+      expect(mocks.submitTrainPrediction).toHaveBeenLastCalledWith(
+        expect.objectContaining({ direction: 'UP', stepToken: 'tok-0' }),
+        expect.any(Object),
+      )
 
-      // Tilt works even while Preferred Input is 'buttons'
+      // 2. SWITCH TO TILT MODE: radio group single-select, tilt listener attaches, swipe disabled, buttons hidden
       await fireEvent.press(screen.getByTestId('train-settings-btn'))
-      await fireEvent.press(screen.getByTestId('train-setting-input-buttons'))
-      // Tilt presets stay visible regardless of Preferred Input
-      expect(screen.getByTestId('train-tilt-sens-normal')).toBeTruthy()
-      expect(screen.getByTestId('train-tilt-deadzone-normal')).toBeTruthy()
+      const swipeOption = screen.getByTestId('train-setting-input-swipe')
+      const tiltOption = screen.getByTestId('train-setting-input-tilt')
+      const buttonOption = screen.getByTestId('train-setting-input-buttons')
+      expect(swipeOption.props.accessibilityRole).toBe('radio')
+      expect(swipeOption.props.accessibilityState?.selected).toBe(true)
+      expect(tiltOption.props.accessibilityState?.selected).toBe(false)
+      expect(buttonOption.props.accessibilityState?.selected).toBe(false)
+      expect(screen.queryByText(/stay active together/i)).toBeNull()
+
+      await fireEvent.press(tiltOption)
       await fireEvent.press(screen.getByTestId('train-settings-sheet-backdrop'))
       await waitFor(() => {
         expect(screen.queryByTestId('train-settings-sheet')).toBeNull()
       })
 
-      // Re-calibrate neutral center after closing settings sheet
+      expect(screen.queryByTestId('train-controls-row')).toBeNull()
+      expect(screen.getByTestId('train-tilt-bar')).toBeTruthy()
+      expect(screen.getByTestId('train-control-hint').props.children).toBe(
+        'Tilt right or left to predict.',
+      )
+      await waitFor(() => expect(Accelerometer.addListener).toHaveBeenCalledTimes(1))
+
+      // Stale swipe callback captured from Swipe mode CANNOT trigger a prediction in Tilt mode
+      await act(async () => {
+        swipeOnEnd?.({ translationX: -90, velocityX: -680 })
+      })
+      expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(1)
+
+      // Calibrate tilt, verify small ordinary movement does not trigger, then deliberate tilt right submits UP
       await act(async () => {
         for (let i = 0; i < 5; i += 1) listener?.({ x: 0, y: 0, z: 0 })
       })
+      nowMs = 1500
+      await act(async () => {
+        for (let i = 0; i < 5; i += 1) listener?.({ x: -0.18, y: 0, z: 0 })
+      })
+      nowMs = 1900
+      await act(async () => {
+        listener?.({ x: -0.18, y: 0, z: 0 })
+      })
+      expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(1)
 
       mocks.submitTrainPrediction.mockImplementationOnce(async () => makePred('UP'))
       nowMs = 2000
@@ -599,35 +655,75 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
       await act(async () => {
         listener?.({ x: -0.75, y: 0, z: 0 })
       })
-      await waitFor(() => expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(3))
+      await waitFor(() => expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(2))
 
-      // Return tilt to neutral
+      const staleTiltListener = listener
+
+      // 3. SWITCH TO BUTTON MODE: old Accelerometer listener is removed, stale callback ignored, buttons appear
+      await selectInputModeInSettings(screen, 'buttons')
+      expect(removeMocks[0]).toHaveBeenCalledTimes(1)
+      expect(screen.queryByTestId('train-tilt-bar')).toBeNull()
+      expect(screen.getByTestId('train-controls-row')).toBeTruthy()
+      expect(screen.getByTestId('train-predict-up-btn')).toBeTruthy()
+      expect(screen.getByTestId('train-predict-down-btn')).toBeTruthy()
+      expect(screen.getByTestId('train-control-hint').props.children).toBe(
+        'Tap UP or DOWN to predict.',
+      )
+
+      // Stale tilt & stale swipe callbacks cannot fire in Button mode
       await act(async () => {
-        for (let i = 0; i < 8; i += 1) listener?.({ x: 0, y: 0, z: 0 })
+        swipeOnEnd?.({ translationX: 90, velocityX: 700 })
+        for (let i = 0; i < 6; i += 1) staleTiltListener?.({ x: 0.75, y: 0, z: 0 })
       })
+      expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(2)
 
-      // Simultaneous inputs (Button + Swipe + Tilt fired concurrently while in-flight) -> AT MOST 1 request
-      let resolveSimultaneous: ((v: TrainPredictResponse) => void) | undefined
+      // 4. MID-PREDICTION MODE SWITCH DEFERRAL + DOUBLE-CLICK GUARD
+      let resolveInFlight: ((v: TrainPredictResponse) => void) | undefined
       mocks.submitTrainPrediction.mockImplementationOnce(
         () =>
           new Promise<TrainPredictResponse>((resolve) => {
-            resolveSimultaneous = resolve
+            resolveInFlight = resolve
           }),
       )
-      await act(async () => {
-        void fireEvent.press(screen.getByTestId('train-predict-down-btn'))
-        getLatestPanOnEnd()?.({ translationX: 90, velocityX: 600 })
-        nowMs = 3000
-        for (let i = 0; i < 6; i += 1) listener?.({ x: -0.75, y: 0, z: 0 })
-        nowMs = 3400
-        listener?.({ x: -0.75, y: 0, z: 0 })
-      })
-      expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(4)
-      await act(async () => {
-        resolveSimultaneous?.(makePred('DOWN'))
-      })
+      await fireEvent.press(screen.getByTestId('train-predict-down-btn'))
+      await fireEvent.press(screen.getByTestId('train-predict-up-btn'))
+      expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(3)
 
-      // Timeframe switching across 5m -> 15m -> 1h -> 1d cancels obsolete start requests via AbortSignal
+      // Switch to Swipe while Button request is still in-flight -> queued until request settles
+      await fireEvent.press(screen.getByTestId('train-settings-btn'))
+      await fireEvent.press(screen.getByTestId('train-setting-input-swipe'))
+      expect(screen.getByTestId('train-pending-input-notice')).toBeTruthy()
+      await fireEvent.press(screen.getByTestId('train-settings-sheet-backdrop'))
+      await waitFor(() => {
+        expect(screen.queryByTestId('train-settings-sheet')).toBeNull()
+      })
+      // Buttons stay mounted while Button request is pending
+      expect(screen.getByTestId('train-controls-row')).toBeTruthy()
+
+      // Resolve in-flight prediction -> queued Swipe mode activates immediately and hides buttons
+      await act(async () => {
+        resolveInFlight?.(makePred('DOWN'))
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('train-controls-row')).toBeNull()
+      })
+      expect(screen.getByTestId('train-control-hint').props.children).toBe(
+        'Swipe right or left to predict.',
+      )
+
+      // 5. PERSISTENCE ACROSS RESTART: switch to Button mode, unmount, remount -> starts in Button mode
+      await selectInputModeInSettings(screen, 'buttons')
+      await screen.unmount()
+
+      const restarted = await wrapSafe(<TrainScreen isActive />)
+      await restarted.findByTestId('train-candlestick-chart')
+      expect(restarted.getByTestId('train-controls-row')).toBeTruthy()
+      expect(restarted.getByTestId('train-control-hint').props.children).toBe(
+        'Tap UP or DOWN to predict.',
+      )
+      expect(Accelerometer.addListener).toHaveBeenCalledTimes(1)
+
+      // 6. TIMEFRAME SWITCHING CANCELS OBSOLETE START REQUESTS VIA ABORTSIGNAL
       const observedSignals: AbortSignal[] = []
       mocks.startTrainSession.mockImplementation(async (req, opts?: { signal?: AbortSignal }) => {
         if (opts?.signal) observedSignals.push(opts.signal)
@@ -637,25 +733,25 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
         })
       })
 
-      await fireEvent.press(screen.getByTestId('train-tf-15m'))
-      await fireEvent.press(screen.getByTestId('train-tf-1h'))
-      await fireEvent.press(screen.getByTestId('train-tf-1d'))
+      await fireEvent.press(restarted.getByTestId('train-tf-15m'))
+      await fireEvent.press(restarted.getByTestId('train-tf-1h'))
+      await fireEvent.press(restarted.getByTestId('train-tf-1d'))
 
       await waitFor(() => {
-        expect(screen.getByTestId('train-chart-asset').props.children).toBe('$BTC · 1D')
+        expect(restarted.getByTestId('train-chart-asset').props.children).toBe('$BTC · 1D')
       })
       expect(observedSignals[0]?.aborted).toBe(true)
       expect(observedSignals[1]?.aborted).toBe(true)
       expect(observedSignals[2]?.aborted).toBe(false)
 
-      await screen.unmount()
+      await restarted.unmount()
     } finally {
       nowSpy.mockRestore()
       panSpy.mockRestore()
     }
   })
 
-  it('runs 20 consecutive 6-prediction coin rounds (120 predictions) seamlessly with preserved stats and zero listener leaks', async () => {
+  it('runs 20 consecutive 6-prediction coin rounds (120 predictions) seamlessly with preserved stats, unique request IDs, and zero sensor listeners in Button mode', async () => {
     const coins = [
       'BTC', 'ETH', 'SOL', 'XRP', 'ADA', 'AVAX', 'DOGE', 'DOT', 'LINK', 'UNI',
       'AAVE', 'ATOM', 'NEAR', 'APT', 'SUI', 'ARB', 'OP', 'INJ', 'TIA', 'JUP',
@@ -692,7 +788,11 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
     let totalScore = 0
     let combo = 0
     let bestCombo = 0
+    const seenRequestIds = new Set<string>()
     mocks.submitTrainPrediction.mockImplementation(async (req) => {
+      if (req.predictionRequestId) {
+        seenRequestIds.add(req.predictionRequestId)
+      }
       totalPreds += 1
       const currentRoundIdx = Math.floor((totalPreds - 1) / 6)
       const stepInCurrent = ((totalPreds - 1) % 6) + 1
@@ -712,6 +812,7 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
       return {
         sessionId: req.sessionId,
         nextStepToken: `step-${totalPreds}`,
+        predictionRequestId: req.predictionRequestId,
         prediction: req.direction,
         actualDirection: correct ? req.direction : req.direction === 'UP' ? 'DOWN' : 'UP',
         correct,
@@ -753,6 +854,7 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
 
     const screen = await wrapSafe(<TrainScreen isActive />)
     await screen.findByTestId('train-candlestick-chart')
+    await selectInputModeInSettings(screen, 'buttons')
 
     const latenciesMs: number[] = []
     for (let round = 0; round < 20; round += 1) {
@@ -774,11 +876,13 @@ describe('Train Overhaul — Auto-Prediction Fixes, Simultaneous Inputs, 6-Step 
     }
 
     expect(mocks.submitTrainPrediction).toHaveBeenCalledTimes(120)
+    expect(seenRequestIds.size).toBe(120)
     expect(screen.getByTestId('train-hud-score').props.children).toBe(String(totalScore))
     expect(screen.getByTestId('train-hud-rounds').props.children).toBe('Done 20')
     expect(screen.getByTestId('train-segment-banner')).toBeTruthy()
-    // Listener registered only once across 120 predictions and 20 coin transitions (zero leak)
-    expect(Accelerometer.addListener).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('train-predict-up-btn').props.accessibilityState?.disabled).not.toBe(true)
+    // Button mode never attaches Accelerometer listeners
+    expect(Accelerometer.addListener).not.toHaveBeenCalled()
 
     const avgStepMs = latenciesMs.reduce((a, b) => a + b, 0) / latenciesMs.length
     expect(avgStepMs).toBeLessThan(150)

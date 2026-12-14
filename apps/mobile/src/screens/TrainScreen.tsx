@@ -2,6 +2,8 @@ import { Ionicons } from '@expo/vector-icons'
 import type { DailyCandleOutcome } from '@tapcheck/shared'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AppState,
+  type AppStateStatus,
   Platform,
   ScrollView,
   StyleSheet,
@@ -41,6 +43,13 @@ import {
   resolveTrainIndicatorSnapshot,
 } from '@/src/services/trainIndicators'
 import {
+  classifyTrainPredictionError,
+  type PendingPredictionRecord,
+  type TrainLifecyclePhase,
+  TrainPredictionLifecycleMachine,
+  type TrainPredictionSource,
+} from '@/src/services/trainPredictionLifecycle'
+import {
   DEFAULT_TRAIN_INDICATOR_CONFIG,
   DEFAULT_TRAIN_SETTINGS,
   loadLocalTrainBest,
@@ -59,7 +68,10 @@ import type {
   TrainIndicatorConfig,
   TrainInputMethod,
   TrainMilestone,
+  TrainPredictRequest,
+  TrainPredictResponse,
   TrainSessionIndicatorsResponse,
+  TrainSessionStatusResponse,
   TrainSettings,
   TrainStartResponse,
   TrainTimeframe,
@@ -76,17 +88,28 @@ export interface TrainScreenProps {
   isActive?: boolean
 }
 
-export type TrainPredictionSource = 'buttons' | 'swipe' | 'tilt' | 'keyboard'
+export type { TrainPredictionSource }
 
 const TRAIN_TIMEFRAMES: readonly TrainTimeframe[] = ['5m', '15m', '1h', '1d']
 const DEFAULT_MAX_PREDICTIONS_PER_ROUND = 6
 const MAX_CUSTOM_INDICATOR_CACHE = 32
 
 const INPUT_METHODS: readonly { id: TrainInputMethod; label: string; hint: string }[] = [
-  { id: 'swipe', label: 'Swipe', hint: 'Left = Down · Right = Up (preferred hint)' },
-  { id: 'tilt', label: 'Tilt', hint: 'Tilt left/right · Return to center' },
-  { id: 'buttons', label: 'Buttons', hint: 'Tap Down / Up controls' },
+  { id: 'swipe', label: 'Swipe', hint: 'Swipe right for UP · Swipe left for DOWN' },
+  { id: 'tilt', label: 'Tilt', hint: 'Tilt right for UP · Tilt left for DOWN' },
+  { id: 'buttons', label: 'Button', hint: 'Tap UP or DOWN buttons' },
 ]
+
+function getControlHintForMode(mode: TrainInputMethod): string {
+  switch (mode) {
+    case 'swipe':
+      return 'Swipe right or left to predict.'
+    case 'tilt':
+      return 'Tilt right or left to predict.'
+    case 'buttons':
+      return 'Tap UP or DOWN to predict.'
+  }
+}
 
 const TILT_SENSITIVITY_PRESETS: readonly { label: string; value: number }[] = [
   { label: 'High', value: 0.36 },
@@ -126,6 +149,7 @@ interface MidSessionRecoveryState {
   type: 'expired' | 'duplicate' | 'offline' | 'error'
   message: string
   retryDirection?: TrainDirection
+  pendingRequestId?: string
 }
 
 interface CustomOverridesEntry {
@@ -217,7 +241,6 @@ function buildCustomParamSignature(config: TrainIndicatorConfig): string {
 interface TrainSwipeSurfaceProps {
   enabled: boolean
   swipeTranslateX: SharedValue<number>
-  tiltProgress: SharedValue<number>
   onSwipe: (direction: TrainDirection) => void
   children: React.ReactNode
 }
@@ -225,7 +248,6 @@ interface TrainSwipeSurfaceProps {
 const TrainSwipeSurface = React.memo(function TrainSwipeSurface({
   enabled,
   swipeTranslateX,
-  tiltProgress,
   onSwipe,
   children,
 }: TrainSwipeSurfaceProps) {
@@ -260,12 +282,9 @@ const TrainSwipeSurface = React.memo(function TrainSwipeSurface({
     return pan
   }, [enabled, onSwipe, outerSwipeRef, swipeTranslateX])
 
-  const chartPanStyle = useAnimatedStyle(() => {
-    const dx = swipeTranslateX.get() + tiltProgress.get() * 28
-    return {
-      transform: [{ translateX: dx }],
-    }
-  })
+  const chartPanStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: swipeTranslateX.get() }],
+  }))
 
   return (
     <GestureDetector gesture={chartSwipeGesture}>
@@ -295,7 +314,15 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     undefined,
   )
   const [midSessionRecovery, setMidSessionRecovery] = useState<MidSessionRecoveryState | null>(null)
-  const [submitting, setSubmitting] = useState(false)
+  const [lifecyclePhase, setLifecyclePhase] = useState<TrainLifecyclePhase>('IDLE')
+  const [pendingPrediction, setPendingPrediction] = useState<PendingPredictionRecord | null>(null)
+  const [activeInputMethod, setActiveInputMethod] = useState<TrainInputMethod>(
+    DEFAULT_TRAIN_SETTINGS.inputMethod,
+  )
+  const [pendingInputMethod, setPendingInputMethod] = useState<TrainInputMethod | null>(null)
+  const [appStateActive, setAppStateActive] = useState<boolean>(() =>
+    AppState?.currentState ? AppState.currentState === 'active' : true,
+  )
 
   const [feedback, setFeedback] = useState<TrainPredictionFeedback | null>(null)
   const [revealedTimestamp, setRevealedTimestamp] = useState<number | null>(null)
@@ -311,10 +338,21 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     null,
   )
 
-  const submittingRef = useRef(false)
-  const inputLockedRef = useRef(false)
-  const lastSubmittedStepTokenRef = useRef<string | null>(null)
+  const lifecycleRef = useRef<TrainPredictionLifecycleMachine>(new TrainPredictionLifecycleMachine())
+  const resolvingRef = useRef(false)
   const sessionRef = useRef<TrainStartResponse | null>(null)
+  const ownerIdRef = useRef<string | null>(ownerId)
+  ownerIdRef.current = ownerId
+  const settingsRef = useRef<TrainSettings>(settings)
+  settingsRef.current = settings
+  const localBestRef = useRef(localBest)
+  localBestRef.current = localBest
+  const midSessionRecoveryRef = useRef<MidSessionRecoveryState | null>(midSessionRecovery)
+  midSessionRecoveryRef.current = midSessionRecovery
+  const activeInputMethodRef = useRef<TrainInputMethod>(activeInputMethod)
+  activeInputMethodRef.current = activeInputMethod
+  const pendingInputMethodRef = useRef<TrainInputMethod | null>(pendingInputMethod)
+  pendingInputMethodRef.current = pendingInputMethod
   const recentSegmentsRef = useRef<string[]>([])
   const feedbackSeqRef = useRef(0)
   const startSeqRef = useRef(0)
@@ -326,9 +364,37 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   const milestoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const segmentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const syncLifecycleUi = useCallback(() => {
+    const snap = lifecycleRef.current.getSnapshot()
+    setLifecyclePhase(snap.phase)
+    setPendingPrediction(snap.pending)
+  }, [])
+
+  const flushPendingInputMethod = useCallback(() => {
+    const queued = pendingInputMethodRef.current
+    if (queued && !lifecycleRef.current.isBusy()) {
+      pendingInputMethodRef.current = null
+      setPendingInputMethod(null)
+      activeInputMethodRef.current = queued
+      setActiveInputMethod(queued)
+    }
+  }, [])
+
   useEffect(() => {
     sessionRef.current = session
   }, [session])
+
+  useEffect(() => {
+    if (typeof AppState?.addEventListener !== 'function') {
+      return
+    }
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      setAppStateActive(nextState === 'active')
+    })
+    return () => {
+      sub?.remove?.()
+    }
+  }, [])
 
   // Resolve active user identity (connected wallet or guest ownerId)
   useEffect(() => {
@@ -355,6 +421,12 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       if (cancelled) return
       recentSegmentsRef.current = loadedRecentSegments
       hasAttemptedAutoStartRef.current = false
+      lifecycleRef.current.reset()
+      syncLifecycleUi()
+      pendingInputMethodRef.current = null
+      setPendingInputMethod(null)
+      activeInputMethodRef.current = loadedSettings.inputMethod
+      setActiveInputMethod(loadedSettings.inputMethod)
       setOwnerId(resolvedId)
       setAlertToken(resolvedAlertToken)
       setSettings(loadedSettings)
@@ -366,7 +438,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     return () => {
       cancelled = true
     }
-  }, [wallet.account?.address, wallet.connected])
+  }, [syncLifecycleUi, wallet.account?.address, wallet.connected])
 
   useEffect(() => {
     return () => {
@@ -381,6 +453,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     () => (alertToken ? { alertToken } : undefined),
     [alertToken],
   )
+  const authOptsRef = useRef<TrainRequestOptions | undefined>(authOpts)
+  authOptsRef.current = authOpts
 
   const recordRecentSegment = useCallback((targetOwnerId: string, segmentId: string) => {
     const trimmed = segmentId.trim()
@@ -437,10 +511,10 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       setRevealedTimestamp(null)
       setCustomOverridesEntry(null)
       swipeTranslateX.set(0)
-      submittingRef.current = false
-      inputLockedRef.current = true
-      lastSubmittedStepTokenRef.current = null
-      setSubmitting(false)
+      resolvingRef.current = false
+      lifecycleRef.current.reset()
+      syncLifecycleUi()
+      flushPendingInputMethod()
 
       const tf = timeframeOverride ?? settings.timeframe
       const excludes = extraExclude
@@ -461,7 +535,15 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         if (startSeqRef.current !== seq || controller.signal.aborted) return
         sessionRef.current = res
         setSession(res)
-        inputLockedRef.current = res.dataStatus !== 'ready'
+        lifecycleRef.current.bindSession({
+          sessionId: res.sessionId,
+          stepToken: res.stepToken,
+          stepId: res.stepId,
+          stepSequence: res.stepSequence,
+          dataStatus: res.dataStatus,
+        })
+        syncLifecycleUi()
+        flushPendingInputMethod()
         if (res.segmentId) {
           recordRecentSegment(ownerId, res.segmentId)
         }
@@ -476,7 +558,8 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
         ) {
           return
         }
-        inputLockedRef.current = false
+        lifecycleRef.current.reset()
+        syncLifecycleUi()
         const mapped = mapApiErrorToTrainError(err, 'Unable to start Train session.')
         setErrorKind(mapped.kind)
         setErrorTitle(mapped.title)
@@ -490,11 +573,13 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     },
     [
       authOpts,
+      flushPendingInputMethod,
       ownerId,
       recordRecentSegment,
       settings.timeframe,
       showTransientSegmentBanner,
       swipeTranslateX,
+      syncLifecycleUi,
     ],
   )
 
@@ -529,6 +614,23 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       }
     },
     [ownerId],
+  )
+
+  const handleSelectInputMethod = useCallback(
+    (method: TrainInputMethod) => {
+      const nextSettings: TrainSettings = { ...settingsRef.current, inputMethod: method }
+      handleUpdateSettings(nextSettings)
+      if (lifecycleRef.current.isBusy()) {
+        pendingInputMethodRef.current = method
+        setPendingInputMethod(method)
+        return
+      }
+      pendingInputMethodRef.current = null
+      setPendingInputMethod(null)
+      activeInputMethodRef.current = method
+      setActiveInputMethod(method)
+    },
+    [handleUpdateSettings],
   )
 
   const handleUpdateIndicators = useCallback(
@@ -655,227 +757,491 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     [activeCustomOverrides, indicatorConfig, session],
   )
 
-  const submitPrediction = useCallback(
-    async (direction: TrainDirection, _source: TrainPredictionSource = 'buttons') => {
-      const currentSession = sessionRef.current
-      if (!currentSession || !ownerId || currentSession.dataStatus !== 'ready') {
-        return
-      }
-      if (midSessionRecovery?.type === 'expired') {
-        return
-      }
-      if (submittingRef.current || inputLockedRef.current) {
-        return
-      }
+  const applyPredictionResult = useCallback(
+    (res: TrainPredictResponse, baseSession: TrainStartResponse) => {
+      // Ignore stale prediction response if user restarted or switched timeframes mid-flight
       if (
-        lastSubmittedStepTokenRef.current &&
-        lastSubmittedStepTokenRef.current === currentSession.stepToken
+        sessionRef.current &&
+        sessionRef.current.sessionId !== res.sessionId &&
+        sessionRef.current.sessionId !== baseSession.sessionId
       ) {
+        return
+      }
+
+      const completion = lifecycleRef.current.completeWithResult(res)
+      if (!completion.applied) {
+        return
+      }
+
+      const isCoinTransition = Boolean(res.roundCompleted || res.segmentTransition)
+
+      feedbackSeqRef.current += 1
+      setFeedback({
+        id: feedbackSeqRef.current,
+        correct: res.correct,
+        pointsAwarded: res.pointsAwarded,
+        movePct: res.movePct,
+        multiplier: res.stats.multiplier,
+        actualDirection: res.actualDirection,
+      })
+
+      if (isCoinTransition) {
+        // Reset ONLY round-specific state when moving to the next coin
+        setRevealedTimestamp(null)
+        swipeTranslateX.set(0)
+        setCustomOverridesEntry(null)
+      } else {
+        setRevealedTimestamp(res.revealedCandle?.timestamp ?? null)
+      }
+
+      if (settingsRef.current.hapticsEnabled) {
+        if (res.correct) {
+          void triggerSuccessHaptic()
+        } else {
+          void triggerRiskHaptic('WARN')
+        }
+      }
+
+      if (res.milestoneReached) {
+        showTransientMilestone(res.milestoneReached)
+      }
+
+      const activeOwnerId = ownerIdRef.current
+      if (isCoinTransition) {
+        if (res.segmentId && activeOwnerId) {
+          recordRecentSegment(activeOwnerId, res.segmentId)
+        }
+        const maxRound =
+          res.maxPredictionsPerRound ??
+          baseSession.maxPredictionsPerRound ??
+          DEFAULT_MAX_PREDICTIONS_PER_ROUND
+        if (res.roundCompleted && res.previousAsset) {
+          showTransientSegmentBanner(
+            `Completed $${res.previousAsset.symbol} (${maxRound}/${maxRound}) → Next: $${res.asset.symbol}`,
+          )
+        } else if (res.roundCompleted) {
+          showTransientSegmentBanner(
+            `Round #${res.roundsCompleted ?? baseSession.roundNumber ?? 1} complete → Next: $${res.asset.symbol}`,
+          )
+        } else {
+          showTransientSegmentBanner(
+            `Next coin: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`,
+          )
+        }
+      }
+
+      const prevRound = baseSession.roundNumber ?? 1
+      const prevPredsInRound = baseSession.predictionsInRound ?? 0
+      const maxPerRound =
+        res.maxPredictionsPerRound ??
+        baseSession.maxPredictionsPerRound ??
+        DEFAULT_MAX_PREDICTIONS_PER_ROUND
+      const derivedRoundNumber =
+        res.roundNumber ?? (isCoinTransition ? prevRound + 1 : prevRound)
+      const derivedPredsInRound =
+        res.predictionsInRound ??
+        (isCoinTransition ? 0 : Math.min(maxPerRound, prevPredsInRound + 1))
+      const derivedRoundsCompleted =
+        res.roundsCompleted ??
+        (isCoinTransition
+          ? (baseSession.roundsCompleted ?? 0) + 1
+          : (baseSession.roundsCompleted ?? 0))
+
+      const nextSessionState: TrainStartResponse = {
+        ...baseSession,
+        sessionId: res.sessionId,
+        stepToken: completion.nextStepToken ?? '',
+        stepId: res.stepId ?? baseSession.stepId,
+        stepSequence: res.stepSequence ?? baseSession.stepSequence,
+        segmentId: res.segmentId,
+        asset: res.asset,
+        timeframe: res.timeframe,
+        visibleCandles: res.visibleCandles,
+        remainingInSegment: res.remainingInSegment,
+        stats: res.stats,
+        segmentTransition: res.segmentTransition,
+        dataStatus: res.dataStatus,
+        updatedAt: res.updatedAt,
+        roundNumber: derivedRoundNumber,
+        predictionsInRound: derivedPredsInRound,
+        maxPredictionsPerRound: maxPerRound,
+        remainingInRound:
+          res.remainingInRound ?? Math.max(0, maxPerRound - derivedPredsInRound),
+        roundsCompleted: derivedRoundsCompleted,
+        nextRoundPreloaded: res.nextRoundPreloaded ?? baseSession.nextRoundPreloaded,
+        precomputedIndicators: res.precomputedIndicators,
+      }
+
+      sessionRef.current = nextSessionState
+      setSession(nextSessionState)
+      setErrorMessage(null)
+      setMidSessionRecovery(null)
+      syncLifecycleUi()
+      flushPendingInputMethod()
+
+      const currentBest = localBestRef.current
+      const bestScore = Math.max(
+        currentBest.personalBestScore,
+        res.stats.personalBestScore,
+        res.stats.score,
+      )
+      const bestCombo = Math.max(
+        currentBest.personalBestCombo,
+        res.stats.personalBestCombo,
+        res.stats.bestCombo,
+      )
+      if (
+        bestScore > currentBest.personalBestScore ||
+        bestCombo > currentBest.personalBestCombo
+      ) {
+        const nextBest = { personalBestScore: bestScore, personalBestCombo: bestCombo }
+        setLocalBest(nextBest)
+        if (activeOwnerId) {
+          void saveLocalTrainBest(activeOwnerId, nextBest)
+        }
+      }
+    },
+    [
+      flushPendingInputMethod,
+      recordRecentSegment,
+      showTransientMilestone,
+      showTransientSegmentBanner,
+      swipeTranslateX,
+      syncLifecycleUi,
+    ],
+  )
+
+  const applyServerStatusSync = useCallback(
+    (status: TrainSessionStatusResponse, baseSession: TrainStartResponse) => {
+      if (
+        sessionRef.current &&
+        sessionRef.current.sessionId !== status.sessionId &&
+        sessionRef.current.sessionId !== baseSession.sessionId
+      ) {
+        return { recovered: false, ended: Boolean(status.ended), nextStepToken: null }
+      }
+
+      const syncedSession: TrainStartResponse = {
+        ...baseSession,
+        sessionId: status.sessionId,
+        stepToken: status.stepToken ?? '',
+        stepId: status.stepId,
+        stepSequence: status.stepSequence,
+        segmentId: status.segmentId,
+        asset: status.asset,
+        timeframe: status.timeframe,
+        visibleCandles: status.visibleCandles,
+        remainingInSegment: status.remainingInSegment,
+        roundNumber: status.roundNumber,
+        predictionsInRound: status.predictionsInRound,
+        maxPredictionsPerRound: status.maxPredictionsPerRound,
+        remainingInRound: status.remainingInRound,
+        roundsCompleted: status.roundsCompleted,
+        nextRoundPreloaded: status.nextRoundPreloaded,
+        precomputedIndicators: status.precomputedIndicators ?? baseSession.precomputedIndicators,
+        stats: status.stats,
+        dataStatus: status.dataStatus,
+        updatedAt: status.updatedAt,
+      }
+
+      sessionRef.current = syncedSession
+      setSession(syncedSession)
+      const result = lifecycleRef.current.syncFromServerStatus(status)
+      syncLifecycleUi()
+      flushPendingInputMethod()
+      return result
+    },
+    [flushPendingInputMethod, syncLifecycleUi],
+  )
+
+  const resolvePendingPrediction = useCallback(
+    async ({ auto }: { auto: boolean }) => {
+      if (resolvingRef.current) return
+      const pending = lifecycleRef.current.getSnapshot().pending
+      const currentSession = sessionRef.current
+      const activeOwnerId = ownerIdRef.current
+      if (!pending || !currentSession || !activeOwnerId) {
+        return
+      }
+
+      resolvingRef.current = true
+      try {
+        if (typeof apiClient.getTrainSessionStatus !== 'function') {
+          const retried = lifecycleRef.current.beginPendingRetry(pending.predictionRequestId)
+          if (!retried || typeof apiClient.submitTrainPrediction !== 'function') return
+          syncLifecycleUi()
+          const retryPayload: TrainPredictRequest = {
+            sessionId: retried.sessionId,
+            stepToken: retried.stepToken,
+            direction: retried.direction,
+            ownerId: activeOwnerId,
+            predictionRequestId: retried.predictionRequestId,
+          }
+          const res = authOptsRef.current
+            ? await apiClient.submitTrainPrediction(retryPayload, authOptsRef.current)
+            : await apiClient.submitTrainPrediction(retryPayload)
+          applyPredictionResult(res, currentSession)
+          return
+        }
+
+        const status = await apiClient.getTrainSessionStatus(
+          {
+            sessionId: pending.sessionId,
+            ownerId: activeOwnerId,
+            predictionRequestId: pending.predictionRequestId,
+          },
+          authOptsRef.current,
+        )
+
+        if (sessionRef.current && sessionRef.current.sessionId !== pending.sessionId) {
+          return
+        }
+
+        if (status.requestStatus === 'completed' && status.predictionResult) {
+          applyPredictionResult(status.predictionResult, currentSession)
+          return
+        }
+
+        if (status.ended || !status.active) {
+          applyServerStatusSync(status, currentSession)
+          setMidSessionRecovery({
+            type: 'expired',
+            message: 'Your Train session expired. Start a fresh session to continue.',
+          })
+          setErrorMessage(null)
+          return
+        }
+
+        if (
+          status.requestStatus === 'not_found' &&
+          status.stepToken === pending.stepToken &&
+          status.dataStatus === 'ready'
+        ) {
+          const retried = lifecycleRef.current.beginPendingRetry(pending.predictionRequestId)
+          if (!retried) return
+          syncLifecycleUi()
+          setErrorMessage(null)
+          setMidSessionRecovery(null)
+          const retryPayload: TrainPredictRequest = {
+            sessionId: retried.sessionId,
+            stepToken: retried.stepToken,
+            direction: retried.direction,
+            ownerId: activeOwnerId,
+            predictionRequestId: retried.predictionRequestId,
+          }
+          const res = authOptsRef.current
+            ? await apiClient.submitTrainPrediction(retryPayload, authOptsRef.current)
+            : await apiClient.submitTrainPrediction(retryPayload)
+          applyPredictionResult(res, currentSession)
+          return
+        }
+
+        // Backend advanced past pending.stepToken or is not ready — safely synchronize without re-submitting stale token
+        applyServerStatusSync(status, currentSession)
+        setErrorMessage(null)
+        setMidSessionRecovery(null)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to resolve prediction status.'
+        const classified = classifyTrainPredictionError(err)
+
+        if (classified.isSessionExpired) {
+          lifecycleRef.current.failDefinitive('session_expired', { lockSession: true })
+          syncLifecycleUi()
+          setMidSessionRecovery({
+            type: 'expired',
+            message: msg || 'Your Train session expired. Start a fresh session to continue.',
+          })
+          setErrorMessage(null)
+          flushPendingInputMethod()
+          return
+        }
+
+        if (classified.isTokenConflict) {
+          lifecycleRef.current.failDefinitive(classified.category, {
+            consumeToken: true,
+            lockSession: true,
+          })
+          syncLifecycleUi()
+          setMidSessionRecovery({
+            type: 'duplicate',
+            message: msg || 'Prediction step already processed or out of sync.',
+          })
+          setErrorMessage(msg || 'Prediction step already processed or out of sync.')
+          flushPendingInputMethod()
+          return
+        }
+
+        if (classified.isAmbiguous) {
+          lifecycleRef.current.markPendingResolution(classified.category)
+          syncLifecycleUi()
+          const offlineMsg = auto
+            ? 'Prediction status pending — tap Retry'
+            : 'Connection lost — tap Retry'
+          setMidSessionRecovery({
+            type: 'offline',
+            message: offlineMsg,
+            pendingRequestId: pending.predictionRequestId,
+          })
+          setErrorMessage(offlineMsg)
+          return
+        }
+
+        lifecycleRef.current.failDefinitive(classified.category, {
+          consumeToken: false,
+          lockSession: false,
+        })
+        syncLifecycleUi()
+        setMidSessionRecovery({
+          type: 'error',
+          message: msg,
+        })
+        setErrorMessage(msg)
+        flushPendingInputMethod()
+      } finally {
+        resolvingRef.current = false
+      }
+    },
+    [applyPredictionResult, applyServerStatusSync, flushPendingInputMethod, syncLifecycleUi],
+  )
+
+  const submitPrediction = useCallback(
+    async (direction: TrainDirection, source: TrainPredictionSource = 'buttons') => {
+      const currentSession = sessionRef.current
+      const activeOwnerId = ownerIdRef.current
+      if (!currentSession || !activeOwnerId || currentSession.dataStatus !== 'ready') {
+        return
+      }
+      if (midSessionRecoveryRef.current?.type === 'expired') {
         return
       }
       if (typeof apiClient.submitTrainPrediction !== 'function') {
         return
       }
 
-      const submittedToken = currentSession.stepToken
-      submittingRef.current = true
-      inputLockedRef.current = true
-      lastSubmittedStepTokenRef.current = submittedToken
-      setSubmitting(true)
+      const started = lifecycleRef.current.beginSubmission({
+        sessionId: currentSession.sessionId,
+        direction,
+        source,
+        activeInputMethod: activeInputMethodRef.current,
+      })
+      if (!started.ok) {
+        return
+      }
+
+      const { pending } = started
+      syncLifecycleUi()
       setErrorMessage(null)
       setMidSessionRecovery(null)
 
       try {
-        const payload = {
-          sessionId: currentSession.sessionId,
-          stepToken: submittedToken,
-          direction,
-          ownerId,
+        const payload: TrainPredictRequest = {
+          sessionId: pending.sessionId,
+          stepToken: pending.stepToken,
+          direction: pending.direction,
+          ownerId: activeOwnerId,
+          predictionRequestId: pending.predictionRequestId,
         }
-        const res = authOpts
-          ? await apiClient.submitTrainPrediction(payload, authOpts)
+        const res = authOptsRef.current
+          ? await apiClient.submitTrainPrediction(payload, authOptsRef.current)
           : await apiClient.submitTrainPrediction(payload)
 
-        // Ignore stale prediction response if user restarted or switched timeframes mid-flight
-        if (
-          sessionRef.current &&
-          sessionRef.current.sessionId !== res.sessionId &&
-          sessionRef.current.sessionId !== currentSession.sessionId
-        ) {
+        applyPredictionResult(res, currentSession)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to submit prediction.'
+        const classified = classifyTrainPredictionError(err)
+
+        if (classified.isSessionExpired) {
+          lifecycleRef.current.failDefinitive('session_expired', { lockSession: true })
+          syncLifecycleUi()
+          setMidSessionRecovery({
+            type: 'expired',
+            message: msg || 'Your Train session expired. Start a fresh session to continue.',
+          })
+          flushPendingInputMethod()
           return
         }
 
-        const isCoinTransition = Boolean(res.roundCompleted || res.segmentTransition)
-
-        feedbackSeqRef.current += 1
-        setFeedback({
-          id: feedbackSeqRef.current,
-          correct: res.correct,
-          pointsAwarded: res.pointsAwarded,
-          movePct: res.movePct,
-          multiplier: res.stats.multiplier,
-          actualDirection: res.actualDirection,
-        })
-
-        if (isCoinTransition) {
-          // Reset ONLY round-specific state when moving to the next coin
-          setRevealedTimestamp(null)
-          swipeTranslateX.set(0)
-          setCustomOverridesEntry(null)
-        } else {
-          setRevealedTimestamp(res.revealedCandle?.timestamp ?? null)
-        }
-
-        if (settings.hapticsEnabled) {
-          if (res.correct) {
-            void triggerSuccessHaptic()
+        if (classified.isAmbiguous) {
+          lifecycleRef.current.markPendingResolution(classified.category)
+          syncLifecycleUi()
+          if (classified.category === 'network_timeout' || classified.category === 'server_error') {
+            await resolvePendingPrediction({ auto: true })
           } else {
-            void triggerRiskHaptic('WARN')
-          }
-        }
-
-        if (res.milestoneReached) {
-          showTransientMilestone(res.milestoneReached)
-        }
-
-        if (isCoinTransition) {
-          if (res.segmentId) {
-            recordRecentSegment(ownerId, res.segmentId)
-          }
-          const maxRound =
-            res.maxPredictionsPerRound ??
-            currentSession.maxPredictionsPerRound ??
-            DEFAULT_MAX_PREDICTIONS_PER_ROUND
-          if (res.roundCompleted && res.previousAsset) {
-            showTransientSegmentBanner(
-              `Completed $${res.previousAsset.symbol} (${maxRound}/${maxRound}) → Next: $${res.asset.symbol}`,
-            )
-          } else if (res.roundCompleted) {
-            showTransientSegmentBanner(
-              `Round #${res.roundsCompleted ?? currentSession.roundNumber ?? 1} complete → Next: $${res.asset.symbol}`,
-            )
-          } else {
-            showTransientSegmentBanner(
-              `Next coin: $${res.asset.symbol} · ${res.timeframe.toUpperCase()}`,
-            )
-          }
-        }
-
-        const prevRound = currentSession.roundNumber ?? 1
-        const prevPredsInRound = currentSession.predictionsInRound ?? 0
-        const maxPerRound =
-          res.maxPredictionsPerRound ??
-          currentSession.maxPredictionsPerRound ??
-          DEFAULT_MAX_PREDICTIONS_PER_ROUND
-        const derivedRoundNumber =
-          res.roundNumber ?? (isCoinTransition ? prevRound + 1 : prevRound)
-        const derivedPredsInRound =
-          res.predictionsInRound ??
-          (isCoinTransition ? 0 : Math.min(maxPerRound, prevPredsInRound + 1))
-        const derivedRoundsCompleted =
-          res.roundsCompleted ??
-          (isCoinTransition
-            ? (currentSession.roundsCompleted ?? 0) + 1
-            : (currentSession.roundsCompleted ?? 0))
-
-        const nextSessionState: TrainStartResponse = {
-          ...currentSession,
-          sessionId: res.sessionId,
-          stepToken: res.nextStepToken,
-          segmentId: res.segmentId,
-          asset: res.asset,
-          timeframe: res.timeframe,
-          visibleCandles: res.visibleCandles,
-          remainingInSegment: res.remainingInSegment,
-          stats: res.stats,
-          segmentTransition: res.segmentTransition,
-          dataStatus: res.dataStatus,
-          updatedAt: res.updatedAt,
-          roundNumber: derivedRoundNumber,
-          predictionsInRound: derivedPredsInRound,
-          maxPredictionsPerRound: maxPerRound,
-          remainingInRound:
-            res.remainingInRound ?? Math.max(0, maxPerRound - derivedPredsInRound),
-          roundsCompleted: derivedRoundsCompleted,
-          nextRoundPreloaded: res.nextRoundPreloaded ?? currentSession.nextRoundPreloaded,
-          precomputedIndicators: res.precomputedIndicators,
-        }
-
-        sessionRef.current = nextSessionState
-        setSession(nextSessionState)
-        if (res.nextStepToken !== submittedToken) {
-          lastSubmittedStepTokenRef.current = null
-        }
-
-        const bestScore = Math.max(
-          localBest.personalBestScore,
-          res.stats.personalBestScore,
-          res.stats.score,
-        )
-        const bestCombo = Math.max(
-          localBest.personalBestCombo,
-          res.stats.personalBestCombo,
-          res.stats.bestCombo,
-        )
-        if (bestScore > localBest.personalBestScore || bestCombo > localBest.personalBestCombo) {
-          const nextBest = { personalBestScore: bestScore, personalBestCombo: bestCombo }
-          setLocalBest(nextBest)
-          void saveLocalTrainBest(ownerId, nextBest)
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to submit prediction.'
-        if (isApiError(err)) {
-          if (err.kind === 'SESSION_EXPIRED') {
-            setMidSessionRecovery({
-              type: 'expired',
-              message: msg || 'Your Train session expired. Start a fresh session to continue.',
-            })
-            return
-          }
-          if (err.kind === 'DUPLICATE_PREDICTION') {
-            setMidSessionRecovery({
-              type: 'duplicate',
-              message: msg || 'Prediction step already processed or out of sync.',
-            })
-            setErrorMessage(msg || 'Prediction step already processed or out of sync.')
-            return
-          }
-          if (err.kind === 'OFFLINE') {
-            // Allow user to retry the same stepToken if the request failed offline
-            lastSubmittedStepTokenRef.current = null
             setMidSessionRecovery({
               type: 'offline',
               message: 'Connection lost — tap Retry',
-              retryDirection: direction,
+              pendingRequestId: pending.predictionRequestId,
             })
             setErrorMessage('Connection lost — tap Retry')
-            return
           }
+          return
         }
-        lastSubmittedStepTokenRef.current = null
+
+        if (classified.isTokenConflict) {
+          if (typeof apiClient.getTrainSessionStatus === 'function') {
+            try {
+              const status = await apiClient.getTrainSessionStatus(
+                {
+                  sessionId: pending.sessionId,
+                  ownerId: activeOwnerId,
+                  predictionRequestId: pending.predictionRequestId,
+                },
+                authOptsRef.current,
+              )
+              if (status.requestStatus === 'completed' && status.predictionResult) {
+                applyPredictionResult(status.predictionResult, currentSession)
+                return
+              }
+              if (
+                status.active &&
+                !status.ended &&
+                status.stepToken &&
+                status.stepToken !== pending.stepToken &&
+                status.dataStatus === 'ready'
+              ) {
+                applyServerStatusSync(status, currentSession)
+                setMidSessionRecovery(null)
+                setErrorMessage(null)
+                return
+              }
+            } catch {
+              // Fall through to definitive token conflict UI
+            }
+          }
+          lifecycleRef.current.failDefinitive(classified.category, {
+            consumeToken: true,
+            lockSession: true,
+          })
+          syncLifecycleUi()
+          setMidSessionRecovery({
+            type: 'duplicate',
+            message: msg || 'Prediction step already processed or out of sync.',
+          })
+          setErrorMessage(msg || 'Prediction step already processed or out of sync.')
+          flushPendingInputMethod()
+          return
+        }
+
+        lifecycleRef.current.failDefinitive(classified.category, {
+          consumeToken: false,
+          lockSession: false,
+        })
+        syncLifecycleUi()
         setMidSessionRecovery({
           type: 'error',
           message: msg,
           retryDirection: direction,
         })
         setErrorMessage(msg)
-      } finally {
-        submittingRef.current = false
-        inputLockedRef.current = false
-        setSubmitting(false)
+        flushPendingInputMethod()
       }
     },
     [
-      authOpts,
-      localBest.personalBestCombo,
-      localBest.personalBestScore,
-      midSessionRecovery?.type,
-      ownerId,
-      recordRecentSegment,
-      settings.hapticsEnabled,
-      showTransientMilestone,
-      showTransientSegmentBanner,
-      swipeTranslateX,
+      applyPredictionResult,
+      applyServerStatusSync,
+      flushPendingInputMethod,
+      resolvePendingPrediction,
+      syncLifecycleUi,
     ],
   )
 
@@ -885,12 +1251,20 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   }, [submitPrediction])
 
   const handleTiltCommit = useCallback((pick: DailyCandleOutcome) => {
+    if (activeInputMethodRef.current !== 'tilt') {
+      return
+    }
     void submitPredictionRef.current(pick === 'PUMP' ? 'UP' : 'DOWN', 'tilt')
   }, [])
 
-  // Tilt stays active simultaneously with Swipe and Buttons whenever Train is active & ready.
+  const isPredictionLocked =
+    lifecyclePhase !== 'READY' || !session || session.dataStatus !== 'ready'
+
+  // Strict listener isolation: Tilt sensor runs ONLY when Tilt is the active exclusive mode.
   const tiltActive =
+    activeInputMethod === 'tilt' &&
     isActive &&
+    appStateActive &&
     !advancedOpen &&
     !settingsOpen &&
     !summaryOpen &&
@@ -899,18 +1273,20 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
 
   const tilt = useTiltPredict({
     enabled: tiltActive,
-    locked: submitting || !session || session.dataStatus !== 'ready',
+    locked: isPredictionLocked,
     onCommit: handleTiltCommit,
     sensitivityThreshold: settings.tiltSensitivity,
     deadzone: settings.tiltDeadzone,
     calibrateOnStart: true,
   })
 
-  // Desktop keyboard support (ArrowLeft/A = DOWN, ArrowRight/D = UP)
+  // Desktop keyboard support (ArrowLeft/A = DOWN, ArrowRight/D = UP) active ONLY in Button mode
   useEffect(() => {
     if (
       Platform.OS !== 'web' ||
+      activeInputMethod !== 'buttons' ||
       !isActive ||
+      !appStateActive ||
       advancedOpen ||
       settingsOpen ||
       summaryOpen ||
@@ -920,6 +1296,9 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
       return
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (activeInputMethodRef.current !== 'buttons') {
+        return
+      }
       const target = event.target as { tagName?: string } | null
       const tag = target?.tagName?.toUpperCase()
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
@@ -937,21 +1316,34 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [advancedOpen, isActive, settingsOpen, summaryOpen])
+  }, [activeInputMethod, advancedOpen, appStateActive, isActive, settingsOpen, summaryOpen])
 
   const handleSwipePrediction = useCallback(
     (dir: TrainDirection) => {
+      if (activeInputMethodRef.current !== 'swipe') {
+        return
+      }
       void submitPrediction(dir, 'swipe')
     },
     [submitPrediction],
   )
 
   const swipeEnabled = Boolean(
-    session &&
+    activeInputMethod === 'swipe' &&
+      isActive &&
+      appStateActive &&
+      !advancedOpen &&
+      !settingsOpen &&
+      !summaryOpen &&
+      session &&
       session.dataStatus === 'ready' &&
-      !submitting &&
+      lifecyclePhase === 'READY' &&
       midSessionRecovery?.type !== 'expired',
   )
+
+  const tiltChartStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: tilt.tiltProgress.get() * 28 }],
+  }))
 
   const tiltBarFillStyle = useAnimatedStyle(() => {
     const p = tilt.tiltProgress.get()
@@ -1045,7 +1437,26 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
   )
   const currentStepInRound = Math.min(maxPredictionsPerRound, predictionsInRound + 1)
   const roundsCompleted = session?.roundsCompleted ?? Math.max(0, roundNumber - 1)
-  const showTiltBar = tilt.available || settings.inputMethod === 'tilt'
+  const showTiltBar = activeInputMethod === 'tilt'
+  const showButtonsRow = activeInputMethod === 'buttons'
+  const buttonsDisabled =
+    lifecyclePhase !== 'READY' || midSessionRecovery?.type === 'expired'
+  const chartNode = session ? (
+    <TrainCandlestickChart
+      asset={session.asset}
+      timeframe={session.timeframe}
+      candles={session.visibleCandles}
+      indicatorConfig={indicatorConfig}
+      indicatorSnapshot={indicatorSnapshot}
+      precomputedIndicators={session.precomputedIndicators}
+      feedback={feedback}
+      revealedTimestamp={revealedTimestamp}
+      roundNumber={roundNumber}
+      predictionsInRound={predictionsInRound}
+      maxPredictionsPerRound={maxPredictionsPerRound}
+      onOpenAdvanced={handleOpenAdvanced}
+    />
+  ) : null
 
   return (
     <AmbientBackdrop>
@@ -1309,28 +1720,20 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 </GlassCard>
               ) : null}
 
-              {/* Continuous Candlestick Chart with Swipe Gesture Arbitration */}
-              <TrainSwipeSurface
-                enabled={swipeEnabled}
-                swipeTranslateX={swipeTranslateX}
-                tiltProgress={tilt.tiltProgress}
-                onSwipe={handleSwipePrediction}
-              >
-                <TrainCandlestickChart
-                  asset={session.asset}
-                  timeframe={session.timeframe}
-                  candles={session.visibleCandles}
-                  indicatorConfig={indicatorConfig}
-                  indicatorSnapshot={indicatorSnapshot}
-                  precomputedIndicators={session.precomputedIndicators}
-                  feedback={feedback}
-                  revealedTimestamp={revealedTimestamp}
-                  roundNumber={roundNumber}
-                  predictionsInRound={predictionsInRound}
-                  maxPredictionsPerRound={maxPredictionsPerRound}
-                  onOpenAdvanced={handleOpenAdvanced}
-                />
-              </TrainSwipeSurface>
+              {/* Exclusive Input Chart Container (Swipe mounts GestureDetector; Tilt/Button do not) */}
+              {activeInputMethod === 'swipe' ? (
+                <TrainSwipeSurface
+                  enabled={swipeEnabled}
+                  swipeTranslateX={swipeTranslateX}
+                  onSwipe={handleSwipePrediction}
+                >
+                  {chartNode}
+                </TrainSwipeSurface>
+              ) : activeInputMethod === 'tilt' ? (
+                <Animated.View style={tiltChartStyle}>{chartNode}</Animated.View>
+              ) : (
+                <View>{chartNode}</View>
+              )}
 
               {errorMessage && midSessionRecovery && midSessionRecovery.type !== 'expired' ? (
                 <View style={styles.inlineRecoveryRow}>
@@ -1338,14 +1741,23 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                     {errorMessage}
                   </Text>
                   <View style={styles.inlineRecoveryActions}>
-                    {midSessionRecovery.retryDirection ? (
+                    {pendingPrediction || midSessionRecovery.retryDirection ? (
                       <GlassPill
                         testID="train-inline-retry-btn"
                         tone="accent"
                         active
+                        disabled={lifecyclePhase === 'SUBMITTING'}
                         onPress={() => {
-                          if (midSessionRecovery.retryDirection) {
-                            void submitPrediction(midSessionRecovery.retryDirection, 'buttons')
+                          if (pendingPrediction) {
+                            void resolvePendingPrediction({ auto: false })
+                          } else if (midSessionRecovery.retryDirection) {
+                            const src: TrainPredictionSource =
+                              activeInputMethod === 'tilt'
+                                ? 'tilt'
+                                : activeInputMethod === 'swipe'
+                                  ? 'swipe'
+                                  : 'buttons'
+                            void submitPrediction(midSessionRecovery.retryDirection, src)
                           }
                         }}
                         style={styles.inlineRecoveryBtn}
@@ -1375,14 +1787,14 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 </Text>
               ) : null}
 
-              {/* Always-Ready Tilt Status & Calibration Bar (coexists with Swipe + Buttons) */}
+              {/* Tilt Status & Calibration Bar (ONLY shown when Tilt is the active input mode) */}
               {showTiltBar ? (
                 <GlassCard testID="train-tilt-bar" style={styles.tiltCard}>
                   {tilt.permissionStatus === 'undetermined' || tilt.permissionStatus === 'denied' ? (
                     <View style={styles.tiltPermRow}>
                       <Text style={styles.tiltPermText}>
                         {tilt.permissionStatus === 'denied'
-                          ? 'Motion permission denied — swipe or tap Down/Up below.'
+                          ? 'Motion permission denied — allow access or choose Swipe/Button in Settings.'
                           : 'Allow motion sensor access to tilt left/right.'}
                       </Text>
                       {tilt.permissionStatus === 'undetermined' ? (
@@ -1398,7 +1810,7 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                     </View>
                   ) : !tilt.available ? (
                     <Text style={styles.tiltPermText}>
-                      Motion sensor unavailable on this device — use Swipe, Buttons, or Arrow keys.
+                      Motion sensor unavailable on this device — switch input mode in Settings.
                     </Text>
                   ) : (
                     <View style={styles.tiltMeterRow}>
@@ -1423,57 +1835,49 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                 </GlassCard>
               ) : null}
 
-              {/* One-Hand Reachable Prediction Controls */}
-              <View testID="train-controls-row" style={styles.controlsRow}>
-                <SpringPressable
-                  testID="train-predict-down-btn"
-                  haptic={false}
-                  disabled={submitting || midSessionRecovery?.type === 'expired'}
-                  accessibilityRole="button"
-                  accessibilityLabel="Predict next candle moves down"
-                  onPress={() => void submitPrediction('DOWN', 'buttons')}
-                  style={[
-                    styles.predictBtn,
-                    styles.predictDownBtn,
-                    submitting || midSessionRecovery?.type === 'expired'
-                      ? styles.predictBtnDisabled
-                      : undefined,
-                  ]}
-                >
-                  <Ionicons name="arrow-down" size={18} color={SUNLIT_COLORS.dangerFg} />
-                  <Text style={[styles.predictBtnText, { color: SUNLIT_COLORS.dangerFg }]}>
-                    DOWN
-                  </Text>
-                </SpringPressable>
+              {/* UP/DOWN Prediction Buttons (ONLY mounted when Button mode is selected) */}
+              {showButtonsRow ? (
+                <View testID="train-controls-row" style={styles.controlsRow}>
+                  <SpringPressable
+                    testID="train-predict-down-btn"
+                    haptic={false}
+                    disabled={buttonsDisabled}
+                    accessibilityRole="button"
+                    accessibilityLabel="Predict next candle moves down"
+                    onPress={() => void submitPrediction('DOWN', 'buttons')}
+                    style={[
+                      styles.predictBtn,
+                      styles.predictDownBtn,
+                      buttonsDisabled ? styles.predictBtnDisabled : undefined,
+                    ]}
+                  >
+                    <Ionicons name="arrow-down" size={18} color={SUNLIT_COLORS.dangerFg} />
+                    <Text style={[styles.predictBtnText, { color: SUNLIT_COLORS.dangerFg }]}>
+                      DOWN
+                    </Text>
+                  </SpringPressable>
 
-                <SpringPressable
-                  testID="train-predict-up-btn"
-                  haptic={false}
-                  disabled={submitting || midSessionRecovery?.type === 'expired'}
-                  accessibilityRole="button"
-                  accessibilityLabel="Predict next candle moves up"
-                  onPress={() => void submitPrediction('UP', 'buttons')}
-                  style={[
-                    styles.predictBtn,
-                    styles.predictUpBtn,
-                    submitting || midSessionRecovery?.type === 'expired'
-                      ? styles.predictBtnDisabled
-                      : undefined,
-                  ]}
-                >
-                  <Ionicons name="arrow-up" size={18} color={SUNLIT_COLORS.safeFg} />
-                  <Text style={[styles.predictBtnText, { color: SUNLIT_COLORS.safeFg }]}>UP</Text>
-                </SpringPressable>
-              </View>
+                  <SpringPressable
+                    testID="train-predict-up-btn"
+                    haptic={false}
+                    disabled={buttonsDisabled}
+                    accessibilityRole="button"
+                    accessibilityLabel="Predict next candle moves up"
+                    onPress={() => void submitPrediction('UP', 'buttons')}
+                    style={[
+                      styles.predictBtn,
+                      styles.predictUpBtn,
+                      buttonsDisabled ? styles.predictBtnDisabled : undefined,
+                    ]}
+                  >
+                    <Ionicons name="arrow-up" size={18} color={SUNLIT_COLORS.safeFg} />
+                    <Text style={[styles.predictBtnText, { color: SUNLIT_COLORS.safeFg }]}>UP</Text>
+                  </SpringPressable>
+                </View>
+              ) : null}
 
-              <Text style={styles.controlHint}>
-                {Platform.OS === 'web'
-                  ? 'Swipe chart, tap Down / Up, tilt device, or press Arrow Left / Right (A / D)'
-                  : settings.inputMethod === 'tilt'
-                    ? 'Tilt right = UP · Tilt left = DOWN · Swipe & buttons also active'
-                    : settings.inputMethod === 'buttons'
-                      ? 'Tap DOWN / UP · Swipe & tilt also active anytime'
-                      : 'Swipe right = UP · Swipe left = DOWN · Tilt & buttons also active'}
+              <Text testID="train-control-hint" style={styles.controlHint}>
+                {getControlHintForMode(activeInputMethod)}
               </Text>
             </>
           ) : null}
@@ -1502,23 +1906,25 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
           visible={settingsOpen}
           onClose={() => setSettingsOpen(false)}
           title="Train Controls & Feel"
-          subtitle="Tilt, Swipe, and Buttons stay active together — choose your default hint & tilt feel"
+          subtitle="Choose one active prediction input method"
           maxHeightRatio={0.82}
         >
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.sheetBody}>
             <Text style={styles.sheetSectionLabel}>Preferred Input</Text>
-            <View style={styles.methodList}>
+            <View accessibilityRole="radiogroup" style={styles.methodList}>
               {INPUT_METHODS.map((item) => {
                 const active = settings.inputMethod === item.id
                 return (
                   <SpringPressable
                     key={item.id}
                     testID={`train-setting-input-${item.id}`}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: active, checked: active }}
                     haptic
-                    onPress={() => handleUpdateSettings({ ...settings, inputMethod: item.id })}
+                    onPress={() => handleSelectInputMethod(item.id)}
                     style={[styles.methodRow, active ? styles.methodRowActive : undefined]}
                   >
-                    <View>
+                    <View style={styles.methodCopy}>
                       <Text
                         style={[styles.methodTitle, active ? styles.methodTitleActive : undefined]}
                       >
@@ -1526,13 +1932,18 @@ export function TrainScreen({ isActive = true }: TrainScreenProps) {
                       </Text>
                       <Text style={styles.methodHint}>{item.hint}</Text>
                     </View>
-                    {active ? (
-                      <Ionicons name="checkmark-circle" size={18} color={SUNLIT_COLORS.accent} />
-                    ) : null}
+                    <View style={[styles.radioOuter, active ? styles.radioOuterActive : undefined]}>
+                      {active ? <View style={styles.radioInner} /> : null}
+                    </View>
                   </SpringPressable>
                 )
               })}
             </View>
+            {pendingInputMethod && pendingInputMethod !== activeInputMethod ? (
+              <Text testID="train-pending-input-notice" style={styles.pendingModeNotice}>
+                Pending prediction in progress — switching input mode right after it completes.
+              </Text>
+            ) : null}
 
             <Text style={styles.sheetSectionLabel}>Tilt Sensitivity</Text>
             <View style={styles.presetRow}>
@@ -2214,9 +2625,36 @@ const styles = StyleSheet.create({
   methodTitleActive: {
     color: SUNLIT_COLORS.accent,
   },
+  methodCopy: {
+    flex: 1,
+    paddingRight: 10,
+  },
   methodHint: {
     fontSize: 11,
     color: SUNLIT_COLORS.textSecondary,
+  },
+  radioOuter: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: SUNLIT_COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  radioOuterActive: {
+    borderColor: SUNLIT_COLORS.accent,
+  },
+  radioInner: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: SUNLIT_COLORS.accent,
+  },
+  pendingModeNotice: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: SUNLIT_COLORS.warnFg,
   },
   presetRow: {
     flexDirection: 'row',

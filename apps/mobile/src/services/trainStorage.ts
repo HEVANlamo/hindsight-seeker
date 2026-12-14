@@ -45,8 +45,10 @@ export interface LocalTrainBest {
   personalBestCombo: number
 }
 
-function sanitizeInputMethod(val: unknown): TrainInputMethod {
-  return val === 'tilt' || val === 'swipe' || val === 'buttons' ? val : 'swipe'
+export function sanitizeInputMethod(val: unknown): TrainInputMethod {
+  if (val === 'button' || val === 'buttons') return 'buttons'
+  if (val === 'tilt' || val === 'swipe') return val
+  return 'swipe'
 }
 
 function sanitizeTimeframe(val: unknown): TrainTimeframe {

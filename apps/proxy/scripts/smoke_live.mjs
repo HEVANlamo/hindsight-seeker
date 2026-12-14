@@ -178,15 +178,21 @@ async function runTrainSmokeChecks() {
     'GET /api/train/stats for bound owner without X-Alert-Token must return 401',
   );
 
-  // 4. Multi-step gameplay loop (4 consecutive predictions: UP, DOWN, UP, DOWN)
+  // 4. Multi-step gameplay loop (4 consecutive predictions: UP, DOWN, UP, DOWN) + idempotency & status check
   const directions = ['UP', 'DOWN', 'UP', 'DOWN'];
   let currentStepToken = trainStart.json.stepToken;
   let prevLastVisibleTs =
     trainStart.json.visibleCandles[trainStart.json.visibleCandles.length - 1].timestamp;
   let lastPredictStats = null;
+  let firstPredictionRequestId = null;
+  let firstPredictionResult = null;
 
   for (let idx = 0; idx < directions.length; idx += 1) {
     const dir = directions[idx];
+    const predictionRequestId = `smoke-${trainStart.json.sessionId}-step-${idx}`;
+    if (idx === 0) {
+      firstPredictionRequestId = predictionRequestId;
+    }
     const pred = await fetchJson('/api/train/session/predict', {
       method: 'POST',
       headers: {
@@ -198,6 +204,7 @@ async function runTrainSmokeChecks() {
         stepToken: currentStepToken,
         direction: dir,
         ownerId: trainOwnerId,
+        predictionRequestId,
       }),
     });
     assert.equal(pred.status, 200, `POST /api/train/session/predict step ${idx + 1} must return 200`);
@@ -227,13 +234,53 @@ async function runTrainSmokeChecks() {
       typeof pred.json.nextStepToken === 'string' && pred.json.nextStepToken.length > 0,
       `nextStepToken must be returned on step ${idx + 1}`,
     );
+    if (idx === 0) {
+      firstPredictionResult = pred.json;
+      // Verify safe idempotent retry with identical predictionRequestId returns 200 without double-scoring
+      const idempRetry = await fetchJson('/api/train/session/predict', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': trainAuthToken,
+        },
+        body: JSON.stringify({
+          sessionId: trainStart.json.sessionId,
+          stepToken: currentStepToken,
+          direction: dir,
+          ownerId: trainOwnerId,
+          predictionRequestId,
+        }),
+      });
+      assert.equal(idempRetry.status, 200, 'Idempotent retry must return 200');
+      assert.equal(idempRetry.json?.idempotentReplay, true);
+      assert.equal(idempRetry.json?.stats?.score, pred.json.stats.score);
+      assert.equal(idempRetry.json?.nextStepToken, pred.json.nextStepToken);
+    }
     prevLastVisibleTs =
       pred.json.visibleCandles[pred.json.visibleCandles.length - 1].timestamp;
     currentStepToken = pred.json.nextStepToken;
     lastPredictStats = pred.json.stats;
   }
 
-  // 5. Duplicate stepToken replay -> 409
+  // 4b. Session status recovery check for completed request
+  const trainStatus = await fetchJson('/api/train/session/status', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Alert-Token': trainAuthToken,
+    },
+    body: JSON.stringify({
+      sessionId: trainStart.json.sessionId,
+      ownerId: trainOwnerId,
+      predictionRequestId: firstPredictionRequestId,
+    }),
+  });
+  assert.equal(trainStatus.status, 200, 'POST /api/train/session/status must return 200');
+  assert.equal(trainStatus.json?.requestStatus, 'completed');
+  assert.equal(trainStatus.json?.stepToken, currentStepToken);
+  assert.equal(trainStatus.json?.predictionResult?.stats?.score, firstPredictionResult?.stats?.score);
+
+  // 5. Duplicate stepToken replay with a different request -> 409
   const trainReplay = await fetchJson('/api/train/session/predict', {
     method: 'POST',
     headers: {
@@ -245,6 +292,7 @@ async function runTrainSmokeChecks() {
       stepToken: trainStart.json.stepToken,
       direction: 'UP',
       ownerId: trainOwnerId,
+      predictionRequestId: `smoke-${trainStart.json.sessionId}-dup-check`,
     }),
   });
   assert.equal(trainReplay.status, 409, 'Replayed stepToken must return 409');

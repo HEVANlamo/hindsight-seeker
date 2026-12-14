@@ -5,6 +5,7 @@ import {
   TrainSessionEndResponseSchema,
   TrainSessionIndicatorsResponseSchema,
   TrainSessionStartResponseSchema,
+  TrainSessionStatusResponseSchema,
   TrainUserStatsSchema,
   sha256Hex,
   type OhlcvCandle,
@@ -1606,5 +1607,817 @@ describe('Train Endless Candle Prediction API (/api/train/*)', () => {
     expect(indJson.customIndicators?.bollinger?.upper).toHaveLength(expectedLen);
     expect(indJson.customIndicators?.volumeMa?.period).toBe(10);
     expect(indJson.customIndicators?.volumeMa?.values).toHaveLength(expectedLen);
+  });
+
+  it('supports idempotent retries (warm, cold isolate, Idempotency-Key header), rejects conflicts, and differentiates token errors', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'DOWN', 'UP', 'UP']);
+    const jupCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 1.2, ['DOWN', 'UP']);
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch(
+          {
+            [POOL_SOL]: solCandles,
+            [POOL_JUP]: jupCandles,
+          },
+          { noTrending: true },
+        ),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => 1_700_300_000_000 },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'idemp_tester', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+    expect(startJson.stepSequence).toBe(0);
+    expect(typeof startJson.stepId).toBe('string');
+
+    const dir0 = solCandles[50].close >= solCandles[49].close ? 'UP' : 'DOWN';
+    const reqId0 = 'req-step-0';
+
+    // 1. Initial prediction succeeds with idempotentReplay: false
+    const firstRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+          predictionRequestId: reqId0,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(firstRes.status).toBe(200);
+    const firstJson = TrainPredictResponseSchema.parse(await firstRes.json());
+    expect(firstJson.idempotentReplay).toBe(false);
+    expect(firstJson.predictionRequestId).toBe(reqId0);
+    expect(firstJson.stepSequence).toBe(1);
+    expect(firstJson.stats.score).toBe(100);
+    expect(firstJson.stats.totalPredictions).toBe(1);
+
+    // 2. Retry same predictionRequestId on same isolate -> 200 idempotentReplay: true, no double score
+    const warmRetryRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+          predictionRequestId: reqId0,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(warmRetryRes.status).toBe(200);
+    const warmRetryJson = TrainPredictResponseSchema.parse(await warmRetryRes.json());
+    expect(warmRetryJson.idempotentReplay).toBe(true);
+    expect(warmRetryJson.nextStepToken).toBe(firstJson.nextStepToken);
+    expect(warmRetryJson.stats.score).toBe(100);
+    expect(warmRetryJson.stats.totalPredictions).toBe(1);
+
+    // 3. Cold isolate reset + Idempotency-Key header (without body predictionRequestId) -> 200 replay
+    clearTrainMemoryStore();
+    const coldHeaderRetryRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': reqId0,
+        },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(coldHeaderRetryRes.status).toBe(200);
+    const coldHeaderRetryJson = TrainPredictResponseSchema.parse(await coldHeaderRetryRes.json());
+    expect(coldHeaderRetryJson.idempotentReplay).toBe(true);
+    expect(coldHeaderRetryJson.nextStepToken).toBe(firstJson.nextStepToken);
+    expect(coldHeaderRetryJson.stats.score).toBe(100);
+    expect(coldHeaderRetryJson.stats.totalPredictions).toBe(1);
+
+    // 4. Same predictionRequestId reused with different direction -> 409 IDEMPOTENCY_CONFLICT
+    const conflictDirRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0 === 'UP' ? 'DOWN' : 'UP',
+          ownerId: 'idemp_tester',
+          predictionRequestId: reqId0,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(conflictDirRes.status).toBe(409);
+    const conflictDirErr = (await conflictDirRes.json()) as {
+      error: string;
+      errorCategory: string;
+    };
+    expect(conflictDirErr.error).toBe('IDEMPOTENCY_CONFLICT');
+    expect(conflictDirErr.errorCategory).toBe('idempotency_conflict');
+
+    // 5. Same predictionRequestId reused with different stepToken -> 409 IDEMPOTENCY_CONFLICT
+    const conflictTokenRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: firstJson.nextStepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+          predictionRequestId: reqId0,
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(conflictTokenRes.status).toBe(409);
+    expect(((await conflictTokenRes.json()) as { error: string }).error).toBe(
+      'IDEMPOTENCY_CONFLICT',
+    );
+
+    // 6. Differentiated token errors: consumed stepToken with new/no requestId -> 409 DUPLICATE_PREDICTION
+    const consumedNewReqRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+          predictionRequestId: 'req-different-id',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(consumedNewReqRes.status).toBe(409);
+    const consumedNewReqErr = (await consumedNewReqRes.json()) as {
+      error: string;
+      errorCategory: string;
+      tokenState: string;
+    };
+    expect(consumedNewReqErr.error).toBe('DUPLICATE_PREDICTION');
+    expect(consumedNewReqErr.errorCategory).toBe('step_already_consumed');
+    expect(consumedNewReqErr.tokenState).toBe('consumed');
+
+    const consumedNoReqRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: dir0,
+          ownerId: 'idemp_tester',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(consumedNoReqRes.status).toBe(409);
+    expect(((await consumedNoReqRes.json()) as { error: string }).error).toBe(
+      'DUPLICATE_PREDICTION',
+    );
+
+    // 7. Unknown/fabricated stepToken -> 409 INVALID_STEP_TOKEN
+    const invalidTokenRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: 'fabricated-token-xyz',
+          direction: 'UP',
+          ownerId: 'idemp_tester',
+          predictionRequestId: 'req-invalid-token',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(invalidTokenRes.status).toBe(409);
+    const invalidTokenErr = (await invalidTokenRes.json()) as {
+      error: string;
+      errorCategory: string;
+      tokenState: string;
+    };
+    expect(invalidTokenErr.error).toBe('INVALID_STEP_TOKEN');
+    expect(invalidTokenErr.errorCategory).toBe('invalid_step_token');
+    expect(invalidTokenErr.tokenState).toBe('invalid');
+
+    // 8. Active nextStepToken from step 0 remains completely intact and advances cleanly
+    const step1Res = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: firstJson.nextStepToken,
+          direction: 'UP',
+          ownerId: 'idemp_tester',
+          predictionRequestId: 'req-step-1',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(step1Res.status).toBe(200);
+    const step1Json = TrainPredictResponseSchema.parse(await step1Res.json());
+    expect(step1Json.stepSequence).toBe(2);
+    expect(step1Json.stats.totalPredictions).toBe(2);
+  });
+
+  it('prevents multi-isolate stale memory cache divergence and resists KV eventual consistency lag', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'UP', 'UP']);
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => 1_700_300_000_000 },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'isolate_tester', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+    const sessionKey = `train:session:${startJson.sessionId}`;
+    const step0KvJson = await kv.get(sessionKey);
+    expect(step0KvJson).toBeTruthy();
+
+    // Advance to step 1 (T1)
+    const pred1Res = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: startJson.stepToken,
+          direction: 'UP',
+          ownerId: 'isolate_tester',
+          predictionRequestId: 'iso-req-1',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(pred1Res.status).toBe(200);
+    const pred1Json = TrainPredictResponseSchema.parse(await pred1Res.json());
+    const step1KvJson = await kv.get(sessionKey);
+    expect(step1KvJson).toBeTruthy();
+
+    // Simulate stale memTrainSessions at step 0 in Isolate A while KV holds step 1 from Isolate B
+    await kv.put(sessionKey, step0KvJson!);
+    clearTrainMemoryStore();
+    const warmStaleStatus = await app.fetch(
+      new Request('https://proxy.test/api/train/session/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          ownerId: 'isolate_tester',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(warmStaleStatus.status).toBe(200);
+    // Now memTrainSessions holds step 0; restore step 1 in KV
+    await kv.put(sessionKey, step1KvJson!);
+
+    // Predict using step 1 token (T1) -> must read newer KV state and succeed 200 without false 409!
+    const pred2Res = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: pred1Json.nextStepToken,
+          direction: 'UP',
+          ownerId: 'isolate_tester',
+          predictionRequestId: 'iso-req-2',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(pred2Res.status).toBe(200);
+    const pred2Json = TrainPredictResponseSchema.parse(await pred2Res.json());
+    expect(pred2Json.stepSequence).toBe(2);
+
+    // Reverse: memTrainSessions is now at step 2 (T2), temporarily put older step 1 into KV (KV lag)
+    await kv.put(sessionKey, step1KvJson!);
+    const pred3Res = await app.fetch(
+      new Request('https://proxy.test/api/train/session/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: startJson.sessionId,
+          stepToken: pred2Json.nextStepToken,
+          direction: 'UP',
+          ownerId: 'isolate_tester',
+          predictionRequestId: 'iso-req-3',
+        }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(pred3Res.status).toBe(200);
+    const pred3Json = TrainPredictResponseSchema.parse(await pred3Res.json());
+    expect(pred3Json.stepSequence).toBe(3);
+  });
+
+  it('serializes concurrent near-simultaneous submissions to the same step safely', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'UP', 'UP']);
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => 1_700_300_000_000 },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'concurrent_tester', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+
+    // 1. Concurrent submissions with the SAME predictionRequestId -> both 200, single score increment
+    const [sameA, sameB] = await Promise.all([
+      app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken: startJson.stepToken,
+            direction: 'UP',
+            ownerId: 'concurrent_tester',
+            predictionRequestId: 'race-same-id',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      ),
+      app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken: startJson.stepToken,
+            direction: 'UP',
+            ownerId: 'concurrent_tester',
+            predictionRequestId: 'race-same-id',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      ),
+    ]);
+    expect(sameA.status).toBe(200);
+    expect(sameB.status).toBe(200);
+    const sameJsonA = TrainPredictResponseSchema.parse(await sameA.json());
+    const sameJsonB = TrainPredictResponseSchema.parse(await sameB.json());
+    expect(sameJsonA.nextStepToken).toBe(sameJsonB.nextStepToken);
+    expect(sameJsonA.stats.score).toBe(100);
+    expect(sameJsonB.stats.score).toBe(100);
+    expect(sameJsonA.stats.totalPredictions).toBe(1);
+    expect([sameJsonA.idempotentReplay, sameJsonB.idempotentReplay].sort()).toEqual([
+      false,
+      true,
+    ]);
+
+    // 2. Concurrent submissions with DIFFERENT predictionRequestIds -> one 200, one 409 DUPLICATE_PREDICTION
+    const [diffA, diffB] = await Promise.all([
+      app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken: sameJsonA.nextStepToken,
+            direction: 'UP',
+            ownerId: 'concurrent_tester',
+            predictionRequestId: 'race-diff-1',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      ),
+      app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken: sameJsonA.nextStepToken,
+            direction: 'DOWN',
+            ownerId: 'concurrent_tester',
+            predictionRequestId: 'race-diff-2',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      ),
+    ]);
+    const statuses = [diffA.status, diffB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    const winnerRes = diffA.status === 200 ? diffA : diffB;
+    const loserRes = diffA.status === 409 ? diffA : diffB;
+    const winnerJson = TrainPredictResponseSchema.parse(await winnerRes.json());
+    const loserErr = (await loserRes.json()) as { error: string; errorCategory: string };
+    expect(loserErr.error).toBe('DUPLICATE_PREDICTION');
+    expect(loserErr.errorCategory).toBe('step_already_consumed');
+    expect(winnerJson.stats.totalPredictions).toBe(2);
+    expect(winnerJson.stats.score).toBe(200);
+  });
+
+  it('recovers pending requests via POST /api/train/session/status, enforces auth/expiry, and emits safe structured logs', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(70, 1_700_000_000, 3600, 150, ['UP', 'DOWN', 'UP']);
+    const secretToken = 'super-secret-alert-token-never-log';
+    let currentNowMs = 1_700_300_000_000;
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({ [POOL_SOL]: solCandles }, { noTrending: true }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => currentNowMs },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Alert-Token': secretToken,
+        },
+        body: JSON.stringify({ ownerId: 'status_tester', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+
+    const capturedLogs: string[] = [];
+    const origInfo = console.info;
+    console.info = (...args: unknown[]) => {
+      capturedLogs.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      // 1. Before prediction is sent: status reports not_found + active stepToken
+      const beforeStatusRes = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Token': secretToken,
+          },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            ownerId: 'status_tester',
+            predictionRequestId: 'req-status-1',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(beforeStatusRes.status).toBe(200);
+      const beforeStatusJson = TrainSessionStatusResponseSchema.parse(
+        await beforeStatusRes.json(),
+      );
+      expect(beforeStatusJson.active).toBe(true);
+      expect(beforeStatusJson.ended).toBe(false);
+      expect(beforeStatusJson.requestStatus).toBe('not_found');
+      expect(beforeStatusJson.predictionResult).toBeUndefined();
+      expect(beforeStatusJson.stepToken).toBe(startJson.stepToken);
+      expect(beforeStatusJson.stepSequence).toBe(0);
+      expect(beforeStatusJson.precomputedIndicators?.rsi14).toHaveLength(50);
+
+      // 2. Submit prediction then wipe isolate memory
+      const predRes = await app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Token': secretToken,
+          },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken: startJson.stepToken,
+            direction: 'UP',
+            ownerId: 'status_tester',
+            predictionRequestId: 'req-status-1',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(predRes.status).toBe(200);
+      const predJson = TrainPredictResponseSchema.parse(await predRes.json());
+
+      clearTrainMemoryStore();
+
+      // 3. Status after cold isolate reset resolves requestStatus: 'completed' + stored result
+      const afterStatusRes = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Token': secretToken,
+          },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            ownerId: 'status_tester',
+            predictionRequestId: 'req-status-1',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(afterStatusRes.status).toBe(200);
+      const afterStatusJson = TrainSessionStatusResponseSchema.parse(
+        await afterStatusRes.json(),
+      );
+      expect(afterStatusJson.requestStatus).toBe('completed');
+      expect(afterStatusJson.stepToken).toBe(predJson.nextStepToken);
+      expect(afterStatusJson.stepSequence).toBe(1);
+      expect(afterStatusJson.predictionResult?.idempotentReplay).toBe(true);
+      expect(afterStatusJson.predictionResult?.stats.score).toBe(predJson.stats.score);
+      expect(afterStatusJson.predictionResult?.nextStepToken).toBe(predJson.nextStepToken);
+
+      // 4. Auth, cross-owner, missing, and expired checks on /api/train/session/status
+      const unauthStatus = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: startJson.sessionId }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(unauthStatus.status).toBe(401);
+
+      const forbiddenStatus = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Token': secretToken,
+          },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            ownerId: 'other_owner',
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(forbiddenStatus.status).toBe(403);
+
+      const missingStatus = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'does-not-exist' }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(missingStatus.status).toBe(404);
+
+      currentNowMs += (CACHE_TTLS.TRAIN_SESSION_TTL_SEC + 60) * 1000;
+      const expiredStatus = await app.fetch(
+        new Request('https://proxy.test/api/train/session/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Token': secretToken,
+          },
+          body: JSON.stringify({ sessionId: startJson.sessionId }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(expiredStatus.status).toBe(410);
+
+      // 5. Verify structured logs contain required fields and NEVER leak auth secrets
+      const trainLogs = capturedLogs.filter(
+        (line) => line.startsWith('[train:predict]') || line.startsWith('[train:status]'),
+      );
+      expect(trainLogs.length).toBeGreaterThanOrEqual(4);
+      for (const line of trainLogs) {
+        expect(line).not.toContain(secretToken);
+        const jsonPart = line.slice(line.indexOf('{'));
+        const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+        expect(parsed).toHaveProperty('sessionId');
+        expect(parsed).toHaveProperty('stepId');
+        expect(parsed).toHaveProperty('stepSequence');
+        expect(parsed).toHaveProperty('predictionRequestId');
+        expect(parsed).toHaveProperty('tokenState');
+        expect(parsed).toHaveProperty('outcome');
+        expect(parsed).toHaveProperty('errorCategory');
+      }
+    } finally {
+      console.info = origInfo;
+    }
+  });
+
+  it('completes 54 consecutive predictions across 9 rounds with intermittent idempotent retries, cold resets, status checks, and rejected probes', async () => {
+    const kv = createMockKv();
+    const solCandles = makeOhlcvSeries(450, 1_700_000_000, 3600, 100, ['UP', 'UP', 'DOWN']);
+    const jupCandles = makeOhlcvSeries(450, 1_701_000_000, 3600, 2.0, ['DOWN', 'UP']);
+    const bonkCandles = makeOhlcvSeries(450, 1_702_000_000, 3600, 0.00002, ['UP', 'DOWN', 'UP']);
+
+    const app = createApp({
+      coingeckoOpts: {
+        fetchFn: createTrainMockFetch({
+          [POOL_SOL]: solCandles,
+          [POOL_JUP]: jupCandles,
+          [POOL_BONK]: bonkCandles,
+        }),
+        sleepFn: async () => undefined,
+        randomFn: () => 0.5,
+      },
+      trainOpts: { nowFn: () => 1_700_500_000_000 },
+    });
+
+    const startRes = await app.fetch(
+      new Request('https://proxy.test/api/train/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'marathon_idemp_user', timeframe: '1h' }),
+      }),
+      { TAPCHECK_KV: kv },
+    );
+    expect(startRes.status).toBe(201);
+    const startJson = TrainSessionStartResponseSchema.parse(await startRes.json());
+
+    let stepToken: string | null = startJson.stepToken;
+    const consumedTokens: string[] = [];
+    let expectedScore = 0;
+    let expectedCombo = 0;
+    let expectedCorrect = 0;
+    let lastJson: ReturnType<typeof TrainPredictResponseSchema.parse> | null = null;
+
+    for (let step = 0; step < 54; step += 1) {
+      expect(stepToken).toBeTruthy();
+      const requestId = `marathon-req-${step}`;
+      const dir = step % 3 === 0 ? 'DOWN' : 'UP';
+
+      const predRes = await app.fetch(
+        new Request('https://proxy.test/api/train/session/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: startJson.sessionId,
+            stepToken,
+            direction: dir,
+            ownerId: 'marathon_idemp_user',
+            predictionRequestId: requestId,
+          }),
+        }),
+        { TAPCHECK_KV: kv },
+      );
+      expect(predRes.status).toBe(200);
+      const predJson = TrainPredictResponseSchema.parse(await predRes.json());
+      expect(predJson.idempotentReplay).toBe(false);
+      expect(predJson.stepSequence).toBe(step + 1);
+      expect(predJson.precomputedIndicators?.rsi14).toHaveLength(predJson.visibleCandles.length);
+
+      if (predJson.correct) {
+        expectedCorrect += 1;
+        expectedCombo += 1;
+      } else {
+        expectedCombo = 0;
+      }
+      expectedScore += predJson.pointsAwarded;
+      expect(predJson.stats.score).toBe(expectedScore);
+      expect(predJson.stats.combo).toBe(expectedCombo);
+      expect(predJson.stats.totalPredictions).toBe(step + 1);
+      expect(predJson.stats.correctPredictions).toBe(expectedCorrect);
+
+      consumedTokens.push(stepToken!);
+
+      // Every 5th step: cold isolate reset + idempotent retry
+      if ((step + 1) % 5 === 0) {
+        clearTrainMemoryStore();
+        const retryRes = await app.fetch(
+          new Request('https://proxy.test/api/train/session/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: startJson.sessionId,
+              stepToken,
+              direction: dir,
+              ownerId: 'marathon_idemp_user',
+              predictionRequestId: requestId,
+            }),
+          }),
+          { TAPCHECK_KV: kv },
+        );
+        expect(retryRes.status).toBe(200);
+        const retryJson = TrainPredictResponseSchema.parse(await retryRes.json());
+        expect(retryJson.idempotentReplay).toBe(true);
+        expect(retryJson.stats.score).toBe(expectedScore);
+        expect(retryJson.nextStepToken).toBe(predJson.nextStepToken);
+      }
+
+      // Every 10th step: status recovery check
+      if ((step + 1) % 10 === 0) {
+        const statusRes = await app.fetch(
+          new Request('https://proxy.test/api/train/session/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: startJson.sessionId,
+              ownerId: 'marathon_idemp_user',
+              predictionRequestId: requestId,
+            }),
+          }),
+          { TAPCHECK_KV: kv },
+        );
+        expect(statusRes.status).toBe(200);
+        const statusJson = TrainSessionStatusResponseSchema.parse(await statusRes.json());
+        expect(statusJson.requestStatus).toBe('completed');
+        expect(statusJson.stepToken).toBe(predJson.nextStepToken);
+        expect(statusJson.stepSequence).toBe(step + 1);
+        expect(statusJson.stats.score).toBe(expectedScore);
+      }
+
+      // Every 15th step: probe with invalid token and previously consumed token + new requestId
+      if ((step + 1) % 15 === 0) {
+        const invalidProbe = await app.fetch(
+          new Request('https://proxy.test/api/train/session/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: startJson.sessionId,
+              stepToken: 'bad-token-probe',
+              direction: 'UP',
+              ownerId: 'marathon_idemp_user',
+              predictionRequestId: `bad-probe-${step}`,
+            }),
+          }),
+          { TAPCHECK_KV: kv },
+        );
+        expect(invalidProbe.status).toBe(409);
+        expect(((await invalidProbe.json()) as { error: string }).error).toBe(
+          'INVALID_STEP_TOKEN',
+        );
+
+        const staleConsumedProbe = await app.fetch(
+          new Request('https://proxy.test/api/train/session/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: startJson.sessionId,
+              stepToken: consumedTokens[0],
+              direction: 'UP',
+              ownerId: 'marathon_idemp_user',
+              predictionRequestId: `stale-probe-${step}`,
+            }),
+          }),
+          { TAPCHECK_KV: kv },
+        );
+        expect(staleConsumedProbe.status).toBe(409);
+        expect(((await staleConsumedProbe.json()) as { error: string }).error).toBe(
+          'DUPLICATE_PREDICTION',
+        );
+      }
+
+      stepToken = predJson.nextStepToken;
+      lastJson = predJson;
+    }
+
+    expect(lastJson?.stats.totalPredictions).toBe(54);
+    expect(lastJson?.roundsCompleted).toBe(9);
+    expect(lastJson?.stats.score).toBe(expectedScore);
   });
 });

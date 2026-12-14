@@ -19,6 +19,8 @@ import {
   type TrainSessionIndicatorsResponse,
   type TrainSessionStartRequest,
   type TrainSessionStartResponse,
+  type TrainSessionStatusRequest,
+  type TrainSessionStatusResponse,
   type TrainTimeframe,
   type TrainUserStats,
 } from '@tapcheck/shared';
@@ -177,6 +179,17 @@ interface GlobalSegmentAssignmentRecord {
 
 type GlobalAssignmentMap = Record<string, GlobalSegmentAssignmentRecord>;
 
+interface TrainPredictionIdempotencyRecord {
+  predictionRequestId: string;
+  sessionId: string;
+  stepToken: string;
+  stepId: string;
+  stepSequence: number;
+  direction: TrainDirection;
+  response: TrainPredictResponse;
+  createdAt: string;
+}
+
 interface TrainSessionState {
   sessionId: string;
   ownerId: string;
@@ -184,6 +197,7 @@ interface TrainSessionState {
   assetFilter?: string;
   stepToken: string | null;
   consumedStepTokens?: string[];
+  idempotencyRecords?: Record<string, TrainPredictionIdempotencyRecord>;
   currentSegment: TrainSegment;
   cursorIndex: number;
   roundNumber: number;
@@ -220,7 +234,9 @@ const FALLBACK_MIN_FUTURE_CANDLES = 5;
 const MAX_CANDLE_WICK_RATIO = 4.0;
 const MAX_RECENT_SEGMENTS = 64;
 const MAX_RECENT_COINS = 16;
-const MAX_CONSUMED_STEP_TOKENS = 32;
+const MAX_CONSUMED_STEP_TOKENS = 128;
+const MAX_IDEMPOTENCY_RECORDS = 64;
+const MAX_MEM_IDEMPOTENCY_ENTRIES = 1024;
 const MAX_GLOBAL_ASSIGNMENTS = 512;
 const SEGMENT_OVERLAP_THRESHOLD = 0.35;
 
@@ -228,6 +244,8 @@ const OWNER_ID_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
 
 const memTrainSessions = new Map<string, TrainSessionState>();
 const memTrainUserStats = new Map<string, TrainUserStats>();
+const memPredictIdempotency = new Map<string, TrainPredictionIdempotencyRecord>();
+const sessionLockTails = new Map<string, Promise<void>>();
 const memGlobalAssignments = new Map<TrainTimeframe, GlobalAssignmentMap>();
 const memLiveRawRuns = new Map<string, OhlcvCandle[][]>();
 const refreshInFlight = new Map<string, Promise<void>>();
@@ -236,6 +254,7 @@ const preloadedRefreshInFlight = new Set<string>();
 export function clearTrainMemoryStore(): void {
   memTrainSessions.clear();
   memTrainUserStats.clear();
+  memPredictIdempotency.clear();
   memGlobalAssignments.clear();
   memLiveRawRuns.clear();
   refreshInFlight.clear();
@@ -306,12 +325,98 @@ function trainStatsKey(ownerId: string): string {
   return `train:stats:${ownerId}`;
 }
 
+function trainPredictIdempotencyKey(sessionId: string, predictionRequestId: string): string {
+  return `train:predict_idemp:${sessionId}:${predictionRequestId}`;
+}
+
 function trainGlobalAssignmentsKey(timeframe: TrainTimeframe): string {
   return `train:global_assignments:v1:${timeframe}`;
 }
 
 function trainPoolCacheKey(mode: CoingeckoMode, timeframe: TrainTimeframe): string {
   return `train:pool:v2:${mode}:${timeframe}`;
+}
+
+function cloneValue<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function buildTrainStepId(
+  session: Pick<
+    TrainSessionState,
+    'currentSegment' | 'roundNumber' | 'predictionsInRound' | 'totalPredictions'
+  >,
+): string {
+  return `${session.currentSegment.segmentId}:r${session.roundNumber ?? 1}:s${session.predictionsInRound ?? 0}:seq${session.totalPredictions}`;
+}
+
+interface TrainLifecycleLogEvent {
+  sessionId: string;
+  stepId: string | null;
+  stepSequence: number | null;
+  predictionRequestId: string | null;
+  tokenState:
+    | 'active'
+    | 'consumed_valid'
+    | 'idempotent_hit'
+    | 'consumed'
+    | 'invalid'
+    | 'unavailable'
+    | 'conflict'
+    | 'ended'
+    | 'missing';
+  outcome: string;
+  errorCategory: string | null;
+}
+
+function logTrainLifecycleEvent(
+  channel: 'predict' | 'status',
+  event: TrainLifecycleLogEvent,
+): void {
+  console.info(`[train:${channel}]`, JSON.stringify(event));
+}
+
+async function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = sessionLockTails.get(sessionId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => current,
+    () => current,
+  );
+  sessionLockTails.set(sessionId, tail);
+
+  try {
+    await prev.catch(() => undefined);
+    return await fn();
+  } finally {
+    release();
+    if (sessionLockTails.get(sessionId) === tail) {
+      sessionLockTails.delete(sessionId);
+    }
+  }
+}
+
+function compareUserStatsFreshness(a: TrainUserStats, b: TrainUserStats): number {
+  const predDiff = a.lifetimePredictions - b.lifetimePredictions;
+  if (predDiff !== 0) return predDiff;
+  const sessDiff = a.sessionsCompleted - b.sessionsCompleted;
+  if (sessDiff !== 0) return sessDiff;
+  const aUpdated = Date.parse(a.updatedAt) || 0;
+  const bUpdated = Date.parse(b.updatedAt) || 0;
+  return aUpdated - bUpdated;
+}
+
+function compareSessionFreshness(a: TrainSessionState, b: TrainSessionState): number {
+  const predDiff = a.totalPredictions - b.totalPredictions;
+  if (predDiff !== 0) return predDiff;
+  const endedDiff = (a.ended ? 1 : 0) - (b.ended ? 1 : 0);
+  if (endedDiff !== 0) return endedDiff;
+  const aUpdated = Date.parse(a.updatedAt) || 0;
+  const bUpdated = Date.parse(b.updatedAt) || 0;
+  return aUpdated - bUpdated;
 }
 
 function getCoinKey(seg: Pick<TrainSegment, 'coinId' | 'asset'>): string {
@@ -329,28 +434,37 @@ async function readUserStats(
   nowMs: number,
 ): Promise<TrainUserStats> {
   const mem = memTrainUserStats.get(ownerId);
-  if (mem) {
-    return mem;
-  }
+  let fromKv: TrainUserStats | null = null;
   if (env.TAPCHECK_KV) {
-    const fromKv = await env.TAPCHECK_KV.get<TrainUserStats>(
+    const rawKv = await env.TAPCHECK_KV.get<TrainUserStats>(
       trainStatsKey(ownerId),
       'json',
     ).catch(() => null);
-    if (fromKv && typeof fromKv.ownerId === 'string') {
-      const normalized: TrainUserStats = {
-        ...fromKv,
-        recentCoinIds: Array.isArray(fromKv.recentCoinIds) ? fromKv.recentCoinIds : [],
+    if (rawKv && typeof rawKv.ownerId === 'string') {
+      fromKv = {
+        ...rawKv,
+        recentCoinIds: Array.isArray(rawKv.recentCoinIds) ? rawKv.recentCoinIds : [],
       };
-      memTrainUserStats.set(ownerId, normalized);
-      return normalized;
     }
+  }
+
+  let chosen: TrainUserStats | null = null;
+  if (mem && fromKv) {
+    chosen = compareUserStatsFreshness(fromKv, mem) > 0 ? fromKv : mem;
+  } else {
+    chosen = mem ?? fromKv ?? null;
+  }
+
+  if (chosen) {
+    const cloned = cloneValue(chosen);
+    memTrainUserStats.set(ownerId, cloneValue(cloned));
+    return cloned;
   }
   return createEmptyUserStats(ownerId, new Date(nowMs).toISOString());
 }
 
 async function writeUserStats(stats: TrainUserStats, env: Env): Promise<void> {
-  memTrainUserStats.set(stats.ownerId, stats);
+  memTrainUserStats.set(stats.ownerId, cloneValue(stats));
   if (!env.TAPCHECK_KV) return;
   await env.TAPCHECK_KV.put(trainStatsKey(stats.ownerId), JSON.stringify(stats)).catch(
     (err) => {
@@ -434,24 +548,37 @@ async function readSessionState(
   env: Env,
 ): Promise<TrainSessionState | null> {
   const mem = memTrainSessions.get(sessionId);
-  if (mem) {
-    return mem;
-  }
+  let fromKv: TrainSessionState | null = null;
   if (env.TAPCHECK_KV) {
-    const fromKv = await env.TAPCHECK_KV.get<TrainSessionState>(
+    const rawKv = await env.TAPCHECK_KV.get<TrainSessionState>(
       trainSessionKey(sessionId),
       'json',
     ).catch(() => null);
-    if (fromKv && typeof fromKv.sessionId === 'string') {
-      memTrainSessions.set(sessionId, fromKv);
-      return fromKv;
+    if (rawKv && typeof rawKv.sessionId === 'string') {
+      fromKv = rawKv;
     }
   }
-  return null;
+
+  let chosen: TrainSessionState | null = null;
+  if (mem && fromKv) {
+    // Pick strictly newer state: prevents stale isolate cache from shadowing KV
+    // and prevents KV eventual-consistency lag from rolling back a fresher isolate write.
+    chosen = compareSessionFreshness(fromKv, mem) > 0 ? fromKv : mem;
+  } else {
+    chosen = mem ?? fromKv ?? null;
+  }
+
+  if (!chosen) {
+    return null;
+  }
+
+  const cloned = cloneValue(chosen);
+  memTrainSessions.set(sessionId, cloneValue(cloned));
+  return cloned;
 }
 
 async function writeSessionState(session: TrainSessionState, env: Env): Promise<void> {
-  memTrainSessions.set(session.sessionId, session);
+  memTrainSessions.set(session.sessionId, cloneValue(session));
   if (!env.TAPCHECK_KV) return;
   await env.TAPCHECK_KV.put(trainSessionKey(session.sessionId), JSON.stringify(session), {
     expirationTtl: CACHE_TTLS.TRAIN_SESSION_TTL_SEC,
@@ -461,6 +588,92 @@ async function writeSessionState(session: TrainSessionState, env: Env): Promise<
       err instanceof Error ? err.message : String(err),
     );
   });
+}
+
+function setMemPredictIdempotency(
+  key: string,
+  record: TrainPredictionIdempotencyRecord,
+): void {
+  if (memPredictIdempotency.has(key)) {
+    memPredictIdempotency.delete(key);
+  }
+  memPredictIdempotency.set(key, cloneValue(record));
+  while (memPredictIdempotency.size > MAX_MEM_IDEMPOTENCY_ENTRIES) {
+    const oldestKey = memPredictIdempotency.keys().next().value;
+    if (oldestKey === undefined) break;
+    memPredictIdempotency.delete(oldestKey);
+  }
+}
+
+async function readPredictIdempotencyRecord(
+  session: TrainSessionState,
+  predictionRequestId: string,
+  env: Env,
+): Promise<TrainPredictionIdempotencyRecord | null> {
+  const fromSession = session.idempotencyRecords?.[predictionRequestId];
+  if (fromSession && fromSession.sessionId === session.sessionId) {
+    return cloneValue(fromSession);
+  }
+
+  const key = trainPredictIdempotencyKey(session.sessionId, predictionRequestId);
+  const fromMem = memPredictIdempotency.get(key);
+  if (fromMem && fromMem.sessionId === session.sessionId) {
+    return cloneValue(fromMem);
+  }
+
+  if (env.TAPCHECK_KV) {
+    const fromKv = await env.TAPCHECK_KV.get<TrainPredictionIdempotencyRecord>(
+      key,
+      'json',
+    ).catch(() => null);
+    if (
+      fromKv &&
+      fromKv.sessionId === session.sessionId &&
+      fromKv.predictionRequestId === predictionRequestId
+    ) {
+      setMemPredictIdempotency(key, fromKv);
+      return cloneValue(fromKv);
+    }
+  }
+
+  return null;
+}
+
+async function writePredictIdempotencyRecord(
+  record: TrainPredictionIdempotencyRecord,
+  env: Env,
+): Promise<void> {
+  const key = trainPredictIdempotencyKey(record.sessionId, record.predictionRequestId);
+  setMemPredictIdempotency(key, record);
+  if (!env.TAPCHECK_KV) return;
+  await env.TAPCHECK_KV.put(key, JSON.stringify(record), {
+    expirationTtl: CACHE_TTLS.TRAIN_SESSION_TTL_SEC,
+  }).catch((err) => {
+    console.error(
+      'KV put failed in writePredictIdempotencyRecord:',
+      err instanceof Error ? err.message : String(err),
+    );
+  });
+}
+
+function appendSessionIdempotencyRecord(
+  existing: Record<string, TrainPredictionIdempotencyRecord> | undefined,
+  record: TrainPredictionIdempotencyRecord,
+): Record<string, TrainPredictionIdempotencyRecord> {
+  const merged: Record<string, TrainPredictionIdempotencyRecord> = {
+    ...(existing ?? {}),
+    [record.predictionRequestId]: cloneValue(record),
+  };
+  const entries = Object.entries(merged);
+  if (entries.length <= MAX_IDEMPOTENCY_RECORDS) {
+    return merged;
+  }
+  entries.sort((a, b) => a[1].stepSequence - b[1].stepSequence);
+  const trimmed: Record<string, TrainPredictionIdempotencyRecord> = {};
+  for (const [k, v] of entries.slice(entries.length - MAX_IDEMPOTENCY_RECORDS)) {
+    trimmed[k] = v;
+  }
+  return trimmed;
 }
 
 function assertSessionNotExpired(session: TrainSessionState, nowMs: number): void {
@@ -1450,6 +1663,7 @@ export async function startTrainSession(
     ...(requestedAsset ? { assetFilter: requestedAsset } : {}),
     stepToken,
     consumedStepTokens: [],
+    idempotencyRecords: {},
     currentSegment: segment,
     cursorIndex,
     roundNumber: 1,
@@ -1498,6 +1712,8 @@ export async function startTrainSession(
   return {
     sessionId,
     stepToken,
+    stepId: buildTrainStepId(session),
+    stepSequence: session.totalPredictions,
     segmentId: segment.segmentId,
     asset: segment.asset,
     timeframe: segment.asset.timeframe,
@@ -1525,272 +1741,494 @@ export async function startTrainSession(
 
 /**
  * Validates a Train prediction strictly server-side, enforces single-use `stepToken`
- * anti-duplicate protection, advances the 6-prediction round (or transitions seamlessly
- * to the preloaded next coin while preserving global session stats), and returns strictly
- * causal precomputed indicators.
+ * anti-duplicate protection + idempotency (`predictionRequestId`), serializes per-session
+ * mutations atomically, advances the 6-prediction round (or transitions seamlessly to the
+ * preloaded next coin while preserving global session stats), and returns strictly causal
+ * precomputed indicators.
  */
 export async function submitTrainPrediction(
   req: TrainPredictRequest,
   env: Env,
   opts: TrainServiceOptions = {},
 ): Promise<TrainPredictResponse> {
-  const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const genId = opts.idGeneratorFn ?? defaultIdGenerator;
+  const predictionRequestId = req.predictionRequestId?.trim() || undefined;
 
-  const session = await readSessionState(req.sessionId, env);
-  if (!session) {
-    throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
-  }
+  return withSessionLock(req.sessionId, async () => {
+    const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const genId = opts.idGeneratorFn ?? defaultIdGenerator;
 
-  assertSessionNotExpired(session, nowMs);
-
-  if (req.ownerId !== undefined) {
-    const requestedOwner = normalizeOwnerId(req.ownerId);
-    if (requestedOwner !== session.ownerId) {
-      throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
+    const session = await readSessionState(req.sessionId, env);
+    if (!session) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: null,
+        stepSequence: null,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'missing',
+        outcome: 'rejected',
+        errorCategory: 'session_not_found',
+      });
+      throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
     }
-  }
 
-  await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
+    const currentStepId = buildTrainStepId(session);
+    const currentStepSequence = session.totalPredictions;
 
-  if (session.ended) {
-    throw new AppError(409, 'TRAIN_SESSION_ENDED', 'Train session has already ended');
-  }
+    try {
+      assertSessionNotExpired(session, nowMs);
+    } catch (err) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'missing',
+        outcome: 'rejected',
+        errorCategory: 'session_expired',
+      });
+      throw err;
+    }
 
-  const consumedTokens = session.consumedStepTokens ?? [];
-  if (
-    consumedTokens.includes(req.stepToken) ||
-    !session.stepToken ||
-    session.stepToken !== req.stepToken
-  ) {
-    throw new AppError(
-      409,
-      'DUPLICATE_PREDICTION',
-      'Step token already consumed or invalid; duplicate prediction rejected',
-    );
-  }
-
-  // Consume stepToken synchronously before any async I/O to block concurrent duplicate submissions
-  session.consumedStepTokens = [req.stepToken, ...consumedTokens].slice(
-    0,
-    MAX_CONSUMED_STEP_TOKENS,
-  );
-  session.stepToken = null;
-
-  const prevCandle = session.currentSegment.candles[session.cursorIndex];
-  const revealedCandle = session.currentSegment.candles[session.cursorIndex + 1];
-  if (!prevCandle || !revealedCandle) {
-    throw new AppError(
-      409,
-      'NO_REMAINING_CANDLES',
-      'No remaining future candle in active Train segment',
-    );
-  }
-
-  const actualDirection: TrainDirection =
-    revealedCandle.close >= prevCandle.close ? 'UP' : 'DOWN';
-  const correct = req.direction === actualDirection;
-  const movePct = round2(((revealedCandle.close - prevCandle.close) / prevCandle.close) * 100);
-
-  const nextCombo = correct ? session.combo + 1 : 0;
-  const { pointsAwarded } = computeTrainPredictionPoints(correct, nextCombo);
-
-  session.combo = nextCombo;
-  if (nextCombo > session.bestCombo) {
-    session.bestCombo = nextCombo;
-  }
-  session.score += pointsAwarded;
-  session.totalPredictions += 1;
-  if (correct) {
-    session.correctPredictions += 1;
-  } else {
-    session.incorrectPredictions += 1;
-  }
-  session.cursorIndex += 1;
-  session.predictionsInRound = (session.predictionsInRound ?? 0) + 1;
-  session.updatedAt = nowIso;
-  session.expiresAtMs = nowMs + CACHE_TTLS.TRAIN_SESSION_TTL_SEC * 1000;
-
-  const milestoneReached = getTrainMilestoneReached(session.totalPredictions);
-
-  const userStats = await readUserStats(session.ownerId, env, nowMs);
-  const nextLifetimeTotal = userStats.lifetimePredictions + 1;
-  const nextLifetimeCorrect = userStats.lifetimeCorrect + (correct ? 1 : 0);
-  const nextLifetimeIncorrect = userStats.lifetimeIncorrect + (correct ? 0 : 1);
-
-  let updatedUserStats: TrainUserStats = {
-    ...userStats,
-    personalBestScore: Math.max(userStats.personalBestScore, session.score),
-    personalBestCombo: Math.max(userStats.personalBestCombo, session.bestCombo),
-    lifetimePredictions: nextLifetimeTotal,
-    lifetimeCorrect: nextLifetimeCorrect,
-    lifetimeIncorrect: nextLifetimeIncorrect,
-    lifetimeAccuracyPct:
-      nextLifetimeTotal > 0 ? round2((nextLifetimeCorrect / nextLifetimeTotal) * 100) : 0,
-    updatedAt: nowIso,
-  };
-
-  let segmentTransition = false;
-  let roundCompleted = false;
-  let previousAsset: TrainAssetInfo | undefined;
-  let dataStatus: 'ready' | 'preparing' = 'ready';
-  let message: string | undefined;
-  let nextStepToken: string | null = null;
-  let visibleCandles = getVisibleWindow(session.currentSegment, session.cursorIndex);
-  let transitionedSegmentId: string | null = null;
-
-  const maxPerRound =
-    session.maxPredictionsPerRound ?? computeMaxPredictionsForSegment(session.currentSegment);
-  const hasMoreInRound =
-    session.predictionsInRound < maxPerRound &&
-    session.cursorIndex + 1 < session.currentSegment.candles.length;
-
-  if (hasMoreInRound) {
-    nextStepToken = genId();
-    session.stepToken = nextStepToken;
-  } else {
-    // 6th prediction of the round completed: transition immediately to the next coin
-    roundCompleted = true;
-    session.roundsCompleted = (session.roundsCompleted ?? 0) + 1;
-    previousAsset = session.currentSegment.asset;
-
-    let nextSegment: TrainSegment | null = session.preparedNextSegment ?? null;
-    let poolForPreload: TrainPoolCache | null = null;
-    const globalAssignments = memGlobalAssignments.get(session.timeframe) ?? {};
-
-    if (!nextSegment) {
-      try {
-        poolForPreload = await loadTrainSegmentPool(session.timeframe, env, opts, false);
-        nextSegment = preloadNextRoundFromPool(
-          poolForPreload.segments,
-          session.currentSegment,
-          session.visitedSegmentIds,
-          updatedUserStats.recentSegmentIds,
-          updatedUserStats.recentCoinIds ?? [],
-          globalAssignments,
-          session.assetFilter,
-        );
-      } catch {
-        nextSegment = null;
+    if (req.ownerId !== undefined) {
+      const requestedOwner = normalizeOwnerId(req.ownerId);
+      if (requestedOwner !== session.ownerId) {
+        logTrainLifecycleEvent('predict', {
+          sessionId: req.sessionId,
+          stepId: currentStepId,
+          stepSequence: currentStepSequence,
+          predictionRequestId: predictionRequestId ?? null,
+          tokenState: session.stepToken ? 'active' : 'unavailable',
+          outcome: 'rejected',
+          errorCategory: 'forbidden',
+        });
+        throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
       }
     }
 
-    if (nextSegment) {
-      segmentTransition = true;
-      transitionedSegmentId = nextSegment.segmentId;
-      const nextCoinKey = getCoinKey(nextSegment);
+    try {
+      await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
+    } catch (err) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: session.stepToken ? 'active' : 'unavailable',
+        outcome: 'rejected',
+        errorCategory: 'unauthorized',
+      });
+      throw err;
+    }
 
-      session.currentSegment = nextSegment;
-      session.cursorIndex = nextSegment.initialVisibleCount - 1;
-      session.roundNumber = (session.roundNumber ?? 1) + 1;
-      session.predictionsInRound = 0;
-      session.maxPredictionsPerRound = computeMaxPredictionsForSegment(nextSegment);
-      session.visitedSegmentIds = [...session.visitedSegmentIds, nextSegment.segmentId];
-      session.visitedCoinIds = [...(session.visitedCoinIds ?? []), nextCoinKey];
-      nextStepToken = genId();
-      session.stepToken = nextStepToken;
-      visibleCandles = getVisibleWindow(nextSegment, session.cursorIndex);
+    if (session.ended) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'ended',
+        outcome: 'rejected',
+        errorCategory: 'session_ended',
+      });
+      throw new AppError(409, 'TRAIN_SESSION_ENDED', 'Train session has already ended');
+    }
 
-      const nextRecentSegs = recordRecentSegmentId(
-        updatedUserStats.recentSegmentIds,
-        nextSegment.segmentId,
+    // Check idempotency record BEFORE validating stepToken so safe retries of completed predictions replay cleanly
+    if (predictionRequestId) {
+      const existingRecord = await readPredictIdempotencyRecord(
+        session,
+        predictionRequestId,
+        env,
       );
-      const nextRecentCoins = recordRecentCoinId(updatedUserStats.recentCoinIds, nextCoinKey);
+      if (existingRecord) {
+        const matchesOriginal =
+          existingRecord.sessionId === req.sessionId &&
+          existingRecord.direction === req.direction &&
+          existingRecord.stepToken === req.stepToken;
+        if (matchesOriginal) {
+          logTrainLifecycleEvent('predict', {
+            sessionId: req.sessionId,
+            stepId: existingRecord.stepId,
+            stepSequence: existingRecord.stepSequence,
+            predictionRequestId,
+            tokenState: 'idempotent_hit',
+            outcome: 'idempotent_replay',
+            errorCategory: null,
+          });
+          return {
+            ...cloneValue(existingRecord.response),
+            predictionRequestId,
+            idempotentReplay: true,
+          };
+        }
 
-      updatedUserStats = {
-        ...updatedUserStats,
-        recentSegmentIds: nextRecentSegs,
-        recentCoinIds: nextRecentCoins,
-      };
-
-      // Preload the FOLLOWING coin round immediately from cached pool (0 external HTTP calls)
-      try {
-        const pool =
-          poolForPreload ?? (await loadTrainSegmentPool(session.timeframe, env, opts, false));
-        session.preparedNextSegment = preloadNextRoundFromPool(
-          pool.segments,
-          nextSegment,
-          session.visitedSegmentIds,
-          nextRecentSegs,
-          nextRecentCoins,
-          globalAssignments,
-          session.assetFilter,
+        logTrainLifecycleEvent('predict', {
+          sessionId: req.sessionId,
+          stepId: currentStepId,
+          stepSequence: currentStepSequence,
+          predictionRequestId,
+          tokenState: 'conflict',
+          outcome: 'rejected',
+          errorCategory: 'idempotency_conflict',
+        });
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_CONFLICT',
+          'Prediction request ID was already used for a different prediction',
+          {
+            errorCategory: 'idempotency_conflict',
+            currentStepSequence: session.totalPredictions,
+          },
         );
-      } catch {
-        session.preparedNextSegment = null;
+      }
+    }
+
+    const consumedTokens = session.consumedStepTokens ?? [];
+    if (consumedTokens.includes(req.stepToken)) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'consumed',
+        outcome: 'rejected',
+        errorCategory: 'step_already_consumed',
+      });
+      throw new AppError(
+        409,
+        'DUPLICATE_PREDICTION',
+        'Step token already consumed; prediction for this step was already processed',
+        {
+          errorCategory: 'step_already_consumed',
+          tokenState: 'consumed',
+          currentStepSequence: session.totalPredictions,
+        },
+      );
+    }
+
+    if (!session.stepToken) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'unavailable',
+        outcome: 'rejected',
+        errorCategory: 'invalid_step_token',
+      });
+      throw new AppError(
+        409,
+        'STEP_TOKEN_UNAVAILABLE',
+        'No active step token available for this session',
+        {
+          errorCategory: 'invalid_step_token',
+          tokenState: 'unavailable',
+          currentStepSequence: session.totalPredictions,
+        },
+      );
+    }
+
+    if (session.stepToken !== req.stepToken) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'invalid',
+        outcome: 'rejected',
+        errorCategory: 'invalid_step_token',
+      });
+      throw new AppError(
+        409,
+        'INVALID_STEP_TOKEN',
+        'Step token is invalid or out of sync with the current step',
+        {
+          errorCategory: 'invalid_step_token',
+          tokenState: 'invalid',
+          currentStepSequence: session.totalPredictions,
+        },
+      );
+    }
+
+    const prevCandle = session.currentSegment.candles[session.cursorIndex];
+    const revealedCandle = session.currentSegment.candles[session.cursorIndex + 1];
+    if (!prevCandle || !revealedCandle) {
+      logTrainLifecycleEvent('predict', {
+        sessionId: req.sessionId,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'unavailable',
+        outcome: 'rejected',
+        errorCategory: 'no_remaining_candles',
+      });
+      throw new AppError(
+        409,
+        'NO_REMAINING_CANDLES',
+        'No remaining future candle in active Train segment',
+      );
+    }
+
+    // Mutate only a cloned copy so any failure prior to commit leaves the stored session untouched
+    const nextSession = cloneValue(session);
+    nextSession.consumedStepTokens = [req.stepToken, ...consumedTokens].slice(
+      0,
+      MAX_CONSUMED_STEP_TOKENS,
+    );
+    nextSession.stepToken = null;
+
+    const actualDirection: TrainDirection =
+      revealedCandle.close >= prevCandle.close ? 'UP' : 'DOWN';
+    const correct = req.direction === actualDirection;
+    const movePct = round2(((revealedCandle.close - prevCandle.close) / prevCandle.close) * 100);
+
+    const nextCombo = correct ? nextSession.combo + 1 : 0;
+    const { pointsAwarded } = computeTrainPredictionPoints(correct, nextCombo);
+
+    nextSession.combo = nextCombo;
+    if (nextCombo > nextSession.bestCombo) {
+      nextSession.bestCombo = nextCombo;
+    }
+    nextSession.score += pointsAwarded;
+    nextSession.totalPredictions += 1;
+    if (correct) {
+      nextSession.correctPredictions += 1;
+    } else {
+      nextSession.incorrectPredictions += 1;
+    }
+    nextSession.cursorIndex += 1;
+    nextSession.predictionsInRound = (nextSession.predictionsInRound ?? 0) + 1;
+    nextSession.updatedAt = nowIso;
+    nextSession.expiresAtMs = nowMs + CACHE_TTLS.TRAIN_SESSION_TTL_SEC * 1000;
+
+    const milestoneReached = getTrainMilestoneReached(nextSession.totalPredictions);
+
+    const userStats = await readUserStats(nextSession.ownerId, env, nowMs);
+    const nextLifetimeTotal = userStats.lifetimePredictions + 1;
+    const nextLifetimeCorrect = userStats.lifetimeCorrect + (correct ? 1 : 0);
+    const nextLifetimeIncorrect = userStats.lifetimeIncorrect + (correct ? 0 : 1);
+
+    let updatedUserStats: TrainUserStats = {
+      ...userStats,
+      personalBestScore: Math.max(userStats.personalBestScore, nextSession.score),
+      personalBestCombo: Math.max(userStats.personalBestCombo, nextSession.bestCombo),
+      lifetimePredictions: nextLifetimeTotal,
+      lifetimeCorrect: nextLifetimeCorrect,
+      lifetimeIncorrect: nextLifetimeIncorrect,
+      lifetimeAccuracyPct:
+        nextLifetimeTotal > 0 ? round2((nextLifetimeCorrect / nextLifetimeTotal) * 100) : 0,
+      updatedAt: nowIso,
+    };
+
+    let segmentTransition = false;
+    let roundCompleted = false;
+    let previousAsset: TrainAssetInfo | undefined;
+    let dataStatus: 'ready' | 'preparing' = 'ready';
+    let message: string | undefined;
+    let nextStepToken: string | null = null;
+    let visibleCandles = getVisibleWindow(nextSession.currentSegment, nextSession.cursorIndex);
+    let transitionedSegmentId: string | null = null;
+    let shouldWarmupNextRound = false;
+
+    const maxPerRound =
+      nextSession.maxPredictionsPerRound ??
+      computeMaxPredictionsForSegment(nextSession.currentSegment);
+    const hasMoreInRound =
+      nextSession.predictionsInRound < maxPerRound &&
+      nextSession.cursorIndex + 1 < nextSession.currentSegment.candles.length;
+
+    if (hasMoreInRound) {
+      nextStepToken = genId();
+      nextSession.stepToken = nextStepToken;
+    } else {
+      // 6th prediction of the round completed: transition immediately to the next coin
+      roundCompleted = true;
+      nextSession.roundsCompleted = (nextSession.roundsCompleted ?? 0) + 1;
+      previousAsset = nextSession.currentSegment.asset;
+
+      let nextSegment: TrainSegment | null = nextSession.preparedNextSegment ?? null;
+      let poolForPreload: TrainPoolCache | null = null;
+      const globalAssignments = memGlobalAssignments.get(nextSession.timeframe) ?? {};
+
+      if (!nextSegment) {
+        try {
+          poolForPreload = await loadTrainSegmentPool(nextSession.timeframe, env, opts, false);
+          nextSegment = preloadNextRoundFromPool(
+            poolForPreload.segments,
+            nextSession.currentSegment,
+            nextSession.visitedSegmentIds,
+            updatedUserStats.recentSegmentIds,
+            updatedUserStats.recentCoinIds ?? [],
+            globalAssignments,
+            nextSession.assetFilter,
+          );
+        } catch {
+          nextSegment = null;
+        }
       }
 
-      scheduleNextRoundIndicatorWarmup(session.preparedNextSegment, env, opts);
-    } else {
-      dataStatus = 'preparing';
-      session.stepToken = null;
-      session.preparedNextSegment = null;
-      message = 'More verified historical candle data is being prepared.';
-    }
-  }
+      if (nextSegment) {
+        segmentTransition = true;
+        transitionedSegmentId = nextSegment.segmentId;
+        const nextCoinKey = getCoinKey(nextSegment);
 
-  const [indicatorResult] = await Promise.all([
-    computeCausalIndicatorsForSessionStep(
-      session.currentSegment,
-      session.cursorIndex,
+        nextSession.currentSegment = nextSegment;
+        nextSession.cursorIndex = nextSegment.initialVisibleCount - 1;
+        nextSession.roundNumber = (nextSession.roundNumber ?? 1) + 1;
+        nextSession.predictionsInRound = 0;
+        nextSession.maxPredictionsPerRound = computeMaxPredictionsForSegment(nextSegment);
+        nextSession.visitedSegmentIds = [...nextSession.visitedSegmentIds, nextSegment.segmentId];
+        nextSession.visitedCoinIds = [...(nextSession.visitedCoinIds ?? []), nextCoinKey];
+        nextStepToken = genId();
+        nextSession.stepToken = nextStepToken;
+        visibleCandles = getVisibleWindow(nextSegment, nextSession.cursorIndex);
+
+        const nextRecentSegs = recordRecentSegmentId(
+          updatedUserStats.recentSegmentIds,
+          nextSegment.segmentId,
+        );
+        const nextRecentCoins = recordRecentCoinId(updatedUserStats.recentCoinIds, nextCoinKey);
+
+        updatedUserStats = {
+          ...updatedUserStats,
+          recentSegmentIds: nextRecentSegs,
+          recentCoinIds: nextRecentCoins,
+        };
+
+        // Preload the FOLLOWING coin round immediately from cached pool (0 external HTTP calls)
+        try {
+          const pool =
+            poolForPreload ??
+            (await loadTrainSegmentPool(nextSession.timeframe, env, opts, false));
+          nextSession.preparedNextSegment = preloadNextRoundFromPool(
+            pool.segments,
+            nextSegment,
+            nextSession.visitedSegmentIds,
+            nextRecentSegs,
+            nextRecentCoins,
+            globalAssignments,
+            nextSession.assetFilter,
+          );
+        } catch {
+          nextSession.preparedNextSegment = null;
+        }
+
+        shouldWarmupNextRound = Boolean(nextSession.preparedNextSegment);
+      } else {
+        dataStatus = 'preparing';
+        nextSession.stepToken = null;
+        nextSession.preparedNextSegment = null;
+        message = 'More verified historical candle data is being prepared.';
+      }
+    }
+
+    const indicatorResult = await computeCausalIndicatorsForSessionStep(
+      nextSession.currentSegment,
+      nextSession.cursorIndex,
       env,
       opts,
-    ),
-    writeSessionState(session, env),
-    writeUserStats(updatedUserStats, env),
-    ...(transitionedSegmentId
-      ? [
-          recordGlobalSegmentAssignment(
-            session.timeframe,
-            transitionedSegmentId,
-            nowMs,
-            env,
-            opts.scheduleBackground,
-          ),
-        ]
-      : []),
-  ]);
+    );
 
-  const currentMaxPerRound =
-    session.maxPredictionsPerRound ?? computeMaxPredictionsForSegment(session.currentSegment);
-  const remainingInRound =
-    dataStatus === 'preparing'
-      ? 0
-      : Math.max(0, currentMaxPerRound - (session.predictionsInRound ?? 0));
+    const currentMaxPerRound =
+      nextSession.maxPredictionsPerRound ??
+      computeMaxPredictionsForSegment(nextSession.currentSegment);
+    const remainingInRound =
+      dataStatus === 'preparing'
+        ? 0
+        : Math.max(0, currentMaxPerRound - (nextSession.predictionsInRound ?? 0));
 
-  return {
-    sessionId: session.sessionId,
-    stepToken: nextStepToken,
-    nextStepToken,
-    segmentId: session.currentSegment.segmentId,
-    asset: session.currentSegment.asset,
-    timeframe: session.currentSegment.asset.timeframe,
-    prediction: req.direction,
-    predictedDirection: req.direction,
-    actualDirection,
-    correct,
-    pointsAwarded,
-    movePct,
-    revealedCandle,
-    visibleCandles,
-    remainingInSegment: remainingInRound,
-    roundNumber: session.roundNumber ?? 1,
-    predictionsInRound: session.predictionsInRound ?? 0,
-    maxPredictionsPerRound: currentMaxPerRound,
-    remainingInRound,
-    roundCompleted,
-    roundsCompleted: session.roundsCompleted ?? 0,
-    ...(previousAsset ? { previousAsset } : {}),
-    nextRoundPreloaded: Boolean(session.preparedNextSegment),
-    precomputedIndicators: indicatorResult.indicators,
-    segmentTransition,
-    milestoneReached,
-    stats: buildHudStats(session, updatedUserStats),
-    dataStatus,
-    updatedAt: nowIso,
-    ...(message ? { message } : {}),
-  };
+    const nextStepId = buildTrainStepId(nextSession);
+    const nextStepSequence = nextSession.totalPredictions;
+
+    const response: TrainPredictResponse = {
+      sessionId: nextSession.sessionId,
+      stepToken: nextStepToken,
+      nextStepToken,
+      ...(predictionRequestId ? { predictionRequestId } : {}),
+      idempotentReplay: false,
+      stepId: nextStepId,
+      stepSequence: nextStepSequence,
+      segmentId: nextSession.currentSegment.segmentId,
+      asset: nextSession.currentSegment.asset,
+      timeframe: nextSession.currentSegment.asset.timeframe,
+      prediction: req.direction,
+      predictedDirection: req.direction,
+      actualDirection,
+      correct,
+      pointsAwarded,
+      movePct,
+      revealedCandle,
+      visibleCandles,
+      remainingInSegment: remainingInRound,
+      roundNumber: nextSession.roundNumber ?? 1,
+      predictionsInRound: nextSession.predictionsInRound ?? 0,
+      maxPredictionsPerRound: currentMaxPerRound,
+      remainingInRound,
+      roundCompleted,
+      roundsCompleted: nextSession.roundsCompleted ?? 0,
+      ...(previousAsset ? { previousAsset } : {}),
+      nextRoundPreloaded: Boolean(nextSession.preparedNextSegment),
+      precomputedIndicators: indicatorResult.indicators,
+      segmentTransition,
+      milestoneReached,
+      stats: buildHudStats(nextSession, updatedUserStats),
+      dataStatus,
+      updatedAt: nowIso,
+      ...(message ? { message } : {}),
+    };
+
+    let idempotencyRecord: TrainPredictionIdempotencyRecord | null = null;
+    if (predictionRequestId) {
+      idempotencyRecord = {
+        predictionRequestId,
+        sessionId: nextSession.sessionId,
+        stepToken: req.stepToken,
+        stepId: currentStepId,
+        stepSequence: currentStepSequence,
+        direction: req.direction,
+        response: cloneValue(response),
+        createdAt: nowIso,
+      };
+      nextSession.idempotencyRecords = appendSessionIdempotencyRecord(
+        nextSession.idempotencyRecords,
+        idempotencyRecord,
+      );
+    }
+
+    await Promise.all([
+      writeSessionState(nextSession, env),
+      writeUserStats(updatedUserStats, env),
+      ...(idempotencyRecord ? [writePredictIdempotencyRecord(idempotencyRecord, env)] : []),
+      ...(transitionedSegmentId
+        ? [
+            recordGlobalSegmentAssignment(
+              nextSession.timeframe,
+              transitionedSegmentId,
+              nowMs,
+              env,
+              opts.scheduleBackground,
+            ),
+          ]
+        : []),
+    ]);
+
+    if (shouldWarmupNextRound) {
+      scheduleNextRoundIndicatorWarmup(nextSession.preparedNextSegment, env, opts);
+    }
+
+    logTrainLifecycleEvent('predict', {
+      sessionId: nextSession.sessionId,
+      stepId: currentStepId,
+      stepSequence: currentStepSequence,
+      predictionRequestId: predictionRequestId ?? null,
+      tokenState: 'consumed_valid',
+      outcome: 'accepted',
+      errorCategory: null,
+    });
+
+    return response;
+  });
 }
 
 /**
@@ -1877,6 +2315,161 @@ export async function getTrainSessionIndicators(
 }
 
 /**
+ * Returns authoritative Train session state (including active `stepToken`, `stepId`,
+ * `stepSequence`, visible candles, and stats) and optionally resolves the status of a
+ * previously submitted `predictionRequestId` for timeout/disconnect recovery.
+ */
+export async function getTrainSessionStatus(
+  req: TrainSessionStatusRequest,
+  env: Env,
+  opts: TrainServiceOptions = {},
+): Promise<TrainSessionStatusResponse> {
+  const predictionRequestId = req.predictionRequestId?.trim() || undefined;
+
+  return withSessionLock(req.sessionId, async () => {
+    const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+    const session = await readSessionState(req.sessionId, env);
+
+    if (!session) {
+      logTrainLifecycleEvent('status', {
+        sessionId: req.sessionId,
+        stepId: null,
+        stepSequence: null,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'missing',
+        outcome: 'rejected',
+        errorCategory: 'session_not_found',
+      });
+      throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
+    }
+
+    const stepId = buildTrainStepId(session);
+    const stepSequence = session.totalPredictions;
+
+    try {
+      assertSessionNotExpired(session, nowMs);
+    } catch (err) {
+      logTrainLifecycleEvent('status', {
+        sessionId: req.sessionId,
+        stepId,
+        stepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: 'missing',
+        outcome: 'rejected',
+        errorCategory: 'session_expired',
+      });
+      throw err;
+    }
+
+    if (req.ownerId !== undefined) {
+      const requestedOwner = normalizeOwnerId(req.ownerId);
+      if (requestedOwner !== session.ownerId) {
+        logTrainLifecycleEvent('status', {
+          sessionId: req.sessionId,
+          stepId,
+          stepSequence,
+          predictionRequestId: predictionRequestId ?? null,
+          tokenState: session.stepToken ? 'active' : 'unavailable',
+          outcome: 'rejected',
+          errorCategory: 'forbidden',
+        });
+        throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
+      }
+    }
+
+    try {
+      await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
+    } catch (err) {
+      logTrainLifecycleEvent('status', {
+        sessionId: req.sessionId,
+        stepId,
+        stepSequence,
+        predictionRequestId: predictionRequestId ?? null,
+        tokenState: session.stepToken ? 'active' : 'unavailable',
+        outcome: 'rejected',
+        errorCategory: 'unauthorized',
+      });
+      throw err;
+    }
+
+    const [userStats, indicatorResult] = await Promise.all([
+      readUserStats(session.ownerId, env, nowMs),
+      computeCausalIndicatorsForSessionStep(
+        session.currentSegment,
+        session.cursorIndex,
+        env,
+        opts,
+      ),
+    ]);
+
+    const currentMaxPerRound =
+      session.maxPredictionsPerRound ?? computeMaxPredictionsForSegment(session.currentSegment);
+    const dataStatus: 'ready' | 'preparing' =
+      !session.ended && !session.stepToken ? 'preparing' : 'ready';
+    const remainingInRound =
+      dataStatus === 'preparing'
+        ? 0
+        : Math.max(0, currentMaxPerRound - (session.predictionsInRound ?? 0));
+
+    let requestStatus: 'completed' | 'not_found' | undefined;
+    let predictionResult: TrainPredictResponse | undefined;
+    if (predictionRequestId) {
+      const record = await readPredictIdempotencyRecord(session, predictionRequestId, env);
+      if (record) {
+        requestStatus = 'completed';
+        predictionResult = {
+          ...cloneValue(record.response),
+          predictionRequestId,
+          idempotentReplay: true,
+        };
+      } else {
+        requestStatus = 'not_found';
+      }
+    }
+
+    logTrainLifecycleEvent('status', {
+      sessionId: session.sessionId,
+      stepId,
+      stepSequence,
+      predictionRequestId: predictionRequestId ?? null,
+      tokenState: session.ended
+        ? 'ended'
+        : session.stepToken
+          ? 'active'
+          : 'unavailable',
+      outcome: requestStatus ? `status_${requestStatus}` : 'status_resolved',
+      errorCategory: null,
+    });
+
+    return {
+      sessionId: session.sessionId,
+      active: !session.ended && Boolean(session.stepToken),
+      ended: session.ended,
+      stepToken: session.stepToken,
+      stepId,
+      stepSequence,
+      segmentId: session.currentSegment.segmentId,
+      asset: session.currentSegment.asset,
+      timeframe: session.timeframe,
+      visibleCandles: getVisibleWindow(session.currentSegment, session.cursorIndex),
+      remainingInSegment: remainingInRound,
+      roundNumber: session.roundNumber ?? 1,
+      predictionsInRound: session.predictionsInRound ?? 0,
+      maxPredictionsPerRound: currentMaxPerRound,
+      remainingInRound,
+      roundsCompleted: session.roundsCompleted ?? 0,
+      nextRoundPreloaded: Boolean(session.preparedNextSegment),
+      precomputedIndicators: indicatorResult.indicators,
+      stats: buildHudStats(session, userStats),
+      dataStatus,
+      updatedAt: session.updatedAt,
+      ...(requestStatus !== undefined ? { requestStatus } : {}),
+      ...(predictionResult !== undefined ? { predictionResult } : {}),
+    };
+  });
+}
+
+/**
  * Ends a Train session voluntarily, persists final records, and returns the session summary
  * including personal best comparison, completed rounds, and coins played.
  */
@@ -1885,77 +2478,84 @@ export async function endTrainSession(
   env: Env,
   opts: TrainServiceOptions = {},
 ): Promise<TrainSessionEndResponse> {
-  const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
-  const nowIso = new Date(nowMs).toISOString();
+  return withSessionLock(req.sessionId, async () => {
+    const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
-  const session = await readSessionState(req.sessionId, env);
-  if (!session) {
-    throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
-  }
-
-  assertSessionNotExpired(session, nowMs);
-
-  if (req.ownerId !== undefined) {
-    const requestedOwner = normalizeOwnerId(req.ownerId);
-    if (requestedOwner !== session.ownerId) {
-      throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
+    const session = await readSessionState(req.sessionId, env);
+    if (!session) {
+      throw new AppError(404, 'TRAIN_SESSION_NOT_FOUND', 'Train session not found or expired');
     }
-  }
 
-  await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
+    assertSessionNotExpired(session, nowMs);
 
-  const userStats = await readUserStats(session.ownerId, env, nowMs);
-  const wasAlreadyEnded = session.ended;
+    if (req.ownerId !== undefined) {
+      const requestedOwner = normalizeOwnerId(req.ownerId);
+      if (requestedOwner !== session.ownerId) {
+        throw new AppError(403, 'FORBIDDEN', 'Train session does not belong to this ownerId');
+      }
+    }
 
-  session.ended = true;
-  session.stepToken = null;
-  session.updatedAt = nowIso;
+    await enforceTrainOwnerAuth(session.ownerId, opts.authToken, env, 'read_or_delete');
 
-  const personalBestScore = Math.max(userStats.personalBestScore, session.score);
-  const personalBestCombo = Math.max(userStats.personalBestCombo, session.bestCombo);
-  const isNewPersonalBest = session.score > session.startingPersonalBestScore && session.score > 0;
+    const userStats = await readUserStats(session.ownerId, env, nowMs);
+    const wasAlreadyEnded = session.ended;
 
-  const updatedUserStats: TrainUserStats = {
-    ...userStats,
-    personalBestScore,
-    personalBestCombo,
-    sessionsCompleted: wasAlreadyEnded
-      ? userStats.sessionsCompleted
-      : userStats.sessionsCompleted + 1,
-    updatedAt: nowIso,
-  };
+    const nextSession = cloneValue(session);
+    nextSession.ended = true;
+    nextSession.stepToken = null;
+    nextSession.updatedAt = nowIso;
 
-  await Promise.all([writeSessionState(session, env), writeUserStats(updatedUserStats, env)]);
+    const personalBestScore = Math.max(userStats.personalBestScore, nextSession.score);
+    const personalBestCombo = Math.max(userStats.personalBestCombo, nextSession.bestCombo);
+    const isNewPersonalBest =
+      nextSession.score > nextSession.startingPersonalBestScore && nextSession.score > 0;
 
-  const accuracyPct =
-    session.totalPredictions > 0
-      ? round2((session.correctPredictions / session.totalPredictions) * 100)
-      : 0;
+    const updatedUserStats: TrainUserStats = {
+      ...userStats,
+      personalBestScore,
+      personalBestCombo,
+      sessionsCompleted: wasAlreadyEnded
+        ? userStats.sessionsCompleted
+        : userStats.sessionsCompleted + 1,
+      updatedAt: nowIso,
+    };
 
-  const coinsPlayed = new Set(
-    session.visitedCoinIds && session.visitedCoinIds.length > 0
-      ? session.visitedCoinIds
-      : [getCoinKey(session.currentSegment)],
-  ).size;
+    await Promise.all([
+      writeSessionState(nextSession, env),
+      writeUserStats(updatedUserStats, env),
+    ]);
 
-  return {
-    sessionId: session.sessionId,
-    ownerId: session.ownerId,
-    totalPredictions: session.totalPredictions,
-    correctPredictions: session.correctPredictions,
-    incorrectPredictions: session.incorrectPredictions,
-    accuracyPct,
-    highestCombo: session.bestCombo,
-    totalScore: session.score,
-    personalBestScore,
-    previousPersonalBestScore: session.startingPersonalBestScore,
-    isNewPersonalBest,
-    personalBestCombo,
-    segmentsPlayed: session.visitedSegmentIds.length,
-    roundsCompleted: session.roundsCompleted ?? 0,
-    coinsPlayed,
-    endedAt: nowIso,
-  };
+    const accuracyPct =
+      nextSession.totalPredictions > 0
+        ? round2((nextSession.correctPredictions / nextSession.totalPredictions) * 100)
+        : 0;
+
+    const coinsPlayed = new Set(
+      nextSession.visitedCoinIds && nextSession.visitedCoinIds.length > 0
+        ? nextSession.visitedCoinIds
+        : [getCoinKey(nextSession.currentSegment)],
+    ).size;
+
+    return {
+      sessionId: nextSession.sessionId,
+      ownerId: nextSession.ownerId,
+      totalPredictions: nextSession.totalPredictions,
+      correctPredictions: nextSession.correctPredictions,
+      incorrectPredictions: nextSession.incorrectPredictions,
+      accuracyPct,
+      highestCombo: nextSession.bestCombo,
+      totalScore: nextSession.score,
+      personalBestScore,
+      previousPersonalBestScore: nextSession.startingPersonalBestScore,
+      isNewPersonalBest,
+      personalBestCombo,
+      segmentsPlayed: nextSession.visitedSegmentIds.length,
+      roundsCompleted: nextSession.roundsCompleted ?? 0,
+      coinsPlayed,
+      endedAt: nowIso,
+    };
+  });
 }
 
 /**
